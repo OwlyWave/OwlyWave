@@ -508,6 +508,9 @@ license_key = ""
 time_travel_retention_ms = 600000
 per_database_isolation = true
 enforce_secret = false
+clone_base_state_store = ""
+clone_base_data_directory = ""
+clone_base_max_object_id = 0
 
 [udf]
 enable_embedded_python_udf = false

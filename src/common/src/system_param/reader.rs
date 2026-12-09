@@ -225,4 +225,25 @@ where
             .per_database_isolation
             .unwrap_or_else(default::per_database_isolation)
     }
+
+    fn clone_base_state_store(&self) -> StateStoreUrlRef<'_> {
+        self.inner()
+            .clone_base_state_store
+            .as_deref()
+            .unwrap_or_default()
+            .into()
+    }
+
+    fn clone_base_data_directory(&self) -> &str {
+        self.inner()
+            .clone_base_data_directory
+            .as_deref()
+            .unwrap_or_default()
+    }
+
+    fn clone_base_max_object_id(&self) -> u64 {
+        self.inner()
+            .clone_base_max_object_id
+            .unwrap_or_else(default::clone_base_max_object_id)
+    }
 }
