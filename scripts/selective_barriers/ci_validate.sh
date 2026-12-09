@@ -462,6 +462,7 @@ CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_quoted_column_identifier.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_select_privilege.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_variant_reject.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_switch_slot.slt
 )
 
 step_cdc_postgres() {
