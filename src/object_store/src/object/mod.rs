@@ -47,8 +47,10 @@ pub mod object_metrics;
 
 pub mod prefix;
 
+pub mod overlay;
 pub use error::*;
 use object_metrics::ObjectStoreMetrics;
+pub use overlay::*;
 use thiserror_ext::AsReport;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
@@ -183,6 +185,9 @@ macro_rules! enum_map {
                     $func
                 }),
             )*
+            ObjectStoreEnum::Overlay($var_name) => ObjectStoreEnum::Overlay({
+                $func
+            }),
         }
     };
     ($object_store:expr, |$var_name:ident| $func:expr) => {
@@ -209,6 +214,9 @@ macro_rules! dispatch_object_store_enum {
                     $func
                 },
             )*
+            ObjectStoreEnum::Overlay($var_name) => {
+                $func
+            },
         }
     };
     ($object_store:expr, |$var_name:ident| $func:expr) => {
@@ -229,24 +237,31 @@ macro_rules! define_object_store_impl {
             {$variant:ident, $type_name:ty}
         ),*}
     ) => {
+        /// The `Overlay` variant is not a storage backend: it routes the operations to two other
+        /// object stores, see [`OverlayObjectStore`]. It is only built for a cloned cluster that
+        /// still reads from a base layer.
         pub enum ObjectStoreEnum<
-            $($variant),*
+            $($variant,)*
+            Overlay,
         > {
             $(
                 $variant($variant),
             )*
+            Overlay(Overlay),
         }
 
         pub type ObjectStoreImpl = ObjectStoreEnum<
             $(
                 MonitoredObjectStore<$type_name>,
             )*
+            Box<OverlayObjectStore>,
         >;
 
         pub type StreamingUploaderImpl = ObjectStoreEnum<
             $(
-                MonitoredStreamingUploader<<$type_name as ObjectStore>::StreamingUploader>
-            ),*
+                MonitoredStreamingUploader<<$type_name as ObjectStore>::StreamingUploader>,
+            )*
+            OverlayStreamingUploader,
         >;
     };
 }
@@ -344,7 +359,7 @@ impl ObjectStoreImpl {
 
     pub fn get_object_prefix(&self, obj_id: u64, use_new_object_prefix_strategy: bool) -> String {
         dispatch_object_store_enum!(self, |store| store
-            .inner
+            .inner()
             .get_object_prefix(obj_id, use_new_object_prefix_strategy))
     }
 

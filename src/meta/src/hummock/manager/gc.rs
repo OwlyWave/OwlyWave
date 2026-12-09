@@ -711,4 +711,77 @@ mod tests {
                 .unwrap()
         );
     }
+
+    /// The GC of a cloned cluster lists and deletes in its own directory only, never in the base
+    /// layer it reads from.
+    #[tokio::test]
+    async fn test_gc_never_touches_clone_base_layer() {
+        use bytes::Bytes;
+        use risingwave_common::config::ObjectStoreConfig;
+        use risingwave_object_store::object::object_metrics::ObjectStoreMetrics;
+        use risingwave_object_store::object::{
+            CloneBaseLayer, InMemObjectStore, ObjectStore, ObjectStoreImpl, OverlayObjectStore,
+            ReadOnlyObjectStore,
+        };
+
+        use super::GcManager;
+
+        let wrap = |s: &InMemObjectStore| {
+            ObjectStoreImpl::InMem(s.clone().monitored(
+                Arc::new(ObjectStoreMetrics::unused()),
+                Arc::new(ObjectStoreConfig::default()),
+            ))
+        };
+        let parent_mem = InMemObjectStore::for_test();
+        let clone_mem = InMemObjectStore::for_test();
+        for id in [5, 100, 150] {
+            parent_mem
+                .upload(&format!("parent_dir/{id}.data"), Bytes::from_static(b"p"))
+                .await
+                .unwrap();
+        }
+        let base = CloneBaseLayer::from_params("memory", "parent_dir", 100)
+            .unwrap()
+            .unwrap();
+        let store = Arc::new(ObjectStoreImpl::Overlay(Box::new(OverlayObjectStore::new(
+            wrap(&clone_mem),
+            "clone_dir".to_owned(),
+            ReadOnlyObjectStore::new(wrap(&parent_mem)),
+            &base,
+            false,
+        ))));
+        store
+            .upload("clone_dir/101.data", Bytes::from_static(b"c"))
+            .await
+            .unwrap();
+        let gc = GcManager::new(store.clone(), "clone_dir", false);
+
+        // A full GC only lists the clone's own objects.
+        let (listed, count, _, _) = gc.list_objects(u64::MAX, None, None, None).await.unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            listed.into_iter().collect_vec(),
+            vec![HummockObjectId::Sstable(101.into())]
+        );
+
+        // Vacuum of base objects (no longer referenced by the clone) leaves the base untouched.
+        gc.delete_objects(
+            [5u64, 100, 101]
+                .into_iter()
+                .map(|id| HummockObjectId::Sstable(id.into())),
+        )
+        .await
+        .unwrap();
+        for id in [5, 100, 150] {
+            assert!(
+                parent_mem
+                    .metadata(&format!("parent_dir/{id}.data"))
+                    .await
+                    .is_ok()
+            );
+        }
+        assert!(clone_mem.metadata("clone_dir/101.data").await.is_err());
+        // The clone still reads base objects.
+        assert!(store.read("clone_dir/5.data", ..).await.is_ok());
+    }
 }

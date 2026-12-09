@@ -197,7 +197,9 @@ pub struct HummockManager {
 
 pub type HummockManagerRef = Arc<HummockManager>;
 
-use risingwave_object_store::object::{ObjectError, ObjectStoreRef, build_remote_object_store};
+use risingwave_object_store::object::{
+    CloneBaseLayer, ObjectError, ObjectStoreRef, build_hummock_object_store,
+};
 use risingwave_pb::catalog::Table;
 
 use super::IcebergCompactorManager;
@@ -279,9 +281,16 @@ impl HummockManager {
         // For fs and hdfs object store, operations are not always atomic.
         // We should manually enable atomicity guarantee by setting the atomic_write_dir config when building services.
         object_store_config.set_atomic_write_dir();
+        // A cloned cluster reads the objects of its base layer from the parent's directory. The
+        // overlay never lists, writes or deletes there, so the GC of this cluster only sees its
+        // own directory.
+        let clone_base = CloneBaseLayer::from_system_params(&sys_params);
         let object_store = Arc::new(
-            build_remote_object_store(
+            build_hummock_object_store(
                 state_store_url.strip_prefix("hummock+").unwrap_or("memory"),
+                state_store_dir,
+                clone_base.as_ref(),
+                use_new_object_prefix_strategy,
                 metrics.object_store_metric.clone(),
                 "Version Checkpoint",
                 Arc::new(object_store_config),
