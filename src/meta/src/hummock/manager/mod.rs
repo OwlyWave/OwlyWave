@@ -64,6 +64,7 @@ mod versioning;
 pub use context::HummockVersionSafePoint;
 use versioning::*;
 pub(crate) mod checkpoint;
+pub mod clone_base;
 mod commit_epoch;
 mod compaction;
 pub mod sequence;

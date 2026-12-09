@@ -47,3 +47,42 @@ meta store for a new cluster C, without copying P's Hummock objects.
 - A cluster that still reads from a base layer cannot be cloned (at most one base layer). Copy the
   remaining base objects into its own directory first (repatriation), then clear the three
   parameters (no-base mode, the default).
+
+## How to repatriate the base layer of a clone and switch it to no-base mode
+
+A clone keeps reading the objects of its base layer that compactions have not rewritten yet. To
+make it independent of the base directory (for example after failing over to the clone, or before
+cloning it, since at most one base layer is allowed):
+
+1. Optional: trigger a manual compaction (`risectl hummock trigger-manual-compaction`) to reduce
+   the number of base objects still referenced.
+2. `risectl hummock repatriate-clone-base [--dry-run] [--concurrency 16] [--skip-checksum]`
+   - Inventory: the base objects (id <= `clone_base_max_object_id`) the clone still references,
+     i.e. everything its GC protects: current version, versions pinned by nodes and their stale
+     objects, table change logs, time travel versions and deltas, objects pinned by the clone's
+     own meta backups.
+   - Copy: each object goes to the path the clone derives for it in its own data directory (same
+     id, the clone's prefix rule). A server-side copy is used when both directories are in the
+     same object store (same URL) and the store supports it (Azure Blob, fs, ...), otherwise the
+     object is streamed through the meta node. The size, and by default the CRC32 (reads both
+     copies), are checked after each copy.
+   - Idempotent and resumable: run it again after an interruption, objects already copied are
+     skipped. It re-inventories after copying and copies the delta (expected empty: base objects
+     are immutable and the clone never allocates an id at or below the threshold, so the set of
+     referenced base objects only shrinks).
+   - The cluster keeps running and keeps reading the base layer meanwhile; both copies are
+     identical.
+3. `risectl hummock detach-clone-base`: checks that every referenced base object exists in the own
+   directory with the size of the base object, then clears `clone_base_state_store`,
+   `clone_base_data_directory` and `clone_base_max_object_id` (immutable to `ALTER SYSTEM`; this
+   is the only path that changes them).
+4. Restart every node (meta, compute, compactor). They then build a plain object store, without
+   base layer. Until the restart the running nodes still read the base layer.
+5. Delete the old base directory, manually; RisingWave never deletes it. On the parent side, the
+   backup that pinned the clone's objects can be deleted too.
+
+Notes:
+- After the switch the clone can be cloned in turn (its new backups record no base layer). Backups
+  taken *before* the switch still record the base layer: they cannot be restored as a clone, and a
+  plain restore of one would read from the old base directory again.
+- Objects copied but no longer referenced are removed by the clone's regular GC.

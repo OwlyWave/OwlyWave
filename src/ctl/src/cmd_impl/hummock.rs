@@ -18,6 +18,7 @@ mod list_kv;
 pub use list_kv::*;
 mod sst_dump;
 pub use sst_dump::*;
+mod clone_base;
 mod compaction_group;
 mod list_version_deltas;
 mod migrate_legacy_object;
@@ -29,6 +30,7 @@ mod trigger_full_gc;
 mod trigger_manual_compaction;
 mod validate_version;
 
+pub use clone_base::*;
 pub use compaction_group::*;
 pub use list_version_deltas::*;
 pub use migrate_legacy_object::migrate_legacy_object;

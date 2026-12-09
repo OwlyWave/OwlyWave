@@ -1991,6 +1991,30 @@ impl MetaClient {
         Ok(())
     }
 
+    /// Copies the base objects a cloned cluster still references into its own data directory.
+    pub async fn repatriate_clone_base(
+        &self,
+        dry_run: bool,
+        concurrency: u32,
+        verify_checksum: bool,
+    ) -> Result<RiseCtlRepatriateCloneBaseResponse> {
+        let req = RiseCtlRepatriateCloneBaseRequest {
+            dry_run,
+            concurrency,
+            verify_checksum,
+        };
+        self.inner.rise_ctl_repatriate_clone_base(req).await
+    }
+
+    /// Switches a cloned cluster whose base objects were repatriated to no-base mode.
+    pub async fn detach_clone_base(
+        &self,
+        concurrency: u32,
+    ) -> Result<RiseCtlDetachCloneBaseResponse> {
+        let req = RiseCtlDetachCloneBaseRequest { concurrency };
+        self.inner.rise_ctl_detach_clone_base(req).await
+    }
+
     /// List all rate limits for sources and backfills
     pub async fn list_rate_limits(&self) -> Result<Vec<RateLimitInfo>> {
         let request = ListRateLimitsRequest {};
@@ -2804,6 +2828,8 @@ macro_rules! for_all_meta_rpc {
             ,{ hummock_client, get_version_by_epoch, GetVersionByEpochRequest, GetVersionByEpochResponse }
             ,{ hummock_client, merge_compaction_group, MergeCompactionGroupRequest, MergeCompactionGroupResponse }
             ,{ hummock_client, get_table_change_logs, GetTableChangeLogsRequest, GetTableChangeLogsResponse }
+            ,{ hummock_client, rise_ctl_repatriate_clone_base, RiseCtlRepatriateCloneBaseRequest, RiseCtlRepatriateCloneBaseResponse }
+            ,{ hummock_client, rise_ctl_detach_clone_base, RiseCtlDetachCloneBaseRequest, RiseCtlDetachCloneBaseResponse }
             ,{ user_client, create_user, CreateUserRequest, CreateUserResponse }
             ,{ user_client, update_user, UpdateUserRequest, UpdateUserResponse }
             ,{ user_client, drop_user, DropUserRequest, DropUserResponse }

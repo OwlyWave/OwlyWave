@@ -321,6 +321,27 @@ enum HummockCommands {
         #[clap(long)]
         record_hybrid_fetch_threshold_ms: Option<u32>,
     },
+    /// Copy the objects of the clone base layer that this cloned cluster still references into
+    /// its own data directory (same path and id). Idempotent and resumable. Run it, then
+    /// `detach-clone-base`, then restart every node.
+    RepatriateCloneBase {
+        /// Only report the inventory, copy nothing.
+        #[clap(long)]
+        dry_run: bool,
+        /// Number of objects copied in parallel.
+        #[clap(long, default_value_t = 16)]
+        concurrency: u32,
+        /// Only compare sizes after each copy, not CRC32 checksums (which read both copies).
+        #[clap(long)]
+        skip_checksum: bool,
+    },
+    /// Switch a cloned cluster to no-base mode: check that every base object it still references
+    /// is in its own data directory, then clear the clone base system parameters. Every node must
+    /// be restarted afterwards; the base directory can be deleted after the restart.
+    DetachCloneBase {
+        #[clap(long, default_value_t = 16)]
+        concurrency: u32,
+    },
     MergeCompactionGroup {
         #[clap(long)]
         left_group_id: CompactionGroupId,
@@ -903,6 +924,17 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
                 record_hybrid_fetch_threshold_ms,
             )
             .await?
+        }
+        Commands::Hummock(HummockCommands::RepatriateCloneBase {
+            dry_run,
+            concurrency,
+            skip_checksum,
+        }) => {
+            cmd_impl::hummock::repatriate_clone_base(context, dry_run, concurrency, skip_checksum)
+                .await?
+        }
+        Commands::Hummock(HummockCommands::DetachCloneBase { concurrency }) => {
+            cmd_impl::hummock::detach_clone_base(context, concurrency).await?
         }
         Commands::Hummock(HummockCommands::MergeCompactionGroup {
             left_group_id,

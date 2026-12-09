@@ -539,7 +539,7 @@ impl HummockManager {
 
     /// Snapshot references before scanning time travel and backup manifests. The caller
     /// must already hold a changelog retention pin and have collected its GC candidates.
-    async fn get_gc_tracked_object_ids(&self) -> HashSet<HummockObjectId> {
+    pub(super) async fn get_gc_tracked_object_ids(&self) -> HashSet<HummockObjectId> {
         let versioning = self.versioning.read().await;
         let min_pinned_version_id = self.context_info.read().await.min_pinned_version_id();
         let mut pinned = versioning.get_tracked_object_ids(min_pinned_version_id);

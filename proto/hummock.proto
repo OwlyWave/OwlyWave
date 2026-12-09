@@ -1060,6 +1060,42 @@ message GetVersionByEpochResponse {
   HummockVersion version = 1;
 }
 
+// Repatriation of the base layer of a cloned cluster: copies the base objects it still references
+// into its own data directory.
+message RiseCtlRepatriateCloneBaseRequest {
+  // Only report the inventory, copy nothing.
+  bool dry_run = 1;
+  // Number of objects copied in parallel (at least 1).
+  uint32 concurrency = 2;
+  // Compare the CRC32 of each copy with the base object (reads both).
+  bool verify_checksum = 3;
+}
+
+// With `dry_run`, `copied_streaming_objects` counts the objects that would be copied and
+// `copied_bytes` is 0.
+message RiseCtlRepatriateCloneBaseResponse {
+  uint64 max_object_id = 1;
+  uint64 inventory_objects = 2;
+  uint64 delta_objects = 3;
+  uint64 already_present_objects = 4;
+  uint64 copied_server_side_objects = 5;
+  uint64 copied_streaming_objects = 6;
+  uint64 total_bytes = 7;
+  uint64 copied_bytes = 8;
+}
+
+// Switch of a cloned cluster to no-base mode, after repatriation.
+message RiseCtlDetachCloneBaseRequest {
+  uint32 concurrency = 1;
+}
+
+message RiseCtlDetachCloneBaseResponse {
+  // False if the cluster had no base layer.
+  bool detached = 1;
+  uint64 max_object_id = 2;
+  uint64 verified_objects = 3;
+}
+
 message MergeCompactionGroupRequest {
   uint64 left_group_id = 1;
   uint64 right_group_id = 2;
@@ -1101,6 +1137,8 @@ service HummockManagerService {
   rpc GetVersionByEpoch(GetVersionByEpochRequest) returns (GetVersionByEpochResponse);
   rpc MergeCompactionGroup(MergeCompactionGroupRequest) returns (MergeCompactionGroupResponse);
   rpc GetTableChangeLogs(GetTableChangeLogsRequest) returns (GetTableChangeLogsResponse);
+  rpc RiseCtlRepatriateCloneBase(RiseCtlRepatriateCloneBaseRequest) returns (RiseCtlRepatriateCloneBaseResponse);
+  rpc RiseCtlDetachCloneBase(RiseCtlDetachCloneBaseRequest) returns (RiseCtlDetachCloneBaseResponse);
 
   // iceberg
   rpc SubscribeIcebergCompactionEvent(stream iceberg_compaction.SubscribeIcebergCompactionEventRequest) returns (stream iceberg_compaction.SubscribeIcebergCompactionEventResponse);
