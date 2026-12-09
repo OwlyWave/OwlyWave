@@ -451,6 +451,7 @@ CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_backfill_key_collation.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_backfill_split_bounds.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_backfill_split_outside_ddl_lock.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_switch_slot.slt
 )
 
 step_cdc_postgres() {
