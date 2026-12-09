@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use risingwave_common::id::{ConnectionId, SourceId};
+use risingwave_connector::source::cdc::native::{CDC_RESUME_CUT_LSN_KEY, parse_lsn_value};
 use risingwave_pb::catalog::connection::Info::ConnectionParams;
 
 use super::RwPgResponse;
@@ -122,6 +123,18 @@ async fn handle_alter_source_props_inner(
         return Err(ErrorCode::InvalidConfigValue {
             config_entry: "debezium.heartbeat.interval.ms".to_owned(),
             config_value: interval_value.to_owned(),
+        }
+        .into());
+    }
+
+    // Validate the certified cut of a Postgres CDC source if present, an empty value removes it
+    if let Some(cut) = changed_props.get(CDC_RESUME_CUT_LSN_KEY)
+        && !cut.trim().is_empty()
+        && parse_lsn_value(cut).is_err()
+    {
+        return Err(ErrorCode::InvalidConfigValue {
+            config_entry: CDC_RESUME_CUT_LSN_KEY.to_owned(),
+            config_value: cut.to_owned(),
         }
         .into());
     }
