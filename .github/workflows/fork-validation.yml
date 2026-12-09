@@ -390,6 +390,41 @@ jobs:
 
   # Joins the outputs of the test jobs into the artifacts of a whole run (`fork-validation`, and
   # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
+  # Restore of a hot backup as a clone with copy-on-write storage (scripts/fork/clone_storage_e2e.sh):
+  # the clone reads the parent's objects, writes and collects garbage in its own directory only.
+  clone-storage:
+    name: Clone with copy-on-write storage
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-binaries
+          path: ${{ runner.temp }}
+
+      - name: Unpack the binaries
+        run: scripts/selective_barriers/ci_validate.sh unpack "$RUNNER_TEMP/fv-binaries.tar.zst"
+
+      - name: Restore a backup as a clone and check both clusters
+        timeout-minutes: 30
+        run: |
+          test -x target/debug/risingwave
+          scripts/fork/clone_storage_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-storage"
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-clone-storage
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
   report:
     name: Summary
     needs: [build, connectors, suite, streaming, batch]
