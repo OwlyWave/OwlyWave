@@ -138,11 +138,22 @@ start_node "$C/store" clone1 || fail "clone did not start"
 GOT=$(q "select c || ',' || s from m")
 [ "$GOT" = "$EXPECTED_BACKUP" ] || fail "clone reads m = $GOT, expected $EXPECTED_BACKUP"
 [ "$(q "select count(*) from t")" = "$ROWS" ] || fail "clone reads a wrong row count"
-"${PSQL[@]}" <<EOF || fail "clone writes"
+# Batch reads work as soon as the frontend is up; DML waits until the streaming jobs are
+# recovered. The statements are idempotent (primary key), so retry them until then.
+WRITTEN=no
+for _ in $(seq 1 120); do
+  if "${PSQL[@]}" > "$OUT/clone-writes.log" 2>&1 <<EOF
 insert into t select g, 1 from generate_series(10 * $ROWS + 1, 11 * $ROWS) g;
 delete from t where id <= $ROWS / 2;
 flush;
 EOF
+  then
+    WRITTEN=yes
+    break
+  fi
+  sleep 1
+done
+[ "$WRITTEN" = yes ] || { cat "$OUT/clone-writes.log"; fail "clone writes"; }
 EXPECTED_CLONE=$(q "select count(*) || ',' || sum(v) from t")
 "$BIN" risectl hummock trigger-manual-compaction -c 2 -l 0 > "$OUT/compaction.log" 2>&1 \
   || log "manual compaction request failed (ignored)"
