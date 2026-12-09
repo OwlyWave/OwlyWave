@@ -32,6 +32,13 @@
 //!
 //! Without a base layer (the default, and the target state after repatriation), no overlay is
 //! built and the object store is used directly.
+//!
+//! Repatriation: [`OverlayObjectStore::repatriate_object`] copies a base object to the path the
+//! clone derives for it in its own directory, bypassing the write refusal above. Base objects are
+//! immutable, so the copy is byte for byte identical and a read gives the same bytes whichever
+//! layer serves it. Once every base object the clone still references has been copied, the clone
+//! can drop its base layer (clear the three system parameters and restart): it then builds a plain
+//! object store and the base directory can be deleted.
 
 use std::sync::Arc;
 
@@ -193,6 +200,30 @@ pub struct OverlayObjectStore {
     base_data_directory: String,
     max_object_id: u64,
     use_new_object_prefix_strategy: bool,
+    /// The base layer and the own store are the same object store (same URL): a base object can
+    /// be copied server side by the own store.
+    same_store: bool,
+}
+
+/// What [`OverlayObjectStore::repatriate_object`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepatriateOutcome {
+    /// The own store already held an identical copy.
+    AlreadyPresent { size: usize },
+    /// The object was copied server side.
+    CopiedServerSide { size: usize },
+    /// The object was streamed from the base layer to the own store.
+    CopiedStreaming { size: usize },
+}
+
+impl RepatriateOutcome {
+    pub fn size(&self) -> usize {
+        match self {
+            Self::AlreadyPresent { size }
+            | Self::CopiedServerSide { size }
+            | Self::CopiedStreaming { size } => *size,
+        }
+    }
 }
 
 /// A parsed Hummock object path.
@@ -217,7 +248,15 @@ impl OverlayObjectStore {
             base_data_directory: base.data_directory.clone(),
             max_object_id: base.max_object_id,
             use_new_object_prefix_strategy,
+            same_store: false,
         }
+    }
+
+    /// Declares that the base layer lives in the same object store as the clone's own directory,
+    /// which allows server-side copies during repatriation.
+    pub fn with_same_store(mut self, same_store: bool) -> Self {
+        self.same_store = same_store;
+        self
     }
 
     /// The clone's own store. Used to compute object prefixes of new objects.
@@ -345,6 +384,136 @@ impl OverlayObjectStore {
     }
 }
 
+impl OverlayObjectStore {
+    /// Returns the path of `own_path` in the base layer, or an error if `own_path` is not a Hummock
+    /// object path of the clone's data directory whose id is at most the threshold.
+    fn repatriation_base_path(&self, own_path: &str) -> ObjectResult<String> {
+        self.base_path(own_path).ok_or_else(|| {
+            ObjectError::internal(format!(
+                "{own_path} is not an object of the clone base layer (threshold {})",
+                self.max_object_id
+            ))
+        })
+    }
+
+    /// Size of the object at `own_path` in the clone's own store, `None` if absent. Never reads
+    /// the base layer.
+    pub async fn own_object_size(&self, own_path: &str) -> ObjectResult<Option<usize>> {
+        match Box::pin(self.own.metadata(own_path)).await {
+            Ok(m) => Ok(Some(m.total_size)),
+            Err(e) if e.is_object_not_found_error() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Size of the base object read for `own_path`.
+    pub async fn base_object_size(&self, own_path: &str) -> ObjectResult<usize> {
+        let base_path = self.repatriation_base_path(own_path)?;
+        Ok(self.base.metadata(&base_path).await?.total_size)
+    }
+
+    /// Copies the base object read for `own_path` to `own_path` in the clone's own store.
+    ///
+    /// Idempotent and resumable: an own copy of the same size (and the same checksum when
+    /// `verify_checksum`) is kept as is, anything else is overwritten. The copy is checked
+    /// afterwards: same size, and same CRC32 when `verify_checksum`. Uses a server-side copy when
+    /// both layers are in the same object store and the store supports it, else streams the
+    /// object through this process.
+    pub async fn repatriate_object(
+        &self,
+        own_path: &str,
+        verify_checksum: bool,
+    ) -> ObjectResult<RepatriateOutcome> {
+        let base_path = self.repatriation_base_path(own_path)?;
+        let base_size = self.base.metadata(&base_path).await?.total_size;
+        let mut base_crc = None;
+        if self.own_object_size(own_path).await? == Some(base_size) {
+            if !verify_checksum {
+                return Ok(RepatriateOutcome::AlreadyPresent { size: base_size });
+            }
+            let crc = self.base_crc32(&base_path).await?;
+            if self.own_crc32(own_path).await? == crc {
+                return Ok(RepatriateOutcome::AlreadyPresent { size: base_size });
+            }
+            base_crc = Some(crc);
+        }
+
+        let outcome = if self.copy_server_side(&base_path, own_path).await? {
+            RepatriateOutcome::CopiedServerSide { size: base_size }
+        } else {
+            let crc = self.copy_streaming(&base_path, own_path).await?;
+            base_crc = Some(crc);
+            RepatriateOutcome::CopiedStreaming { size: base_size }
+        };
+
+        let own_size = self.own_object_size(own_path).await?;
+        if own_size != Some(base_size) {
+            return Err(ObjectError::internal(format!(
+                "copy of {base_path} to {own_path} has size {own_size:?}, expected {base_size}"
+            )));
+        }
+        if verify_checksum {
+            let base_crc = match base_crc {
+                Some(crc) => crc,
+                None => self.base_crc32(&base_path).await?,
+            };
+            let own_crc = self.own_crc32(own_path).await?;
+            if own_crc != base_crc {
+                return Err(ObjectError::internal(format!(
+                    "copy of {base_path} to {own_path} has CRC32 {own_crc:#010x}, expected {base_crc:#010x}"
+                )));
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Server-side copy inside the own store. Returns `false` when not possible.
+    async fn copy_server_side(&self, base_path: &str, own_path: &str) -> ObjectResult<bool> {
+        if !self.same_store {
+            return Ok(false);
+        }
+        let ObjectStoreImpl::Opendal(store) = &self.own else {
+            return Ok(false);
+        };
+        let op = &store.inner().op;
+        if !op.info().full_capability().copy {
+            return Ok(false);
+        }
+        op.copy(base_path, own_path).await?;
+        Ok(true)
+    }
+
+    /// Streams the base object to the own store. Returns the CRC32 of the bytes read.
+    async fn copy_streaming(&self, base_path: &str, own_path: &str) -> ObjectResult<u32> {
+        let mut reader = self.base.streaming_read(base_path, ..).await?;
+        let mut uploader = Box::pin(self.own.streaming_upload(own_path)).await?;
+        let mut hasher = crc32fast::Hasher::new();
+        while let Some(chunk) = reader.read_bytes().await {
+            let chunk = chunk?;
+            hasher.update(&chunk);
+            uploader.write_bytes(chunk).await?;
+        }
+        uploader.finish().await?;
+        Ok(hasher.finalize())
+    }
+
+    async fn base_crc32(&self, base_path: &str) -> ObjectResult<u32> {
+        crc32_of(self.base.streaming_read(base_path, ..).await?).await
+    }
+
+    async fn own_crc32(&self, own_path: &str) -> ObjectResult<u32> {
+        crc32_of(Box::pin(self.own.streaming_read(own_path, ..)).await?).await
+    }
+}
+
+async fn crc32_of(mut reader: MonitoredStreamingReader) -> ObjectResult<u32> {
+    let mut hasher = crc32fast::Hasher::new();
+    while let Some(chunk) = reader.read_bytes().await {
+        hasher.update(&chunk?);
+    }
+    Ok(hasher.finalize())
+}
+
 /// Streaming uploader of an [`OverlayObjectStore`]: always an uploader of the clone's own store.
 pub struct OverlayStreamingUploader(Box<ObjectStreamingUploader>);
 
@@ -388,13 +557,19 @@ pub async fn build_hummock_object_store(
     let base_store =
         build_remote_object_store(&base.url, metrics, &format!("{ident} (clone base)"), config)
             .await;
-    ObjectStoreImpl::Overlay(Box::new(OverlayObjectStore::new(
-        own,
-        data_directory.to_owned(),
-        ReadOnlyObjectStore::new(base_store),
-        base,
-        use_new_object_prefix_strategy,
-    )))
+    // Same URL: both layers are reached through the same object store, which can copy base
+    // objects server side during repatriation.
+    let same_store = url.strip_prefix("hummock+").unwrap_or(url) == base.url;
+    ObjectStoreImpl::Overlay(Box::new(
+        OverlayObjectStore::new(
+            own,
+            data_directory.to_owned(),
+            ReadOnlyObjectStore::new(base_store),
+            base,
+            use_new_object_prefix_strategy,
+        )
+        .with_same_store(same_store),
+    ))
 }
 
 #[cfg(test)]
@@ -733,6 +908,206 @@ mod tests {
                 "clone_dir/checkpoint/0".to_owned()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_repatriate_object_streaming() {
+        let (store, own, base) = overlay(100);
+        let ObjectStoreImpl::Overlay(overlay) = &store else {
+            unreachable!()
+        };
+        base.upload("parent_dir/7.data", Bytes::from_static(b"base-7"))
+            .await
+            .unwrap();
+        base.upload("parent_dir/8.vector", Bytes::from_static(b"base-8"))
+            .await
+            .unwrap();
+        let base_keys = keys(&base).await;
+
+        // Not base objects.
+        assert!(
+            overlay
+                .repatriate_object("clone_dir/101.data", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            overlay
+                .repatriate_object("clone_dir/checkpoint/0", true)
+                .await
+                .is_err()
+        );
+        // Missing in the base layer.
+        assert!(
+            overlay
+                .repatriate_object("clone_dir/9.data", true)
+                .await
+                .is_err()
+        );
+
+        assert_eq!(
+            overlay.own_object_size("clone_dir/7.data").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            overlay
+                .repatriate_object("clone_dir/7.data", true)
+                .await
+                .unwrap(),
+            RepatriateOutcome::CopiedStreaming { size: 6 }
+        );
+        assert_eq!(
+            overlay
+                .repatriate_object("clone_dir/8.vector", false)
+                .await
+                .unwrap(),
+            RepatriateOutcome::CopiedStreaming { size: 6 }
+        );
+        assert_eq!(
+            own.read("clone_dir/7.data", ..).await.unwrap(),
+            Bytes::from_static(b"base-7")
+        );
+        assert_eq!(
+            overlay.own_object_size("clone_dir/7.data").await.unwrap(),
+            Some(6)
+        );
+        assert_eq!(
+            overlay.base_object_size("clone_dir/7.data").await.unwrap(),
+            6
+        );
+
+        // Idempotent.
+        for verify in [false, true] {
+            assert_eq!(
+                overlay
+                    .repatriate_object("clone_dir/7.data", verify)
+                    .await
+                    .unwrap(),
+                RepatriateOutcome::AlreadyPresent { size: 6 }
+            );
+        }
+        // A partial copy is redone; a corrupted copy of the right size is redone when checksums
+        // are verified.
+        own.upload("clone_dir/7.data", Bytes::from_static(b"bas"))
+            .await
+            .unwrap();
+        assert_eq!(
+            overlay
+                .repatriate_object("clone_dir/7.data", false)
+                .await
+                .unwrap(),
+            RepatriateOutcome::CopiedStreaming { size: 6 }
+        );
+        own.upload("clone_dir/7.data", Bytes::from_static(b"BASE-7"))
+            .await
+            .unwrap();
+        assert_eq!(
+            overlay
+                .repatriate_object("clone_dir/7.data", false)
+                .await
+                .unwrap(),
+            RepatriateOutcome::AlreadyPresent { size: 6 }
+        );
+        assert_eq!(
+            overlay
+                .repatriate_object("clone_dir/7.data", true)
+                .await
+                .unwrap(),
+            RepatriateOutcome::CopiedStreaming { size: 6 }
+        );
+        assert_eq!(
+            own.read("clone_dir/7.data", ..).await.unwrap(),
+            Bytes::from_static(b"base-7")
+        );
+
+        // The base layer is never modified, and regular uploads below the threshold are still
+        // refused.
+        assert_eq!(keys(&base).await, base_keys);
+        assert!(
+            store
+                .upload("clone_dir/7.data", Bytes::from_static(b"x"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(not(madsim))]
+    /// Both layers in the same fs store: base objects are copied server side, to the path the
+    /// clone derives with its prefix rule.
+    #[tokio::test]
+    async fn test_repatriate_object_server_side() {
+        use crate::object::OpendalObjectStore;
+        use crate::object::prefix::opendal_engine::get_object_prefix;
+
+        let root = std::env::temp_dir().join(format!(
+            "rw-overlay-repatriate-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fs = || {
+            ObjectStoreImpl::Opendal(
+                OpendalObjectStore::new_fs_engine(
+                    root.to_str().unwrap().to_owned(),
+                    Arc::new(ObjectStoreConfig::default()),
+                    Arc::new(ObjectStoreMetrics::unused()),
+                )
+                .unwrap()
+                .monitored(
+                    Arc::new(ObjectStoreMetrics::unused()),
+                    Arc::new(ObjectStoreConfig::default()),
+                ),
+            )
+        };
+        let plain = fs();
+        let new_overlay = |same_store: bool| {
+            OverlayObjectStore::new(
+                fs(),
+                "clone_dir".to_owned(),
+                ReadOnlyObjectStore::new(fs()),
+                &base_layer(1000),
+                true,
+            )
+            .with_same_store(same_store)
+        };
+        let prefix = get_object_prefix(42, true);
+        let parent_path = format!("parent_dir/{prefix}42.data");
+        let clone_path = format!("clone_dir/{prefix}42.data");
+        plain
+            .upload(&parent_path, Bytes::from_static(b"parent-42"))
+            .await
+            .unwrap();
+
+        let overlay = new_overlay(true);
+        assert_eq!(
+            overlay.repatriate_object(&clone_path, true).await.unwrap(),
+            RepatriateOutcome::CopiedServerSide { size: 9 }
+        );
+        assert_eq!(
+            plain.read(&clone_path, ..).await.unwrap(),
+            Bytes::from_static(b"parent-42")
+        );
+        assert_eq!(
+            overlay.repatriate_object(&clone_path, true).await.unwrap(),
+            RepatriateOutcome::AlreadyPresent { size: 9 }
+        );
+        // Different stores: streamed.
+        plain.delete(&clone_path).await.unwrap();
+        assert_eq!(
+            new_overlay(false)
+                .repatriate_object(&clone_path, true)
+                .await
+                .unwrap(),
+            RepatriateOutcome::CopiedStreaming { size: 9 }
+        );
+        assert_eq!(
+            plain.read(&parent_path, ..).await.unwrap(),
+            Bytes::from_static(b"parent-42")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]
