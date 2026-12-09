@@ -23,6 +23,7 @@
 mod pgoutput;
 mod protocol;
 mod reader;
+mod resume_guard;
 mod translator;
 mod validate;
 mod value;
@@ -33,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 pub use reader::{NativeCdcReceiver, start_postgres_cdc_stream};
+pub use resume_guard::{CDC_RESUME_CUT_LSN_KEY, check_debezium_postgres_resume, parse_lsn_value};
 use tokio::sync::watch;
 pub use validate::validate_postgres_source;
 
@@ -122,8 +124,14 @@ impl Drop for AckRegistration {
 
 /// Register the channel of a new reader of the source, which replaces the one of the previous
 /// reader, if any. The previous reader stops when it notices that its channel is closed.
-fn register_ack_channel(source_id: u64, initial: Lsn) -> (AckRegistration, watch::Receiver<Lsn>) {
-    let (sender, receiver) = watch::channel(initial);
+///
+/// The channel starts at `0`, which confirms nothing to the upstream, and not at the start
+/// offset of the reader: when the reader is rebuilt after an error or a change of the
+/// properties, its start offset is the in-memory state of the source executor, which may not be
+/// committed by a checkpoint yet. Confirming it would let the slot move past changes that a
+/// recovery has to read again, see [`resume_guard`].
+fn register_ack_channel(source_id: u64) -> (AckRegistration, watch::Receiver<Lsn>) {
+    let (sender, receiver) = watch::channel(0);
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     ACK_CHANNELS
         .lock()
@@ -192,7 +200,9 @@ mod tests {
         // not a source of the native engine
         assert!(commit_offset(source_id, &offset(100)).is_none());
 
-        let (registration, rx) = register_ack_channel(source_id, 100);
+        let (registration, rx) = register_ack_channel(source_id);
+        // nothing is confirmed before the first committed offset
+        assert_eq!(*rx.borrow(), 0);
         commit_offset(source_id, &offset(200)).unwrap().unwrap();
         assert_eq!(*rx.borrow(), 200);
         // the position never goes backwards
@@ -203,7 +213,7 @@ mod tests {
         assert_eq!(*rx.borrow(), 200);
 
         // a new reader takes over, dropping the old registration keeps the new channel
-        let (new_registration, new_rx) = register_ack_channel(source_id, 200);
+        let (new_registration, new_rx) = register_ack_channel(source_id);
         assert!(rx.has_changed().is_err());
         drop(registration);
         commit_offset(source_id, &offset(300)).unwrap().unwrap();
