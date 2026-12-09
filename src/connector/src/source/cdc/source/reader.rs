@@ -33,7 +33,8 @@ use crate::error::{ConnectorError, ConnectorResult};
 use crate::parser::ParserConfig;
 use crate::source::base::SourceMessage;
 use crate::source::cdc::native::{
-    CDC_ENGINE_KEY, CdcEngine, NativeCdcReceiver, start_postgres_cdc_stream,
+    CDC_ENGINE_KEY, CdcEngine, NativeCdcReceiver, check_debezium_postgres_resume,
+    start_postgres_cdc_stream,
 };
 use crate::source::cdc::{CdcProperties, CdcSourceType, CdcSourceTypeTrait, DebeziumCdcSplit};
 use crate::source::{
@@ -135,6 +136,13 @@ impl<T: CdcSourceTypeTrait> SplitReader for CdcSplitReader<T> {
                 source_ctx,
                 rx: CdcEventReceiver::Native(rx),
             });
+        }
+
+        // Debezium only checks the `restart_lsn` of the slot, which does not catch a slot whose
+        // confirmed position is ahead of the offset of the source.
+        if matches!(T::source_type(), CdcSourceType::Postgres) {
+            check_debezium_postgres_resume(source_id, &properties, split.start_offset().as_deref())
+                .await?;
         }
 
         let source_type = conn_props.get_source_type_pb();

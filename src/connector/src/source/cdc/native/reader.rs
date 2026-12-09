@@ -24,6 +24,7 @@ use super::pgoutput::{self, LogicalMessage, Lsn, Oid, RelationBody};
 use super::protocol::{
     ReplicationConnection, ReplicationMessage, format_lsn, parse_lsn, quote_literal,
 };
+use super::resume_guard::{ResumeCheck, check_resume_position, resume_cut_lsn};
 use super::translator::{Relation, ResumePosition, Translator};
 use super::value::{PgValueKind, builtin_value_kind};
 use super::{AckRegistration, primary_key_columns_query, register_ack_channel};
@@ -57,14 +58,14 @@ const SQLSTATE_OBJECT_IN_USE: &str = " 55006:";
 
 /// Where to start the stream, decoded from the offset persisted in the state of the source.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct StartPosition {
+pub(super) struct StartPosition {
     /// The end of the last completely consumed transaction. `None` to start from the
     /// position of the slot.
-    commit_lsn: Option<Lsn>,
-    resume: Option<ResumePosition>,
+    pub commit_lsn: Option<Lsn>,
+    pub resume: Option<ResumePosition>,
 }
 
-fn parse_start_position(start_offset: Option<&str>) -> anyhow::Result<StartPosition> {
+pub(super) fn parse_start_position(start_offset: Option<&str>) -> anyhow::Result<StartPosition> {
     let Some(offset) = start_offset.filter(|offset| !offset.trim().is_empty()) else {
         return Ok(StartPosition::default());
     };
@@ -119,17 +120,17 @@ pub async fn start_postgres_cdc_stream(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_START_TIMEOUT_SECS);
     let start = parse_start_position(start_offset)?;
+    let cut = resume_cut_lsn(properties)?;
 
     // Registering takes over from a previous reader of the same source, if any, which then
     // closes its connection and releases the slot.
-    let (registration, ack_rx) =
-        register_ack_channel(source_id, start.commit_lsn.unwrap_or_default());
+    let (registration, ack_rx) = register_ack_channel(source_id);
 
     let init = async {
         let mut conn =
             ReplicationConnection::connect(&config, &format!("risingwave-cdc-{}", source_id))
                 .await?;
-        let slot_lsn = prepare_slot(&mut conn, &config, &slot, &publication, &start).await?;
+        let slot_lsn = prepare_slot(&mut conn, &config, &slot, &publication, &start, cut).await?;
         loop {
             match conn
                 .start_replication(&slot, &publication, start.commit_lsn.unwrap_or_default())
@@ -206,12 +207,16 @@ pub async fn start_postgres_cdc_stream(
 
 /// Check the publication and the slot, creating the slot on the first start of the source.
 /// Returns the confirmed flush LSN of the slot.
+///
+/// An existing slot must not be ahead of the resume position, unless within the certified cut
+/// `cut`, see [`super::resume_guard`].
 async fn prepare_slot(
     conn: &mut ReplicationConnection,
     config: &PgConnectionConfig,
     slot: &str,
     publication: &str,
     start: &StartPosition,
+    cut: Option<Lsn>,
 ) -> anyhow::Result<Lsn> {
     let rows = conn
         .simple_query(&format!(
@@ -252,7 +257,30 @@ async fn prepare_slot(
                     config.database
                 );
             }
-            row.get(2).cloned().flatten()
+            let lsn = row
+                .get(2)
+                .cloned()
+                .flatten()
+                .as_deref()
+                .and_then(parse_lsn)
+                .with_context(|| {
+                    format!(
+                        "failed to get the position of the replication slot `{}`",
+                        slot
+                    )
+                })?;
+            if let Some(resume_lsn) = start.commit_lsn
+                && check_resume_position(slot, lsn, resume_lsn, start.resume.is_some(), cut)?
+                    == ResumeCheck::CertifiedCut
+            {
+                tracing::warn!(
+                    %slot,
+                    slot_lsn = %format_lsn(lsn),
+                    resume_lsn = %format_lsn(resume_lsn),
+                    "the replication slot is ahead of the source, accepted by the certified cut"
+                );
+            }
+            return Ok(lsn);
         }
         None => {
             if let Some(commit_lsn) = start.commit_lsn {
