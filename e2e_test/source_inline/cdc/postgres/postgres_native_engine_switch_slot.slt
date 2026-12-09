@@ -88,13 +88,10 @@ select count(*), sum(v) from pg_switch_slot_rw;
 
 # The source reads the new slot.
 system ok
-for i in \$(seq 30); do
-  active=\$(PGDATABASE=${PGDATABASE:-postgres} psql -tAc "SELECT active FROM pg_replication_slots WHERE slot_name = 'pg_switch_slot_b'")
-  [ "\$active" = t ] && exit 0
-  sleep 1
-done
-echo "slot pg_switch_slot_b is not read"
-exit 1
+PGDATABASE=${PGDATABASE:-postgres} psql -qtAc "DO 'BEGIN FOR i IN 1..30 LOOP EXIT WHEN (SELECT active FROM pg_replication_slots WHERE slot_name = ''pg_switch_slot_b''); PERFORM pg_sleep(1); END LOOP; END'; SELECT active FROM pg_replication_slots WHERE slot_name = 'pg_switch_slot_b'"
+----
+t
+
 
 # 2. A slot ahead of the offset of the source. The source is first stopped on a missing slot,
 # then the database moves on (with a change outside of the publication only), and a new slot is
@@ -123,8 +120,10 @@ select count(*), sum(v) from pg_switch_slot_rw;
 30 35
 
 system ok
-active=\$(PGDATABASE=${PGDATABASE:-postgres} psql -tAc "SELECT active FROM pg_replication_slots WHERE slot_name = 'pg_switch_slot_c'")
-[ "\$active" = f ] || { echo "slot pg_switch_slot_c is read: \$active"; exit 1; }
+PGDATABASE=${PGDATABASE:-postgres} psql -qtAc "SELECT active FROM pg_replication_slots WHERE slot_name = 'pg_switch_slot_c'"
+----
+f
+
 
 # 3. Certify that no change of the published tables was committed between the offset of the
 # source and the creation of the slot: the source reads the slot from its creation.
