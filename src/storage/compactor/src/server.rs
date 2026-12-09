@@ -30,7 +30,7 @@ use risingwave_common::util::tokio_util::sync::CancellationToken;
 use risingwave_common::{GIT_SHA, RW_VERSION};
 use risingwave_common_heap_profiling::HeapProfiler;
 use risingwave_common_service::{MetricsManager, ObserverManager};
-use risingwave_object_store::object::build_remote_object_store;
+use risingwave_object_store::object::build_hummock_object_store;
 use risingwave_object_store::object::object_metrics::GLOBAL_OBJECT_STORE_METRICS;
 use risingwave_pb::common::WorkerType;
 use risingwave_pb::common::worker_node::Property;
@@ -125,10 +125,13 @@ pub async fn prepare_start_parameters(
         assert!(compactor_memory_limit_bytes > min_compactor_memory_limit_bytes as usize * 2);
     }
 
-    let object_store = build_remote_object_store(
+    let object_store = build_hummock_object_store(
         state_store_url
             .strip_prefix("hummock+")
             .expect("object store must be hummock for compactor server"),
+        &storage_opts.data_directory,
+        storage_opts.clone_base.as_ref(),
+        system_params_reader.use_new_object_prefix_strategy(),
         object_metrics,
         "Hummock",
         Arc::new(config.storage.object_store.clone()),
