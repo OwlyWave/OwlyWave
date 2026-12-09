@@ -12,6 +12,13 @@
 # 5. Checks: C sees the backup data plus its own writes; P's directory is byte for byte unchanged;
 #    every object in C's own directory has an id above the threshold; P restarts and sees its own
 #    data (backup data plus the writes after the backup), not the clone's.
+# 6. Repatriation: C copies the base objects it still references (including the ones pinned by a
+#    backup C took while reading from the base) into its own directory, twice (the second run
+#    copies nothing), then switches to no-base mode. P's directory is still unchanged.
+# 7. P's directory is deleted entirely. C restarts without base layer, reads everything, writes,
+#    compacts and collects garbage.
+# 8. At most one base layer: a backup C took while it had a base cannot be restored as a clone;
+#    a backup taken after the switch can, and all its objects are in C's directory.
 #
 # Usage: clone_storage_e2e.sh <risingwave binary> <output dir>
 # Needs `psql` and `python3`. Starts `risingwave single-node` on the default ports.
@@ -26,8 +33,10 @@ P="$OUT/parent"
 C="$OUT/clone"
 rm -rf "$P" "$C"
 mkdir -p "$P" "$C"
-# Short retention so that the GC of the clone deletes everything it considers garbage.
-printf '[meta]\nmin_sst_retention_time_sec = 0\nvacuum_interval_sec = 5\n' > "$OUT/rw.toml"
+# Short retention so that the GC of the clone deletes everything it considers garbage (the full
+# GCs run at least 20 s after the objects they collect became garbage). Not 0: a commit rejects
+# objects older than the retention, which would make the writes fail at random.
+printf '[meta]\nmin_sst_retention_time_sec = 10\nvacuum_interval_sec = 5\n' > "$OUT/rw.toml"
 
 NODE=
 cleanup() { [ -n "$NODE" ] && kill -9 "$NODE" 2>/dev/null; true; }
@@ -85,8 +94,11 @@ start_node "$P/store" parent1 || fail "parent did not start"
 create table t (id int primary key, v int);
 insert into t select g, g % 13 from generate_series(1, $ROWS) g;
 create materialized view m as select count(*) c, sum(v) s from t;
+create table cold (id int primary key, v varchar);
+insert into cold select g, 'cold-' || g from generate_series(1, $ROWS) g;
 flush;
 EOF
+EXPECTED_COLD=$(q "select count(*) || ',' || sum(length(v)) from cold")
 EXPECTED_BACKUP=$(q "select c || ',' || s from m")
 SNAPSHOT=$(q "backup" | tail -n 1 | tr -d ' ')
 [ -n "$SNAPSHOT" ] || fail "no backup id"
@@ -138,6 +150,11 @@ start_node "$C/store" clone1 || fail "clone did not start"
 GOT=$(q "select c || ',' || s from m")
 [ "$GOT" = "$EXPECTED_BACKUP" ] || fail "clone reads m = $GOT, expected $EXPECTED_BACKUP"
 [ "$(q "select count(*) from t")" = "$ROWS" ] || fail "clone reads a wrong row count"
+grep -q "from the clone base layer" "$OUT/clone1.log" || fail "the clone does not log its base layer"
+# A backup of the clone taken while it reads from the base pins base objects.
+CLONE_BACKUP=$(q "backup" | tail -n 1 | tr -d ' ')
+[ -n "$CLONE_BACKUP" ] || fail "no clone backup id"
+log "clone backup $CLONE_BACKUP taken while reading from the base layer"
 # Batch reads work as soon as the frontend is up; DML waits until the streaming jobs are
 # recovered. The statements are idempotent (primary key), so retry them until then.
 WRITTEN=no
@@ -183,5 +200,115 @@ start_node "$P/store" parent2 || fail "parent did not restart"
 GOT=$(q "select c || ',' || s from m")
 [ "$GOT" = "$EXPECTED_PARENT" ] || fail "parent m = $GOT after the clone ran, expected $EXPECTED_PARENT"
 stop_node
+# Reference state of the parent's directory for the repatriation (the parent wrote when it ran).
+fingerprint "$P/store/state_store" "$OUT/parent-before-repatriation.txt"
 
-log "PASSED: backup=$SNAPSHOT threshold=$THRESHOLD parent_seq=$PARENT_SEQ clone_objects=$OWN_COUNT"
+# 6. Repatriation and switch to no-base mode.
+field() { grep -oE "$1: [0-9a-z]+" "$2" | head -n 1 | sed 's/.*: //'; }
+start_node "$C/store" clone2 || fail "clone did not restart"
+"$BIN" risectl hummock trigger-manual-compaction -c 2 -l 0 > "$OUT/compaction2.log" 2>&1 \
+  || log "manual compaction request failed (ignored)"
+sleep 10
+"$BIN" risectl hummock repatriate-clone-base --dry-run > "$OUT/repatriate-dry-run.log" 2>&1 \
+  || { cat "$OUT/repatriate-dry-run.log"; fail "repatriation dry run"; }
+"$BIN" risectl hummock repatriate-clone-base --concurrency 4 > "$OUT/repatriate.log" 2>&1 \
+  || { cat "$OUT/repatriate.log"; fail "repatriation"; }
+INVENTORY=$(field inventory_objects "$OUT/repatriate.log")
+COPIED=$(field copied_streaming_objects "$OUT/repatriate.log")
+COPIED_BYTES=$(field copied_bytes "$OUT/repatriate.log")
+log "repatriation: inventory $INVENTORY objects, copied $COPIED ($COPIED_BYTES bytes)"
+[ "${INVENTORY:-0}" -gt 0 ] || fail "empty inventory: the clone backup pins base objects"
+[ "${COPIED:-0}" -gt 0 ] || fail "nothing copied"
+# Idempotent: a second run finds every object already copied.
+"$BIN" risectl hummock repatriate-clone-base > "$OUT/repatriate-again.log" 2>&1 \
+  || { cat "$OUT/repatriate-again.log"; fail "second repatriation"; }
+[ "$(field copied_streaming_objects "$OUT/repatriate-again.log")" = 0 ] \
+  || fail "the second repatriation copied objects again"
+[ "$(field already_present_objects "$OUT/repatriate-again.log")" -gt 0 ] \
+  || fail "the second repatriation found no copied object"
+"$BIN" risectl hummock detach-clone-base > "$OUT/detach.log" 2>&1 \
+  || { cat "$OUT/detach.log"; fail "detach the base layer"; }
+[ "$(field detached "$OUT/detach.log")" = true ] || { cat "$OUT/detach.log"; fail "not detached"; }
+# Still reading correctly before the restart.
+GOT=$(q "select count(*) || ',' || sum(v) from t")
+[ "$GOT" = "$EXPECTED_CLONE" ] || fail "clone t = $GOT after detach, expected $EXPECTED_CLONE"
+stop_node
+BASE_PARAM=$(sqlite_query "$CLONE_DB" \
+  "select value from system_parameter where name = 'clone_base_state_store'")
+[ -z "$BASE_PARAM" ] || fail "clone_base_state_store still set after detach: $BASE_PARAM"
+OWN_BASE_COPIES=$(find "$C/store/state_store/hummock_001" -name '*.data' \
+  | sed -E 's#.*/([0-9]+)\.data$#\1#' | awk -v t="$THRESHOLD" '$1 <= t' | wc -l)
+log "detached: $OWN_BASE_COPIES copied base objects in the clone directory"
+[ "$OWN_BASE_COPIES" -gt 0 ] || fail "no base object in the clone directory after repatriation"
+fingerprint "$P/store/state_store" "$OUT/parent-after-repatriation.txt"
+diff "$OUT/parent-before-repatriation.txt" "$OUT/parent-after-repatriation.txt" > "$OUT/parent-diff2.txt" \
+  || fail "the parent's directory changed during repatriation: see parent-diff2.txt"
+
+# 7. Without the parent's directory.
+rm -rf "$P"
+log "parent directory deleted"
+start_node "$C/store" clone3 || fail "clone did not start without base layer"
+grep -q "from the clone base layer" "$OUT/clone3.log" && fail "the clone still builds a base layer"
+GOT=$(q "select count(*) || ',' || sum(v) from t")
+[ "$GOT" = "$EXPECTED_CLONE" ] || fail "clone t = $GOT without base, expected $EXPECTED_CLONE"
+GOT=$(q "select c || ',' || s from m")
+[ "$GOT" = "$EXPECTED_CLONE" ] || fail "clone m = $GOT without base, expected $EXPECTED_CLONE"
+GOT=$(q "select count(*) || ',' || sum(length(v)) from cold")
+[ "$GOT" = "$EXPECTED_COLD" ] || fail "clone cold = $GOT without base, expected $EXPECTED_COLD"
+WRITTEN=no
+for _ in $(seq 1 120); do
+  if "${PSQL[@]}" > "$OUT/clone-writes2.log" 2>&1 <<EOF
+insert into t select g, 2 from generate_series(20 * $ROWS + 1, 21 * $ROWS) g;
+delete from cold where id % 2 = 0;
+flush;
+EOF
+  then
+    WRITTEN=yes
+    break
+  fi
+  sleep 1
+done
+[ "$WRITTEN" = yes ] || { cat "$OUT/clone-writes2.log"; fail "clone writes without base"; }
+EXPECTED_FINAL=$(q "select count(*) || ',' || sum(v) from t")
+EXPECTED_COLD_FINAL=$(q "select count(*) || ',' || sum(length(v)) from cold")
+"$BIN" risectl hummock trigger-manual-compaction -c 2 -l 0 > "$OUT/compaction3.log" 2>&1 \
+  || log "manual compaction request failed (ignored)"
+sleep 20
+"$BIN" risectl hummock trigger-full-gc -s 0 > "$OUT/full-gc2.log" 2>&1 || fail "full GC request"
+sleep 40
+GOT=$(q "select c || ',' || s from m")
+[ "$GOT" = "$EXPECTED_FINAL" ] || fail "clone m = $GOT after GC without base, expected $EXPECTED_FINAL"
+GOT=$(q "select count(*) || ',' || sum(length(v)) from cold")
+[ "$GOT" = "$EXPECTED_COLD_FINAL" ] || fail "clone cold = $GOT after GC, expected $EXPECTED_COLD_FINAL"
+DETACHED_BACKUP=$(q "backup" | tail -n 1 | tr -d ' ')
+[ -n "$DETACHED_BACKUP" ] || fail "no backup id after detach"
+stop_node
+log "clone checked without base layer: t = $EXPECTED_FINAL, backup $DETACHED_BACKUP"
+
+# 8. At most one base layer.
+G="$OUT/grandchild"
+rm -rf "$G"
+mkdir -p "$G/meta_store" "$G/state_store"
+GRANDCHILD_DB="$G/meta_store/single_node.db"
+"$BIN" risectl meta create-meta-store-schema --meta-store-type sqlite --sql-endpoint "$GRANDCHILD_DB" \
+  > "$OUT/create-schema-grandchild.log" 2>&1 || fail "create grandchild meta store schema"
+restore_grandchild() {
+  # <snapshot id> <log name>: dry run, with integrity validation of the base layer (the clone).
+  "$BIN" risectl meta restore-meta \
+    --meta-store-type sqlite --sql-endpoint "$GRANDCHILD_DB" \
+    --meta-snapshot-id "$1" \
+    --backup-storage-url "fs://$C/store/state_store" --backup-storage-directory hummock_001/backup \
+    --hummock-storage-url "fs://$G/state_store" --hummock-storage-directory hummock_001 \
+    --overwrite-hummock-storage-endpoint \
+    --overwrite-backup-storage-url "fs://$G/state_store" \
+    --overwrite-backup-storage-directory hummock_001/backup \
+    --as-clone --validate-integrity --dry-run > "$OUT/$2.log" 2>&1
+}
+restore_grandchild "$CLONE_BACKUP" restore-grandchild-refused \
+  && fail "a backup taken while the clone had a base layer was restored as a clone"
+grep -q "repatriate its base objects" "$OUT/restore-grandchild-refused.log" \
+  || { tail -20 "$OUT/restore-grandchild-refused.log"; fail "unexpected error for a chained clone"; }
+restore_grandchild "$DETACHED_BACKUP" restore-grandchild \
+  || { tail -30 "$OUT/restore-grandchild.log"; fail "the detached clone cannot be cloned"; }
+
+log "PASSED: backup=$SNAPSHOT threshold=$THRESHOLD parent_seq=$PARENT_SEQ clone_objects=$OWN_COUNT repatriated=$COPIED detached_backup=$DETACHED_BACKUP"
