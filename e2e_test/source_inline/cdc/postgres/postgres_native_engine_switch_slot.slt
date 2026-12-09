@@ -59,10 +59,9 @@ alter source pg_switch_slot_src connector with (cdc.resume.cut.lsn = '300');
 
 # 1. A slot created before the changes already consumed: the source resumes from its own offset.
 system ok
-PGDATABASE=${PGDATABASE:-postgres} psql -c "
-    SELECT 1 FROM pg_create_logical_replication_slot('pg_switch_slot_b', 'pgoutput');
-    INSERT INTO public.pg_switch_slot SELECT i, 1 FROM generate_series(11, 20) i;
-    "
+PGDATABASE=${PGDATABASE:-postgres} psql \
+    -c "SELECT 1 FROM pg_create_logical_replication_slot('pg_switch_slot_b', 'pgoutput')" \
+    -c "INSERT INTO public.pg_switch_slot SELECT i, 1 FROM generate_series(11, 20) i"
 
 query II retry 30 backoff 1s
 select count(*), sum(v) from pg_switch_slot_rw;
@@ -103,11 +102,10 @@ statement ok
 alter source pg_switch_slot_src connector with (slot.name = 'pg_switch_slot_missing');
 
 system ok
-PGDATABASE=${PGDATABASE:-postgres} psql -c "
-    INSERT INTO public.pg_switch_slot_other SELECT i FROM generate_series(1, 100) i;
-    SELECT 1 FROM pg_create_logical_replication_slot('pg_switch_slot_c', 'pgoutput');
-    INSERT INTO public.pg_switch_slot SELECT i, 1 FROM generate_series(31, 40) i;
-    "
+PGDATABASE=${PGDATABASE:-postgres} psql \
+    -c "INSERT INTO public.pg_switch_slot_other SELECT i FROM generate_series(1, 100) i" \
+    -c "SELECT 1 FROM pg_create_logical_replication_slot('pg_switch_slot_c', 'pgoutput')" \
+    -c "INSERT INTO public.pg_switch_slot SELECT i, 1 FROM generate_series(31, 40) i"
 
 statement ok
 alter source pg_switch_slot_src connector with (slot.name = 'pg_switch_slot_c');
