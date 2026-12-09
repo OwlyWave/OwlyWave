@@ -251,6 +251,20 @@ impl Metadata for MetadataV2 {
             })
             .collect()
     }
+
+    fn system_parameter(&self, name: &str) -> Option<String> {
+        self.system_parameters
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.value.clone())
+    }
+
+    fn hummock_sequence(&self, name: &str) -> Option<i64> {
+        self.hummock_sequences
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.seq)
+    }
 }
 
 fn to_table_change_log(

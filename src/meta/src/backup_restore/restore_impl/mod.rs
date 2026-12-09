@@ -16,6 +16,8 @@ use risingwave_backup::MetaSnapshotId;
 use risingwave_backup::error::BackupResult;
 use risingwave_backup::meta_snapshot::{MetaSnapshot, Metadata};
 
+use crate::backup_restore::restore::CloneBasePlan;
+
 pub mod v2;
 
 /// `Loader` gets, validates and amends `MetaSnapshot`.
@@ -35,4 +37,7 @@ pub trait Writer<S: Metadata> {
         new_backup_url: &str,
         new_backup_dir: &str,
     ) -> BackupResult<()>;
+    /// Records the base layer of a cloned cluster in its system parameters and moves its object
+    /// id sequence strictly above the base threshold. Must be called after `write`.
+    async fn set_clone_base(&self, plan: &CloneBasePlan) -> BackupResult<()>;
 }

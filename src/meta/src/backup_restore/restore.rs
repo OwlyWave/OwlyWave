@@ -22,12 +22,14 @@ use risingwave_backup::error::{BackupError, BackupResult};
 use risingwave_backup::meta_snapshot::Metadata;
 use risingwave_backup::storage::{MetaSnapshotStorage, MetaSnapshotStorageRef};
 use risingwave_common::config::{MetaBackend, ObjectStoreConfig};
+use risingwave_common::system_param::CLONE_BASE_STATE_STORE_KEY;
 use risingwave_hummock_sdk::version::HummockVersion;
 use risingwave_hummock_sdk::{
     HummockRawObjectId, try_get_object_id_from_path, version_checkpoint_path,
 };
-use risingwave_object_store::object::build_remote_object_store;
+use risingwave_meta_model::hummock_sequence::SSTABLE_OBJECT_ID;
 use risingwave_object_store::object::object_metrics::ObjectStoreMetrics;
+use risingwave_object_store::object::{CloneBaseLayer, build_remote_object_store};
 use risingwave_pb::hummock::{PbHummockVersionCheckpoint, PbHummockVersionCheckpointEnvelope};
 use thiserror_ext::AsReport;
 
@@ -95,6 +97,156 @@ pub struct RestoreOpts {
     /// Verify that all referenced objects exist in object store.
     #[clap(long, default_value_t = false)]
     pub validate_integrity: bool,
+    /// Restore the snapshot as a clone of the cluster it was taken from, without copying its
+    /// Hummock objects (copy-on-write storage).
+    ///
+    /// The parent's state store and data directory become a read-only base layer: objects whose
+    /// id is at most the base threshold are read from it, everything the clone writes goes to
+    /// `hummock_storage_url` / `hummock_storage_directory`, which must be a new location (requires
+    /// `overwrite_hummock_storage_endpoint`). The object id sequence of the clone starts strictly
+    /// above the threshold.
+    ///
+    /// The parent cluster MUST keep the meta backup `meta_snapshot_id` as long as the clone reads
+    /// from its base layer: the backup pins the objects the clone reads, deleting it lets the
+    /// parent's GC delete them.
+    #[clap(long, default_value_t = false)]
+    pub as_clone: bool,
+    /// Object store URL of the base layer, as the clone reaches it. Defaults to the `state_store`
+    /// recorded in the snapshot.
+    #[clap(long, required = false)]
+    pub clone_base_storage_url: Option<String>,
+    /// Data directory of the base layer. Defaults to the `data_directory` recorded in the
+    /// snapshot.
+    #[clap(long, required = false)]
+    pub clone_base_storage_directory: Option<String>,
+    /// Lower bound of the base threshold. Every object id at or below the threshold is read from
+    /// the base layer, and the clone allocates ids strictly above it. Pass the current value of
+    /// the parent's `sstable_object` Hummock sequence to also cover objects the parent allocated
+    /// after the snapshot.
+    #[clap(long, required = false)]
+    pub clone_base_object_id_floor: Option<u64>,
+    /// List the base data directory and raise the threshold to the highest object id found.
+    /// Costs a full listing of the parent's data directory.
+    #[clap(long, default_value_t = false)]
+    pub clone_base_scan_object_ids: bool,
+}
+
+/// The base layer a cloned cluster reads from, decided at restore time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneBasePlan {
+    /// Object store URL of the base layer, without the `hummock+` prefix.
+    pub url: String,
+    pub data_directory: String,
+    /// Objects whose id is at most this value are read from the base layer.
+    pub max_object_id: u64,
+}
+
+impl CloneBasePlan {
+    /// The first object id the clone may allocate.
+    pub fn next_object_id(&self) -> u64 {
+        self.max_object_id + 1
+    }
+}
+
+/// Computes the base threshold of a clone.
+///
+/// Safety argument: when a backup is built, the Hummock version is read before the meta store
+/// tables (including `hummock_sequence`), and an object id is always allocated from the
+/// `sstable_object` sequence before the object is committed to a version or a table change log.
+/// So every object referenced by the snapshot has an id strictly below the snapshot's sequence
+/// value. The ids referenced by the snapshot are also included explicitly, as a second guard. The
+/// objects the parent allocates later live in the parent's directory and are never referenced by
+/// the clone, so they need not be covered for correctness; `floor` (the parent's current
+/// sequence, given by the operator) and `scanned_max` (highest id listed in the base directory)
+/// raise the threshold anyway when provided, so that the id spaces of both clusters stay
+/// disjoint.
+pub fn compute_clone_base_threshold(
+    snapshot_sequence: Option<i64>,
+    referenced_object_ids: impl IntoIterator<Item = u64>,
+    floor: Option<u64>,
+    scanned_max: Option<u64>,
+) -> u64 {
+    let from_sequence = snapshot_sequence
+        .map(|seq| u64::try_from(seq).unwrap_or(0).saturating_sub(1))
+        .unwrap_or(0);
+    let referenced_max = referenced_object_ids.into_iter().max().unwrap_or(0);
+    from_sequence
+        .max(referenced_max)
+        .max(floor.unwrap_or(0))
+        .max(scanned_max.unwrap_or(0))
+        // The threshold is never 0, which means "no base layer".
+        .max(1)
+}
+
+/// Validates the clone options against the snapshot and decides the base location. Returns
+/// `None` when not restoring as a clone.
+fn plan_clone_base_location<S: Metadata>(
+    opts: &RestoreOpts,
+    metadata: &S,
+) -> BackupResult<Option<(String, String)>> {
+    if !opts.as_clone {
+        if opts.clone_base_storage_url.is_some()
+            || opts.clone_base_storage_directory.is_some()
+            || opts.clone_base_object_id_floor.is_some()
+            || opts.clone_base_scan_object_ids
+        {
+            return Err(BackupError::Other(anyhow!(
+                "clone_base_* options require as_clone"
+            )));
+        }
+        return Ok(None);
+    }
+    if !opts.overwrite_hummock_storage_endpoint {
+        return Err(BackupError::Other(anyhow!(
+            "as_clone requires overwrite_hummock_storage_endpoint: the clone must write to its own data directory"
+        )));
+    }
+    // At most one base layer: a cluster that still reads from a base cannot be cloned.
+    if let Some(parent_base) = metadata.system_parameter(CLONE_BASE_STATE_STORE_KEY)
+        && !parent_base.trim().is_empty()
+    {
+        return Err(BackupError::Other(anyhow!(
+            "the snapshot was taken from a cluster that still reads from a clone base layer; \
+             repatriate its base objects before cloning it"
+        )));
+    }
+    let url = match &opts.clone_base_storage_url {
+        Some(url) => url.strip_prefix("hummock+").unwrap_or(url).to_owned(),
+        None => metadata.storage_url()?,
+    };
+    let data_directory = match &opts.clone_base_storage_directory {
+        Some(dir) => dir.clone(),
+        None => metadata.storage_directory()?,
+    };
+    // Reuse the checks the nodes apply at startup.
+    let probe = CloneBaseLayer::from_params(&url, &data_directory, u64::MAX)
+        .map_err(|e| BackupError::Other(anyhow!(e)))?
+        .ok_or_else(|| BackupError::Other(anyhow!("empty clone base storage url")))?;
+    probe
+        .check_disjoint_from(&opts.hummock_storage_url, &opts.hummock_storage_directory)
+        .map_err(|e| BackupError::Other(anyhow!(e)))?;
+    Ok(Some((url, data_directory)))
+}
+
+/// Returns the highest Hummock object id found in `data_directory`.
+async fn scan_max_object_id(url: &str, data_directory: &str) -> BackupResult<Option<u64>> {
+    let object_store = build_remote_object_store(
+        url,
+        Arc::new(ObjectStoreMetrics::unused()),
+        "Clone Base Scan",
+        Arc::new(ObjectStoreConfig::default()),
+    )
+    .await;
+    let mut iter = object_store
+        .list(&format!("{data_directory}/"), None, None)
+        .await?;
+    let mut max = None;
+    while let Some(obj) = iter.try_next().await? {
+        if let Some(id) = try_get_object_id_from_path(&obj.key) {
+            max = max.max(Some(id.as_raw().as_raw_id()));
+        }
+    }
+    Ok(max)
 }
 
 async fn restore_hummock_version(
@@ -174,7 +326,8 @@ async fn restore_impl(
         Some(s) => s,
     };
 
-    if opts.validate_integrity {
+    // A clone reads its objects from the base layer, which `dispatch` validates.
+    if opts.validate_integrity && !opts.as_clone {
         tracing::info!("Start integrity validation.");
         validate_integrity(
             snapshot.objects.clone(),
@@ -185,7 +338,6 @@ async fn restore_impl(
         .inspect_err(|_| tracing::error!("Fail integrity validation."))?;
         tracing::info!("Succeed integrity validation.");
     }
-
     let format_version = snapshot.format_version;
     if format_version < 2 {
         unimplemented!("not supported: write model V1 to meta store V2");
@@ -218,6 +370,44 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
 
     // Restore meta store.
     let target_snapshot = loader.load(target_id).await?;
+    let clone_base = match plan_clone_base_location(opts, &target_snapshot.metadata)? {
+        None => None,
+        Some((url, data_directory)) => {
+            let metadata = &target_snapshot.metadata;
+            let scanned_max = if opts.clone_base_scan_object_ids {
+                scan_max_object_id(&url, &data_directory).await?
+            } else {
+                None
+            };
+            let referenced = metadata
+                .hummock_version_ref()
+                .get_object_ids()
+                .map(|id| id.as_raw().as_raw_id())
+                .chain(
+                    metadata
+                        .table_change_log_object_ids()
+                        .into_iter()
+                        .map(|id| id.as_raw_id()),
+                );
+            let max_object_id = compute_clone_base_threshold(
+                metadata.hummock_sequence(SSTABLE_OBJECT_ID),
+                referenced,
+                opts.clone_base_object_id_floor,
+                scanned_max,
+            );
+            let plan = CloneBasePlan {
+                url,
+                data_directory,
+                max_object_id,
+            };
+            tracing::info!(
+                max_object_id = plan.max_object_id,
+                base_data_directory = plan.data_directory,
+                "restoring as a clone with a read-only base layer"
+            );
+            Some(plan)
+        }
+    };
     if !opts.overwrite_hummock_storage_endpoint {
         let storage_url = target_snapshot.metadata.storage_url()?;
         if storage_url != opts.hummock_storage_url {
@@ -237,6 +427,23 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
         }
     }
 
+    if opts.validate_integrity
+        && let Some(plan) = &clone_base
+    {
+        tracing::info!("Start integrity validation of the clone base layer.");
+        let objects = target_snapshot
+            .metadata
+            .hummock_version_ref()
+            .get_object_ids()
+            .map(|id| id.as_raw())
+            .chain(target_snapshot.metadata.table_change_log_object_ids())
+            .collect();
+        validate_integrity(objects, &plan.url, &plan.data_directory)
+            .await
+            .inspect_err(|_| tracing::error!("Fail integrity validation."))?;
+        tracing::info!("Succeed integrity validation.");
+    }
+
     if opts.dry_run {
         tracing::info!("Complete dry run.");
         return Ok(());
@@ -252,6 +459,9 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
                 opts.overwrite_backup_storage_directory.as_ref().unwrap(),
             )
             .await?;
+    }
+    if let Some(plan) = &clone_base {
+        writer.set_clone_base(plan).await?;
     }
 
     // Restore object store.
@@ -311,4 +521,390 @@ async fn validate_integrity(
         "referenced objects not found in object store: {:?}",
         object_ids
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use clap::Parser;
+    use risingwave_backup::meta_snapshot::MetaSnapshot;
+    use risingwave_backup::meta_snapshot_v2::MetadataV2;
+    use risingwave_common::system_param::reader::SystemParamsRead;
+    use risingwave_meta_model::{hummock_sequence, system_parameter};
+    use sea_orm::{ActiveModelTrait, ActiveValue, EntityTrait};
+
+    use super::*;
+    use crate::backup_restore::restore_impl::v2::set_clone_base_in_meta_store;
+    use crate::controller::system_param::system_params_from_db;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[clap(flatten)]
+        opts: RestoreOpts,
+    }
+
+    const CLONE_ARGS: &[&str] = &[
+        "--hummock-storage-directory",
+        "clone_dir",
+        "--overwrite-hummock-storage-endpoint",
+        "--overwrite-backup-storage-url",
+        "memory",
+        "--overwrite-backup-storage-directory",
+        "clone_backup",
+        "--as-clone",
+    ];
+
+    fn parse_opts(extra: &[&str]) -> RestoreOpts {
+        let mut args = vec![
+            "restore",
+            "--meta-snapshot-id",
+            "1",
+            "--backup-storage-url",
+            "memory",
+            "--hummock-storage-url",
+            "memory",
+        ];
+        args.extend_from_slice(extra);
+        Cli::parse_from(args).opts
+    }
+
+    fn param(name: &str, value: &str) -> system_parameter::Model {
+        system_parameter::Model {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            is_mutable: false,
+            description: None,
+        }
+    }
+
+    fn parent_metadata(sstable_object_seq: i64, clone_base: &str) -> MetadataV2 {
+        MetadataV2 {
+            system_parameters: vec![
+                param("state_store", "hummock+memory"),
+                param("data_directory", "parent_dir"),
+                param("backup_storage_url", "memory"),
+                param("backup_storage_directory", "parent_backup"),
+                param("clone_base_state_store", clone_base),
+            ],
+            hummock_sequences: vec![hummock_sequence::Model {
+                name: SSTABLE_OBJECT_ID.to_owned(),
+                seq: sstable_object_seq,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_compute_threshold() {
+        // The next id to allocate was 42: every allocated id is at most 41.
+        assert_eq!(compute_clone_base_threshold(Some(42), [], None, None), 41);
+        // Referenced ids are covered even if the sequence were inconsistent.
+        assert_eq!(
+            compute_clone_base_threshold(Some(42), [7, 50], None, None),
+            50
+        );
+        // The operator floor and the scan raise the threshold.
+        assert_eq!(
+            compute_clone_base_threshold(Some(42), [7], Some(1000), None),
+            1000
+        );
+        assert_eq!(
+            compute_clone_base_threshold(Some(42), [7], Some(100), Some(2000)),
+            2000
+        );
+        // Never 0, which would mean "no base layer".
+        assert_eq!(compute_clone_base_threshold(None, [], None, None), 1);
+        assert_eq!(compute_clone_base_threshold(Some(1), [], None, None), 1);
+        assert_eq!(compute_clone_base_threshold(Some(-5), [], None, None), 1);
+    }
+
+    #[test]
+    fn test_plan_clone_base_location() {
+        let metadata = parent_metadata(42, "");
+
+        // Not a clone.
+        assert_eq!(
+            plan_clone_base_location(&parse_opts(&[]), &metadata).unwrap(),
+            None
+        );
+        // clone_base_* options without as_clone.
+        assert!(
+            plan_clone_base_location(
+                &parse_opts(&["--clone-base-object-id-floor", "5"]),
+                &metadata
+            )
+            .is_err()
+        );
+        // as_clone without a new data directory.
+        assert!(plan_clone_base_location(&parse_opts(&["--as-clone"]), &metadata).is_err());
+        // Defaults to the parent's location recorded in the snapshot.
+        assert_eq!(
+            plan_clone_base_location(&parse_opts(CLONE_ARGS), &metadata).unwrap(),
+            Some(("memory".to_owned(), "parent_dir".to_owned()))
+        );
+        // Explicit base location.
+        let mut args = CLONE_ARGS.to_vec();
+        args.extend([
+            "--clone-base-storage-url",
+            "hummock+fs:///parent",
+            "--clone-base-storage-directory",
+            "hummock_001",
+        ]);
+        assert_eq!(
+            plan_clone_base_location(&parse_opts(&args), &metadata).unwrap(),
+            Some(("fs:///parent".to_owned(), "hummock_001".to_owned()))
+        );
+        // The clone's own directory must not overlap the base.
+        let mut args = CLONE_ARGS.to_vec();
+        args.extend(["--clone-base-storage-directory", "clone_dir"]);
+        assert!(plan_clone_base_location(&parse_opts(&args), &metadata).is_err());
+        let mut args = CLONE_ARGS.to_vec();
+        args.extend(["--clone-base-storage-directory", "clone_dir/sub"]);
+        assert!(plan_clone_base_location(&parse_opts(&args), &metadata).is_err());
+        // A cluster that still has a base layer cannot be cloned.
+        let chained = parent_metadata(42, "hummock+memory");
+        assert!(plan_clone_base_location(&parse_opts(CLONE_ARGS), &chained).is_err());
+    }
+
+    struct MockLoader(Mutex<Option<MetaSnapshot<MetadataV2>>>);
+
+    #[async_trait::async_trait]
+    impl Loader<MetadataV2> for MockLoader {
+        async fn load(&self, _id: MetaSnapshotId) -> BackupResult<MetaSnapshot<MetadataV2>> {
+            Ok(self.0.lock().unwrap().take().unwrap())
+        }
+    }
+
+    #[derive(Default, Clone)]
+    struct MockWriter {
+        written: Arc<Mutex<bool>>,
+        clone_base: Arc<Mutex<Option<CloneBasePlan>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Writer<MetadataV2> for MockWriter {
+        async fn write(&self, _s: MetaSnapshot<MetadataV2>) -> BackupResult<()> {
+            *self.written.lock().unwrap() = true;
+            Ok(())
+        }
+
+        async fn overwrite(&self, _: &str, _: &str, _: &str, _: &str) -> BackupResult<()> {
+            Ok(())
+        }
+
+        async fn set_clone_base(&self, plan: &CloneBasePlan) -> BackupResult<()> {
+            assert!(*self.written.lock().unwrap());
+            *self.clone_base.lock().unwrap() = Some(plan.clone());
+            Ok(())
+        }
+    }
+
+    async fn run_dispatch(metadata: MetadataV2, args: &[&str]) -> BackupResult<MockWriter> {
+        let loader = MockLoader(Mutex::new(Some(MetaSnapshot {
+            format_version: 2,
+            id: 1,
+            metadata,
+        })));
+        let writer = MockWriter::default();
+        dispatch(1, &parse_opts(args), loader, writer.clone()).await?;
+        Ok(writer)
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_as_clone() {
+        // Plain restore: no clone base.
+        let mut args = CLONE_ARGS.to_vec();
+        args.retain(|a| *a != "--as-clone");
+        let writer = run_dispatch(parent_metadata(42, ""), &args).await.unwrap();
+        assert_eq!(*writer.clone_base.lock().unwrap(), None);
+
+        // As clone: the threshold covers the snapshot's sequence.
+        let writer = run_dispatch(parent_metadata(42, ""), CLONE_ARGS)
+            .await
+            .unwrap();
+        assert_eq!(
+            *writer.clone_base.lock().unwrap(),
+            Some(CloneBasePlan {
+                url: "memory".to_owned(),
+                data_directory: "parent_dir".to_owned(),
+                max_object_id: 41,
+            })
+        );
+
+        // As clone with the parent's current sequence as floor.
+        let mut args = CLONE_ARGS.to_vec();
+        args.extend(["--clone-base-object-id-floor", "5000"]);
+        let writer = run_dispatch(parent_metadata(42, ""), &args).await.unwrap();
+        assert_eq!(
+            writer
+                .clone_base
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .max_object_id,
+            5000
+        );
+
+        // Refused before anything is written.
+        let writer = MockWriter::default();
+        let loader = MockLoader(Mutex::new(Some(MetaSnapshot {
+            format_version: 2,
+            id: 1,
+            metadata: parent_metadata(42, "hummock+memory"),
+        })));
+        assert!(
+            dispatch(1, &parse_opts(CLONE_ARGS), loader, writer.clone())
+                .await
+                .is_err()
+        );
+        assert!(!*writer.written.lock().unwrap());
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_set_clone_base_in_meta_store() {
+        let meta_store = SqlMetaStore::for_test().await;
+        let db = &meta_store.conn;
+        // Restored rows of the parent: its sequence, and an empty clone base parameter.
+        hummock_sequence::ActiveModel {
+            name: ActiveValue::Set(SSTABLE_OBJECT_ID.to_owned()),
+            seq: ActiveValue::Set(42),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        for (k, v) in [
+            ("state_store", "hummock+memory"),
+            ("data_directory", "clone_dir"),
+            ("clone_base_state_store", ""),
+        ] {
+            system_parameter::ActiveModel::from(param(k, v))
+                .insert(db)
+                .await
+                .unwrap();
+        }
+
+        let plan = CloneBasePlan {
+            url: "fs:///parent".to_owned(),
+            data_directory: "parent_dir".to_owned(),
+            max_object_id: 1000,
+        };
+        set_clone_base_in_meta_store(db, &plan).await.unwrap();
+
+        let seq = hummock_sequence::Entity::find_by_id(SSTABLE_OBJECT_ID.to_owned())
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seq.seq, 1001);
+
+        // The nodes of the clone read the base layer from the system parameters.
+        let params =
+            system_params_from_db(system_parameter::Entity::find().all(db).await.unwrap()).unwrap();
+        let reader = risingwave_common::system_param::reader::SystemParamsReader::new(&params);
+        assert_eq!(
+            reader.clone_base_state_store().expose(),
+            "hummock+fs:///parent"
+        );
+        let base = CloneBaseLayer::from_system_params(&reader).unwrap();
+        assert_eq!(base.url, "fs:///parent");
+        assert_eq!(base.data_directory, "parent_dir");
+        assert_eq!(base.max_object_id, 1000);
+
+        // The sequence never moves backwards.
+        hummock_sequence::Entity::update(hummock_sequence::ActiveModel {
+            name: ActiveValue::Unchanged(SSTABLE_OBJECT_ID.to_owned()),
+            seq: ActiveValue::Set(5000),
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        set_clone_base_in_meta_store(db, &plan).await.unwrap();
+        let seq = hummock_sequence::Entity::find_by_id(SSTABLE_OBJECT_ID.to_owned())
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seq.seq, 5000);
+    }
+
+    /// Full restore as a clone into a SQL meta store whose tables were emptied, as the backup
+    /// integration tests do.
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn test_restore_as_clone_end_to_end() {
+        use risingwave_backup::storage::{MetaSnapshotStorage, unused};
+        use risingwave_meta_model::serde_seaql_migration;
+        use sea_orm::{ConnectionTrait, Statement};
+
+        let meta_store = SqlMetaStore::for_test().await;
+        let db = &meta_store.conn;
+        let migrations = serde_seaql_migration::Entity::find().all(db).await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute(Statement::from_string(backend, "PRAGMA foreign_keys = OFF"))
+            .await
+            .unwrap();
+        let tables = db
+            .query_all(Statement::from_string(
+                backend,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            ))
+            .await
+            .unwrap();
+        for row in tables {
+            let table: String = row.try_get("", "name").unwrap();
+            db.execute(Statement::from_string(
+                backend,
+                format!("DELETE FROM \"{table}\""),
+            ))
+            .await
+            .unwrap();
+        }
+        db.execute(Statement::from_string(backend, "PRAGMA foreign_keys = ON"))
+            .await
+            .unwrap();
+
+        let mut metadata = parent_metadata(42, "");
+        metadata.seaql_migrations = migrations;
+        let backup_store = unused().await;
+        backup_store
+            .create(
+                &MetaSnapshot {
+                    format_version: 2,
+                    id: 1,
+                    metadata,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut args = CLONE_ARGS.to_vec();
+        args.extend(["--clone-base-object-id-floor", "777"]);
+        restore_impl(
+            parse_opts(&args),
+            Some(meta_store.clone()),
+            Some(Arc::new(backup_store)),
+        )
+        .await
+        .unwrap();
+
+        let params =
+            system_params_from_db(system_parameter::Entity::find().all(db).await.unwrap()).unwrap();
+        let reader = risingwave_common::system_param::reader::SystemParamsReader::new(&params);
+        assert_eq!(reader.data_directory(), "clone_dir");
+        assert_eq!(reader.backup_storage_directory(), "clone_backup");
+        let base = CloneBaseLayer::from_system_params(&reader).unwrap();
+        assert_eq!(base.url, "memory");
+        assert_eq!(base.data_directory, "parent_dir");
+        assert_eq!(base.max_object_id, 777);
+        let seq = hummock_sequence::Entity::find_by_id(SSTABLE_OBJECT_ID.to_owned())
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seq.seq, 778);
+    }
 }

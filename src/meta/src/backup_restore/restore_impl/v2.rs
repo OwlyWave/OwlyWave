@@ -24,6 +24,7 @@ use risingwave_backup::meta_snapshot_v2::{
 use risingwave_backup::storage::{MetaSnapshotStorage, MetaSnapshotStorageRef};
 use sea_orm::{DbErr, EntityTrait};
 
+use crate::backup_restore::restore::CloneBasePlan;
 use crate::backup_restore::restore_impl::{Loader, Writer};
 use crate::controller::SqlMetaStore;
 
@@ -205,6 +206,84 @@ impl Writer<MetadataV2> for WriterModelV2ToMetaStoreV2 {
         }
         Ok(())
     }
+
+    async fn set_clone_base(&self, plan: &CloneBasePlan) -> BackupResult<()> {
+        set_clone_base_in_meta_store(&self.meta_store.conn, plan).await
+    }
+}
+
+/// See [`Writer::set_clone_base`].
+pub(crate) async fn set_clone_base_in_meta_store(
+    db: &sea_orm::DatabaseConnection,
+    plan: &CloneBasePlan,
+) -> BackupResult<()> {
+    use risingwave_common::system_param::{
+        CLONE_BASE_DATA_DIRECTORY_KEY, CLONE_BASE_MAX_OBJECT_ID_KEY, CLONE_BASE_STATE_STORE_KEY,
+    };
+    use risingwave_meta_model::hummock_sequence::SSTABLE_OBJECT_ID;
+    use risingwave_meta_model::{hummock_sequence, system_parameter};
+    use sea_orm::{ActiveModelTrait, ActiveValue, TransactionTrait};
+
+    let next_object_id: i64 = plan
+        .next_object_id()
+        .try_into()
+        .map_err(|_| BackupError::Other(anyhow::anyhow!("clone base threshold overflows")))?;
+    let txn = db.begin().await.map_err(map_db_err)?;
+    let kvs = [
+        (CLONE_BASE_STATE_STORE_KEY, format!("hummock+{}", plan.url)),
+        (CLONE_BASE_DATA_DIRECTORY_KEY, plan.data_directory.clone()),
+        (CLONE_BASE_MAX_OBJECT_ID_KEY, plan.max_object_id.to_string()),
+    ];
+    for (k, v) in kvs {
+        match system_parameter::Entity::find_by_id(k)
+            .one(&txn)
+            .await
+            .map_err(map_db_err)?
+        {
+            Some(model) => {
+                let mut kv: system_parameter::ActiveModel = model.into();
+                kv.value = ActiveValue::Set(v);
+                kv.update(&txn).await.map_err(map_db_err)?;
+            }
+            None => {
+                system_parameter::ActiveModel {
+                    name: ActiveValue::Set(k.to_owned()),
+                    value: ActiveValue::Set(v),
+                    is_mutable: ActiveValue::Set(false),
+                    description: ActiveValue::Set(None),
+                }
+                .insert(&txn)
+                .await
+                .map_err(map_db_err)?;
+            }
+        }
+    }
+    // The clone allocates object ids strictly above the base threshold, so that an id alone tells
+    // whether an object is in the base layer or in the clone's own directory.
+    match hummock_sequence::Entity::find_by_id(SSTABLE_OBJECT_ID.to_owned())
+        .one(&txn)
+        .await
+        .map_err(map_db_err)?
+    {
+        Some(model) => {
+            if model.seq < next_object_id {
+                let mut seq: hummock_sequence::ActiveModel = model.into();
+                seq.seq = ActiveValue::Set(next_object_id);
+                seq.update(&txn).await.map_err(map_db_err)?;
+            }
+        }
+        None => {
+            hummock_sequence::ActiveModel {
+                name: ActiveValue::Set(SSTABLE_OBJECT_ID.to_owned()),
+                seq: ActiveValue::Set(next_object_id),
+            }
+            .insert(&txn)
+            .await
+            .map_err(map_db_err)?;
+        }
+    }
+    txn.commit().await.map_err(map_db_err)?;
+    Ok(())
 }
 
 async fn ensure_all_meta_store_tables_are_empty(
