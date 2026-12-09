@@ -885,6 +885,13 @@ message SystemParams {
   optional string adaptive_parallelism_strategy = 19;
   optional bool per_database_isolation = 20;
   optional bool enforce_secret = 21;
+  // Clone base layer (copy-on-write storage). When `clone_base_state_store` is non-empty, Hummock
+  // objects whose id is <= `clone_base_max_object_id` are read from this read-only state store and
+  // data directory, which belong to the cluster this one was cloned from. Everything else, and every
+  // write, delete and listing, goes to `state_store` / `data_directory`. Empty means no base.
+  optional string clone_base_state_store = 22;
+  optional string clone_base_data_directory = 23;
+  optional uint64 clone_base_max_object_id = 24;
 }
 
 message GetSystemParamsRequest {}
