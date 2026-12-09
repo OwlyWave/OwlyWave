@@ -684,6 +684,48 @@ impl HummockManagerService for HummockServiceImpl {
         Ok(Response::new(MergeCompactionGroupResponse {}))
     }
 
+    async fn rise_ctl_repatriate_clone_base(
+        &self,
+        request: Request<RiseCtlRepatriateCloneBaseRequest>,
+    ) -> Result<Response<RiseCtlRepatriateCloneBaseResponse>, Status> {
+        let req = request.into_inner();
+        let report = self
+            .hummock_manager
+            .repatriate_clone_base(
+                Some(&self.backup_manager),
+                req.concurrency as usize,
+                req.verify_checksum,
+                req.dry_run,
+            )
+            .await?;
+        Ok(Response::new(RiseCtlRepatriateCloneBaseResponse {
+            max_object_id: report.max_object_id,
+            inventory_objects: report.inventory_objects,
+            delta_objects: report.delta_objects,
+            already_present_objects: report.already_present_objects,
+            copied_server_side_objects: report.copied_server_side_objects,
+            copied_streaming_objects: report.copied_streaming_objects,
+            total_bytes: report.total_bytes,
+            copied_bytes: report.copied_bytes,
+        }))
+    }
+
+    async fn rise_ctl_detach_clone_base(
+        &self,
+        request: Request<RiseCtlDetachCloneBaseRequest>,
+    ) -> Result<Response<RiseCtlDetachCloneBaseResponse>, Status> {
+        let req = request.into_inner();
+        let report = self
+            .hummock_manager
+            .detach_clone_base(Some(&self.backup_manager), req.concurrency as usize)
+            .await?;
+        Ok(Response::new(RiseCtlDetachCloneBaseResponse {
+            detached: report.detached,
+            max_object_id: report.max_object_id,
+            verified_objects: report.verified_objects,
+        }))
+    }
+
     async fn get_table_change_logs(
         &self,
         request: Request<GetTableChangeLogsRequest>,
