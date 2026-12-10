@@ -344,6 +344,9 @@ sleep 10
 [ "$(prod_pg "select string_agg(tablename, ',' order by tablename) from pg_publication_tables where pubname = 'rw_pub'")" = events,notes ] \
   || fail "the publication of production changed"
 if [ "$SEQUENTIAL" != 1 ]; then
+  # The meta node of the clone must not contact the nodes of production (restored workers).
+  grep -q "database entering recovery" "$OUT/prod1.log" \
+    && fail "production went through a recovery while the clone ran (see prod1.log)"
   [ "$(prod_pg "select active_pid from pg_replication_slots where slot_name = 'rw_prod'")" = "$PROD_SLOT_PID" ] \
     || fail "the slot rw_prod of production changed hands"
 fi

@@ -287,6 +287,20 @@ pub(crate) async fn set_clone_base_in_meta_store(
             .map_err(map_db_err)?;
         }
     }
+    // The workers recorded in the snapshot are the parent's nodes. At its first start the meta
+    // node of the clone would reach them at their recorded addresses (and take over the control
+    // stream of a running parent's compute node) until they expire. The clone's nodes register
+    // anew. No restored table refers to a worker (pinned versions and compaction tasks are not
+    // part of a snapshot).
+    use risingwave_meta_model::{worker, worker_property};
+    worker_property::Entity::delete_many()
+        .exec(&txn)
+        .await
+        .map_err(map_db_err)?;
+    worker::Entity::delete_many()
+        .exec(&txn)
+        .await
+        .map_err(map_db_err)?;
     txn.commit().await.map_err(map_db_err)?;
     Ok(())
 }
