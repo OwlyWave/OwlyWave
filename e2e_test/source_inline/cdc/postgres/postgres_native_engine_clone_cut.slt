@@ -22,7 +22,7 @@ statement ok
 drop source if exists clone_cut_src cascade;
 
 system ok
-rm -f /tmp/rw_clone_cut_state.json /tmp/rw_clone_cut_refused.json /tmp/rw_clone_cut_lsn /tmp/rw_clone_cut_rw_max
+rm -f /tmp/rw_clone_cut_state.json /tmp/rw_clone_cut_refused.json /tmp/rw_clone_cut_refused.log /tmp/rw_clone_cut_lsn /tmp/rw_clone_cut_rw_max
 
 system ok
 PGDATABASE=${PGDATABASE:-postgres} psql \
@@ -117,13 +117,13 @@ t
 
 # A sink that is not decoupled cannot be part of a cut: refused before anything is paused.
 system ok
-python3 scripts/fork/clone_cut.py freeze --state /tmp/rw_clone_cut_refused.json --sinks clone_cut_coupled --sources clone_cut_src 2>&1 | grep -c "is not decoupled"
+python3 scripts/fork/clone_cut.py freeze --state /tmp/rw_clone_cut_refused.json --sinks clone_cut_coupled --sources clone_cut_src > /tmp/rw_clone_cut_refused.log 2>&1; grep -c "is not decoupled" /tmp/rw_clone_cut_refused.log || cat /tmp/rw_clone_cut_refused.log
 ----
 1
 
 
 query I
-select count(*) from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id = s.id
+select count(*) from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id::int = s.id::int
 where s.name like 'clone_cut_%';
 ----
 0
@@ -219,7 +219,7 @@ t f
 
 # The rate limit of the sink is back to its previous value (none).
 query I
-select count(*) from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id = s.id
+select count(*) from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id::int = s.id::int
 where s.name like 'clone_cut_%';
 ----
 0
