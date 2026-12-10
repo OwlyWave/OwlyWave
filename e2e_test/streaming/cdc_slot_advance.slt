@@ -1,10 +1,11 @@
 # How soon a Postgres CDC source confirms its position to its replication slot, which then
 # releases the WAL:
 # - after a change of a captured table, with `debezium.offset.flush.interval.ms = '1000'`, the
-#   Debezium engine confirms it within seconds (the default flush is every 30 s);
+#   Debezium engine confirms it within seconds while changes keep coming (the default flush is
+#   every 30 s, and a flush happens at the next offset commit, after a change or a heartbeat);
 # - when only tables that the sources do not capture change, the heartbeat moves the position:
-#   every 60 s by default with both engines (Debezium: plus the offset flush, 30 s), without any
-#   option and without any object or privilege on the upstream beyond those of CDC.
+#   every 60 s by default with both engines (Debezium: up to two intervals, see below), without
+#   any option and without any object or privilege on the upstream beyond those of CDC.
 #
 # Needs a Postgres server with `wal_level = logical` reachable with the PG* environment variables
 # (PGHOST, PGPORT, PGUSER, PGPASSWORD), whose user can create databases and replication slots.
@@ -93,23 +94,27 @@ SELECT (SELECT count(*) FROM csa_default_t), (SELECT count(*) FROM csa_fast_t), 
 ----
 2 2 2
 
-# A change of the captured table: with a flush every second, the slot confirms it within seconds.
+# Changes of the captured table: with a flush every second, the slot confirms them within
+# seconds. The Debezium engine flushes at the first offset commit of RisingWave (after a
+# checkpoint) once the interval has elapsed, so each attempt writes a new change: a lone change is
+# confirmed at the next change or heartbeat.
 system ok
 PGDATABASE=cdc_slot_advance psql -c "INSERT INTO marks VALUES ('change', pg_current_wal_lsn()); INSERT INTO captured VALUES (3, 0);"
 
 system ok retry 15 backoff 1s
-PGDATABASE=cdc_slot_advance psql -tAc "SELECT confirmed_flush_lsn > (SELECT lsn FROM marks WHERE name = 'change') FROM pg_replication_slots WHERE slot_name = 'csa_fast'"
+PGDATABASE=cdc_slot_advance psql -qc "INSERT INTO captured SELECT max(id) + 1, 0 FROM captured" && PGDATABASE=cdc_slot_advance psql -tAc "SELECT confirmed_flush_lsn > (SELECT lsn FROM marks WHERE name = 'change') FROM pg_replication_slots WHERE slot_name = 'csa_fast'"
 ----
 t
 
 
 # Only writes to a table that no source captures: the heartbeats move the slots without any
-# option, within the default heartbeat (60 s) plus the offset flush of Debezium (30 s) and a
-# checkpoint.
+# option. The native engine confirms the heartbeat within one interval (60 s). The Debezium engine
+# flushes, at a heartbeat, the position reached before that heartbeat's message (the next commit
+# falls within the 30 s offset flush interval), so it can take two intervals (120 s).
 system ok
 PGDATABASE=cdc_slot_advance psql -c "INSERT INTO marks VALUES ('filler', pg_current_wal_lsn()); INSERT INTO filler SELECT repeat(md5(i::text), 32) FROM generate_series(1, 1000) AS s(i);"
 
-system ok retry 130 backoff 1s
+system ok retry 200 backoff 1s
 PGDATABASE=cdc_slot_advance psql -tAc "SELECT string_agg(slot_name || '=' || (confirmed_flush_lsn > (SELECT lsn FROM marks WHERE name = 'filler')), ' ' ORDER BY slot_name) FROM pg_replication_slots WHERE slot_name IN ('csa_default', 'csa_native')"
 ----
 csa_default=true csa_native=true
