@@ -139,6 +139,26 @@ pub async fn handle_alter_streaming_rate_limit(
             throttle_type
         ),
     };
+    // A paused sink without a log store keeps its pending output in a bounded buffer, which
+    // stops its upstream, checkpoints included, once full.
+    if throttle_target == PbThrottleTarget::Sink
+        && throttle_type == PbThrottleType::Sink
+        && rate_limit == 0
+        && !session
+            .env()
+            .meta_client()
+            .list_sink_log_store_tables()
+            .await?
+            .iter()
+            .any(|table| table.sink_id == id)
+    {
+        session.notice_to_user(format!(
+            "sink \"{real_table_name}\" is not decoupled: while paused, it stops its upstream \
+             (and the checkpoints) as soon as its in-memory buffer is full. Only a decoupled sink \
+             (`SET sink_decouple = true` before `CREATE SINK`) keeps its pending output in its \
+             log store while paused."
+        ));
+    }
     execute_with_long_running_notification(
         handle_alter_streaming_rate_limit_by_id(
             &session,

@@ -161,6 +161,10 @@ enum HummockCommands {
         #[clap(short, long = "prefix", required = false)]
         prefix: Option<String>,
     },
+    /// Print an object id above every object id allocated so far (the `sstable_object`
+    /// sequence), e.g. for `restore-meta --as-clone --clone-base-object-id-floor`. Allocates one
+    /// object id.
+    NextObjectId,
     /// List pinned versions of each worker.
     ListPinnedVersions {},
     /// List all compaction groups.
@@ -737,6 +741,9 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
             sst_retention_time_sec,
             prefix,
         }) => cmd_impl::hummock::trigger_full_gc(context, sst_retention_time_sec, prefix).await?,
+        Commands::Hummock(HummockCommands::NextObjectId) => {
+            cmd_impl::hummock::next_object_id(context).await?
+        }
         Commands::Hummock(HummockCommands::ListPinnedVersions {}) => {
             list_pinned_versions(context).await?
         }

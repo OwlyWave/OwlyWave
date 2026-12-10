@@ -237,6 +237,7 @@ in any image), **in progress** (no published code).
 |---|---|---|---|---|
 | [Selective barriers](evolutions/selective-barriers.md) | engine | `fork/selective-barriers` | integrated | `[meta.developer] enable_selective_barrier` (false) |
 | [Native Postgres CDC engine](evolutions/pg-cdc-native-engine.md) | feature | `fork/pg-cdc-native-engine` | integrated | source option `cdc.engine` (`debezium`) |
+| [Cut of an environment clone](evolutions/environment-clone-cut.md) | operations | `work/env-clone-cut` | candidate | source option `cdc.fence.lsn` (none), `rw_catalog.rw_sink_pause_status`, `scripts/fork/clone_cut.py` |
 | [Postgres sink groups](evolutions/postgres-sink-group.md) | feature | `fork/postgres-sink-group` | integrated | `postgres` connection, `sink_order = 'last'`, `pool.max_size` (4), `log_function` (none) |
 | [Sooner confirmation of CDC slots](evolutions/postgres-sink-wal-retention-budget.md#new-defaults-forkcdc-slot-advance-defaults) | feature | `fork/cdc-slot-advance-defaults` | candidate | source options `debezium.heartbeat.interval.ms` (Postgres: 60000, upstream 300000), `debezium.offset.flush.interval.ms` (30000, upstream 60000 and not settable) |
 | [Budget of retained WAL for Postgres sinks](evolutions/postgres-sink-wal-retention-budget.md) | feature | `fork/postgres-sink-wal-retention-budget` | candidate | sink or connection options `wal_retention.max_bytes` (`32GB`, `off` or `0` disables; not applied to non-decoupled sinks), `wal_retention.resume_bytes` (80 % of the maximum), `wal_retention.poll_interval` (`5s`) |

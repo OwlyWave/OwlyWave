@@ -80,6 +80,14 @@ from the latest offset of the source; the tables created from a shared source on
 upstream database during their backfill, with the properties copied at their creation.
 `database.name` is not alterable (it is part of the identity of the source and of its tables).
 
+## Fence at an LSN
+
+`cdc.fence.lsn = '<X/Y>'` (alterable, native engine only) stops the reader in front of the first
+transaction committed at or after that LSN. The reader persists that LSN as its offset and holds
+until the option is lifted (`''`). This is how the cut of an environment clone takes a backup at
+the position of a new slot, see [environment-clone-cut](environment-clone-cut.md) and
+`src/connector/src/source/cdc/native/fence.rs`.
+
 ## Configuration
 
 `cdc.engine` on the source: `debezium` (default) or `native`. The frontend rejects `native` for

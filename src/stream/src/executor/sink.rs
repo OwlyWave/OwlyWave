@@ -868,6 +868,13 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
 
         let downstream_pk = sink_param.downstream_pk.clone();
 
+        // A decoupled sink (log store that can rewind) keeps its pending output while paused.
+        let (_pause_registration, pause_state) = super::sink_pause_status::register(
+            sink_writer_param.sink_id,
+            actor_context.id,
+            F::ALLOW_REWIND,
+        );
+
         let mut log_reader = log_reader
             .transform_chunk(move |chunk| {
                 let chunk = if let Some(b) = non_append_only_behavior
@@ -902,7 +909,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                 }
             })
             .monitored(metrics)
-            .rate_limited(rate_limit_rx);
+            .rate_limited(rate_limit_rx, pause_state);
 
         log_reader.init().await?;
         let mut retry_backoff = sink_retry_backoff();

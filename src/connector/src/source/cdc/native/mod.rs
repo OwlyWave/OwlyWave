@@ -20,6 +20,7 @@
 //! offsets as the Debezium based engine, so that everything downstream of the reader is
 //! shared by the two engines.
 
+mod fence;
 mod pgoutput;
 mod protocol;
 mod reader;
@@ -32,6 +33,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use fence::CDC_FENCE_LSN_KEY;
 use parking_lot::Mutex;
 pub use reader::{NativeCdcReceiver, start_postgres_cdc_stream};
 pub use resume_guard::{CDC_RESUME_CUT_LSN_KEY, check_debezium_postgres_resume, parse_lsn_value};
