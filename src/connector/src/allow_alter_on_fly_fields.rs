@@ -133,6 +133,8 @@ pub static SOURCE_ALLOW_ALTER_ON_FLY_FIELDS: LazyLock<HashMap<String, HashSet<St
             "slot.name".to_owned(),
             "publication.name".to_owned(),
             "cdc.resume.cut.lsn".to_owned(),
+            // Temporary stop of the native reader at an LSN, for the cut of a clone.
+            "cdc.fence.lsn".to_owned(),
         ].into_iter().collect(),
     ).unwrap();
     map.try_insert(

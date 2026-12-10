@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use risingwave_common::id::{ConnectionId, SourceId};
-use risingwave_connector::source::cdc::native::{CDC_RESUME_CUT_LSN_KEY, parse_lsn_value};
+use risingwave_connector::WithOptionsSecResolved;
+use risingwave_connector::source::cdc::native::{
+    CDC_ENGINE_KEY, CDC_FENCE_LSN_KEY, CDC_RESUME_CUT_LSN_KEY, CdcEngine, parse_lsn_value,
+};
 use risingwave_pb::catalog::connection::Info::ConnectionParams;
 
 use super::RwPgResponse;
@@ -38,6 +41,7 @@ pub async fn handle_alter_table_connector_props(
     let user_name = &session.user_name();
     let schema_path = SchemaPath::new(schema_name.as_deref(), &search_path, user_name);
 
+    let native_cdc_engine;
     let source_id = {
         let reader = session.env().catalog_reader().read_guard();
         let (table, schema_name) =
@@ -52,6 +56,7 @@ pub async fn handle_alter_table_connector_props(
         session.check_privilege_for_drop_alter(schema_name, &**table)?;
         let (source_catalog, _) =
             reader.get_source_by_id(db_name, schema_path, associate_source_id)?;
+        native_cdc_engine = is_native_cdc_engine(&source_catalog.with_properties);
 
         ensure_alter_props_not_set_by_connection(
             &reader,
@@ -70,15 +75,22 @@ pub async fn handle_alter_table_connector_props(
         associate_source_id
     };
 
-    handle_alter_source_props_inner(&session, alter_props, source_id).await?;
+    handle_alter_source_props_inner(&session, alter_props, source_id, native_cdc_engine).await?;
 
     Ok(RwPgResponse::empty_result(StatementType::ALTER_TABLE))
+}
+
+/// Whether the source is read by the native engine of the Postgres CDC sources.
+fn is_native_cdc_engine(with_properties: &WithOptionsSecResolved) -> bool {
+    CdcEngine::from_option(with_properties.get(CDC_ENGINE_KEY).map(|v| v.as_str()))
+        .is_ok_and(|engine| engine == CdcEngine::Native)
 }
 
 async fn handle_alter_source_props_inner(
     session: &SessionImpl,
     alter_props: Vec<SqlOption>,
     source_id: SourceId,
+    native_cdc_engine: bool,
 ) -> Result<()> {
     let meta_client = session.env().meta_client();
     let (resolved_with_options, _, connector_conn_ref) = resolve_connection_ref_and_secret_ref(
@@ -139,6 +151,31 @@ async fn handle_alter_source_props_inner(
         .into());
     }
 
+    // Validate the fence of a Postgres CDC source if present, an empty value lifts it. Only the
+    // native engine implements it.
+    if let Some(fence) = changed_props.get(CDC_FENCE_LSN_KEY)
+        && !fence.trim().is_empty()
+    {
+        if parse_lsn_value(fence).is_err() {
+            return Err(ErrorCode::InvalidConfigValue {
+                config_entry: CDC_FENCE_LSN_KEY.to_owned(),
+                config_value: fence.to_owned(),
+            }
+            .into());
+        }
+        if !native_cdc_engine {
+            return Err(ErrorCode::NotSupported(
+                format!("`{}` on a source of the Debezium engine", CDC_FENCE_LSN_KEY),
+                format!(
+                    "Only Postgres CDC sources with `{} = '{}'` can be fenced",
+                    CDC_ENGINE_KEY,
+                    CdcEngine::NATIVE
+                ),
+            )
+            .into());
+        }
+    }
+
     meta_client
         .alter_source_connector_props(
             source_id,
@@ -163,7 +200,7 @@ pub async fn handle_alter_source_connector_props(
     let user_name = &session.user_name();
     let schema_path = SchemaPath::new(schema_name.as_deref(), &search_path, user_name);
 
-    let source_id = {
+    let (source_id, native_cdc_engine) = {
         let reader = session.env().catalog_reader().read_guard();
         let (source, schema_name) =
             reader.get_source_by_name(db_name, schema_path, &real_source_name)?;
@@ -192,10 +229,10 @@ pub async fn handle_alter_source_connector_props(
             &alter_props,
         )?;
 
-        source.id
+        (source.id, is_native_cdc_engine(&source.with_properties))
     };
 
-    handle_alter_source_props_inner(&session, alter_props, source_id).await?;
+    handle_alter_source_props_inner(&session, alter_props, source_id, native_cdc_engine).await?;
 
     Ok(RwPgResponse::empty_result(StatementType::ALTER_SOURCE))
 }

@@ -33,8 +33,8 @@ use crate::error::{ConnectorError, ConnectorResult};
 use crate::parser::ParserConfig;
 use crate::source::base::SourceMessage;
 use crate::source::cdc::native::{
-    CDC_ENGINE_KEY, CdcEngine, NativeCdcReceiver, check_debezium_postgres_resume,
-    start_postgres_cdc_stream,
+    CDC_ENGINE_KEY, CDC_FENCE_LSN_KEY, CdcEngine, NativeCdcReceiver,
+    check_debezium_postgres_resume, start_postgres_cdc_stream,
 };
 use crate::source::cdc::{CdcProperties, CdcSourceType, CdcSourceTypeTrait, DebeziumCdcSplit};
 use crate::source::{
@@ -141,6 +141,18 @@ impl<T: CdcSourceTypeTrait> SplitReader for CdcSplitReader<T> {
         // Debezium only checks the `restart_lsn` of the slot, which does not catch a slot whose
         // confirmed position is ahead of the offset of the source.
         if matches!(T::source_type(), CdcSourceType::Postgres) {
+            // The fence is only implemented by the native engine: refuse rather than ignore it.
+            if properties
+                .get(CDC_FENCE_LSN_KEY)
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                bail!(
+                    "`{}` is only supported with `{} = '{}'`",
+                    CDC_FENCE_LSN_KEY,
+                    CDC_ENGINE_KEY,
+                    CdcEngine::NATIVE
+                );
+            }
             check_debezium_postgres_resume(source_id, &properties, split.start_offset().as_deref())
                 .await?;
         }

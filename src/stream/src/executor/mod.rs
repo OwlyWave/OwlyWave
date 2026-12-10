@@ -108,6 +108,7 @@ pub mod project;
 mod receiver;
 pub mod row_id_gen;
 mod sink;
+pub mod sink_pause_status;
 pub mod source;
 mod stream_reader;
 pub mod subtask;

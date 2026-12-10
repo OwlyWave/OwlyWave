@@ -1,0 +1,247 @@
+# The cut of a clone of the environment (`scripts/fork/clone_cut.py`) on a running cluster.
+#
+# An upstream writer commits one row per transaction, with increasing ids. Meanwhile the read
+# sink is paused, the Postgres CDC source (native engine) is held, a slot is created on the
+# upstream database (its position is the cut L), the source is fenced at L and a backup is taken.
+# The source must then hold exactly the transactions committed before L, and the new slot exactly
+# those committed after L, however long the fence stays. Once the fence is lifted, every row
+# arrives and the sink writes what it kept in its log store.
+
+control substitution on
+
+statement ok
+drop sink if exists clone_cut_read_sink;
+
+statement ok
+drop sink if exists clone_cut_coupled;
+
+statement ok
+drop table if exists clone_cut_local;
+
+statement ok
+drop source if exists clone_cut_src cascade;
+
+system ok
+rm -f /tmp/rw_clone_cut_state.json /tmp/rw_clone_cut_refused.json /tmp/rw_clone_cut_lsn /tmp/rw_clone_cut_rw_max
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql \
+    -c "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name LIKE 'clone_cut_%' AND active_pid IS NOT NULL" \
+    -c "SELECT pg_sleep(1)" \
+    -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'clone_cut_%'" \
+    -c "DROP PUBLICATION IF EXISTS clone_cut_pub" \
+    -c "DROP TABLE IF EXISTS public.clone_cut, public.clone_cut_read" \
+    -c "DROP PROCEDURE IF EXISTS clone_cut_writer" \
+    -c "CREATE TABLE public.clone_cut (id int PRIMARY KEY, v int)" \
+    -c "CREATE TABLE public.clone_cut_read (k int PRIMARY KEY, c int)" \
+    -c "CREATE PUBLICATION clone_cut_pub FOR TABLE public.clone_cut" \
+    -c "CREATE PROCEDURE clone_cut_writer(first int, n int) LANGUAGE plpgsql AS 'BEGIN FOR i IN first..first + n - 1 LOOP INSERT INTO public.clone_cut VALUES (i, 1); COMMIT; PERFORM pg_sleep(0.01); END LOOP; END'"
+
+statement ok
+create source clone_cut_src with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'clone_cut_pub',
+    publication.create.enable = 'false',
+    slot.name = 'clone_cut_rw',
+    cdc.engine = 'native'
+);
+
+statement ok
+create table clone_cut_rw (*) from clone_cut_src table 'public.clone_cut';
+
+statement ok
+create table clone_cut_local (k int primary key, c int);
+
+statement ok
+set sink_decouple = true;
+
+# The read sink: an upsert sink into the upstream database.
+statement ok
+create sink clone_cut_read_sink from clone_cut_local with (
+    connector = 'postgres',
+    host = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    user = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database = '${PGDATABASE:postgres}',
+    table = 'clone_cut_read',
+    type = 'upsert',
+    primary_key = 'k'
+);
+
+statement ok
+set sink_decouple = false;
+
+statement ok
+create sink clone_cut_coupled from clone_cut_local with (connector = 'blackhole');
+
+statement ok
+set sink_decouple = default;
+
+statement error Invalid value `12` for `cdc.fence.lsn`
+alter source clone_cut_src connector with (cdc.fence.lsn = '12');
+
+statement ok
+insert into clone_cut_local values (1, 1), (2, 2);
+
+statement ok
+flush;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -qtAc "DO 'BEGIN FOR i IN 1..60 LOOP EXIT WHEN (SELECT count(*) FROM public.clone_cut_read) = 2; PERFORM pg_sleep(1); END LOOP; END'; SELECT count(*) FROM public.clone_cut_read"
+----
+2
+
+query TTT
+select sink_name, decoupled, quiesced from rw_catalog.rw_sink_pause_status
+where sink_name like 'clone_cut_%' order by sink_name;
+----
+clone_cut_coupled f f
+clone_cut_read_sink t f
+
+# The writer: 5000 transactions of one row, for about a minute.
+system ok
+PGDATABASE=${PGDATABASE:-postgres} nohup psql -c "CALL clone_cut_writer(1, 5000)" > /dev/null 2>&1 &
+
+query T retry 60 backoff 1s
+select count(*) > 100 from clone_cut_rw;
+----
+t
+
+# A sink that is not decoupled cannot be part of a cut: refused before anything is paused.
+system ok
+python3 scripts/fork/clone_cut.py freeze --state /tmp/rw_clone_cut_refused.json --sinks clone_cut_coupled --sources clone_cut_src 2>&1 | grep -c "is not decoupled"
+----
+1
+
+query I
+select count(*) from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id = s.id
+where s.name like 'clone_cut_%';
+----
+0
+
+# 1. Pause the read sink until it is quiesced, then hold the source where it is.
+system ok
+python3 scripts/fork/clone_cut.py freeze --state /tmp/rw_clone_cut_state.json --sinks clone_cut_read_sink --sources clone_cut_src > /dev/null
+
+query TT
+select decoupled, quiesced from rw_catalog.rw_sink_pause_status where sink_name = 'clone_cut_read_sink';
+----
+t t
+
+# The paused sink writes nothing, its output stays in its log store.
+statement ok
+insert into clone_cut_local values (3, 3), (4, 4);
+
+statement ok
+flush;
+
+sleep 3s
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -tAc "SELECT count(*) FROM public.clone_cut_read"
+----
+2
+
+# 2. The slot of the clone defines the cut L. (`test_decoding` here, to read it in SQL.)
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -tAc "SELECT lsn FROM pg_create_logical_replication_slot('clone_cut_feed', 'test_decoding')" > /tmp/rw_clone_cut_lsn
+
+# 3. Fence the source at L, wait until its committed offset is L, checkpoint and back up.
+system ok
+xargs -I{} python3 scripts/fork/clone_cut.py fence --state /tmp/rw_clone_cut_state.json --lsn {} < /tmp/rw_clone_cut_lsn > /dev/null
+
+system ok
+python3 -c "import json; d = json.load(open('/tmp/rw_clone_cut_state.json')); print(d['phase'], d['cut_lsn'] == open('/tmp/rw_clone_cut_lsn').read().strip(), all(s['lsn_commit'] == d['cut_lsn'] for s in d['sources']), d['backup_id'] > 0)"
+----
+cut True True True
+
+system ok
+python3 -c "import json; print(json.load(open('/tmp/rw_clone_cut_state.json'))['backup_id'])" | xargs -I{} env PGPASSWORD= psql -X -h "${RISEDEV_RW_FRONTEND_LISTEN_ADDRESS}" -p "${RISEDEV_RW_FRONTEND_PORT}" -U root -d dev -tAc "SELECT count(*) FROM rw_catalog.rw_meta_snapshot WHERE meta_snapshot_id = {}"
+----
+1
+
+# The writer finishes while the source is fenced.
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -qtAc "DO 'BEGIN FOR i IN 1..300 LOOP EXIT WHEN (SELECT count(*) FROM public.clone_cut) = 5000; PERFORM pg_sleep(1); END LOOP; END'; SELECT count(*) FROM public.clone_cut"
+----
+5000
+
+sleep 5s
+
+# The source holds a prefix of the writes, the cut happened in the middle of them.
+query T
+select count(*) = max(id) and count(*) > 100 and count(*) < 5000 from clone_cut_rw;
+----
+t
+
+system ok
+PGPASSWORD= psql -X -h "${RISEDEV_RW_FRONTEND_LISTEN_ADDRESS}" -p "${RISEDEV_RW_FRONTEND_PORT}" -U root -d dev -tAc "SELECT max(id) FROM clone_cut_rw" > /tmp/rw_clone_cut_rw_max
+
+# The slot of the clone has exactly the rest: the rows after the last row of the source.
+system ok
+xargs -I{} env PGDATABASE=${PGDATABASE:-postgres} psql -tAc "SELECT min(id) = {} + 1 AND max(id) = 5000 AND count(*) = 5000 - {} FROM (SELECT split_part(split_part(data, 'id[integer]:', 2), ' ', 1)::int AS id FROM pg_logical_slot_peek_changes('clone_cut_feed', NULL, NULL) WHERE data LIKE 'table public.clone_cut: INSERT:%') f" < /tmp/rw_clone_cut_rw_max
+----
+t
+
+# 4. Lift the fence and resume the sink: every row arrives, the sink writes its pending output.
+system ok
+python3 scripts/fork/clone_cut.py thaw --state /tmp/rw_clone_cut_state.json > /dev/null
+
+query T retry 60 backoff 1s
+select count(*) = 5000 and max(id) = 5000 and sum(v) = 5000 from clone_cut_rw;
+----
+t
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -qtAc "DO 'BEGIN FOR i IN 1..60 LOOP EXIT WHEN (SELECT count(*) FROM public.clone_cut_read) = 4; PERFORM pg_sleep(1); END LOOP; END'; SELECT count(*) FROM public.clone_cut_read"
+----
+4
+
+query TT
+select decoupled, quiesced from rw_catalog.rw_sink_pause_status where sink_name = 'clone_cut_read_sink';
+----
+t f
+
+# The rate limit of the sink is back to its previous value (none).
+query I
+select count(*) from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id = s.id
+where s.name like 'clone_cut_%';
+----
+0
+
+# The source keeps reading after the cut.
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "INSERT INTO public.clone_cut VALUES (5001, 1)"
+
+query T retry 30 backoff 1s
+select count(*) = 5001 from clone_cut_rw;
+----
+t
+
+statement ok
+drop sink clone_cut_read_sink;
+
+statement ok
+drop sink clone_cut_coupled;
+
+statement ok
+drop table clone_cut_local;
+
+statement ok
+drop source clone_cut_src cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql \
+    -c "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name LIKE 'clone_cut_%' AND active_pid IS NOT NULL" \
+    -c "SELECT pg_sleep(1)" \
+    -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'clone_cut_%'" \
+    -c "DROP PUBLICATION IF EXISTS clone_cut_pub" \
+    -c "DROP TABLE IF EXISTS public.clone_cut, public.clone_cut_read" \
+    -c "DROP PROCEDURE IF EXISTS clone_cut_writer"

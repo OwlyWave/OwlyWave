@@ -54,6 +54,7 @@ mod rw_relations;
 mod rw_schemas;
 mod rw_secrets;
 mod rw_sink_log_store_tables;
+mod rw_sink_pause_status;
 pub(crate) mod rw_sinks;
 mod rw_sources;
 mod rw_streaming_job_config;
