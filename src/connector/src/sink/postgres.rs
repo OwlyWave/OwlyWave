@@ -46,6 +46,9 @@ use crate::sink::postgres_log::{
     log_statement, parse_log_function_name, upsert_writes,
 };
 use crate::sink::postgres_pool::{DEFAULT_POOL_MAX_SIZE, PgPool, PgPooledClient};
+use crate::sink::postgres_wal_retention::{
+    WalRetentionMember, WalRetentionSettings, check_measurable,
+};
 use crate::sink::sink_group::{SINK_ORDER_LAST, SinkGroupMember, SinkGroupRegistry};
 use crate::sink::{Result, Sink, SinkParam, SinkWriterParam};
 
@@ -137,6 +140,17 @@ pub struct PostgresConfig {
     /// wins.
     #[serde(default)]
     pub write_mode: PostgresWriteMode,
+    /// `wal_retention.max_bytes`: the sink holds its writes while the replication slots of the
+    /// target server retain more WAL than this size (see [`crate::sink::postgres_wal_retention`]).
+    /// Also accepted in the connection of the group, like the two options below.
+    #[serde(default, rename = "wal_retention.max_bytes")]
+    pub wal_retention_max_bytes: Option<String>,
+    /// `wal_retention.resume_bytes`: the size under which a held sink writes again.
+    #[serde(default, rename = "wal_retention.resume_bytes")]
+    pub wal_retention_resume_bytes: Option<String>,
+    /// `wal_retention.poll_interval`: how often the retained WAL is read.
+    #[serde(default, rename = "wal_retention.poll_interval")]
+    pub wal_retention_poll_interval: Option<String>,
 
     #[serde(flatten)]
     pub unknown_fields: std::collections::HashMap<String, String>,
@@ -287,7 +301,18 @@ impl PostgresConfig {
             )));
         }
         config.quoted_log_function()?;
+        config.wal_retention()?;
         Ok(config)
+    }
+
+    /// The budget of retained WAL of the sink, if any.
+    pub fn wal_retention(&self) -> Result<Option<WalRetentionSettings>> {
+        WalRetentionSettings::from_options(
+            self.wal_retention_max_bytes.as_deref(),
+            self.wal_retention_resume_bytes.as_deref(),
+            self.wal_retention_poll_interval.as_deref(),
+        )
+        .map_err(SinkError::Config)
     }
 
     /// The quoted name of the log function, if any.
@@ -438,6 +463,15 @@ impl PostgresSink {
 
         if self.config.write_mode == PostgresWriteMode::Batch {
             self.validate_batch_statements().await?;
+        }
+
+        if self.config.wal_retention()?.is_some() {
+            check_measurable(
+                &self.config.pg_connection_config(),
+                tcp_keepalive_from_config(&self.config),
+            )
+            .await
+            .map_err(SinkError::Config)?;
         }
 
         Ok(())
@@ -608,6 +642,9 @@ pub struct PostgresSinkWriter {
     raw_log_sql: Option<Arc<String>>,
     /// The target table, as named in the log.
     log_table: String,
+    /// The budget of retained WAL of the target database, if any: the sink does not read its log
+    /// store while the budget is exceeded.
+    wal_retention: Option<WalRetentionMember>,
 }
 
 impl PostgresSinkWriter {
@@ -654,6 +691,13 @@ impl PostgresSinkWriter {
             .quoted_log_function()?
             .map(|name| Arc::new(log_statement(&name)));
         let log_table = format!("{}.{}", config.schema, config.table);
+        let wal_retention = config.wal_retention()?.map(|settings| {
+            WalRetentionMember::join(
+                settings,
+                config.pg_connection_config(),
+                tcp_keepalive_from_config(&config),
+            )
+        });
 
         // Check the target table and the statements once, to fail early. This runs on a
         // connection of the pool: creating a sink opens no other connection.
@@ -709,6 +753,7 @@ impl PostgresSinkWriter {
             batch,
             raw_log_sql,
             log_table,
+            wal_retention,
         };
         Ok(writer)
     }
@@ -1023,6 +1068,12 @@ impl LogSinker for PostgresSinkWriter {
     async fn consume_log_and_sink(mut self, mut log_reader: impl SinkLogReader) -> Result<!> {
         log_reader.start_from(None).await?;
         loop {
+            // While the target server retains too much WAL, the sink stops reading its log
+            // store: the log store grows in the storage and the barriers go on (the budget
+            // requires a decoupled sink).
+            if let Some(wal_retention) = &mut self.wal_retention {
+                wal_retention.wait_writable().await;
+            }
             let (epoch, item) = log_reader.next_item().await?;
             match item {
                 LogStoreReadItem::StreamChunk { chunk, chunk_id } => {

@@ -401,11 +401,17 @@ impl PostgresConnection {
         "pool.max_size",
         "log_function",
         "write_mode",
+        "wal_retention.max_bytes",
+        "wal_retention.resume_bytes",
+        "wal_retention.poll_interval",
     };
     /// The properties of the connection that a sink may also set in its `WITH` clause, its own
     /// value winning: the others are refused in both places.
     pub const SINK_OVERRIDABLE_PROPERTIES: Set<&'static str> = phf_set! {
         "write_mode",
+        "wal_retention.max_bytes",
+        "wal_retention.resume_bytes",
+        "wal_retention.poll_interval",
     };
 
     fn required(&self, key: &str) -> ConnectorResult<&String> {
@@ -432,6 +438,16 @@ impl PostgresConnection {
         self.log_function()?;
         if let Some(mode) = self.0.get(crate::sink::postgres::WRITE_MODE_OPTION) {
             crate::sink::postgres::PostgresWriteMode::parse(mode)?;
+        }
+        {
+            use crate::sink::postgres_wal_retention::{
+                MAX_BYTES_OPTION, POLL_INTERVAL_OPTION, RESUME_BYTES_OPTION, WalRetentionSettings,
+            };
+            WalRetentionSettings::from_options(
+                self.0.get(MAX_BYTES_OPTION).map(String::as_str),
+                self.0.get(RESUME_BYTES_OPTION).map(String::as_str),
+                self.0.get(POLL_INTERVAL_OPTION).map(String::as_str),
+            )?;
         }
         Ok(PgConnectionConfig {
             host: self.required("host")?.clone(),
@@ -495,6 +511,12 @@ impl Connection for PostgresConnection {
             .simple_query("SELECT 1")
             .await
             .context("failed to query postgres")?;
+        if self
+            .0
+            .contains_key(crate::sink::postgres_wal_retention::MAX_BYTES_OPTION)
+        {
+            crate::sink::postgres_wal_retention::check_measurable(&config, None).await?;
+        }
         Ok(())
     }
 }

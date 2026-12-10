@@ -87,6 +87,11 @@ impl<T: CdcSourceTypeTrait> SplitReader for CdcSplitReader<T> {
         let split_id = split.id();
 
         let mut properties = conn_props.properties.clone();
+        // The slot of the source counts for the WAL budget of the Postgres sinks writing into the
+        // same database (see `postgres_wal_retention`).
+        if matches!(T::source_type(), CdcSourceType::Postgres) {
+            crate::sink::postgres_wal_retention::register_cdc_slot(&properties);
+        }
 
         let mut citus_server_addr = None;
         // For citus, we need to rewrite the `table.name` to capture sharding tables

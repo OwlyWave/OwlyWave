@@ -1,0 +1,309 @@
+# The budget of retained WAL of Postgres sinks (`wal_retention.max_bytes`): the sinks writing into
+# a database hold their writes while the replication slots of the Postgres CDC sources of
+# RisingWave on that database retain more WAL than the budget, and write again under
+# `wal_retention.resume_bytes`. Other slots are ignored: a slot that nobody consumes, with a lag
+# above the budget, does not hold the sinks. A CDC source of RisingWave on the target database
+# (given another spelling of the host: the server is recognized by its identifier) confirms its
+# position only when its tables change or at its heartbeat (every 5 minutes by default): 24MB of
+# writes to another table make its slot exceed the budget and the sinks hold. While they are held,
+# the rest of the graph keeps checkpointing (FLUSH returns, a materialized view is up to date);
+# once a change of the captured table moves the slot, the sinks deliver every row exactly once.
+#
+# Needs a Postgres server with `wal_level = logical` on localhost (the CDC source reads it as
+# 127.0.0.1), reachable with the PG* environment variables (PGPORT, PGUSER, PGPASSWORD), whose
+# user can create databases and replication slots and run CHECKPOINT, and `curl` to read the
+# metrics of the compute node (port 1222).
+
+control substitution on
+
+statement ok
+drop table if exists wr_captured;
+
+statement ok
+drop source if exists wr_cdc;
+
+system ok retry 10 backoff 2s
+PGDATABASE=postgres psql -tAc "SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots WHERE slot_name IN ('sink_wal_retention_foreign', 'sink_wal_retention_rw') AND NOT active; SELECT count(*) FROM pg_replication_slots WHERE slot_name IN ('sink_wal_retention_foreign', 'sink_wal_retention_rw')" | tail -1
+----
+0
+
+
+system ok
+PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS sink_wal_retention WITH (FORCE)"
+
+system ok
+PGDATABASE=postgres psql -c "CREATE DATABASE sink_wal_retention"
+
+system ok
+PGDATABASE=sink_wal_retention psql -c "CREATE TABLE appended (id INT, v INT); CREATE TABLE target (id INT PRIMARY KEY, v INT); CREATE TABLE captured (id INT PRIMARY KEY, v INT); INSERT INTO captured VALUES (1, 0); CREATE TABLE filler (b TEXT);"
+
+statement ok
+drop sink if exists wr_append;
+
+statement ok
+drop sink if exists wr_upsert;
+
+statement ok
+drop materialized view if exists wr_count;
+
+statement ok
+drop table if exists wr_src;
+
+statement ok
+drop connection if exists wr_conn;
+
+statement ok
+drop connection if exists wr_conn_bad;
+
+statement ok
+CREATE TABLE wr_src (id INT PRIMARY KEY, v INT);
+
+# The options are checked in the connection and in the sink.
+statement error unknown unit
+CREATE CONNECTION wr_conn_bad WITH (
+    type = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    wal_retention.max_bytes = '10XB'
+);
+
+statement error must not be greater than
+CREATE SINK wr_upsert FROM wr_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    table = 'target', type = 'upsert', primary_key = 'id',
+    wal_retention.max_bytes = '1MB', wal_retention.resume_bytes = '2MB'
+);
+
+statement error require
+CREATE SINK wr_upsert FROM wr_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    table = 'target', type = 'upsert', primary_key = 'id', wal_retention.poll_interval = '1s'
+);
+
+# A held sink without log store would hold the barriers of the whole graph: refused.
+statement ok
+SET sink_decouple = false;
+
+statement error requires sink_decouple to be enabled
+CREATE SINK wr_upsert FROM wr_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    table = 'target', type = 'upsert', primary_key = 'id', wal_retention.max_bytes = '16MB'
+);
+
+statement ok
+SET sink_decouple = default;
+
+# The budget of the connection applies to its sinks; a sink may give its own values. The two
+# sinks write into the same database and share one budget, with the smallest values: 16MB, resume
+# at 1MB, read every 200ms.
+statement ok
+CREATE CONNECTION wr_conn WITH (
+    type = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    wal_retention.max_bytes = '32MB', wal_retention.poll_interval = '200ms'
+);
+
+statement ok
+CREATE SINK wr_append FROM wr_src WITH (
+    connector = 'postgres', connection = wr_conn, table = 'appended', type = 'append-only',
+    force_append_only = 'true'
+);
+
+statement ok
+CREATE SINK wr_upsert FROM wr_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    table = 'target', type = 'upsert', primary_key = 'id',
+    wal_retention.max_bytes = '16MB', wal_retention.resume_bytes = '1MB'
+);
+
+statement ok
+CREATE MATERIALIZED VIEW wr_count AS SELECT count(*) AS c FROM wr_src;
+
+statement ok
+INSERT INTO wr_src SELECT i, i * 10 FROM generate_series(1, 100) AS s(i);
+
+statement ok
+FLUSH;
+
+system ok retry 30 backoff 1s
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target)"
+----
+100/100
+
+
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_max_bytes{' | grep 'sink_wal_retention"' | cut -d' ' -f2
+----
+16777216
+
+
+system ok
+curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_slots{' | grep 'sink_wal_retention"' | cut -d' ' -f2
+----
+0
+
+
+# A slot that nobody consumes, then about 25MB of WAL: not a slot of RisingWave, the sinks write.
+system ok
+PGDATABASE=sink_wal_retention psql -tAc "SELECT 1 FROM pg_create_logical_replication_slot('sink_wal_retention_foreign', 'test_decoding')"
+----
+1
+
+
+system ok
+PGDATABASE=sink_wal_retention psql -c "INSERT INTO filler SELECT repeat(md5(i::text), 32) FROM generate_series(1, 25000) AS s(i)"
+
+statement ok
+INSERT INTO wr_src SELECT i, i * 10 FROM generate_series(101, 150) AS s(i);
+
+statement ok
+FLUSH;
+
+system ok retry 30 backoff 1s
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target)"
+----
+150/150
+
+
+system ok
+PGDATABASE=sink_wal_retention psql -tAc "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) > 16 * 1024 * 1024 FROM pg_replication_slots WHERE slot_name = 'sink_wal_retention_foreign'"
+----
+t
+
+
+system ok
+curl -sf http://127.0.0.1:1222/metrics | grep -E '^postgres_sink_wal_(retention_held|retained_bytes)\{' | grep 'sink_wal_retention"' | cut -d' ' -f2 | paste -sd' '
+----
+0 0
+
+
+# A CDC source of RisingWave on the target database. Its host is spelled 127.0.0.1, the sinks
+# use localhost: the server is the same, its slot counts.
+statement ok
+CREATE SOURCE wr_cdc WITH (
+    connector = 'postgres-cdc', hostname = '127.0.0.1', port = '${PGPORT:5432}',
+    username = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database.name = 'sink_wal_retention',
+    schema.name = 'public', slot.name = 'sink_wal_retention_rw', publication.name = 'sink_wal_retention_pub'
+);
+
+statement ok
+CREATE TABLE wr_captured (id INT PRIMARY KEY, v INT) FROM wr_cdc TABLE 'public.captured';
+
+query I retry 30 backoff 1s
+SELECT count(*) FROM wr_captured;
+----
+1
+
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_slots{' | grep 'sink_wal_retention"' | cut -d' ' -f2
+----
+1
+
+
+# 25MB of writes to a table that the source does not capture: its slot does not move until its
+# heartbeat, the sinks hold.
+system ok
+PGDATABASE=sink_wal_retention psql -c "INSERT INTO filler SELECT repeat(md5(i::text), 32) FROM generate_series(1, 25000) AS s(i)"
+
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_held{' | grep 'sink_wal_retention"' | cut -d' ' -f2
+----
+1
+
+
+statement ok
+INSERT INTO wr_src SELECT i, i * 10 FROM generate_series(151, 200) AS s(i);
+
+# The barriers go on while the sinks are held.
+statement ok
+FLUSH;
+
+query I
+SELECT c FROM wr_count;
+----
+200
+
+statement ok
+UPDATE wr_src SET v = -v WHERE id <= 50;
+
+statement ok
+FLUSH;
+
+query I
+SELECT count(*) FROM wr_src WHERE v < 0;
+----
+50
+
+system ok
+sleep 3
+
+system ok
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target) || '/' || (SELECT count(*) FROM target WHERE v < 0)"
+----
+150/150/0
+
+
+# A change of the captured table moves the slot of the source (its position is confirmed after
+# a checkpoint of RisingWave and the next offset flush of Debezium, every 60 s; a CHECKPOINT of
+# Postgres lets the restart position follow): the sinks write again, although the other slot
+# still retains the WAL.
+system ok retry 90 backoff 2s
+PGDATABASE=sink_wal_retention psql -qc "UPDATE captured SET v = v + 1; CHECKPOINT;" && curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_held{' | grep 'sink_wal_retention"' | cut -d' ' -f2
+----
+0
+
+
+system ok retry 60 backoff 1s
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(DISTINCT (id, v)) FROM appended) || '/' || (SELECT count(*) FROM target) || '/' || (SELECT count(*) FROM target WHERE v < 0)"
+----
+250/250/200/50
+
+
+system ok
+PGDATABASE=sink_wal_retention psql -tAc "SELECT count(*) FROM target t WHERE t.v <> (CASE WHEN t.id <= 50 THEN -t.id * 10 ELSE t.id * 10 END)"
+----
+0
+
+
+system ok
+PGDATABASE=sink_wal_retention psql -tAc "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) > 32 * 1024 * 1024 FROM pg_replication_slots WHERE slot_name = 'sink_wal_retention_foreign'"
+----
+t
+
+
+system ok
+test "$(curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_held_milliseconds{' | grep 'sink_wal_retention"' | cut -d' ' -f2)" -gt 2000
+
+
+statement ok
+drop sink wr_append;
+
+statement ok
+drop sink wr_upsert;
+
+statement ok
+drop materialized view wr_count;
+
+statement ok
+drop table wr_src;
+
+statement ok
+drop connection wr_conn;
+
+statement ok
+drop table wr_captured;
+
+statement ok
+drop source wr_cdc;
+
+system ok retry 10 backoff 2s
+PGDATABASE=postgres psql -tAc "SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots WHERE slot_name IN ('sink_wal_retention_foreign', 'sink_wal_retention_rw') AND NOT active; SELECT count(*) FROM pg_replication_slots WHERE slot_name IN ('sink_wal_retention_foreign', 'sink_wal_retention_rw')" | tail -1
+----
+0
+
+
+system ok
+PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS sink_wal_retention WITH (FORCE)"

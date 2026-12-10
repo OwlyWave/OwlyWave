@@ -30,6 +30,7 @@ use risingwave_connector::sink::catalog::desc::SinkDesc;
 use risingwave_connector::sink::catalog::{SinkFormat, SinkFormatDesc, SinkId, SinkType};
 use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::iceberg::{ENABLE_PK_INDEX, ICEBERG_SINK};
+use risingwave_connector::sink::postgres_wal_retention::MAX_BYTES_OPTION as WAL_RETENTION_MAX_BYTES_OPTION;
 use risingwave_connector::sink::sink_group::{SINK_GROUP_KEY, SINK_ORDER_KEY, SINK_ORDER_LAST};
 use risingwave_connector::sink::trivial::TABLE_SINK;
 use risingwave_connector::sink::{
@@ -749,6 +750,22 @@ impl StreamSink {
                 return Err(ErrorCode::NotSupported(
                     format!(
                         "`{SINK_ORDER_KEY} = '{SINK_ORDER_LAST}'` requires sink_decouple to be enabled."
+                    ),
+                    hint_string(true),
+                )
+                .into());
+            }
+
+            // A Postgres sink with a budget of retained WAL stops reading its input while the
+            // budget is exceeded. Without a log store, this would hold the barriers of the whole
+            // graph.
+            if sink_desc
+                .properties
+                .contains_key(WAL_RETENTION_MAX_BYTES_OPTION)
+            {
+                return Err(ErrorCode::NotSupported(
+                    format!(
+                        "`{WAL_RETENTION_MAX_BYTES_OPTION}` requires sink_decouple to be enabled."
                     ),
                     hint_string(true),
                 )

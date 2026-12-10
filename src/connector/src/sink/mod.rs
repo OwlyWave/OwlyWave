@@ -43,6 +43,7 @@ pub mod nats;
 pub mod postgres;
 pub mod postgres_log;
 pub mod postgres_pool;
+pub mod postgres_wal_retention;
 pub mod pulsar;
 pub mod redis;
 pub mod remote;
