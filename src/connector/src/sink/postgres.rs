@@ -47,7 +47,7 @@ use crate::sink::postgres_log::{
 };
 use crate::sink::postgres_pool::{DEFAULT_POOL_MAX_SIZE, PgPool, PgPooledClient};
 use crate::sink::postgres_wal_retention::{
-    WalRetentionMember, WalRetentionSettings, check_measurable,
+    WalRetentionMember, WalRetentionSettings, check_measurable, is_explicit_budget,
 };
 use crate::sink::sink_group::{SINK_ORDER_LAST, SinkGroupMember, SinkGroupRegistry};
 use crate::sink::{Result, Sink, SinkParam, SinkWriterParam};
@@ -140,8 +140,9 @@ pub struct PostgresConfig {
     /// wins.
     #[serde(default)]
     pub write_mode: PostgresWriteMode,
-    /// `wal_retention.max_bytes`: the sink holds its writes while the replication slots of the
-    /// target server retain more WAL than this size (see [`crate::sink::postgres_wal_retention`]).
+    /// `wal_retention.max_bytes`: the sink holds its writes while the slots of the CDC sources of
+    /// RisingWave on the target database retain more WAL than this size (default 32GB, `off` or
+    /// `0` to disable; see [`crate::sink::postgres_wal_retention`]).
     /// Also accepted in the connection of the group, like the two options below.
     #[serde(default, rename = "wal_retention.max_bytes")]
     pub wal_retention_max_bytes: Option<String>,
@@ -465,7 +466,10 @@ impl PostgresSink {
             self.validate_batch_statements().await?;
         }
 
-        if self.config.wal_retention()?.is_some() {
+        // Only a budget set explicitly must be measurable: the default one fails open.
+        if self.config.wal_retention()?.is_some()
+            && is_explicit_budget(self.config.wal_retention_max_bytes.as_deref())
+        {
             check_measurable(
                 &self.config.pg_connection_config(),
                 tcp_keepalive_from_config(&self.config),

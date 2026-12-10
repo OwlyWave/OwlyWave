@@ -1,4 +1,5 @@
-# The budget of retained WAL of Postgres sinks (`wal_retention.max_bytes`): the sinks writing into
+# The budget of retained WAL of Postgres sinks (`wal_retention.max_bytes`, 32GB by default, `off`
+# or `0` to disable; the default does not apply to a sink that is not decoupled): the sinks writing into
 # a database hold their writes while the replication slots of the Postgres CDC sources of
 # RisingWave on that database retain more WAL than the budget, and write again under
 # `wal_retention.resume_bytes`. Other slots are ignored: a slot that nobody consumes, with a lag
@@ -35,13 +36,22 @@ system ok
 PGDATABASE=postgres psql -c "CREATE DATABASE sink_wal_retention"
 
 system ok
-PGDATABASE=sink_wal_retention psql -c "CREATE TABLE appended (id INT, v INT); CREATE TABLE target (id INT PRIMARY KEY, v INT); CREATE TABLE captured (id INT PRIMARY KEY, v INT); INSERT INTO captured VALUES (1, 0); CREATE TABLE filler (b TEXT);"
+PGDATABASE=sink_wal_retention psql -c "CREATE TABLE appended (id INT, v INT); CREATE TABLE target (id INT PRIMARY KEY, v INT); CREATE TABLE captured (id INT PRIMARY KEY, v INT); INSERT INTO captured VALUES (1, 0); CREATE TABLE filler (b TEXT); CREATE TABLE defaulted (id INT PRIMARY KEY, v INT); CREATE TABLE unbudgeted (id INT PRIMARY KEY, v INT); CREATE TABLE coupled (id INT PRIMARY KEY, v INT);"
 
 statement ok
 drop sink if exists wr_append;
 
 statement ok
 drop sink if exists wr_upsert;
+
+statement ok
+drop sink if exists wr_default;
+
+statement ok
+drop sink if exists wr_off;
+
+statement ok
+drop sink if exists wr_coupled;
 
 statement ok
 drop materialized view if exists wr_count;
@@ -74,14 +84,23 @@ CREATE SINK wr_upsert FROM wr_src WITH (
     wal_retention.max_bytes = '1MB', wal_retention.resume_bytes = '2MB'
 );
 
-statement error require
+# The resume size applies to the default maximum too.
+statement error must not be greater than
 CREATE SINK wr_upsert FROM wr_src WITH (
     connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
     user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
-    table = 'target', type = 'upsert', primary_key = 'id', wal_retention.poll_interval = '1s'
+    table = 'target', type = 'upsert', primary_key = 'id', wal_retention.resume_bytes = '64GB'
 );
 
-# A held sink without log store would hold the barriers of the whole graph: refused.
+statement error failed to parse
+CREATE SINK wr_upsert FROM wr_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    table = 'target', type = 'upsert', primary_key = 'id', wal_retention.max_bytes = 'none'
+);
+
+# A held sink without log store would hold the barriers of the whole graph: an explicit budget is
+# refused, the default one does not apply (the sink writes while the others are held below).
 statement ok
 SET sink_decouple = false;
 
@@ -93,11 +112,40 @@ CREATE SINK wr_upsert FROM wr_src WITH (
 );
 
 statement ok
+CREATE SINK wr_coupled FROM wr_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    table = 'coupled', type = 'upsert', primary_key = 'id'
+);
+
+statement ok
 SET sink_decouple = default;
 
-# The budget of the connection applies to its sinks; a sink may give its own values. The two
-# sinks write into the same database and share one budget, with the smallest values: 16MB, resume
-# at 1MB, read every 200ms.
+# Without option, a decoupled sink has the default budget of 32GB.
+statement ok
+CREATE SINK wr_default FROM wr_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    table = 'defaulted', type = 'upsert', primary_key = 'id'
+);
+
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_max_bytes{' | grep 'sink_wal_retention"' | cut -d' ' -f2
+----
+34359738368
+
+
+# `off` disables the budget of a sink: it writes while the others are held below.
+statement ok
+CREATE SINK wr_off FROM wr_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    table = 'unbudgeted', type = 'upsert', primary_key = 'id', wal_retention.max_bytes = 'off'
+);
+
+# The budget of the connection applies to its sinks; a sink may give its own values. The three
+# sinks with a budget write into the same database and share one budget, with the smallest
+# values: 16MB, resume at 1MB, read every 200ms.
 statement ok
 CREATE CONNECTION wr_conn WITH (
     type = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
@@ -129,9 +177,9 @@ statement ok
 FLUSH;
 
 system ok retry 30 backoff 1s
-PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target)"
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target) || '/' || (SELECT count(*) FROM defaulted) || '/' || (SELECT count(*) FROM unbudgeted) || '/' || (SELECT count(*) FROM coupled)"
 ----
-100/100
+100/100/100/100/100
 
 
 system ok retry 30 backoff 1s
@@ -163,9 +211,9 @@ statement ok
 FLUSH;
 
 system ok retry 30 backoff 1s
-PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target)"
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target) || '/' || (SELECT count(*) FROM defaulted)"
 ----
-150/150
+150/150/150
 
 
 system ok
@@ -241,9 +289,16 @@ system ok
 sleep 3
 
 system ok
-PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target) || '/' || (SELECT count(*) FROM target WHERE v < 0)"
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target) || '/' || (SELECT count(*) FROM target WHERE v < 0) || '/' || (SELECT count(*) FROM defaulted)"
 ----
-150/150/0
+150/150/0/150
+
+
+# The sink with `off` and the sink that is not decoupled are not held.
+system ok retry 30 backoff 1s
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM unbudgeted) || '/' || (SELECT count(*) FROM unbudgeted WHERE v < 0) || '/' || (SELECT count(*) FROM coupled) || '/' || (SELECT count(*) FROM coupled WHERE v < 0)"
+----
+200/50/200/50
 
 
 # A change of the captured table moves the slot of the source (its position is confirmed after
@@ -257,9 +312,9 @@ PGDATABASE=sink_wal_retention psql -qc "UPDATE captured SET v = v + 1; CHECKPOIN
 
 
 system ok retry 60 backoff 1s
-PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(DISTINCT (id, v)) FROM appended) || '/' || (SELECT count(*) FROM target) || '/' || (SELECT count(*) FROM target WHERE v < 0)"
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(DISTINCT (id, v)) FROM appended) || '/' || (SELECT count(*) FROM target) || '/' || (SELECT count(*) FROM target WHERE v < 0) || '/' || (SELECT count(*) FROM defaulted) || '/' || (SELECT count(*) FROM defaulted WHERE v < 0)"
 ----
-250/250/200/50
+250/250/200/50/200/50
 
 
 system ok
@@ -283,6 +338,15 @@ drop sink wr_append;
 
 statement ok
 drop sink wr_upsert;
+
+statement ok
+drop sink wr_default;
+
+statement ok
+drop sink wr_off;
+
+statement ok
+drop sink wr_coupled;
 
 statement ok
 drop materialized view wr_count;

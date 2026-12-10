@@ -25,6 +25,10 @@ use risingwave_connector::match_sink_name_str;
 use risingwave_connector::sink::catalog::{SinkFormat, SinkFormatDesc, SinkId, SinkType};
 use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::iceberg::ICEBERG_SINK;
+use risingwave_connector::sink::postgres::POSTGRES_SINK;
+use risingwave_connector::sink::postgres_wal_retention::{
+    MAX_BYTES_OPTION as WAL_RETENTION_MAX_BYTES_OPTION, OFF as WAL_RETENTION_OFF,
+};
 use risingwave_connector::sink::{
     CONNECTOR_TYPE_KEY, SINK_TYPE_OPTION, SinkError, SinkMetaClient, SinkParam, SinkWriterParam,
     build_sink,
@@ -269,7 +273,30 @@ impl ExecutorBuilder for SinkExecutorBuilder {
             )?
         };
 
-        let (sink_param, columns) = build_sink_param(sink_desc, properties_with_secret, connector)?;
+        let (mut sink_param, columns) =
+            build_sink_param(sink_desc, properties_with_secret, connector)?;
+
+        // The default budget of retained WAL of a Postgres sink holds the sink by not reading its
+        // log store: without a decoupled log store, it would hold the barriers of the graph. It
+        // does not apply then (a budget set explicitly is refused when such a sink is created).
+        if connector == POSTGRES_SINK
+            && matches!(
+                node.log_store_type(),
+                SinkLogStoreType::InMemoryLogStore | SinkLogStoreType::Unspecified
+            )
+            && !sink_param
+                .properties
+                .contains_key(WAL_RETENTION_MAX_BYTES_OPTION)
+        {
+            tracing::info!(
+                sink_id = %sink_id,
+                "postgres sink without sink_decouple: the default budget of retained WAL does not apply"
+            );
+            sink_param.properties.insert(
+                WAL_RETENTION_MAX_BYTES_OPTION.to_owned(),
+                WAL_RETENTION_OFF.to_owned(),
+            );
+        }
 
         let sink_write_param = SinkWriterParam {
             executor_id: params.executor_id,

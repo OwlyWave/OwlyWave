@@ -30,7 +30,10 @@ use risingwave_connector::sink::catalog::desc::SinkDesc;
 use risingwave_connector::sink::catalog::{SinkFormat, SinkFormatDesc, SinkId, SinkType};
 use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::iceberg::{ENABLE_PK_INDEX, ICEBERG_SINK};
-use risingwave_connector::sink::postgres_wal_retention::MAX_BYTES_OPTION as WAL_RETENTION_MAX_BYTES_OPTION;
+use risingwave_connector::sink::postgres::POSTGRES_SINK;
+use risingwave_connector::sink::postgres_wal_retention::{
+    MAX_BYTES_OPTION as WAL_RETENTION_MAX_BYTES_OPTION, is_explicit_budget,
+};
 use risingwave_connector::sink::sink_group::{SINK_GROUP_KEY, SINK_ORDER_KEY, SINK_ORDER_LAST};
 use risingwave_connector::sink::trivial::TABLE_SINK;
 use risingwave_connector::sink::{
@@ -731,6 +734,10 @@ impl StreamSink {
                 .into());
             }
         };
+        let is_postgres_sink = sink_desc
+            .properties
+            .get(CONNECTOR_TYPE_KEY)
+            .is_some_and(|connector| connector.eq_ignore_ascii_case(POSTGRES_SINK));
         let hint_string =
             |expected: bool| format!("Please run `set sink_decouple = {}` first.", expected);
         if !sink_decouple {
@@ -758,18 +765,31 @@ impl StreamSink {
 
             // A Postgres sink with a budget of retained WAL stops reading its input while the
             // budget is exceeded. Without a log store, this would hold the barriers of the whole
-            // graph.
-            if sink_desc
-                .properties
-                .contains_key(WAL_RETENTION_MAX_BYTES_OPTION)
-            {
-                return Err(ErrorCode::NotSupported(
-                    format!(
-                        "`{WAL_RETENTION_MAX_BYTES_OPTION}` requires sink_decouple to be enabled."
-                    ),
-                    hint_string(true),
-                )
-                .into());
+            // graph: a budget set explicitly is refused, the default one does not apply.
+            if is_postgres_sink {
+                if is_explicit_budget(
+                    sink_desc
+                        .properties
+                        .get(WAL_RETENTION_MAX_BYTES_OPTION)
+                        .map(String::as_str),
+                ) {
+                    return Err(ErrorCode::NotSupported(
+                        format!(
+                            "`{WAL_RETENTION_MAX_BYTES_OPTION}` requires sink_decouple to be enabled."
+                        ),
+                        hint_string(true),
+                    )
+                    .into());
+                }
+                tracing::info!(
+                    sink = %sink_desc.name,
+                    "postgres sink without sink_decouple: the default budget of retained WAL does not apply"
+                );
+                input.ctx().session_ctx().notice_to_user(format!(
+                    "sink `{}` is not decoupled: the default budget of retained WAL \
+                     (`{WAL_RETENTION_MAX_BYTES_OPTION}`) does not apply to it",
+                    sink_desc.name
+                ));
             }
 
             if sink_desc.is_exactly_once.is_none()

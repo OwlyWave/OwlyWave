@@ -19,7 +19,8 @@
 //! source of RisingWave, for instance), the WAL that the sinks produce stays on disk until the
 //! slot confirms it, and a fast sink can fill the WAL volume.
 //!
-//! With `wal_retention.max_bytes`, the sinks hold their writes while the WAL retained by the
+//! With `wal_retention.max_bytes` (default 32GB: every decoupled Postgres sink has a budget
+//! unless it sets `wal_retention.max_bytes = 'off'` or `'0'`), the sinks hold their writes while the WAL retained by the
 //! replication slots of the Postgres CDC sources of RisingWave on the target database is above
 //! this size, and write again once it is back under `wal_retention.resume_bytes`. The other slots
 //! of the server (other consumers) are ignored. One monitor per target database (host, port and
@@ -60,8 +61,13 @@ use tokio::sync::watch;
 
 use crate::connector_common::{PgConnectionConfig, TcpKeepaliveConfig, create_pg_client};
 
-/// Enables the budget: the size of retained WAL above which the sinks hold their writes.
+/// The size of retained WAL above which the sinks hold their writes (default
+/// [`DEFAULT_MAX_BYTES`]); `off` or `0` disables the budget.
 pub const MAX_BYTES_OPTION: &str = "wal_retention.max_bytes";
+/// The value of [`MAX_BYTES_OPTION`] that disables the budget (`0` does too).
+pub const OFF: &str = "off";
+/// The budget of a sink that does not set [`MAX_BYTES_OPTION`]: 32GB.
+pub const DEFAULT_MAX_BYTES: u64 = 32 << 30;
 /// The size of retained WAL under which held sinks write again (default: 80 % of the maximum).
 pub const RESUME_BYTES_OPTION: &str = "wal_retention.resume_bytes";
 /// How often the retained size is read (default: 5 seconds).
@@ -104,31 +110,24 @@ pub struct WalRetentionSettings {
 }
 
 impl WalRetentionSettings {
-    /// The budget given by the options, `None` without `wal_retention.max_bytes`.
+    /// The budget given by the options: the default maximum without `wal_retention.max_bytes`,
+    /// `None` when it is `off` or `0` (the two other options are then checked and ignored).
     pub fn from_options(
         max_bytes: Option<&str>,
         resume_bytes: Option<&str>,
         poll_interval: Option<&str>,
     ) -> anyhow::Result<Option<Self>> {
-        let Some(max_bytes) = max_bytes else {
-            if resume_bytes.is_some() || poll_interval.is_some() {
-                bail!(
-                    "`{RESUME_BYTES_OPTION}` and `{POLL_INTERVAL_OPTION}` require `{MAX_BYTES_OPTION}`"
-                );
-            }
-            return Ok(None);
+        let max_bytes = match max_bytes {
+            None => DEFAULT_MAX_BYTES,
+            Some(value) => parse_max_bytes(value)?,
         };
-        let max_bytes = parse_bytes(max_bytes)
-            .with_context(|| format!("failed to parse `{MAX_BYTES_OPTION}`"))?;
-        if max_bytes == 0 {
-            bail!("`{MAX_BYTES_OPTION}` must be greater than 0");
-        }
+        let disabled = max_bytes == 0;
         let resume_bytes = match resume_bytes {
             Some(value) => parse_bytes(value)
                 .with_context(|| format!("failed to parse `{RESUME_BYTES_OPTION}`"))?,
             None => (max_bytes as u128 * DEFAULT_RESUME_PERCENT / 100) as u64,
         };
-        if resume_bytes > max_bytes {
+        if resume_bytes > max_bytes && !disabled {
             bail!("`{RESUME_BYTES_OPTION}` must not be greater than `{MAX_BYTES_OPTION}`");
         }
         let poll_interval = match poll_interval {
@@ -141,6 +140,9 @@ impl WalRetentionSettings {
                 "`{POLL_INTERVAL_OPTION}` must be at least {}ms",
                 MIN_POLL_INTERVAL.as_millis()
             );
+        }
+        if disabled {
+            return Ok(None);
         }
         Ok(Some(Self {
             max_bytes,
@@ -168,6 +170,23 @@ impl WalRetentionSettings {
             retained > self.max_bytes
         }
     }
+}
+
+/// The value of `wal_retention.max_bytes`: a size, `0` or `off` for no budget.
+fn parse_max_bytes(value: &str) -> anyhow::Result<u64> {
+    if value.trim().eq_ignore_ascii_case(OFF) {
+        return Ok(0);
+    }
+    parse_bytes(value).with_context(|| {
+        format!("failed to parse `{MAX_BYTES_OPTION}` (a size, or `{OFF}` / `0` to disable)")
+    })
+}
+
+/// Whether `wal_retention.max_bytes` is set to a budget (not absent, not `off` or `0`): such a
+/// budget requires a decoupled sink, and is checked when the sink is created. An unreadable value
+/// counts as set, so that its error is reported.
+pub fn is_explicit_budget(max_bytes: Option<&str>) -> bool {
+    max_bytes.is_some_and(|value| parse_max_bytes(value).map_or(true, |bytes| bytes > 0))
 }
 
 /// A size in bytes: an integer, optionally followed by a unit `B`, `kB`, `MB`, `GB` or `TB`
@@ -432,6 +451,12 @@ pub fn register_cdc_slot(properties: &BTreeMap<String, String>) {
     }
 }
 
+/// Whether a CDC slot of RisingWave has an upstream database of this name, on any server: the
+/// condition for a slot to count for a target with this database.
+fn has_cdc_slot_in_database(database: &str) -> bool {
+    CDC_SLOTS.lock().keys().any(|key| key.database == database)
+}
+
 /// Which of the CDC slots count for a target: those whose upstream is the database of the target.
 /// When the identity of an upstream is unknown (it could not be read), its host, port and database
 /// must be those of the target connection.
@@ -679,6 +704,23 @@ async fn poll_loop(monitor: Weak<Monitor>) {
         }
         last_poll = now;
 
+        // Without a CDC slot of RisingWave on a database of this name, nothing can retain WAL
+        // for the budget: no connection, no query (every Postgres sink has a budget by default,
+        // most targets have no CDC source).
+        if !has_cdc_slot_in_database(&key.database) {
+            client = None;
+            metrics.slots.set(0);
+            metrics.retained_bytes.set(0);
+            if held {
+                tracing::info!(target = %target, "postgres sinks write again: no slot of a CDC source left");
+                monitor.held.send_replace(false);
+            }
+            metrics.held.set(0);
+            drop(monitor);
+            tokio::time::sleep(settings.poll_interval).await;
+            continue;
+        }
+
         if client.as_ref().is_none_or(|(client, _)| client.is_closed()) {
             let connect = async {
                 let client = create_pg_client(&connection, tcp_keepalive).await?;
@@ -816,13 +858,29 @@ mod tests {
 
     #[test]
     fn test_settings_from_options() {
-        assert_eq!(
-            WalRetentionSettings::from_options(None, None, None).unwrap(),
-            None
-        );
-        assert!(WalRetentionSettings::from_options(None, Some("1MB"), None).is_err());
-        assert!(WalRetentionSettings::from_options(None, None, Some("1s")).is_err());
-        assert!(WalRetentionSettings::from_options(Some("0"), None, None).is_err());
+        // No option: the default budget of 32GB, resume at 80 %.
+        let default = WalRetentionSettings::from_options(None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(default.max_bytes, 32 << 30);
+        assert_eq!(default.resume_bytes, (32u64 << 30) * 8 / 10);
+        assert_eq!(default.poll_interval, DEFAULT_POLL_INTERVAL);
+        // The other options apply to the default maximum.
+        let resume = WalRetentionSettings::from_options(None, Some("1GB"), Some("1s"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((resume.max_bytes, resume.resume_bytes), (32 << 30, 1 << 30));
+        assert!(WalRetentionSettings::from_options(None, Some("64GB"), None).is_err());
+        // Disabled by `off` or `0`, in any case and with any unit; the other options are still
+        // checked.
+        for off in ["off", "OFF", " Off ", "0", "0MB"] {
+            assert_eq!(
+                WalRetentionSettings::from_options(Some(off), Some("64GB"), None).unwrap(),
+                None
+            );
+        }
+        assert!(WalRetentionSettings::from_options(Some("off"), Some("x"), None).is_err());
+        assert!(WalRetentionSettings::from_options(Some("no"), None, None).is_err());
         assert!(WalRetentionSettings::from_options(Some("1MB"), Some("2MB"), None).is_err());
         assert!(WalRetentionSettings::from_options(Some("1MB"), None, Some("10ms")).is_err());
 
@@ -847,6 +905,15 @@ mod tests {
             .unwrap();
         assert_eq!(explicit.resume_bytes, 1 << 30);
         assert_eq!(explicit.poll_interval, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn test_is_explicit_budget() {
+        assert!(!is_explicit_budget(None));
+        assert!(!is_explicit_budget(Some("off")));
+        assert!(!is_explicit_budget(Some("0")));
+        assert!(is_explicit_budget(Some("16MB")));
+        assert!(is_explicit_budget(Some("garbage")));
     }
 
     #[test]
@@ -1032,7 +1099,9 @@ mod tests {
         // The oldest member gives the credentials.
         assert_eq!(a.monitor.connection().unwrap().0.user, "a");
 
-        // The state is shared.
+        // The state is shared. Let the monitors run their first read first (no CDC slot: they
+        // let the sinks write); the next one is 5 s away.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         a.monitor.held.send_replace(true);
         assert!(a.is_held() && b.is_held());
         assert!(!other.is_held());
@@ -1069,6 +1138,13 @@ mod tests {
     // A monitor that can not read the retained WAL lets the sinks write and counts the failures.
     #[tokio::test]
     async fn test_fail_open() {
+        // A CDC slot on a database of this name: the monitor connects, and fails.
+        register_cdc_slot(&cdc_properties(
+            "127.0.0.1",
+            "1",
+            "fail_open_db",
+            "fail_open_slot",
+        ));
         let member = WalRetentionMember::join(
             WalRetentionSettings {
                 max_bytes: 1,
@@ -1092,5 +1168,47 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(failures.get() > 0);
+    }
+
+    fn cdc_properties(
+        host: &str,
+        port: &str,
+        database: &str,
+        slot: &str,
+    ) -> BTreeMap<String, String> {
+        [
+            ("hostname", host),
+            ("port", port),
+            ("username", "cdc"),
+            ("password", ""),
+            ("database.name", database),
+            ("slot.name", slot),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+    }
+
+    // Without a CDC slot on a database of the name of the target, the monitor does not connect
+    // (nothing listens on the port: a connection would count failures) and the sinks write.
+    #[tokio::test]
+    async fn test_no_cdc_slot_no_connection() {
+        let mut member = WalRetentionMember::join(
+            WalRetentionSettings {
+                max_bytes: 1,
+                resume_bytes: 0,
+                poll_interval: MIN_POLL_INTERVAL,
+            },
+            connection("127.0.0.1", 1, "no_cdc_slot_db", "a"),
+            None,
+        );
+        member.monitor.held.send_replace(true);
+        let label = [member.monitor.key.label()];
+        let failures = METRICS.poll_failures.with_guarded_label_values(&label);
+        tokio::time::timeout(Duration::from_secs(30), member.wait_writable())
+            .await
+            .expect("without a CDC slot the sinks must write");
+        tokio::time::sleep(MIN_POLL_INTERVAL * 5).await;
+        assert_eq!(failures.get(), 0);
     }
 }
