@@ -49,7 +49,9 @@ const SLOT_NAME_KEY: &str = "slot.name";
 const PUBLICATION_NAME_KEY: &str = "publication.name";
 /// Same key and default as the Debezium based engine.
 const HEARTBEAT_INTERVAL_KEY: &str = "debezium.heartbeat.interval.ms";
-const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 300_000;
+/// The same default as the Debezium engine (`postgres.properties`): the heartbeat moves the
+/// position confirmed to the slot when only tables that the source does not capture change.
+const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 60_000;
 /// SQLSTATE `object_in_use`, raised when the slot is still held by another connection.
 const SQLSTATE_OBJECT_IN_USE: &str = " 55006:";
 

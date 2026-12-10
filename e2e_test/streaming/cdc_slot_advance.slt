@@ -1,0 +1,143 @@
+# How soon a Postgres CDC source confirms its position to its replication slot, which then
+# releases the WAL:
+# - after a change of a captured table, with `debezium.offset.flush.interval.ms = '1000'`, the
+#   Debezium engine confirms it within seconds (the default flush is every 30 s);
+# - when only tables that the sources do not capture change, the heartbeat moves the position:
+#   every 60 s by default with both engines (Debezium: plus the offset flush, 30 s), without any
+#   option and without any object or privilege on the upstream beyond those of CDC.
+#
+# Needs a Postgres server with `wal_level = logical` reachable with the PG* environment variables
+# (PGHOST, PGPORT, PGUSER, PGPASSWORD), whose user can create databases and replication slots.
+
+control substitution on
+
+statement ok
+drop table if exists csa_default_t;
+
+statement ok
+drop table if exists csa_fast_t;
+
+statement ok
+drop table if exists csa_native_t;
+
+statement ok
+drop source if exists csa_default;
+
+statement ok
+drop source if exists csa_fast;
+
+statement ok
+drop source if exists csa_native;
+
+system ok retry 10 backoff 2s
+PGDATABASE=postgres psql -tAc "SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots WHERE slot_name LIKE 'csa\_%' AND NOT active; SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'csa\_%'" | tail -1
+----
+0
+
+
+system ok
+PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS cdc_slot_advance WITH (FORCE)"
+
+system ok
+PGDATABASE=postgres psql -c "CREATE DATABASE cdc_slot_advance"
+
+system ok
+PGDATABASE=cdc_slot_advance psql -c "CREATE TABLE captured (id INT PRIMARY KEY, v INT); INSERT INTO captured VALUES (1, 0); CREATE TABLE filler (b TEXT); CREATE TABLE marks (name TEXT PRIMARY KEY, lsn pg_lsn);"
+
+# Debezium, default settings.
+statement ok
+CREATE SOURCE csa_default WITH (
+    connector = 'postgres-cdc', hostname = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    username = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database.name = 'cdc_slot_advance',
+    schema.name = 'public', slot.name = 'csa_default', publication.name = 'csa_default_pub'
+);
+
+# Debezium, offsets flushed every second.
+statement ok
+CREATE SOURCE csa_fast WITH (
+    connector = 'postgres-cdc', hostname = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    username = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database.name = 'cdc_slot_advance',
+    schema.name = 'public', slot.name = 'csa_fast', publication.name = 'csa_fast_pub',
+    debezium.offset.flush.interval.ms = '1000'
+);
+
+# Native engine, default settings.
+statement ok
+CREATE SOURCE csa_native WITH (
+    connector = 'postgres-cdc', hostname = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    username = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database.name = 'cdc_slot_advance',
+    schema.name = 'public', slot.name = 'csa_native', publication.name = 'csa_native_pub',
+    cdc.engine = 'native'
+);
+
+statement ok
+CREATE TABLE csa_default_t (id INT PRIMARY KEY, v INT) FROM csa_default TABLE 'public.captured';
+
+statement ok
+CREATE TABLE csa_fast_t (id INT PRIMARY KEY, v INT) FROM csa_fast TABLE 'public.captured';
+
+statement ok
+CREATE TABLE csa_native_t (id INT PRIMARY KEY, v INT) FROM csa_native TABLE 'public.captured';
+
+query III retry 60 backoff 1s
+SELECT (SELECT count(*) FROM csa_default_t), (SELECT count(*) FROM csa_fast_t), (SELECT count(*) FROM csa_native_t);
+----
+1 1 1
+
+# The sources have read a first change (the position is confirmed only after a message).
+system ok
+PGDATABASE=cdc_slot_advance psql -c "INSERT INTO captured VALUES (2, 0)"
+
+query III retry 60 backoff 1s
+SELECT (SELECT count(*) FROM csa_default_t), (SELECT count(*) FROM csa_fast_t), (SELECT count(*) FROM csa_native_t);
+----
+2 2 2
+
+# A change of the captured table: with a flush every second, the slot confirms it within seconds.
+system ok
+PGDATABASE=cdc_slot_advance psql -c "INSERT INTO marks VALUES ('change', pg_current_wal_lsn()); INSERT INTO captured VALUES (3, 0);"
+
+system ok retry 15 backoff 1s
+PGDATABASE=cdc_slot_advance psql -tAc "SELECT confirmed_flush_lsn > (SELECT lsn FROM marks WHERE name = 'change') FROM pg_replication_slots WHERE slot_name = 'csa_fast'"
+----
+t
+
+
+# Only writes to a table that no source captures: the heartbeats move the slots without any
+# option, within the default heartbeat (60 s) plus the offset flush of Debezium (30 s) and a
+# checkpoint.
+system ok
+PGDATABASE=cdc_slot_advance psql -c "INSERT INTO marks VALUES ('filler', pg_current_wal_lsn()); INSERT INTO filler SELECT repeat(md5(i::text), 32) FROM generate_series(1, 1000) AS s(i);"
+
+system ok retry 130 backoff 1s
+PGDATABASE=cdc_slot_advance psql -tAc "SELECT string_agg(slot_name || '=' || (confirmed_flush_lsn > (SELECT lsn FROM marks WHERE name = 'filler')), ' ' ORDER BY slot_name) FROM pg_replication_slots WHERE slot_name IN ('csa_default', 'csa_native')"
+----
+csa_default=true csa_native=true
+
+
+statement ok
+drop table csa_default_t;
+
+statement ok
+drop table csa_fast_t;
+
+statement ok
+drop table csa_native_t;
+
+statement ok
+drop source csa_default;
+
+statement ok
+drop source csa_fast;
+
+statement ok
+drop source csa_native;
+
+system ok retry 10 backoff 2s
+PGDATABASE=postgres psql -tAc "SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots WHERE slot_name LIKE 'csa\_%' AND NOT active; SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'csa\_%'" | tail -1
+----
+0
+
+
+system ok
+PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS cdc_slot_advance WITH (FORCE)"
