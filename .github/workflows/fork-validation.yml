@@ -425,6 +425,42 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  # Clone of an environment (scripts/fork/clone_env_e2e.sh): the cut on a production cluster
+  # under writes, a branch of its Postgres at the cut (point-in-time recovery, no Neon), the
+  # restore of the clone with connector overrides, follower mode, and production unaffected.
+  clone-env:
+    name: Clone of a Postgres + RisingWave environment
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-binaries
+          path: ${{ runner.temp }}
+
+      - name: Unpack the binaries
+        run: scripts/selective_barriers/ci_validate.sh unpack "$RUNNER_TEMP/fv-binaries.tar.zst"
+
+      - name: Cut, branch, clone and check both environments
+        timeout-minutes: 30
+        run: |
+          test -x target/debug/risingwave
+          scripts/fork/clone_env_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-env"
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-clone-env
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
   report:
     name: Summary
     needs: [build, connectors, suite, streaming, batch]

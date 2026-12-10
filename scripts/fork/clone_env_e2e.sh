@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# End-to-end check of the clone of an environment: the cut on production
+# (scripts/fork/clone_cut.py), then the clone tool (scripts/fork/clone_env.py) in follower mode.
+#
+# Production: a Postgres (container, WAL archived) and a RisingWave cluster with a native
+# Postgres CDC source, an MV, a read sink (upsert into the production database) and a fact sink.
+# A writer commits one row per transaction during the whole test.
+#
+# The Neon branch at the cut L is simulated by a point-in-time recovery: a base backup of the
+# production Postgres taken before the cut, replayed in a second container up to L
+# (`recovery_target_lsn = L`, not inclusive) and promoted. Like a Neon branch, it holds exactly
+# the WAL before L, has the publications of production and no replication slot, and its WAL goes
+# on after L. The test never calls Neon.
+#
+# Checks:
+# - the clone restore refuses overrides that leave a Postgres CDC source on production;
+# - the restored clone holds exactly the transactions committed before L (same rows as the branch
+#   before it follows production), its CDC source holds on the slot `rw_clone` of the branch;
+# - after `finish --follow`: the clone receives the production writes after L through the branch
+#   (exactly once), and the writes made directly on the branch; its read sink writes into the
+#   branch; its fact sink stays paused and nothing of the clone reaches production;
+# - production is unaffected: its sinks are resumed, its source keeps the slot `rw_prod` and
+#   ingests every write, its read table only has its own results.
+#
+# Both clusters run at the same time (`risingwave standalone` with distinct ports). With
+# SEQUENTIAL=1 production is stopped before the clone starts and restarted for the final checks
+# (for machines that cannot run two clusters).
+#
+# Usage: clone_env_e2e.sh <risingwave binary> <output dir>
+# Needs docker, psql and python3. PG_HOST: address of the published Postgres ports as seen from
+# this machine (default localhost).
+set -uo pipefail
+
+BIN=$1
+OUT=$2
+ROWS=${ROWS:-4000}
+PG_HOST=${PG_HOST:-localhost}
+PROD_PG_PORT=${PROD_PG_PORT:-5441}
+BRANCH_PG_PORT=${BRANCH_PG_PORT:-5442}
+SEQUENTIAL=${SEQUENTIAL:-0}
+HERE=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+P="$OUT/prod"
+C="$OUT/clone"
+rm -rf "$P" "$C" "$OUT"/*.json "$OUT"/*.log
+mkdir -p "$P" "$C"
+NET=clone-e2e-net
+VOL=clone-e2e-share
+PROD_PG=clone-e2e-prod
+BRANCH_PG=clone-e2e-branch
+
+PROD_NODE=
+CLONE_NODE=
+cleanup() {
+  [ -n "$PROD_NODE" ] && kill -9 "$PROD_NODE" 2>/dev/null
+  [ -n "$CLONE_NODE" ] && kill -9 "$CLONE_NODE" 2>/dev/null
+  [ -n "${WRITER:-}" ] && kill "$WRITER" 2>/dev/null
+  docker logs "$PROD_PG" > "$OUT/prod-pg.log" 2>&1
+  docker logs "$BRANCH_PG" > "$OUT/branch-pg.log" 2>&1
+  docker rm -f "$PROD_PG" "$BRANCH_PG" > /dev/null 2>&1
+  docker volume rm "$VOL" > /dev/null 2>&1
+  docker network rm "$NET" > /dev/null 2>&1
+  true
+}
+trap cleanup EXIT
+
+log() { echo "$(date +%s) $*" | tee -a "$OUT/events.log"; }
+fail() { log "FAILED: $*"; exit 1; }
+PROD_DSN="host=$PG_HOST port=$PROD_PG_PORT user=postgres dbname=app"
+# The branch accepts any password (trust): this one must never appear in the outputs of the tools.
+BRANCH_SECRET=clone-e2e-branch-secret
+BRANCH_DSN="host=$PG_HOST port=$BRANCH_PG_PORT user=postgres password=$BRANCH_SECRET dbname=app"
+prod_pg() { psql -X -q -t -A -v ON_ERROR_STOP=1 -d "$PROD_DSN" -c "$1"; }
+branch_pg() { psql -X -q -t -A -v ON_ERROR_STOP=1 -d "$BRANCH_DSN" -c "$1"; }
+rw() {
+  # <frontend port> <sql>
+  psql -X -q -t -A -v ON_ERROR_STOP=1 -h localhost -p "$1" -U root -d dev -c "$2"
+}
+prod_rw() { rw 4566 "$1"; }
+clone_rw() { rw 4666 "$1"; }
+wait_for() {
+  # <description> <timeout s> <command...>: until the command succeeds
+  local what=$1 timeout=$2
+  shift 2
+  for _ in $(seq 1 "$timeout"); do
+    "$@" > /dev/null 2>&1 && return 0
+    sleep 1
+  done
+  fail "timeout waiting for $what"
+}
+equals() {
+  # <expected> <command...>
+  local expected=$1
+  shift
+  [ "$("$@" 2>/dev/null)" = "$expected" ]
+}
+
+start_cluster() {
+  # <store dir> <port offset> <log name>: prints the pid
+  local dir=$1 o=$2 name=$3
+  mkdir -p "$dir/meta_store" "$dir/state_store"
+  local meta="127.0.0.1:$((5690 + o))"
+  "$BIN" standalone \
+    --prometheus-listener-addr "127.0.0.1:$((1250 + o))" \
+    --meta-opts="--listen-addr $meta --advertise-addr $meta \
+      --dashboard-host 127.0.0.1:$((5691 + o)) \
+      --backend sqlite --sql-endpoint $dir/meta_store/single_node.db \
+      --state-store hummock+fs://$dir/state_store --data-directory hummock_001 \
+      --backup-storage-url fs://$dir/state_store --backup-storage-directory hummock_001/backup" \
+    --compute-opts="--listen-addr 127.0.0.1:$((5688 + o)) --advertise-addr 127.0.0.1:$((5688 + o)) \
+      --meta-address http://$meta --role both --parallelism 2 \
+      --total-memory-bytes 3221225472" \
+    --frontend-opts="--listen-addr 0.0.0.0:$((4566 + o)) --advertise-addr 127.0.0.1:$((4566 + o)) \
+      --meta-addr http://$meta --health-check-listener-addr 127.0.0.1:$((6786 + o)) \
+      --webhook-listen-addr 127.0.0.1:$((4560 + o)) --frontend-total-memory-bytes 1073741824" \
+    --compactor-opts="--listen-addr 127.0.0.1:$((6660 + o)) --advertise-addr 127.0.0.1:$((6660 + o)) \
+      --meta-address http://$meta --compactor-total-memory-bytes 1073741824" \
+    > "$OUT/$name.log" 2>&1 &
+  echo $!
+}
+wait_cluster() {
+  # <frontend port> <pid> <log name>
+  for _ in $(seq 1 180); do
+    rw "$1" 'select 1' > /dev/null 2>&1 && return 0
+    kill -0 "$2" 2>/dev/null || break
+    sleep 1
+  done
+  tail -50 "$OUT/$3.log" >&2
+  fail "cluster $3 did not start"
+}
+stop_cluster() {
+  kill "$1" 2>/dev/null
+  for _ in $(seq 1 60); do kill -0 "$1" 2>/dev/null || break; sleep 1; done
+  kill -9 "$1" 2>/dev/null
+  wait "$1" 2>/dev/null
+}
+
+# 1. Production Postgres, its WAL archived into a volume shared with the branch.
+docker rm -f "$PROD_PG" "$BRANCH_PG" > /dev/null 2>&1
+docker volume rm "$VOL" > /dev/null 2>&1
+docker network rm "$NET" > /dev/null 2>&1
+docker network create "$NET" > /dev/null || fail "docker network"
+docker volume create "$VOL" > /dev/null || fail "docker volume"
+docker run --rm -v "$VOL:/share" postgres:15 sh -c 'mkdir -p /share/wal && chown -R postgres /share' \
+  || fail "prepare the volume"
+docker run -d --name "$PROD_PG" --network "$NET" --network-alias prodpg -p "$PROD_PG_PORT:5432" \
+  -v "$VOL:/share" -e POSTGRES_HOST_AUTH_METHOD=trust postgres:15 \
+  -c wal_level=logical -c max_replication_slots=20 -c max_wal_senders=20 \
+  -c archive_mode=on -c "archive_command=test ! -f /share/wal/%f && cp %p /share/wal/%f" \
+  > /dev/null || fail "start the production Postgres"
+wait_for "the production Postgres" 60 psql -X -d "host=$PG_HOST port=$PROD_PG_PORT user=postgres dbname=postgres" -c 'select 1'
+psql -X -q -d "host=$PG_HOST port=$PROD_PG_PORT user=postgres dbname=postgres" -c 'create database app' \
+  || fail "create database"
+prod_pg "
+CREATE TABLE events (id int PRIMARY KEY, v int);
+CREATE TABLE notes (id int PRIMARY KEY, txt text);
+CREATE TABLE read_counts (name text PRIMARY KEY, cnt bigint, total bigint);
+CREATE TABLE fact_notes (id int PRIMARY KEY, txt text);
+INSERT INTO notes SELECT g, 'prod-' || g FROM generate_series(1, 5) g;
+CREATE PUBLICATION rw_pub FOR TABLE events, notes;
+CREATE PROCEDURE writer(first int, n int) LANGUAGE plpgsql AS
+  'BEGIN FOR i IN first..first + n - 1 LOOP INSERT INTO events VALUES (i, i % 7); COMMIT; PERFORM pg_sleep(0.01); END LOOP; END';
+" > /dev/null || fail "production schema"
+
+# The publication of the follower mode exists before the cut. `notes` is written on the branch
+# too, so it does not follow production.
+python3 "$HERE/clone_env.py" prepare-feed --state "$OUT/clone.json" --prod-dsn "$PROD_DSN" \
+  --exclude-tables public.read_counts,public.fact_notes,public.notes > "$OUT/prepare-feed.log" 2>&1 \
+  || { cat "$OUT/prepare-feed.log"; fail "prepare-feed"; }
+[ "$(prod_pg "select string_agg(tablename, ',' order by tablename) from pg_publication_tables where pubname = 'clone_feed'")" = events ] \
+  || fail "the feed publication must hold only events"
+
+# Base backup for the branch, before the cut.
+docker exec -u postgres "$PROD_PG" pg_basebackup -D /share/base -X stream -c fast \
+  > "$OUT/basebackup.log" 2>&1 || { cat "$OUT/basebackup.log"; fail "base backup"; }
+
+# 2. Production RisingWave.
+PROD_NODE=$(start_cluster "$P" 0 prod1)
+wait_cluster 4566 "$PROD_NODE" prod1
+prod_rw "
+create source pg_src with (
+    connector = 'postgres-cdc', hostname = '$PG_HOST', port = '$PROD_PG_PORT',
+    username = 'postgres', password = '', database.name = 'app', schema.name = 'public',
+    publication.name = 'rw_pub', publication.create.enable = 'false', slot.name = 'rw_prod',
+    cdc.engine = 'native');
+create table events_rw (*) from pg_src table 'public.events';
+create table notes_rw (*) from pg_src table 'public.notes';
+create materialized view counts as
+  select 'events' as name, count(*) as cnt, sum(v)::bigint as total from events_rw
+  union all
+  select 'notes' as name, count(*) as cnt, sum(id)::bigint as total from notes_rw;
+set sink_decouple = true;
+create sink read_sink from counts with (
+    connector = 'postgres', host = '$PG_HOST', port = '$PROD_PG_PORT', user = 'postgres',
+    password = '', database = 'app', table = 'read_counts', type = 'upsert', primary_key = 'name');
+create sink fact_sink from notes_rw with (
+    connector = 'postgres', host = '$PG_HOST', port = '$PROD_PG_PORT', user = 'postgres',
+    password = '', database = 'app', table = 'fact_notes', type = 'upsert', primary_key = 'id');
+" > "$OUT/prod-ddl.log" 2>&1 || { cat "$OUT/prod-ddl.log"; fail "production objects"; }
+wait_for "the production fact sink" 120 equals 5 prod_pg "select count(*) from fact_notes"
+
+# 3. Writes, and the cut in the middle of them.
+psql -X -q -d "$PROD_DSN" -c "CALL writer(1, $ROWS)" > "$OUT/writer.log" 2>&1 &
+WRITER=$!
+wait_for "the first events in production" 120 equals t prod_rw "select count(*) > 200 from events_rw"
+RW_META_ADDR=http://127.0.0.1:5690 python3 "$HERE/clone_cut.py" cut --state "$OUT/cut.json" \
+  --sinks read_sink --sources pg_src --create-slot-dsn "$PROD_DSN" --slot-name clone_feed \
+  --risectl "$BIN risectl" > "$OUT/cut.log" 2>&1 || { cat "$OUT/cut.log"; fail "cut"; }
+CUT_LSN=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["cut_lsn"])' "$OUT/cut.json")
+log "cut at $CUT_LSN"
+# Production is thawed: no rate limit left on its sinks.
+[ "$(prod_rw "select count(*) from rw_rate_limit where node_name = 'SINK'")" = 0 ] \
+  || fail "production sinks still rate limited after the cut"
+PROD_SLOT_PID=$(prod_pg "select active_pid from pg_replication_slots where slot_name = 'rw_prod'")
+
+# 4. The branch: point-in-time recovery of the base backup up to L.
+prod_pg "select pg_switch_wal()" > /dev/null
+SEGMENT=$(prod_pg "select pg_walfile_name('$CUT_LSN')")
+wait_for "the archive of $SEGMENT" 120 docker exec "$PROD_PG" test -f "/share/wal/$SEGMENT"
+docker exec -u postgres "$PROD_PG" sh -c "cp -a /share/base /share/branch && touch /share/branch/recovery.signal && cat >> /share/branch/postgresql.auto.conf <<EOF
+restore_command = 'cp /share/wal/%f %p'
+recovery_target_lsn = '$CUT_LSN'
+recovery_target_inclusive = off
+recovery_target_action = 'promote'
+EOF" || fail "prepare the branch"
+docker run -d --name "$BRANCH_PG" --network "$NET" -p "$BRANCH_PG_PORT:5432" -v "$VOL:/share" \
+  -e PGDATA=/share/branch postgres:15 \
+  -c wal_level=logical -c max_replication_slots=20 -c max_wal_senders=20 -c archive_mode=off \
+  > /dev/null || fail "start the branch"
+wait_for "the promotion of the branch" 120 equals f branch_pg "select pg_is_in_recovery()"
+[ "$(branch_pg "select count(*) from pg_replication_slots")" = 0 ] || fail "the branch has slots"
+BRANCH_EVENTS=$(branch_pg "select count(*) || ',' || coalesce(max(id), 0) from events")
+log "branch promoted: events (count,max) = $BRANCH_EVENTS"
+
+# 5. Clone tool: slot of the branch, then writes made directly on the branch.
+python3 "$HERE/clone_env.py" branch --state "$OUT/clone.json" --cut-state "$OUT/cut.json" \
+  --branch-dsn "$BRANCH_DSN" > "$OUT/branch.log" 2>&1 || { cat "$OUT/branch.log"; fail "branch"; }
+# Production cannot be taken for a branch.
+python3 "$HERE/clone_env.py" branch --state "$OUT/clone-wrong.json" --cut-state "$OUT/cut.json" \
+  --branch-dsn "$PROD_DSN" > "$OUT/branch-wrong.log" 2>&1 && fail "production accepted as a branch"
+grep -q "it is the production database" "$OUT/branch-wrong.log" || { cat "$OUT/branch-wrong.log"; fail "unexpected error for production as a branch"; }
+branch_pg "insert into notes select g, 'branch-' || g from generate_series(101, 110) g" > /dev/null \
+  || fail "write on the branch"
+
+# 6. Restore as a clone, with the overrides.
+CLONE_DB="$C/meta_store/single_node.db"
+mkdir -p "$C/meta_store" "$C/state_store"
+new_meta_store() {
+  "$BIN" risectl meta create-meta-store-schema --meta-store-type sqlite --sql-endpoint "$1" \
+    > "$OUT/create-schema.log" 2>&1 || fail "create meta store schema"
+  python3 -I - "$1" <<'EOF' || fail "empty the meta store"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("PRAGMA foreign_keys = OFF")
+for (name,) in con.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'").fetchall():
+    con.execute(f'delete from "{name}"')
+con.commit()
+EOF
+}
+BACKUP_ID=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["backup_id"])' "$OUT/cut.json")
+restore_args() {
+  # <meta store> <own dir>
+  echo "--meta-store-type sqlite --sql-endpoint $1 \
+    --backup-storage-url fs://$P/state_store --backup-storage-directory hummock_001/backup \
+    --hummock-storage-url fs://$2/state_store --hummock-storage-directory hummock_001 \
+    --overwrite-hummock-storage-endpoint --overwrite-backup-storage-url fs://$2/state_store \
+    --overwrite-backup-storage-directory hummock_001/backup"
+}
+# Overrides that leave the CDC source on production are refused.
+mkdir -p "$OUT/refused/meta_store" "$OUT/refused/state_store"
+new_meta_store "$OUT/refused/meta_store/single_node.db"
+echo '{"require_all_postgres_cdc_sources": true}' > "$OUT/refused-overrides.json"
+# shellcheck disable=SC2046
+"$BIN" risectl meta restore-meta $(restore_args "$OUT/refused/meta_store/single_node.db" "$OUT/refused") \
+  --meta-snapshot-id "$BACKUP_ID" --as-clone --clone-overrides "$OUT/refused-overrides.json" \
+  > "$OUT/restore-refused.log" 2>&1 && fail "a restore leaving the CDC source on production succeeded"
+grep -q "postgres-cdc sources without overrides" "$OUT/restore-refused.log" \
+  || { tail -20 "$OUT/restore-refused.log"; fail "unexpected error of the refused restore"; }
+
+new_meta_store "$CLONE_DB"
+cat > "$OUT/sink-policies.json" <<'EOF'
+{"default": "disable", "sinks": {"public.read_sink": {"policy": "redirect"}, "public.fact_sink": {"policy": "disable"}}}
+EOF
+python3 "$HERE/clone_env.py" restore --state "$OUT/clone.json" --cut-state "$OUT/cut.json" \
+  --branch-dsn "$BRANCH_DSN" --sink-policies "$OUT/sink-policies.json" --risectl "$BIN risectl" \
+  --restore-args "$(restore_args "$CLONE_DB" "$C") --validate-integrity" > "$OUT/restore.log" 2>&1 \
+  || { cat "$OUT/restore.log"; fail "restore"; }
+grep -q "clone override: source pg_src" "$OUT/restore.log" || fail "no override of the source"
+grep -q "clone override: sink public.fact_sink (id [0-9]*): SINK_RATE_LIMIT = 0" "$OUT/restore.log" \
+  || fail "the fact sink is not paused by the restore"
+
+if [ "$SEQUENTIAL" = 1 ]; then
+  stop_cluster "$PROD_NODE"
+  PROD_NODE=
+  log "production RisingWave stopped (sequential mode)"
+fi
+
+# 7. The clone starts: it holds at the cut on the slot of the branch.
+CLONE_NODE=$(start_cluster "$C" 100 clone1)
+wait_cluster 4666 "$CLONE_NODE" clone1
+wait_for "the clone source on the branch slot" 180 equals t branch_pg "select active from pg_replication_slots where slot_name = 'rw_clone'"
+wait_for "the recovery of the clone" 180 clone_rw "select count(*) from events_rw"
+sleep 5
+CLONE_EVENTS=$(clone_rw "select count(*) || ',' || coalesce(max(id), 0) from events_rw")
+log "clone at the cut: events (count,max) = $CLONE_EVENTS"
+[ "$CLONE_EVENTS" = "$BRANCH_EVENTS" ] || fail "clone events $CLONE_EVENTS differ from the branch at L $BRANCH_EVENTS"
+[ "$(clone_rw "select count(*) = max(id) from events_rw")" = t ] || fail "the clone has a gap"
+[ "$(clone_rw "select count(*) from notes_rw")" = 5 ] || fail "the clone sees branch writes before the fence is lifted"
+[ "$(clone_rw "select string_agg(s.name || '=' || r.rate_limit, ',' order by s.name) from rw_rate_limit r join rw_sinks s on r.table_id::int = s.id::int")" = "fact_sink=0,read_sink=0" ] \
+  || fail "the sinks of the clone are not both paused at start"
+
+# 8. Finish, follower mode.
+python3 "$HERE/clone_env.py" finish --state "$OUT/clone.json" --cut-state "$OUT/cut.json" \
+  --branch-dsn "$BRANCH_DSN" --sink-policies "$OUT/sink-policies.json" --rw-port 4666 \
+  --follow --feed-dsn "host=prodpg port=5432 user=postgres dbname=app" > "$OUT/finish.log" 2>&1 \
+  || { cat "$OUT/finish.log"; fail "finish"; }
+[ "$(clone_rw "select string_agg(s.name || '=' || r.rate_limit, ',' order by s.name) from rw_rate_limit r join rw_sinks s on r.table_id::int = s.id::int")" = "fact_sink=0" ] \
+  || fail "after finish, only the fact sink should be paused"
+
+wait "$WRITER" || fail "the writer failed"
+WRITER=
+log "writer done: $ROWS events in production"
+EXPECTED_EVENTS="$ROWS,$ROWS,$(prod_pg "select sum(v) from events")"
+wait_for "every event in the clone" 300 equals "$EXPECTED_EVENTS" clone_rw "select count(*) || ',' || max(id) || ',' || sum(v) from events_rw"
+wait_for "the branch writes in the clone" 120 equals 15 clone_rw "select count(*) from notes_rw"
+# The read sink of the clone writes into the branch.
+wait_for "the clone read sink in the branch" 120 equals "events,$ROWS;notes,15" \
+  branch_pg "select string_agg(name || ',' || cnt, ';' order by name) from read_counts"
+
+# 9. Production.
+if [ "$SEQUENTIAL" = 1 ]; then
+  PROD_NODE=$(start_cluster "$P" 0 prod2)
+  wait_cluster 4566 "$PROD_NODE" prod2
+fi
+wait_for "every event in production" 300 equals "$EXPECTED_EVENTS" prod_rw "select count(*) || ',' || max(id) || ',' || sum(v) from events_rw"
+wait_for "the production read sink" 120 equals "events,$ROWS;notes,5" \
+  prod_pg "select string_agg(name || ',' || cnt, ';' order by name) from read_counts"
+sleep 10
+[ "$(prod_pg "select count(*) || ',' || max(id) from fact_notes")" = "5,5" ] \
+  || fail "the fact table of production received rows of the clone"
+[ "$(prod_pg "select string_agg(name || ',' || cnt, ';' order by name) from read_counts")" = "events,$ROWS;notes,5" ] \
+  || fail "the read table of production received rows of the clone"
+[ "$(prod_pg "select string_agg(tablename, ',' order by tablename) from pg_publication_tables where pubname = 'rw_pub'")" = events,notes ] \
+  || fail "the publication of production changed"
+if [ "$SEQUENTIAL" != 1 ]; then
+  [ "$(prod_pg "select active_pid from pg_replication_slots where slot_name = 'rw_prod'")" = "$PROD_SLOT_PID" ] \
+    || fail "the slot rw_prod of production changed hands"
+fi
+[ "$(prod_pg "select count(*) from pg_replication_slots where slot_name not in ('rw_prod', 'clone_feed')")" = 0 ] \
+  || fail "unexpected slots in production"
+[ "$(clone_rw "select count(*) from rw_rate_limit r join rw_sinks s on r.table_id::int = s.id::int where s.name = 'fact_sink' and r.rate_limit = 0")" = 1 ] \
+  || fail "the fact sink of the clone is no longer paused"
+
+grep -l "$BRANCH_SECRET" "$OUT"/clone.json "$OUT"/branch.log "$OUT"/restore.log "$OUT"/finish.log \
+  "$OUT"/events.log && fail "the password of the branch is printed or stored by the clone tool"
+log "PASSED: cut=$CUT_LSN backup=$BACKUP_ID branch_at_cut=$BRANCH_EVENTS rows=$ROWS sequential=$SEQUENTIAL"
