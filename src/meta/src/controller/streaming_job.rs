@@ -2737,186 +2737,12 @@ impl CatalogController {
     ) -> MetaResult<WithOptionsSecResolved> {
         let inner = self.inner.read().await;
         let txn = inner.db.begin().await?;
-
-        let (source, _obj) = Source::find_by_id(source_id)
-            .find_also_related(Object)
-            .one(&txn)
-            .await?
-            .ok_or_else(|| {
-                MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id)
-            })?;
-        ensure_source_props_not_set_by_connection(&txn, &source, &alter_props, &alter_secret_refs)
-            .await?;
-        let connector = source.with_properties.0.get_connector().unwrap();
-        let is_shared_source = source.is_shared();
-
-        let mut dep_source_job_ids: Vec<JobId> = Vec::new();
-        if !is_shared_source {
-            // mv using non-shared source holds a copy of source in their fragments
-            dep_source_job_ids = ObjectDependency::find()
-                .select_only()
-                .column(object_dependency::Column::UsedBy)
-                .filter(object_dependency::Column::Oid.eq(source_id))
-                .into_tuple()
-                .all(&txn)
-                .await?;
-        }
-
-        // Validate that connector type is not being changed
-        if let Some(new_connector) = alter_props.get(UPSTREAM_SOURCE_KEY)
-            && new_connector != &connector
-        {
-            return Err(MetaError::invalid_parameter(format!(
-                "Cannot change connector type from '{}' to '{}'. Drop and recreate the source instead.",
-                connector, new_connector
-            )));
-        }
-
-        // Only check alter-on-fly restrictions for SQL ALTER SOURCE, not for admin risectl operations
-        if !skip_alter_on_fly_check {
-            let prop_keys: Vec<String> = alter_props
-                .keys()
-                .chain(alter_secret_refs.keys())
-                .cloned()
-                .collect();
-            risingwave_connector::allow_alter_on_fly_fields::check_source_allow_alter_on_fly_fields(
-                &connector, &prop_keys,
-            )?;
-        }
-
-        let mut options_with_secret = WithOptionsSecResolved::new(
-            source.with_properties.0.clone(),
-            source
-                .secret_ref
-                .map(|secret_ref| secret_ref.to_protobuf())
-                .unwrap_or_default(),
-        );
-        let altered_options_with_secret =
-            WithOptionsSecResolved::new(alter_props.clone(), alter_secret_refs.clone());
-        let (to_add_secret_dep, to_remove_secret_dep) =
-            options_with_secret.handle_update(alter_props, alter_secret_refs)?;
-
-        tracing::info!(
-            "applying new properties to source: source_id={}, options_with_secret={:?}",
-            source_id,
-            options_with_secret
-        );
-        // check if the alter-ed props are valid for each Connector
-        let _ = ConnectorProperties::extract(options_with_secret.clone(), true)?;
-        // todo: validate via source manager
-
-        let mut associate_table_id = None;
-
-        // can be source_id or table_id
-        // if updating an associated source, the preferred_id is the table_id
-        // otherwise, it is the source_id
-        let mut preferred_id = source_id.as_object_id();
-        let rewrite_sql = {
-            let definition = source.definition.clone();
-
-            let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
-                .map_err(|e| {
-                    MetaError::from(MetaErrorInner::Connector(ConnectorError::from(
-                        anyhow!(e).context("Failed to parse source definition SQL"),
-                    )))
-                })?
-                .try_into()
-                .unwrap();
-
-            match &mut stmt {
-                Statement::CreateSource { stmt } => {
-                    let altered_sql_options =
-                        format_with_option_secret_resolved(&txn, &altered_options_with_secret)
-                            .await?;
-                    merge_with_options(&mut stmt.with_properties.0, altered_sql_options);
-                }
-                Statement::CreateTable { with_options, .. } => {
-                    let altered_sql_options =
-                        format_with_option_secret_resolved(&txn, &altered_options_with_secret)
-                            .await?;
-                    merge_with_options(with_options, altered_sql_options);
-                    associate_table_id = source.optional_associated_table_id;
-                    preferred_id = associate_table_id.unwrap().as_object_id();
-                }
-                _ => unreachable!(),
-            }
-
-            stmt.to_string()
-        };
-
-        {
-            // Update secret dependencies atomically within the transaction.
-            // Add new dependencies for secrets that are newly referenced.
-            if !to_add_secret_dep.is_empty() {
-                ObjectDependency::insert_many(to_add_secret_dep.into_iter().map(|secret_id| {
-                    object_dependency::ActiveModel {
-                        oid: Set(secret_id.into()),
-                        used_by: Set(preferred_id),
-                        ..Default::default()
-                    }
-                }))
-                .exec(&txn)
-                .await?;
-            }
-            // Remove dependencies for secrets that are no longer referenced.
-            // This allows the secrets to be deleted after this source no longer uses them.
-            if !to_remove_secret_dep.is_empty() {
-                let _ = ObjectDependency::delete_many()
-                    .filter(
-                        object_dependency::Column::Oid
-                            .is_in(to_remove_secret_dep)
-                            .and(object_dependency::Column::UsedBy.eq(preferred_id)),
-                    )
-                    .exec(&txn)
-                    .await?;
-            }
-        }
-
-        let active_source_model = source::ActiveModel {
-            source_id: Set(source_id),
-            definition: Set(rewrite_sql.clone()),
-            with_properties: Set(options_with_secret.as_plaintext().clone().into()),
-            secret_ref: Set((!options_with_secret.as_secret().is_empty())
-                .then(|| SecretRef::from(options_with_secret.as_secret().clone()))),
-            ..Default::default()
-        };
-        Source::update(active_source_model).exec(&txn).await?;
-
-        if let Some(associate_table_id) = associate_table_id {
-            // update the associated table statement accordly
-            let active_table_model = table::ActiveModel {
-                table_id: Set(associate_table_id),
-                definition: Set(rewrite_sql),
-                ..Default::default()
-            };
-            Table::update(active_table_model).exec(&txn).await?;
-        }
-
-        let to_check_job_ids = vec![if let Some(associate_table_id) = associate_table_id {
-            // if updating table with connector, the fragment_id is table id
-            associate_table_id.as_job_id()
-        } else {
-            source_id.as_share_source_job_id()
-        }]
-        .into_iter()
-        .chain(dep_source_job_ids)
-        .collect_vec();
-
-        // update fragments
-        update_connector_props_fragments(
+        let (options_with_secret, associate_table_id) = apply_source_props_in_txn(
             &txn,
-            to_check_job_ids,
-            FragmentTypeFlag::Source,
-            |node, found| {
-                if let PbNodeBody::Source(node) = node
-                    && let Some(source_inner) = &mut node.source_inner
-                {
-                    source_inner.with_properties = options_with_secret.as_plaintext().clone();
-                    source_inner.secret_refs = options_with_secret.as_secret().clone();
-                    *found = true;
-                }
-            },
-            is_shared_source,
+            source_id,
+            alter_props,
+            alter_secret_refs,
+            skip_alter_on_fly_check,
         )
         .await?;
 
@@ -2971,36 +2797,7 @@ impl CatalogController {
     ) -> MetaResult<HashMap<String, String>> {
         let inner = self.inner.read().await;
         let txn = inner.db.begin().await?;
-
-        let (sink, _obj) = Sink::find_by_id(sink_id)
-            .find_also_related(Object)
-            .one(&txn)
-            .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Sink.as_str(), sink_id))?;
-        validate_sink_props(&sink, &props, &props.keys().cloned().collect_vec())?;
-        let definition = sink.definition.clone();
-        let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
-            .map_err(|e| SinkError::Config(anyhow!(e)))?
-            .try_into()
-            .unwrap();
-        if let Statement::CreateSink { stmt } = &mut stmt {
-            update_stmt_with_props(&mut stmt.with_properties.0, &props)?;
-        } else {
-            panic!("definition is not a create sink statement")
-        }
-        let mut new_config = sink.properties.clone().into_inner();
-        new_config.extend(props.clone());
-
-        let definition = stmt.to_string();
-        let active_sink = sink::ActiveModel {
-            sink_id: Set(sink_id),
-            properties: Set(risingwave_meta_model::Property(new_config.clone())),
-            definition: Set(definition),
-            ..Default::default()
-        };
-        Sink::update(active_sink).exec(&txn).await?;
-
-        update_sink_fragment_props(&txn, sink_id, new_config).await?;
+        apply_sink_props_in_txn(&txn, sink_id, &props, true).await?;
         let (sink, obj) = Sink::find_by_id(sink_id)
             .find_also_related(Object)
             .one(&txn)
@@ -3922,6 +3719,296 @@ pub struct FinishAutoRefreshSchemaSinkContext {
     pub original_sink_id: SinkId,
     pub columns: Vec<PbColumnCatalog>,
     pub new_log_store_table: Option<Box<PbTable>>,
+}
+
+/// Applies new connector properties to a source inside `txn`: the source catalog, its definition
+/// (and the one of its associated table), its secret dependencies and the source nodes of its
+/// fragments. Returns the resolved properties and the associated table, if any.
+///
+/// Also used offline, on a restored meta store (`restore-meta --clone-overrides`).
+pub(crate) async fn apply_source_props_in_txn(
+    txn: &DatabaseTransaction,
+    source_id: SourceId,
+    alter_props: BTreeMap<String, String>,
+    alter_secret_refs: BTreeMap<String, PbSecretRef>,
+    skip_alter_on_fly_check: bool,
+) -> MetaResult<(WithOptionsSecResolved, Option<TableId>)> {
+    let (source, _obj) = Source::find_by_id(source_id)
+        .find_also_related(Object)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id))?;
+    ensure_source_props_not_set_by_connection(txn, &source, &alter_props, &alter_secret_refs)
+        .await?;
+    let connector = source.with_properties.0.get_connector().unwrap();
+    let is_shared_source = source.is_shared();
+
+    let mut dep_source_job_ids: Vec<JobId> = Vec::new();
+    if !is_shared_source {
+        // mv using non-shared source holds a copy of source in their fragments
+        dep_source_job_ids = ObjectDependency::find()
+            .select_only()
+            .column(object_dependency::Column::UsedBy)
+            .filter(object_dependency::Column::Oid.eq(source_id))
+            .into_tuple()
+            .all(txn)
+            .await?;
+    }
+
+    // Validate that connector type is not being changed
+    if let Some(new_connector) = alter_props.get(UPSTREAM_SOURCE_KEY)
+        && new_connector != &connector
+    {
+        return Err(MetaError::invalid_parameter(format!(
+            "Cannot change connector type from '{}' to '{}'. Drop and recreate the source instead.",
+            connector, new_connector
+        )));
+    }
+
+    // Only check alter-on-fly restrictions for SQL ALTER SOURCE, not for admin risectl operations
+    if !skip_alter_on_fly_check {
+        let prop_keys: Vec<String> = alter_props
+            .keys()
+            .chain(alter_secret_refs.keys())
+            .cloned()
+            .collect();
+        risingwave_connector::allow_alter_on_fly_fields::check_source_allow_alter_on_fly_fields(
+            &connector, &prop_keys,
+        )?;
+    }
+
+    let mut options_with_secret = WithOptionsSecResolved::new(
+        source.with_properties.0.clone(),
+        source
+            .secret_ref
+            .map(|secret_ref| secret_ref.to_protobuf())
+            .unwrap_or_default(),
+    );
+    let altered_options_with_secret =
+        WithOptionsSecResolved::new(alter_props.clone(), alter_secret_refs.clone());
+    let (to_add_secret_dep, to_remove_secret_dep) =
+        options_with_secret.handle_update(alter_props, alter_secret_refs)?;
+
+    tracing::info!(
+        "applying new properties to source: source_id={}, options_with_secret={:?}",
+        source_id,
+        options_with_secret
+    );
+    // check if the alter-ed props are valid for each Connector
+    let _ = ConnectorProperties::extract(options_with_secret.clone(), true)?;
+    // todo: validate via source manager
+
+    let mut associate_table_id = None;
+
+    // can be source_id or table_id
+    // if updating an associated source, the preferred_id is the table_id
+    // otherwise, it is the source_id
+    let mut preferred_id = source_id.as_object_id();
+    let rewrite_sql = {
+        let definition = source.definition.clone();
+
+        let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
+            .map_err(|e| {
+                MetaError::from(MetaErrorInner::Connector(ConnectorError::from(
+                    anyhow!(e).context("Failed to parse source definition SQL"),
+                )))
+            })?
+            .try_into()
+            .unwrap();
+
+        match &mut stmt {
+            Statement::CreateSource { stmt } => {
+                let altered_sql_options =
+                    format_with_option_secret_resolved(txn, &altered_options_with_secret).await?;
+                merge_with_options(&mut stmt.with_properties.0, altered_sql_options);
+            }
+            Statement::CreateTable { with_options, .. } => {
+                let altered_sql_options =
+                    format_with_option_secret_resolved(txn, &altered_options_with_secret).await?;
+                merge_with_options(with_options, altered_sql_options);
+                associate_table_id = source.optional_associated_table_id;
+                preferred_id = associate_table_id.unwrap().as_object_id();
+            }
+            _ => unreachable!(),
+        }
+
+        stmt.to_string()
+    };
+
+    {
+        // Update secret dependencies atomically within the transaction.
+        // Add new dependencies for secrets that are newly referenced.
+        if !to_add_secret_dep.is_empty() {
+            ObjectDependency::insert_many(to_add_secret_dep.into_iter().map(|secret_id| {
+                object_dependency::ActiveModel {
+                    oid: Set(secret_id.into()),
+                    used_by: Set(preferred_id),
+                    ..Default::default()
+                }
+            }))
+            .exec(txn)
+            .await?;
+        }
+        // Remove dependencies for secrets that are no longer referenced.
+        // This allows the secrets to be deleted after this source no longer uses them.
+        if !to_remove_secret_dep.is_empty() {
+            let _ = ObjectDependency::delete_many()
+                .filter(
+                    object_dependency::Column::Oid
+                        .is_in(to_remove_secret_dep)
+                        .and(object_dependency::Column::UsedBy.eq(preferred_id)),
+                )
+                .exec(txn)
+                .await?;
+        }
+    }
+
+    let active_source_model = source::ActiveModel {
+        source_id: Set(source_id),
+        definition: Set(rewrite_sql.clone()),
+        with_properties: Set(options_with_secret.as_plaintext().clone().into()),
+        secret_ref: Set((!options_with_secret.as_secret().is_empty())
+            .then(|| SecretRef::from(options_with_secret.as_secret().clone()))),
+        ..Default::default()
+    };
+    Source::update(active_source_model).exec(txn).await?;
+
+    if let Some(associate_table_id) = associate_table_id {
+        // update the associated table statement accordly
+        let active_table_model = table::ActiveModel {
+            table_id: Set(associate_table_id),
+            definition: Set(rewrite_sql),
+            ..Default::default()
+        };
+        Table::update(active_table_model).exec(txn).await?;
+    }
+
+    let to_check_job_ids = vec![if let Some(associate_table_id) = associate_table_id {
+        // if updating table with connector, the fragment_id is table id
+        associate_table_id.as_job_id()
+    } else {
+        source_id.as_share_source_job_id()
+    }]
+    .into_iter()
+    .chain(dep_source_job_ids)
+    .collect_vec();
+
+    // update fragments
+    update_connector_props_fragments(
+        txn,
+        to_check_job_ids,
+        FragmentTypeFlag::Source,
+        |node, found| {
+            if let PbNodeBody::Source(node) = node
+                && let Some(source_inner) = &mut node.source_inner
+            {
+                source_inner.with_properties = options_with_secret.as_plaintext().clone();
+                source_inner.secret_refs = options_with_secret.as_secret().clone();
+                *found = true;
+            }
+        },
+        is_shared_source,
+    )
+    .await?;
+
+    Ok((options_with_secret, associate_table_id))
+}
+
+/// Applies new connector properties to a sink inside `txn`: the sink catalog, its definition and
+/// the sink nodes of its fragments. `validate` checks that the properties may be altered on the
+/// fly; the offline rewrite of a restored meta store (`restore-meta --clone-overrides`) skips it.
+pub(crate) async fn apply_sink_props_in_txn(
+    txn: &DatabaseTransaction,
+    sink_id: SinkId,
+    props: &BTreeMap<String, String>,
+    validate: bool,
+) -> MetaResult<()> {
+    let (sink, _obj) = Sink::find_by_id(sink_id)
+        .find_also_related(Object)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Sink.as_str(), sink_id))?;
+    if validate {
+        validate_sink_props(&sink, props, &props.keys().cloned().collect_vec())?;
+    }
+    let definition = sink.definition.clone();
+    let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
+        .map_err(|e| SinkError::Config(anyhow!(e)))?
+        .try_into()
+        .unwrap();
+    if let Statement::CreateSink { stmt } = &mut stmt {
+        update_stmt_with_props(&mut stmt.with_properties.0, props)?;
+    } else {
+        panic!("definition is not a create sink statement")
+    }
+    let mut new_config = sink.properties.clone().into_inner();
+    new_config.extend(props.clone());
+
+    let definition = stmt.to_string();
+    let active_sink = sink::ActiveModel {
+        sink_id: Set(sink_id),
+        properties: Set(risingwave_meta_model::Property(new_config.clone())),
+        definition: Set(definition),
+        ..Default::default()
+    };
+    Sink::update(active_sink).exec(txn).await?;
+
+    update_sink_fragment_props(txn, sink_id, new_config).await?;
+    Ok(())
+}
+
+/// Sets the rate limit of the sink nodes of a sink inside `txn`. Only for decoupled sinks.
+pub(crate) async fn apply_sink_rate_limit_in_txn(
+    txn: &DatabaseTransaction,
+    sink_id: SinkId,
+    rate_limit: Option<u32>,
+) -> MetaResult<()> {
+    let fragments: Vec<(FragmentId, i32, StreamNode)> = Fragment::find()
+        .select_only()
+        .columns([
+            fragment::Column::FragmentId,
+            fragment::Column::FragmentTypeMask,
+            fragment::Column::StreamNode,
+        ])
+        .filter(fragment::Column::JobId.eq(sink_id.as_job_id()))
+        .into_tuple()
+        .all(txn)
+        .await?;
+    let mut updated = 0;
+    for (id, mask, stream_node) in fragments {
+        if !FragmentTypeMask::from(mask).contains_any(FragmentTypeFlag::sink_rate_limit_fragments())
+        {
+            continue;
+        }
+        let mut stream_node = stream_node.to_protobuf();
+        let mut found = Ok(false);
+        visit_stream_node_mut(&mut stream_node, |node| {
+            if found.is_err() {
+                return;
+            }
+            match update_sink_node_rate_limit(node, rate_limit) {
+                Ok(true) => found = Ok(true),
+                Ok(false) => {}
+                Err(err) => found = Err(err),
+            }
+        });
+        if found? {
+            Fragment::update(fragment::ActiveModel {
+                fragment_id: Set(id),
+                stream_node: Set(StreamNode::from(&stream_node)),
+                ..Default::default()
+            })
+            .exec(txn)
+            .await?;
+            updated += 1;
+        }
+    }
+    if updated == 0 {
+        return Err(MetaError::invalid_parameter(format!(
+            "sink {sink_id} has no sink node to rate limit"
+        )));
+    }
+    Ok(())
 }
 
 async fn update_connector_props_fragments<F>(
