@@ -16,6 +16,7 @@ use risingwave_backup::MetaSnapshotId;
 use risingwave_backup::error::BackupResult;
 use risingwave_backup::meta_snapshot::{MetaSnapshot, Metadata};
 
+use crate::backup_restore::clone_overrides::CloneOverrides;
 use crate::backup_restore::restore::CloneBasePlan;
 
 pub mod v2;
@@ -40,4 +41,7 @@ pub trait Writer<S: Metadata> {
     /// Records the base layer of a cloned cluster in its system parameters and moves its object
     /// id sequence strictly above the base threshold. Must be called after `write`.
     async fn set_clone_base(&self, plan: &CloneBasePlan) -> BackupResult<()>;
+    /// Rewrites the connector properties of the restored catalog (see [`CloneOverrides`]).
+    /// Must be called after `write`. Returns one line per change.
+    async fn apply_clone_overrides(&self, overrides: &CloneOverrides) -> BackupResult<Vec<String>>;
 }

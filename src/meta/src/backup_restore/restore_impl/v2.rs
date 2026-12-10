@@ -24,6 +24,7 @@ use risingwave_backup::meta_snapshot_v2::{
 use risingwave_backup::storage::{MetaSnapshotStorage, MetaSnapshotStorageRef};
 use sea_orm::{DbErr, EntityTrait};
 
+use crate::backup_restore::clone_overrides::{CloneOverrides, apply_clone_overrides};
 use crate::backup_restore::restore::CloneBasePlan;
 use crate::backup_restore::restore_impl::{Loader, Writer};
 use crate::controller::SqlMetaStore;
@@ -209,6 +210,10 @@ impl Writer<MetadataV2> for WriterModelV2ToMetaStoreV2 {
 
     async fn set_clone_base(&self, plan: &CloneBasePlan) -> BackupResult<()> {
         set_clone_base_in_meta_store(&self.meta_store.conn, plan).await
+    }
+
+    async fn apply_clone_overrides(&self, overrides: &CloneOverrides) -> BackupResult<Vec<String>> {
+        apply_clone_overrides(&self.meta_store.conn, overrides).await
     }
 }
 

@@ -33,6 +33,7 @@ use risingwave_object_store::object::{CloneBaseLayer, build_remote_object_store}
 use risingwave_pb::hummock::{PbHummockVersionCheckpoint, PbHummockVersionCheckpointEnvelope};
 use thiserror_ext::AsReport;
 
+use crate::backup_restore::clone_overrides::CloneOverrides;
 use crate::backup_restore::restore_impl::v2::{LoaderV2, WriterModelV2ToMetaStoreV2};
 use crate::backup_restore::restore_impl::{Loader, Writer};
 use crate::backup_restore::utils::{get_backup_store, get_meta_store};
@@ -129,6 +130,13 @@ pub struct RestoreOpts {
     /// Costs a full listing of the parent's data directory.
     #[clap(long, default_value_t = false)]
     pub clone_base_scan_object_ids: bool,
+    /// JSON file of connector overrides applied to the restored catalog before the first start:
+    /// new properties of sources (and of the CDC tables created from them) and sinks, sink rate
+    /// limits. A clone uses it so that it never connects to the upstream systems of the cluster
+    /// it was taken from. See `src/meta/src/backup_restore/clone_overrides.rs` for the format.
+    /// The file may hold passwords: they are never printed.
+    #[clap(long, required = false)]
+    pub clone_overrides: Option<String>,
 }
 
 /// The base layer a cloned cluster reads from, decided at restore time.
@@ -368,6 +376,13 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
         return Err(BackupError::Other(anyhow::anyhow!("overwrite_hummock_storage_endpoint, overwrite_backup_storage_url, overwrite_backup_storage_directory must be set simultaneously".to_owned())));
     }
 
+    // Read the overrides first: a malformed file fails before anything is written.
+    let clone_overrides = opts
+        .clone_overrides
+        .as_deref()
+        .map(CloneOverrides::load)
+        .transpose()?;
+
     // Restore meta store.
     let target_snapshot = loader.load(target_id).await?;
     let clone_base = match plan_clone_base_location(opts, &target_snapshot.metadata)? {
@@ -462,6 +477,14 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
     }
     if let Some(plan) = &clone_base {
         writer.set_clone_base(plan).await?;
+    }
+    if let Some(overrides) = &clone_overrides {
+        let report = writer.apply_clone_overrides(overrides).await?;
+        for line in &report {
+            // Also on stdout: the clone tool records what was rewritten.
+            println!("clone override: {line}");
+            tracing::info!("clone override: {line}");
+        }
     }
 
     // Restore object store.
@@ -697,6 +720,14 @@ mod tests {
             assert!(*self.written.lock().unwrap());
             *self.clone_base.lock().unwrap() = Some(plan.clone());
             Ok(())
+        }
+
+        async fn apply_clone_overrides(
+            &self,
+            _overrides: &CloneOverrides,
+        ) -> BackupResult<Vec<String>> {
+            assert!(*self.written.lock().unwrap());
+            Ok(vec![])
         }
     }
 
