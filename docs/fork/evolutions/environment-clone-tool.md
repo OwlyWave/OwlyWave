@@ -59,6 +59,11 @@ rewrite is one transaction, after the restore of the snapshot.
 - Unknown keys are refused, so a typo cannot silently keep production. The restore prints one
   `clone override:` line per object with the names of the properties, never their values.
 
+The workers of the parent are removed from the restored meta store (`restore-meta --as-clone`):
+otherwise the meta node of the clone contacts the parent's compute nodes at their recorded
+addresses at its first start, takes over their control stream and sends the running parent into
+recovery (found by the end-to-end check with both clusters running).
+
 `database.name` is not overridden by the tool: a Neon branch keeps the database names. Network
 isolation (Neon IP allow list of production without the clone hosts) remains the defence in depth
 against a mistake in the overrides.
