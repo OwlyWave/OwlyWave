@@ -146,7 +146,7 @@ def source_id(rw, name):
     value = rw.value(
         "SELECT s.id FROM rw_catalog.rw_sources s JOIN rw_catalog.rw_schemas n ON s.schema_id = n.id "
         f"WHERE s.name = {quote_literal(rel)} AND n.name = {quote_literal(schema)} "
-        "AND s.connector = 'postgres-cdc' AND s.is_shared"
+        "AND lower(s.connector) = 'postgres-cdc' AND s.is_shared"
     )
     if value is None:
         raise RuntimeError(f"shared postgres-cdc source {name} not found")
