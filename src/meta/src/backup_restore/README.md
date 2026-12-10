@@ -40,6 +40,8 @@ meta store for a new cluster C, without copying P's Hummock objects.
   compactor) builds an overlay object store from them: reads of objects with id <= threshold go to
   the base layer; all other reads, and every write, delete and listing go to C's own directory. C
   refuses to write an object id <= threshold.
+- The parent's workers are removed from C's meta store: C's meta node would otherwise contact
+  P's nodes at their recorded addresses at its first start. C's nodes register anew.
 - C's GC (vacuum, full GC, time travel cleanup, backup deletion) only lists and deletes in C's own
   directory. It never deletes anything in the base layer.
 - **P must keep the backup** used for the restore as long as C reads from its base layer: the
