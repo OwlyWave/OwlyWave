@@ -98,6 +98,7 @@ PGDATABASE=${PGDATABASE:-postgres} psql -qtAc "DO 'BEGIN FOR i IN 1..60 LOOP EXI
 ----
 2
 
+
 query TTT
 select sink_name, decoupled, quiesced from rw_catalog.rw_sink_pause_status
 where sink_name like 'clone_cut_%' order by sink_name;
@@ -119,6 +120,7 @@ system ok
 python3 scripts/fork/clone_cut.py freeze --state /tmp/rw_clone_cut_refused.json --sinks clone_cut_coupled --sources clone_cut_src 2>&1 | grep -c "is not decoupled"
 ----
 1
+
 
 query I
 select count(*) from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id = s.id
@@ -149,6 +151,7 @@ PGDATABASE=${PGDATABASE:-postgres} psql -tAc "SELECT count(*) FROM public.clone_
 ----
 2
 
+
 # 2. The slot of the clone defines the cut L. (`test_decoding` here, to read it in SQL.)
 system ok
 PGDATABASE=${PGDATABASE:-postgres} psql -tAc "SELECT lsn FROM pg_create_logical_replication_slot('clone_cut_feed', 'test_decoding')" > /tmp/rw_clone_cut_lsn
@@ -162,16 +165,19 @@ python3 -c "import json; d = json.load(open('/tmp/rw_clone_cut_state.json')); pr
 ----
 cut True True True
 
+
 system ok
 python3 -c "import json; print(json.load(open('/tmp/rw_clone_cut_state.json'))['backup_id'])" | xargs -I{} env PGPASSWORD= psql -X -h "${RISEDEV_RW_FRONTEND_LISTEN_ADDRESS}" -p "${RISEDEV_RW_FRONTEND_PORT}" -U root -d dev -tAc "SELECT count(*) FROM rw_catalog.rw_meta_snapshot WHERE meta_snapshot_id = {}"
 ----
 1
+
 
 # The writer finishes while the source is fenced.
 system ok
 PGDATABASE=${PGDATABASE:-postgres} psql -qtAc "DO 'BEGIN FOR i IN 1..300 LOOP EXIT WHEN (SELECT count(*) FROM public.clone_cut) = 5000; PERFORM pg_sleep(1); END LOOP; END'; SELECT count(*) FROM public.clone_cut"
 ----
 5000
+
 
 sleep 5s
 
@@ -190,6 +196,7 @@ xargs -I{} env PGDATABASE=${PGDATABASE:-postgres} psql -tAc "SELECT min(id) = {}
 ----
 t
 
+
 # 4. Lift the fence and resume the sink: every row arrives, the sink writes its pending output.
 system ok
 python3 scripts/fork/clone_cut.py thaw --state /tmp/rw_clone_cut_state.json > /dev/null
@@ -203,6 +210,7 @@ system ok
 PGDATABASE=${PGDATABASE:-postgres} psql -qtAc "DO 'BEGIN FOR i IN 1..60 LOOP EXIT WHEN (SELECT count(*) FROM public.clone_cut_read) = 4; PERFORM pg_sleep(1); END LOOP; END'; SELECT count(*) FROM public.clone_cut_read"
 ----
 4
+
 
 query TT
 select decoupled, quiesced from rw_catalog.rw_sink_pause_status where sink_name = 'clone_cut_read_sink';
