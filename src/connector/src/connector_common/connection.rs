@@ -511,7 +511,7 @@ impl Connection for PostgresConnection {
             .simple_query("SELECT 1")
             .await
             .context("failed to query postgres")?;
-        // Only a budget set explicitly must be measurable: the default one fails open.
+        // Only a threshold set explicitly must be measurable: the default one fails open.
         if crate::sink::postgres_wal_retention::is_explicit_budget(
             self.0
                 .get(crate::sink::postgres_wal_retention::MAX_BYTES_OPTION)
