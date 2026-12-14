@@ -47,13 +47,37 @@ CREATE SINK s_f FROM f WITH (
     type = 'upsert', primary_key = 'id');
 ```
 
-- Only the slots of RisingWave count. Each Postgres CDC reader (a shared CDC source or a CDC
-  table, Debezium or native engine) records its `slot.name` (the one given, or the
-  `rw_cdc_<uuid>` that the frontend generates and stores in the catalog when none is given)
-  with its upstream (`hostname`, `port`, `database.name`) and credentials, in a registry of the
-  process, when it starts. The entry stays when the reader stops: a paused, failing or
-  recovering source is the one whose slot retains the most. A slot dropped with its source is no
-  longer in `pg_replication_slots` and counts for nothing.
+- Only the slots of RisingWave count, and they come from the catalog. The meta node lists the
+  Postgres CDC sources of the catalog (shared CDC sources and the sources of CDC tables, Debezium
+  or native engine, whatever the state of their jobs) and sends their slots to every compute
+  node through the notification channel of the compute nodes (`Info::CdcSlots`, the whole list
+  each time):
+  - in the snapshot that a compute node receives when it subscribes (at its start, and again
+    after a restart or a change of the meta node), read from the catalog at that moment;
+  - after each change: every notification of a source or of a database to the frontends (create,
+    alter, drop, drops by cascade) wakes a task of the meta node that reads the list again and
+    sends it when it differs from the last one sent; the task also reads it every 30 s, in case
+    a change went by another path. The lists are sent in order, the last one applied is the
+    latest.
+
+  For each source, only the properties that name the slot and connect to its upstream are sent:
+  `hostname`, `port`, `database.name`, `slot.name` (the one given, or the `rw_cdc_<uuid>` that
+  the frontend generates and stores in the catalog when none is given), `username`, `password`,
+  `ssl.mode`, `ssl.root.cert`, as the catalog has them (with the properties of a `CONNECTION`,
+  which the frontend merges into the source at `CREATE`). A property that is a secret is sent as
+  a reference to the secret, never in clear: the compute node resolves it with its own copy of
+  the secrets (the same channel distributes them), at each connection to the upstream, so that
+  an `ALTER SECRET` applies. A source whose secrets can not be resolved, or without host, port,
+  database or slot name, is skipped with a warning.
+
+  A source therefore counts on every compute node, wherever its actors run, and whether they
+  run or not: a paused, failing, rate-limited or recovering source is the one whose slot retains
+  the most. A dropped source leaves the list (its slot, dropped or not, no longer counts). The
+  readers of the sources play no part: until this change they recorded their slot in a registry
+  of their own process when they started, which a sink on another compute node never saw; this
+  registration was removed rather than kept beside the catalog, because an entry of a reader
+  never left the registry, so a dropped source whose slot survived it would have kept holding
+  the sinks of its process.
 - Same database: a slot counts for a target when its upstream is the same database of the same
   server. Host strings are not compared (aliases, addresses, a proxy): the monitor reads
   `SELECT system_identifier, current_database() FROM pg_control_system()` on the target, and on
@@ -100,7 +124,7 @@ CREATE SINK s_f FROM f WITH (
   state, and a warning is logged when the slot that retains the most turns `unreserved` (past the
   limit: the next checkpoint invalidates it) or `lost`. The threshold does not depend on them.
 - No cost without CDC source: as long as no CDC slot of RisingWave has an upstream database of
-  the name of the target (a scan of the registry of the process, in memory), the monitor opens no
+  the name of the target (a scan of the list of the compute node, in memory), the monitor opens no
   connection and runs no query; it connects when such a slot appears, and closes its connection
   when there is none. Since every Postgres sink has a budget by default, this keeps the sinks of
   databases without CDC source free of any extra connection; the cheap query alone would still
@@ -295,7 +319,12 @@ Candidate on `fork/postgres-sink-wal-retention-budget`.
   failure counted, the choice of the slots of RisingWave for a target (same identity under
   another host name counts, another server behind the same address or another database does
   not, unknown identity falls back to host, port and database, no slot counts nothing), the
-  registry of the CDC slots, the conversion of `pg_settings` values with every unit of a memory
+  slot of a source as the meta node sends it (only the properties of the slot and of its
+  connection, only their secret references, nothing for another connector), the list of the
+  compute node following the lists of the meta node (first list, a new source, an altered one
+  keeping the identity of its upstream and taking its new credentials, a dropped one, a source
+  without slot name skipped), a secret resolved at each connection (a source whose secret is not
+  known yet skipped, a changed secret applied), the conversion of `pg_settings` values with every unit of a memory
   setting (`-1` unlimited), the thresholds (95 % of the setting, the smaller explicit threshold,
   none for `-1` or `0`, resume at 80 % or the explicit resume size when it fits), `off` / `0` in
   any case or unit, which values count as an explicit budget, and no connection
@@ -321,18 +350,29 @@ Candidate on `fork/postgres-sink-wal-retention-budget`.
   again at the next poll, every row arrives; resetting it to `-1` gives no threshold (metrics 0
   and -1).
 
+- `e2e_test/sink/postgres_wal_retention_cluster.slt` and
+  `postgres_wal_retention_cluster_restart.slt`, run by the step `sink-wal-cluster` of the
+  validation (`scripts/selective_barriers/ci_validate.sh`, branch `fork/ci-validation`) on the
+  profile `selbar-on-2cn`: two compute nodes, one in the default resource group, one in the
+  resource group `wal_sinks`. A shared CDC source whose password is a secret, with its CDC table,
+  runs on the first node; a decoupled Postgres sink moved with `ALTER SINK ... SET
+  resource_group` runs on the second (both checked in `rw_actors`). The compute node of the sink
+  counts the slot (metric on port 1223), and 25MB of writes that the source does not capture hold
+  the sink there; `FLUSH` returns, nothing reaches Postgres; a change of the captured table moves
+  the slot and every row arrives. Then the step restarts the whole cluster (meta node included)
+  on the same data: the compute node of the sink counts the slot again, from the snapshot of
+  the meta node, and holds the sink again on new writes; the drop of the CDC table and of the
+  source removes the slot from its list (metrics `slots` and `held` back to 0) and the held sink
+  writes every row. `wal_retention.slt` still runs on a single compute node in the streaming
+  suite.
+
 ## Limits and risks
 
 - Only the slots of RisingWave are watched: a foreign slot that fills the WAL volume does not hold
   the sinks (by design; watch it with the usual Postgres monitoring).
-- The registry of the CDC slots is local to the process: in `risingwave standalone`, the
-  deployment of the fork, it sees every CDC source. In a cluster of several compute nodes, a sink
-  only sees the CDC sources whose readers ran on its own compute node since it started; a source
-  read on another node does not count there. Reading the slots from the catalog of the meta node
-  would lift this limit (there is no such call for a compute node today).
-- After a restart of the process, a slot counts once the reader of its source has started again
-  (both are rebuilt by the same recovery). A slot left behind by a dropped source still counts
-  while it exists in Postgres, if its source ran in the process since its start.
+- A new or dropped CDC source counts on the compute nodes once the meta node has sent the new
+  list: usually right after the notification of the change to the frontends, at the latest
+  30 s later.
 - A held sink does not truncate its log store, which grows in the storage of RisingWave for the
   duration of the hold.
 - The retained WAL is read every poll interval: the sinks overshoot the threshold by what they
