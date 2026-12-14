@@ -43,6 +43,7 @@ mod graph;
 mod no_shuffle;
 mod propagate;
 mod shadow;
+mod switch;
 #[cfg(test)]
 mod tests;
 
@@ -51,6 +52,7 @@ pub use shadow::{
     LowCutRead, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan, ShadowRefusal,
     relocate, staging_table_catalog,
 };
+pub use switch::{SwitchPlan, downstream_refusal, reachable_in_job};
 
 /// Position of an operator in a fragment graph: the fragment, then the path of input indices
 /// from the root node of the fragment (`StreamNode::input` indices).

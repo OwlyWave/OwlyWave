@@ -596,6 +596,44 @@ pub enum Command {
         /// Split ID -> offset (JSON-encoded based on connector type)
         split_offsets: HashMap<String, String>,
     },
+    /// Fork: a step of the switch-over of an in-place `ALTER MATERIALIZED VIEW`.
+    AlterInPlaceSwitch(AlterInPlaceSwitchStep),
+}
+
+/// Fork: one step of the switch-over of an in-place `ALTER MATERIALIZED VIEW` (lot 3 of
+/// `docs/fork/alter-view-in-place.md`). The ddl controller schedules `Install` then `Finish`,
+/// and commits the catalog once both are collected.
+#[derive(Debug, Clone)]
+pub enum AlterInPlaceSwitchStep {
+    /// Stops the replaced fragments of the view and the staging fragment of the shadow job,
+    /// moves the adopted fragments of the shadow job to the view, and puts a reconcile
+    /// fragment, never persisted, on the edge of the high cut.
+    Install(AlterInPlaceSwitchPlan),
+    /// Replaces the reconcile fragment with the direct edge from the producer to the consumer.
+    Finish(AlterInPlaceSwitchPlan),
+}
+
+/// The fragments and edges of the switch-over, with the global ids of the meta service.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceSwitchPlan {
+    pub view_job_id: JobId,
+    pub shadow_job_id: JobId,
+    pub replaced_fragments: Vec<FragmentId>,
+    pub adopted_fragments: Vec<FragmentId>,
+    pub staging_fragment: FragmentId,
+    pub producer_fragment: FragmentId,
+    pub consumer_fragment: FragmentId,
+    pub old_producer_fragment: FragmentId,
+    /// Id of the reconcile fragment, allocated by the ddl controller.
+    pub reconcile_fragment: FragmentId,
+    /// Root node of the reconcile fragment.
+    pub reconcile_node: PbStreamNode,
+    /// Edge from the producer to the reconcile fragment (that of the staging fragment).
+    pub staging_strategy: risingwave_pb::stream_plan::DispatchStrategy,
+    /// Edge of the high cut in the new plan.
+    pub high_cut_strategy: risingwave_pb::stream_plan::DispatchStrategy,
+    /// Context of the view, for the actors of the reconcile fragment.
+    pub ctx: crate::model::StreamContext,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -683,6 +721,14 @@ impl std::fmt::Display for Command {
                 }
                 ResumeBackfillTarget::Fragment(fragment_id) => {
                     write!(f, "ResumeBackfill: fragment={fragment_id}")
+                }
+            },
+            Command::AlterInPlaceSwitch(step) => match step {
+                AlterInPlaceSwitchStep::Install(plan) => {
+                    write!(f, "AlterInPlaceSwitch(install): {}", plan.view_job_id)
+                }
+                AlterInPlaceSwitchStep::Finish(plan) => {
+                    write!(f, "AlterInPlaceSwitch(finish): {}", plan.view_job_id)
                 }
             },
             Command::InjectSourceOffsets {

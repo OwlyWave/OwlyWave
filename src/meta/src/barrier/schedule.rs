@@ -259,7 +259,7 @@ impl BarrierScheduler {
     ///
     /// TODO: atomicity of multiple commands is not guaranteed.
     #[await_tree::instrument("run_commands({})", commands.iter().join(", "))]
-    async fn run_multiple_commands(
+    pub(crate) async fn run_multiple_commands(
         &self,
         database_id: DatabaseId,
         commands: Vec<Command>,

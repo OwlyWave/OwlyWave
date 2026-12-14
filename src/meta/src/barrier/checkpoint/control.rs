@@ -337,7 +337,8 @@ impl CheckpointControl {
                     | Command::LoadFinish { .. }
                     | Command::ResetSource { .. }
                     | Command::ResumeBackfill { .. }
-                    | Command::InjectSourceOffsets { .. } => {
+                    | Command::InjectSourceOffsets { .. }
+                    | Command::AlterInPlaceSwitch(_) => {
                         if cfg!(debug_assertions) {
                             panic!(
                                 "new database graph info can only be created for normal creating streaming job, but get command: {} {:?}",
@@ -1299,6 +1300,19 @@ impl DatabaseCheckpointControl {
                     anyhow!("cannot create streaming job with snapshot backfill when paused",)
                         .into(),
                 );
+            }
+            return Ok(());
+        }
+
+        // Fork: the switch-over of an in-place alteration is refused, without recovery, when
+        // the fragments it expects are not in place or when the stream is paused (the reconcile
+        // fragment would not merge before the finish step drops it).
+        if let Some(Command::AlterInPlaceSwitch(step)) = &command
+            && let Err(reason) = self.check_alter_in_place_switch(step)
+        {
+            warn!(%reason, "reject the switch-over of an in-place alteration");
+            if let Some(notifier) = notifier_start {
+                notifier.notify_start_failed(anyhow!(reason).into());
             }
             return Ok(());
         }

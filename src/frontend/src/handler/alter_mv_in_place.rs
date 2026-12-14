@@ -20,10 +20,12 @@
 //! it. With the session variable `alter_in_place`, `ALTER MATERIALIZED VIEW ... AS` builds the
 //! shadow of the alteration ([`ShadowPlan`]): the recomputed fragments, created next to the
 //! fragments in place as a separate streaming job whose table is the staging table of the high
-//! cut. The switch-over that would replace the old fragments with the shadow is not
-//! implemented yet: once the shadow has caught up, it is dropped and the statement fails with
-//! an explicit error, leaving the view unchanged. With `alter_in_place_keep_shadow`, the shadow
-//! is kept for inspection instead.
+//! cut. Once the shadow has caught up, the meta service switches the view to it in two
+//! consecutive barriers: the replaced fragments stop, the view adopts the recomputed fragments,
+//! and a reconcile of the stored copy with the staging table sends the diff to the kept
+//! fragments, which never restart. When the meta service refuses the switch-over, the shadow is
+//! dropped and the statement fails with the reason, leaving the view unchanged. With
+//! `alter_in_place_keep_shadow`, the shadow is kept for inspection and no switch-over happens.
 //!
 //! The matching runs in the frontend, against the fragments in place returned by the meta
 //! service (`ListTableFragments`). The algorithm itself lives in
@@ -197,7 +199,7 @@ fn not_supported(what: &str, detail: String) -> crate::error::RwError {
 }
 
 /// `ALTER MATERIALIZED VIEW name AS query` with `alter_in_place` enabled: builds the shadow of
-/// the alteration and waits until it has caught up. The switch-over is not implemented yet.
+/// the alteration, waits until it has caught up, then switches the view to it.
 pub async fn handle_alter_mv_in_place(
     handler_args: HandlerArgs,
     name: ObjectName,
@@ -255,7 +257,7 @@ pub async fn handle_alter_mv_in_place(
         graph: shadow_graph,
         mut staging_table,
         ..
-    } = match diff.build_shadow(graph, &options) {
+    } = match diff.build_shadow(graph.clone(), &options) {
         Ok(shadow) => {
             tracing::info!(
                 mv = %original.name,
@@ -272,12 +274,14 @@ pub async fn handle_alter_mv_in_place(
             ));
         }
     };
-    // Without the switch-over, the shadow is only useful until it has caught up, so the
-    // statement waits for it, unless the shadow is kept for inspection.
+    // The switch-over needs the shadow to have caught up, so the statement waits for it,
+    // unless the shadow is kept for inspection.
     if !keep_shadow {
         staging_table.create_type = PbCreateType::Foreground as i32;
     }
     let background = staging_table.create_type == PbCreateType::Background as i32;
+    // Dependencies of the new definition, for the switch-over.
+    let view_dependencies = dependencies.clone();
     // The DDL lock: the view cannot be dropped while its shadow exists.
     dependencies.insert(original.id.as_object_id());
 
@@ -325,20 +329,45 @@ pub async fn handle_alter_mv_in_place(
             .into());
     }
 
-    // No switch-over yet: drop the shadow and report.
+    // The switch-over: the meta service plans it again on its own view of the fragments and
+    // refuses it, with nothing changed, when it cannot be done safely. The shadow is dropped
+    // then, and the view keeps its old definition.
     let shadow = find_shadow(session.as_ref(), &original)?.ok_or_else(|| {
         ErrorCode::InternalError(format!("shadow \"{shadow_name}\" not found after creation"))
     })?;
-    session
-        .catalog_writer()?
-        .drop_materialized_view(shadow.id, false)
-        .await?;
-    Err(not_supported(
-        "switching to the new definition in place",
-        format!(
-            "the shadow \"{shadow_name}\" was built and caught up with its upstream, then \
-             dropped: the switch-over is not implemented yet. The view \"{}\" is unchanged.",
-            original.name
+    let catalog_writer = session.catalog_writer()?;
+    let switched = execute_with_long_running_notification(
+        catalog_writer.alter_materialized_view_in_place(
+            table,
+            graph,
+            shadow.id.as_job_id(),
+            view_dependencies,
         ),
+        &session,
+        "ALTER MATERIALIZED VIEW (in place, switch-over)",
+        LongRunningNotificationAction::DiagnoseBarrierLatency,
+    )
+    .await;
+    if let Err(e) = switched {
+        if let Err(drop_err) = catalog_writer
+            .drop_materialized_view(shadow.id, false)
+            .await
+        {
+            tracing::warn!(
+                error = %drop_err,
+                shadow = %shadow_name,
+                "failed to drop the shadow after a refused switch-over"
+            );
+        }
+        return Err(not_supported(
+            "switching to the new definition in place",
+            format!(
+                "{e}\nThe shadow \"{shadow_name}\" was dropped; the view \"{}\" is unchanged.",
+                original.name
+            ),
+        ));
+    }
+    Ok(PgResponse::empty_result(
+        StatementType::ALTER_MATERIALIZED_VIEW,
     ))
 }

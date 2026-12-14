@@ -32,9 +32,9 @@ use risingwave_pb::ddl_service::replace_job_plan::{
     ReplaceJob, ReplaceMaterializedView, ReplaceSink, ReplaceSource, ReplaceTable,
 };
 use risingwave_pb::ddl_service::{
-    PbTableJobType, StreamingJobResourceType, TableJobType, WaitVersion, alter_name_request,
-    alter_owner_request, alter_set_schema_request, alter_swap_rename_request,
-    create_connection_request, streaming_job_resource_type,
+    AlterMaterializedViewInPlace, PbTableJobType, StreamingJobResourceType, TableJobType,
+    WaitVersion, alter_name_request, alter_owner_request, alter_set_schema_request,
+    alter_swap_rename_request, create_connection_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::PbTableParallelism;
 use risingwave_pb::stream_plan::StreamFragmentGraph;
@@ -103,6 +103,17 @@ pub trait CatalogWriter: Send + Sync {
         &self,
         table: PbTable,
         graph: StreamFragmentGraph,
+    ) -> Result<()>;
+
+    /// Fork: switches the materialized view `table` (its new catalog) to the shadow job of an
+    /// in-place alteration, built from `graph`. Refused with nothing changed when the
+    /// switch-over cannot be done safely.
+    async fn alter_materialized_view_in_place(
+        &self,
+        table: PbTable,
+        graph: StreamFragmentGraph,
+        shadow_job_id: JobId,
+        dependencies: HashSet<ObjectId>,
     ) -> Result<()>;
 
     async fn create_table(
@@ -400,7 +411,34 @@ impl CatalogWriter for CatalogWriterImpl {
             .meta_client
             .replace_job(
                 graph,
-                ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView { table: Some(table) }),
+                ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView {
+                    table: Some(table),
+                    alter_in_place: None,
+                }),
+            )
+            .await?;
+
+        self.wait_version(version).await
+    }
+
+    async fn alter_materialized_view_in_place(
+        &self,
+        table: PbTable,
+        graph: StreamFragmentGraph,
+        shadow_job_id: JobId,
+        dependencies: HashSet<ObjectId>,
+    ) -> Result<()> {
+        let version = self
+            .meta_client
+            .replace_job(
+                graph,
+                ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView {
+                    table: Some(table),
+                    alter_in_place: Some(AlterMaterializedViewInPlace {
+                        shadow_job_id,
+                        dependencies: dependencies.into_iter().collect(),
+                    }),
+                }),
             )
             .await?;
 

@@ -58,6 +58,7 @@ impl ExecutorBuilder for ReconcileExecutorBuilder {
             old_copy,
             new_copy,
             params.config.developer.chunk_size,
+            node.merge_at_first_barrier,
         )?;
         Ok((params.info, exec).into())
     }

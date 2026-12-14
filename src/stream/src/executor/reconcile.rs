@@ -136,6 +136,7 @@ pub struct ReconcileExecutor<S: StateStore> {
     new_copy: ReconcileSide<S>,
     chunk_size: usize,
     output_data_types: Vec<DataType>,
+    merge_at_first_barrier: bool,
 }
 
 impl<S: StateStore> ReconcileExecutor<S> {
@@ -146,6 +147,7 @@ impl<S: StateStore> ReconcileExecutor<S> {
         old_copy: ReconcileSide<S>,
         new_copy: ReconcileSide<S>,
         chunk_size: usize,
+        merge_at_first_barrier: bool,
     ) -> StreamResult<Self> {
         let old_pk = old_copy.table.pk_serializer();
         let new_pk = new_copy.table.pk_serializer();
@@ -191,6 +193,7 @@ impl<S: StateStore> ReconcileExecutor<S> {
             new_copy,
             chunk_size: chunk_size.max(1),
             output_data_types,
+            merge_at_first_barrier,
         })
     }
 
@@ -203,6 +206,7 @@ impl<S: StateStore> ReconcileExecutor<S> {
             new_copy,
             chunk_size,
             output_data_types,
+            merge_at_first_barrier,
         } = self;
         let mut input = input.execute();
 
@@ -210,7 +214,10 @@ impl<S: StateStore> ReconcileExecutor<S> {
         // The merge runs only when the actor is created by the switch. After a recovery the
         // switch is either committed (the changelog was absorbed) or rolled back (this actor
         // does not exist any more), so a restarted actor only passes its input through.
-        let newly_added = first_barrier.is_newly_added(actor_ctx.id);
+        // The in-place switch creates the actor with an update mutation instead of an add
+        // mutation and sets `merge_at_first_barrier`: the meta never persists such a node, so
+        // a recovery never rebuilds it.
+        let newly_added = merge_at_first_barrier || first_barrier.is_newly_added(actor_ctx.id);
         let mut paused = first_barrier.is_pause_on_startup();
         let mut snapshot_barrier = (first_barrier.epoch, first_barrier.is_checkpoint());
         yield Message::Barrier(first_barrier);
@@ -546,6 +553,15 @@ mod tests {
         new_copy: ReconcileSide<MemoryStateStore>,
         chunk_size: usize,
     ) -> (MessageSender, BoxedMessageStream) {
+        new_executor_with_flag(old_copy, new_copy, chunk_size, false)
+    }
+
+    fn new_executor_with_flag(
+        old_copy: ReconcileSide<MemoryStateStore>,
+        new_copy: ReconcileSide<MemoryStateStore>,
+        chunk_size: usize,
+        merge_at_first_barrier: bool,
+    ) -> (MessageSender, BoxedMessageStream) {
         let types = old_copy.output_data_types();
         let (tx, source) = MockSource::channel();
         let schema = Schema::new(types.into_iter().map(Field::unnamed).collect());
@@ -556,6 +572,7 @@ mod tests {
             old_copy,
             new_copy,
             chunk_size,
+            merge_at_first_barrier,
         )
         .unwrap();
         (tx, Box::new(executor).execute())
@@ -922,6 +939,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_merge_at_first_barrier_with_update_mutation() {
+        // The in-place switch creates the actor with an update mutation: the flag of the node
+        // triggers the merge instead of the add mutation.
+        let store = MemoryStateStore::new();
+        let (old_table, new_table) = kv_tables(1);
+        old_table
+            .write(&store, test_epoch(1), &[row(vec![int(1), text("a")])], &[])
+            .await;
+        new_table
+            .write(&store, test_epoch(1), &[row(vec![int(1), text("b")])], &[])
+            .await;
+        let (tx, mut stream) = new_executor_with_flag(
+            old_table.side(&store, &[0, 1], &[0, 1]),
+            new_table.side(&store, &[0, 1], &[0, 1]),
+            16,
+            true,
+        );
+        tx.send_barrier(
+            Barrier::new_test_barrier(test_epoch(2))
+                .with_mutation(Mutation::Update(Default::default())),
+        );
+        tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
+        let messages = collect_until(&mut stream, test_epoch(3)).await;
+        assert!(matches!(&messages[0], Message::Barrier(b) if b.epoch.curr == test_epoch(2)));
+        assert_eq!(
+            debug(&records(&diff_chunks(&messages), 16)),
+            debug(&[upd(1, "a", "b")])
+        );
+    }
+
+    #[tokio::test]
     async fn test_paused_on_startup_merges_after_resume() {
         let store = MemoryStateStore::new();
         let (old_table, new_table) = kv_tables(1);
@@ -995,6 +1043,7 @@ mod tests {
                 old_table.side(&store, &[0, 1], &[0, 1]),
                 other_pk.side(&store, &[0, 1], &[0, 1]),
                 16,
+                false,
             )
             .is_err()
         );

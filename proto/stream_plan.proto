@@ -437,6 +437,10 @@ message ReconcileNode {
   ReconcileSide old_copy = 1;
   // The new version of the flow (the staging table built by the shadow).
   ReconcileSide new_copy = 2;
+  // Set by the switch-over, which creates the actor with an `Update` barrier: merge at the first
+  // barrier whatever its mutation. The meta service never persists a node with this flag: the
+  // fragment of the node is removed by the barrier that ends the switch-over.
+  bool merge_at_first_barrier = 3;
 }
 
 message ProjectNode {
