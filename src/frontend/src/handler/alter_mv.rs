@@ -156,6 +156,11 @@ fn gen_alter_mv_bound(
     emit_mode: Option<EmitMode>,
     original_catalog: &TableCatalog,
 ) -> Result<(TableCatalog, StreamFragmentGraph)> {
+    // Kept as in upstream's `handle_alter_mv_bound`, whose checks move here: other changes of
+    // the fork to these checks read the session under this name.
+    #[allow(unused_variables)]
+    let session = handler_args.session.clone();
+
     // TODO(alter-mv): use `ColumnIdGenerator` to generate IDs for MV columns, in order to
     // support schema changes.
     let (mut table, graph, _dependencies, _resource_group, refresh_interval_sec) = {
