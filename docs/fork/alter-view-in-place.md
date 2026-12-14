@@ -901,5 +901,34 @@ Les décisions déjà prises sont en section 1.
 | Lot | Branche de travail | État |
 |---|---|---|
 | 0. Appariement et coupes | `work/alter-view-in-place-matching` | en cours |
-| 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | en cours |
+| 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14, tests unitaires locaux verts ; suites complètes et clippy à passer sur `check/**` |
 | 1, 3, 4, puis 5 à 8 | | à faire |
+
+**Lot 2, ce qui est livré** ([reconcile.rs](../../src/stream/src/executor/reconcile.rs)) :
+
+- Nœud protobuf `ReconcileNode` (champ `reconcile = 300` de `StreamNode.node_body`, les
+  numéros à partir de 300 étant réservés aux nœuds du fork) avec deux `ReconcileSide` :
+  `old_copy` et `new_copy`, chacun avec son `StorageTableDesc`, les colonnes lues
+  (`column_ids`, pk obligatoire) et les `output_indices` vers les colonnes du consommateur.
+  Le planner ne le produit pas encore : aucun changement de comportement.
+- La fusion n'a lieu que si l'acteur est **nouvellement ajouté** par la première barrière
+  (`AddMutation`). Sinon (redémarrage après une bascule committée), l'exécuteur ne fait que
+  transmettre son entrée. Lecture au snapshot committé `B.prev`. La barrière de bascule doit
+  être un checkpoint, sinon erreur (l'attente du commit ne finirait jamais). Si le flux
+  démarre en pause, la fusion attend la barrière `Resume` et lit le snapshot d'avant elle.
+- Convention du changelog : Insert (clé seulement dans la nouvelle copie), Delete (clé
+  seulement dans l'ancienne), une paire U-/U+ dans le même chunk si les lignes projetées
+  diffèrent, rien si elles ont le même encodage de valeur (plus strict que l'égalité :
+  `1.0` et `1.00`, `0.0` et `-0.0` sont différents). Jamais Delete + Insert pour une même clé.
+- Mémoire : vnodes traités l'un après l'autre, deux itérateurs, une ligne courante par côté,
+  un constructeur de chunk d'au plus `chunk_size + 1` lignes, contre-pression par permis.
+- Tests : cas unitaires (vides, identiques, disjoints, mixtes, plusieurs vnodes, limites de
+  chunk, snapshot `B.prev`, différentiel projeté avec dispositions physiques différentes,
+  entrée vivante après la fusion, pause au démarrage, redémarrage, configurations refusées)
+  et test aléatoire reproductible de 400 cas : le changelog appliqué à l'ancienne copie
+  donne exactement la nouvelle, et il est minimal.
+
+Points laissés aux lots 1 et 3 : le signal « nouvellement ajouté » suppose que la bascule
+ajoute l'acteur par une `AddMutation` ; les deux tables doivent avoir la même clé de
+distribution (seuls la pk et les vnodes lus sont vérifiés) ; les watermarks reçus pendant
+une pause sont retenus puis émis après le changelog.
