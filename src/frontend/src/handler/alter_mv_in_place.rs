@@ -15,26 +15,138 @@
 //! Altering a materialized view in place, recomputing only the fragments that the new
 //! definition modifies (`docs/fork/alter-view-in-place.md`).
 //!
-//! This first step computes and reports the impact plan ([`AlterPlanDiff`]): matched and kept
-//! fragments, recomputed zone, cuts and reused state tables. It is reached only through
-//! `EXPLAIN ALTER MATERIALIZED VIEW ... AS` or the session variable `alter_in_place`; nothing
-//! is executed differently yet.
+//! The impact plan ([`AlterPlanDiff`]) gives the matched and kept fragments, the recomputed
+//! zone, the cuts and the reused state tables. `EXPLAIN ALTER MATERIALIZED VIEW ... AS` prints
+//! it. With the session variable `alter_in_place`, `ALTER MATERIALIZED VIEW ... AS` builds the
+//! shadow of the alteration ([`ShadowPlan`]): the recomputed fragments, created next to the
+//! fragments in place as a separate streaming job whose table is the staging table of the high
+//! cut. The switch-over that would replace the old fragments with the shadow is not
+//! implemented yet: once the shadow has caught up, it is dropped and the statement fails with
+//! an explicit error, leaving the view unchanged. With `alter_in_place_keep_shadow`, the shadow
+//! is kept for inspection instead.
 //!
 //! The matching runs in the frontend, against the fragments in place returned by the meta
 //! service (`ListTableFragments`). The algorithm itself lives in
 //! [`risingwave_common::util::alter_plan_diff`] and works on protobuf types only, so that the
 //! meta service can run it again on its own view of the fragments when it executes the
-//! alteration.
+//! switch-over.
+//!
+//! Concurrent DDL: the shadow depends on the view, so the view cannot be dropped without
+//! `CASCADE` (which drops the shadow too) while the shadow exists; a second alteration of the
+//! view, in place or not, is refused while its shadow exists. Cancelling the alteration
+//! (`Ctrl-C`, or `DROP MATERIALIZED VIEW` / `CANCEL JOBS` on a shadow created in the
+//! background) drops the shadow like any streaming job being created.
+
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use pgwire::pg_response::{PgResponse, StatementType};
-use risingwave_common::util::alter_plan_diff::{AlterPlanDiff, PlanGraph};
-use risingwave_sqlparser::ast::{ExplainOptions, ObjectName, Query};
+use risingwave_common::catalog::ObjectId;
+use risingwave_common::util::alter_plan_diff::{
+    AlterPlanDiff, PlanGraph, ShadowOptions, ShadowPlan,
+};
+use risingwave_pb::catalog::{PbCreateType, PbTable};
+use risingwave_pb::ddl_service::streaming_job_resource_type;
+use risingwave_pb::stream_plan::PbStreamFragmentGraph;
+use risingwave_sqlparser::ast::{ExplainOptions, Ident, ObjectName, Query};
 
 use super::alter_mv::{fetch_mv_catalog_for_alter, gen_alter_mv_plan};
 use super::explain::ExplainRow;
+use super::util::{LongRunningNotificationAction, execute_with_long_running_notification};
 use super::{HandlerArgs, RwPgResponse, RwPgResponseBuilderExt};
+use crate::TableCatalog;
 use crate::error::{ErrorCode, Result};
+use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
+use crate::session::SessionImpl;
 use crate::utils::explain_stream_graph;
+
+/// Suffix of the name of the shadow of an in-place alteration.
+pub const SHADOW_NAME_SUFFIX: &str = "__alter_in_place_shadow";
+
+/// Name of the shadow of an in-place alteration of the view `mv_name`.
+pub fn shadow_name(mv_name: &str) -> String {
+    format!("{mv_name}{SHADOW_NAME_SUFFIX}")
+}
+
+/// The shadow of an in-place alteration of `mv`, if one exists (being created or kept).
+fn find_shadow(session: &SessionImpl, mv: &TableCatalog) -> Result<Option<Arc<TableCatalog>>> {
+    let reader = session.env().catalog_reader().read_guard();
+    let schema = reader.get_schema_by_id(mv.database_id, mv.schema_id)?;
+    Ok(schema
+        .get_any_table_by_name(&shadow_name(&mv.name))
+        .cloned())
+}
+
+/// DDL lock of an in-place alteration: refuses to alter the view `mv` while the shadow of an
+/// in-place alteration of it exists. Never fires when `alter_in_place` has not been used.
+pub fn check_no_alter_in_place_in_progress(session: &SessionImpl, mv: &TableCatalog) -> Result<()> {
+    if let Some(shadow) = find_shadow(session, mv)? {
+        return Err(ErrorCode::PermissionDenied(format!(
+            "an in-place alteration of \"{}\" is in progress: its shadow \"{}\" exists. \
+             Wait for it, or drop the shadow to cancel it.",
+            mv.name, shadow.name
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// The new plan of an in-place alteration and its impact plan.
+struct AlterInPlacePlan {
+    diff: AlterPlanDiff,
+    original: Arc<TableCatalog>,
+    table: PbTable,
+    graph: PbStreamFragmentGraph,
+    dependencies: HashSet<ObjectId>,
+}
+
+/// Plans the new definition of the materialized view `name` and computes its impact plan
+/// against the fragments in place.
+async fn gen_alter_in_place_plan(
+    handler_args: HandlerArgs,
+    name: ObjectName,
+    new_query: Box<Query>,
+) -> Result<AlterInPlacePlan> {
+    let session = handler_args.session.clone();
+    let original = fetch_mv_catalog_for_alter(session.as_ref(), &name)?;
+    let (table, graph, dependencies) = gen_alter_mv_plan(handler_args, name, new_query, &original)?;
+    let table = table.to_prost();
+
+    let job_id = original.id.as_job_id();
+    let mut in_place = session
+        .env()
+        .meta_client()
+        .list_table_fragments(&[job_id])
+        .await?;
+    let refused = |reason: String| AlterInPlacePlan {
+        diff: AlterPlanDiff::refused(reason),
+        original: original.clone(),
+        table: table.clone(),
+        graph: graph.clone(),
+        dependencies: dependencies.clone(),
+    };
+    let Some(in_place) = in_place.remove(&job_id) else {
+        return Ok(refused(
+            "the fragments in place are not available".to_owned(),
+        ));
+    };
+    let old = match PlanGraph::from_table_fragment_info(&in_place) {
+        Ok(old) => old,
+        Err(e) => return Ok(refused(format!("fragments in place: {}", e.0))),
+    };
+    let new = match PlanGraph::from_fragment_graph(&graph, Some(&table)) {
+        Ok(new) => new,
+        Err(e) => return Ok(refused(format!("new plan: {}", e.0))),
+    };
+    let diff = AlterPlanDiff::compute(&old, &new);
+    Ok(AlterInPlacePlan {
+        diff,
+        original,
+        table,
+        graph,
+        dependencies,
+    })
+}
 
 /// Computes the impact plan of altering the materialized view `name` to `new_query`.
 /// With `verbose`, also returns the new fragment graph after the `NoShuffle` insertions.
@@ -44,41 +156,12 @@ async fn gen_alter_plan_diff(
     new_query: Box<Query>,
     verbose: bool,
 ) -> Result<(AlterPlanDiff, Option<String>)> {
-    let session = handler_args.session.clone();
-    let original_catalog = fetch_mv_catalog_for_alter(session.as_ref(), &name)?;
-    let (table, mut graph) = gen_alter_mv_plan(handler_args, name, new_query, &original_catalog)?;
-    let table = table.to_prost();
-
-    let job_id = original_catalog.id.as_job_id();
-    let mut in_place = session
-        .env()
-        .meta_client()
-        .list_table_fragments(&[job_id])
-        .await?;
-    let Some(in_place) = in_place.remove(&job_id) else {
-        return Ok((
-            AlterPlanDiff::refused("the fragments in place are not available"),
-            None,
-        ));
-    };
-
-    let old = match PlanGraph::from_table_fragment_info(&in_place) {
-        Ok(old) => old,
-        Err(e) => {
-            return Ok((
-                AlterPlanDiff::refused(format!("fragments in place: {}", e.0)),
-                None,
-            ));
-        }
-    };
-    let new = match PlanGraph::from_fragment_graph(&graph, Some(&table)) {
-        Ok(new) => new,
-        Err(e) => {
-            return Ok((AlterPlanDiff::refused(format!("new plan: {}", e.0)), None));
-        }
-    };
-    let diff = AlterPlanDiff::compute(&old, &new);
-
+    let AlterInPlacePlan {
+        diff,
+        table,
+        mut graph,
+        ..
+    } = gen_alter_in_place_plan(handler_args, name, new_query).await?;
     let graph_text = if verbose {
         diff.apply_no_shuffle_insertions(&mut graph)
             .map_err(|e| ErrorCode::InternalError(e.0))?;
@@ -109,21 +192,153 @@ pub async fn handle_explain_alter_mv(
         .into())
 }
 
-/// `ALTER MATERIALIZED VIEW name AS query` with `alter_in_place` enabled. The execution of an
-/// in-place alteration is not implemented yet: report the impact plan and refuse.
+fn not_supported(what: &str, detail: String) -> crate::error::RwError {
+    ErrorCode::NotSupported(what.to_owned(), detail).into()
+}
+
+/// `ALTER MATERIALIZED VIEW name AS query` with `alter_in_place` enabled: builds the shadow of
+/// the alteration and waits until it has caught up. The switch-over is not implemented yet.
 pub async fn handle_alter_mv_in_place(
     handler_args: HandlerArgs,
     name: ObjectName,
     new_query: Box<Query>,
 ) -> Result<RwPgResponse> {
-    let (diff, _) = gen_alter_plan_diff(handler_args, name, new_query, false).await?;
-    Err(ErrorCode::NotSupported(
-        "executing ALTER MATERIALIZED VIEW in place".to_owned(),
-        format!(
-            "only the impact plan is available for now (EXPLAIN ALTER MATERIALIZED VIEW ... AS ...); \
-             unset alter_in_place to use the default behavior.\n{}",
-            diff.explain_lines().join("\n")
+    let session = handler_args.session.clone();
+    let keep_shadow = session.config().alter_in_place_keep_shadow();
+    let AlterInPlacePlan {
+        diff,
+        original,
+        table,
+        graph,
+        mut dependencies,
+    } = gen_alter_in_place_plan(handler_args, name.clone(), new_query.clone()).await?;
+
+    if original.name.ends_with(SHADOW_NAME_SUFFIX) {
+        return Err(not_supported(
+            "altering the shadow of an in-place alteration",
+            "alter the original materialized view instead".to_owned(),
+        ));
+    }
+    check_no_alter_in_place_in_progress(session.as_ref(), &original)?;
+    let plan_text = || diff.explain_lines().join("\n");
+    if !diff.is_supported() {
+        return Err(not_supported(
+            "altering this materialized view in place",
+            format!(
+                "unset alter_in_place to use the default behavior.\n{}",
+                plan_text()
+            ),
+        ));
+    }
+    if diff.is_unchanged() {
+        return Err(not_supported(
+            "switching to the new definition in place",
+            format!(
+                "the new definition has the same plan: nothing to recompute, and updating the \
+                 definition alone is not implemented yet.\n{}",
+                plan_text()
+            ),
+        ));
+    }
+    let shadow_name = shadow_name(&original.name);
+    let options = ShadowOptions {
+        job_table: &table,
+        name: shadow_name.clone(),
+        definition: format!(
+            "CREATE MATERIALIZED VIEW {} AS {}",
+            Ident::from_real_value(&shadow_name),
+            new_query
         ),
-    )
-    .into())
+        vnode_count: original.vnode_count() as u32,
+    };
+    let ShadowPlan {
+        graph: shadow_graph,
+        mut staging_table,
+        ..
+    } = match diff.build_shadow(graph, &options) {
+        Ok(shadow) => {
+            tracing::info!(
+                mv = %original.name,
+                "building the shadow of an in-place alteration:\n{}\n{}",
+                plan_text(),
+                shadow.explain_lines().join("\n")
+            );
+            shadow
+        }
+        Err(e) => {
+            return Err(not_supported(
+                "building the shadow of this in-place alteration",
+                format!("{e}\n{}", plan_text()),
+            ));
+        }
+    };
+    // Without the switch-over, the shadow is only useful until it has caught up, so the
+    // statement waits for it, unless the shadow is kept for inspection.
+    if !keep_shadow {
+        staging_table.create_type = PbCreateType::Foreground as i32;
+    }
+    let background = staging_table.create_type == PbCreateType::Background as i32;
+    // The DDL lock: the view cannot be dropped while its shadow exists.
+    dependencies.insert(original.id.as_object_id());
+
+    {
+        let _job_guard =
+            session
+                .env()
+                .creating_streaming_job_tracker()
+                .guard(CreatingStreamingJobInfo::new(
+                    session.session_id(),
+                    original.database_id,
+                    original.schema_id,
+                    shadow_name.clone(),
+                ));
+        let catalog_writer = session.catalog_writer()?;
+        execute_with_long_running_notification(
+            catalog_writer.create_materialized_view(
+                staging_table,
+                shadow_graph,
+                dependencies,
+                streaming_job_resource_type::ResourceType::Regular(true),
+                false,
+                None,
+            ),
+            &session,
+            "ALTER MATERIALIZED VIEW (in place, shadow)",
+            LongRunningNotificationAction::MonitorBackfillJob,
+        )
+        .await?;
+    }
+
+    if keep_shadow {
+        return Ok(PgResponse::builder(StatementType::ALTER_MATERIALIZED_VIEW)
+            .notice(format!(
+                "the shadow \"{shadow_name}\" of the in-place alteration of \"{}\" was {} and \
+                 is kept (alter_in_place_keep_shadow); the view is unchanged. Drop the shadow \
+                 with DROP MATERIALIZED VIEW.",
+                original.name,
+                if background {
+                    "created in the background"
+                } else {
+                    "built and has caught up"
+                },
+            ))
+            .into());
+    }
+
+    // No switch-over yet: drop the shadow and report.
+    let shadow = find_shadow(session.as_ref(), &original)?.ok_or_else(|| {
+        ErrorCode::InternalError(format!("shadow \"{shadow_name}\" not found after creation"))
+    })?;
+    session
+        .catalog_writer()?
+        .drop_materialized_view(shadow.id, false)
+        .await?;
+    Err(not_supported(
+        "switching to the new definition in place",
+        format!(
+            "the shadow \"{shadow_name}\" was built and caught up with its upstream, then \
+             dropped: the switch-over is not implemented yet. The view \"{}\" is unchanged.",
+            original.name
+        ),
+    ))
 }

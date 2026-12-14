@@ -1,0 +1,313 @@
+# Shadow of an in-place alteration of a materialized view (`alter_in_place`, lot 1 of
+# docs/fork/alter-view-in-place.md): the recomputed fragments are built next to the running ones,
+# with a staging table in the format of the stored copy of the high cut. The switch-over is not
+# implemented yet: by default the shadow is dropped once it has caught up and the statement
+# fails; `alter_in_place_keep_shadow` keeps it as `<view>__alter_in_place_shadow`.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table t1 (k int, a int);
+
+statement ok
+create table t2 (k int, b int);
+
+statement ok
+insert into t1 select x % 50, x from generate_series(1, 500) t(x);
+
+statement ok
+insert into t2 select x % 50, x from generate_series(1, 500) t(x);
+
+# A filter directly under the table of the view: the high cut is the input of `Materialize`, and
+# the staging table has the format of the table of the view.
+statement ok
+create materialized view mv_filter as select k, a from t1 where a > 100;
+
+# A filter under a join: the high cut is the right input of the join, and the staging table has
+# the format of the right side of the join.
+statement ok
+create materialized view mv_join as
+select t1.k, t1.a, s.b from t1 join (select k, b from t2 where b > 100) s on t1.k = s.k;
+
+query I
+select count(*) from mv_filter;
+----
+400
+
+######## Default: the shadow is built, then dropped, and the view is unchanged.
+
+statement ok
+set alter_in_place = true;
+
+statement error the switch-over is not implemented yet
+alter materialized view mv_filter as select k, a from t1 where a > 300;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query I
+select count(*) from mv_filter;
+----
+400
+
+query TT
+show create materialized view mv_filter;
+----
+public.mv_filter CREATE MATERIALIZED VIEW mv_filter AS SELECT k, a FROM t1 WHERE a > 100
+
+######## Refusals.
+
+# The output of the view changes (lot 6).
+statement error changing the output signature is not supported yet
+alter materialized view mv_filter as select k, a::bigint as a from t1 where a > 300;
+
+# The same plan: nothing to recompute.
+statement error nothing to recompute
+alter materialized view mv_filter as select k, a from t1 where a > 100;
+
+######## Shadow kept for inspection: high cut on the table of the view.
+
+statement ok
+set alter_in_place_keep_shadow = true;
+
+statement ok
+alter materialized view mv_filter as select k, a from t1 where a > 300;
+
+# The staging table holds what a view with the new definition would hold: no row (with its
+# multiplicity) differs.
+statement ok
+create materialized view fresh_filter as select k, a from t1 where a > 300;
+
+query I
+select count(*) from mv_filter__alter_in_place_shadow;
+----
+200
+
+query I
+select count(*) from
+  (select k, a, count(*) as n from mv_filter__alter_in_place_shadow group by k, a) x
+  full join (select k, a, count(*) as n from fresh_filter group by k, a) y
+  on x.k = y.k and x.a = y.a and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+# The view itself is unchanged.
+query I
+select count(*) from mv_filter;
+----
+400
+
+# The shadow follows the changes of its upstream.
+statement ok
+insert into t1 select x % 50, x from generate_series(501, 600) t(x);
+
+statement ok
+delete from t1 where a between 301 and 320;
+
+query I
+select count(*) from
+  (select k, a, count(*) as n from mv_filter__alter_in_place_shadow group by k, a) x
+  full join (select k, a, count(*) as n from fresh_filter group by k, a) y
+  on x.k = y.k and x.a = y.a and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mv_filter__alter_in_place_shadow;
+----
+280
+
+# DDL lock: the view cannot be altered or dropped while its shadow exists.
+statement error in-place alteration of "mv_filter" is in progress
+alter materialized view mv_filter as select k, a from t1 where a > 400;
+
+statement ok
+set alter_in_place = false;
+
+statement error in-place alteration of "mv_filter" is in progress
+alter materialized view mv_filter as select k, a from t1 where a > 400;
+
+statement error
+drop materialized view mv_filter;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+drop materialized view mv_filter__alter_in_place_shadow;
+
+statement ok
+drop materialized view fresh_filter;
+
+######## Shadow kept for inspection: high cut on the right side of a join.
+
+statement ok
+alter materialized view mv_join as
+select t1.k, t1.a, s.b from t1 join (select k, b from t2 where b > 300) s on t1.k = s.k;
+
+# The staging table has the columns of the right input of the join (the stored copy).
+query TT
+select c.name, c.data_type from rw_columns c join rw_materialized_views m on c.relation_id = m.id
+where m.name = 'mv_join__alter_in_place_shadow' and not c.is_hidden order by c.position;
+----
+t2_k integer
+t2_b integer
+t2__row_id serial
+
+statement ok
+create materialized view fresh_right as select k, b from t2 where b > 300;
+
+query I
+select count(*) from
+  (select t2_k as k, t2_b as b, count(*) as n from mv_join__alter_in_place_shadow group by t2_k, t2_b) x
+  full join (select k, b, count(*) as n from fresh_right group by k, b) y
+  on x.k = y.k and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+insert into t2 select x % 50, x from generate_series(501, 550) t(x);
+
+query I
+select count(*) from
+  (select t2_k as k, t2_b as b, count(*) as n from mv_join__alter_in_place_shadow group by t2_k, t2_b) x
+  full join (select k, b, count(*) as n from fresh_right group by k, b) y
+  on x.k = y.k and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view mv_join__alter_in_place_shadow;
+
+statement ok
+drop materialized view fresh_right;
+
+######## Catch-up under concurrent inserts: the shadow is created in the background, slowly.
+
+statement ok
+set background_ddl = true;
+
+statement ok
+set backfill_rate_limit = 50;
+
+statement ok
+alter materialized view mv_filter as select k, a from t1 where a > 300;
+
+statement ok
+insert into t1 select x % 50, x from generate_series(601, 700) t(x);
+
+statement ok
+delete from t1 where a between 321 and 330;
+
+statement ok
+wait;
+
+statement ok
+set background_ddl = false;
+
+statement ok
+set backfill_rate_limit = default;
+
+statement ok
+create materialized view fresh_filter as select k, a from t1 where a > 300;
+
+query I
+select count(*) from
+  (select k, a, count(*) as n from mv_filter__alter_in_place_shadow group by k, a) x
+  full join (select k, a, count(*) as n from fresh_filter group by k, a) y
+  on x.k = y.k and x.a = y.a and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view mv_filter__alter_in_place_shadow;
+
+statement ok
+drop materialized view fresh_filter;
+
+######## Cancel: dropping a shadow that is being built cancels the alteration cleanly.
+
+statement ok
+set background_ddl = true;
+
+statement ok
+set backfill_rate_limit = 0;
+
+statement ok
+alter materialized view mv_filter as select k, a from t1 where a > 300;
+
+query I
+select count(*) from rw_ddl_progress where ddl_statement like '%mv_filter__alter_in_place_shadow%';
+----
+1
+
+statement ok
+drop materialized view mv_filter__alter_in_place_shadow;
+
+query I
+select count(*) from rw_ddl_progress where ddl_statement like '%mv_filter__alter_in_place_shadow%';
+----
+0
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+set background_ddl = false;
+
+statement ok
+set backfill_rate_limit = default;
+
+statement ok
+set alter_in_place_keep_shadow = false;
+
+# The view still works and a new alteration can start.
+statement ok
+insert into t1 values (1, 1000);
+
+query I
+select count(*) from mv_filter where a = 1000;
+----
+1
+
+statement error the switch-over is not implemented yet
+alter materialized view mv_filter as select k, a from t1 where a > 300;
+
+######## With the variable off, ALTER MATERIALIZED VIEW behaves as upstream.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+alter materialized view mv_filter as select k, a from t1 where a > 300;
+
+query TT
+show create materialized view mv_filter;
+----
+public.mv_filter CREATE MATERIALIZED VIEW mv_filter AS SELECT k, a FROM t1 WHERE a > 300
+
+# Historical rows are not recomputed by the upstream alteration.
+query I
+select count(*) from mv_filter where a <= 300;
+----
+200
+
+statement ok
+drop materialized view mv_join;
+
+statement ok
+drop materialized view mv_filter;
+
+statement ok
+drop table t1;
+
+statement ok
+drop table t2;

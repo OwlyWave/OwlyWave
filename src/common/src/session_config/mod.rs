@@ -564,12 +564,20 @@ pub struct SessionConfig {
     upsert_dml: bool,
 
     /// Alter materialized views in place, recomputing only the fragments that the new
-    /// definition modifies. Experimental and not executable yet: when enabled,
-    /// `ALTER MATERIALIZED VIEW ... AS` reports the in-place plan (as
-    /// `EXPLAIN ALTER MATERIALIZED VIEW ... AS` does) instead of replacing the view.
+    /// definition modifies. Experimental and not complete yet: when enabled,
+    /// `ALTER MATERIALIZED VIEW ... AS` builds the recomputed fragments next to the running
+    /// ones (the shadow) and waits until they catch up, then drops them and reports that the
+    /// switch-over is not implemented yet; the view is not changed.
     /// Defaults to false, which keeps the upstream behavior.
     #[parameter(default = false)]
     alter_in_place: bool,
+
+    /// For tests of `alter_in_place`: keep the shadow of an in-place alteration instead of
+    /// dropping it once it has caught up, as a materialized view named
+    /// `<view>__alter_in_place_shadow` that holds the staging table. With `background_ddl`, the
+    /// alteration then returns as soon as the shadow is created. Defaults to false.
+    #[parameter(default = false)]
+    alter_in_place_keep_shadow: bool,
 }
 
 fn check_iceberg_engine_connection(val: &str) -> Result<(), String> {
