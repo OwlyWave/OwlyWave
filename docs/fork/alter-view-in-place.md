@@ -894,6 +894,14 @@ Les décisions déjà prises sont en section 1.
   script de reconstruction (jalon 1), il faudra baser cette branche sur
   `fork/selective-barriers` (colonne « Continues » de [branches.md](branches.md)).
 
+- **Autres points de contact avec l'intégration** (lot 4) : `fork/upstream-sink-fixes`
+  considère une mise à jour entre lignes égales mais non identiques (`1.0` → `1.00`) comme
+  un vrai changement. La compaction avec débordement doit suivre la même règle : dans la
+  fusion, `is_no_op_update` (`src/stream/src/executor/sink/compaction_spill.rs`) appelle
+  `risingwave_common::row::identical`, qui n'existe pas sur le tag. La même fusion ajoute
+  l'argument `None` à `process_msg` dans le test `test_upsert_input_retains_delete` de
+  cette branche.
+
 ### 14.2 Tests de non-régression
 
 | Niveau | Ce qui est vérifié | Où |
