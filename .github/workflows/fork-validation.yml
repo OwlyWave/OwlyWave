@@ -180,6 +180,7 @@ jobs:
       cdc_postgres: ${{ steps.cdc_postgres.outcome }}
       sink_chaos: ${{ steps.sink_chaos.outcome }}
       sink_final_delete: ${{ steps.sink_final_delete.outcome }}
+      sink_wal_cluster: ${{ steps.sink_wal_cluster.outcome }}
       udf: ${{ steps.udf.outcome }}
       snapshot_backfill_recovery: ${{ steps.snapshot_backfill_recovery.outcome }}
     steps:
@@ -232,6 +233,11 @@ jobs:
         id: sink_final_delete
         if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
         run: scripts/selective_barriers/ci_validate.sh sink-final-delete
+
+      - name: WAL limit of a Postgres sink and a CDC source on two compute nodes (SLT)
+        id: sink_wal_cluster
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: scripts/selective_barriers/ci_validate.sh sink-wal-cluster
 
       - name: User-defined functions and their purity options (SLT)
         id: udf
@@ -435,6 +441,7 @@ jobs:
           CDC_POSTGRES: ${{ needs.connectors.outputs.cdc_postgres || 'skipped' }}
           SINK_CHAOS: ${{ needs.connectors.outputs.sink_chaos || 'skipped' }}
           SINK_FINAL_DELETE: ${{ needs.connectors.outputs.sink_final_delete || 'skipped' }}
+          SINK_WAL_CLUSTER: ${{ needs.connectors.outputs.sink_wal_cluster || 'skipped' }}
           SUITE: ${{ needs.suite.outputs.suite || 'skipped' }}
           STREAMING_JOBS: ${{ needs.streaming.result }}
           STREAMING_MERGE: ${{ steps.streaming.outcome }}
@@ -463,6 +470,7 @@ jobs:
             echo "| Postgres CDC with both engines (SLT) | $CDC_POSTGRES |"
             echo "| Decoupled sink chaos | $SINK_CHAOS |"
             echo "| Final delete of a Postgres upsert sink | $SINK_FINAL_DELETE |"
+            echo "| WAL limit of a Postgres sink, two compute nodes | $SINK_WAL_CLUSTER |"
             echo "| Suite with chaos | $SUITE |"
             echo "| Streaming SLT ($STREAMING_SHARDS shards) | $(joined "$STREAMING_JOBS" "$STREAMING_MERGE") |"
             echo "| Batch SLT ($BATCH_SHARDS shards) | $(joined "$BATCH_JOBS" "$BATCH_MERGE") |"

@@ -86,3 +86,29 @@ selbar-cf12:
     - use: frontend
       port: 4577
     - use: compactor
+
+# Selective barriers on, two compute nodes: one in the default resource group (metrics on port
+# 1222), one in the resource group `wal_sinks` (metrics on port 1223). For the tests of a sink and
+# a source on different compute nodes.
+selbar-on-2cn:
+  config-path: scripts/selective_barriers/selective-on.toml
+  env:
+    RUST_LOG: "info,risingwave_meta::barrier::checkpoint::selective=debug"
+  steps:
+    - use: opendal
+      engine: fs
+    - use: sqlite
+    - use: meta-node
+      meta-backend: sqlite
+    - use: compute-node
+      port: 5687
+      exporter-port: 1222
+      parallelism: 4
+    - use: compute-node
+      port: 5688
+      exporter-port: 1223
+      parallelism: 4
+      resource-group: "wal_sinks"
+    - use: frontend
+      port: 4577
+    - use: compactor
