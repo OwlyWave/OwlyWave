@@ -416,6 +416,29 @@ message CompactionResolverNode {
   uint64 compaction_task_id = 6;
 }
 
+// One side of a `ReconcileNode`: a stored copy of a flow, read at a committed snapshot.
+message ReconcileSide {
+  // The table holding the copy. Both sides of a reconcile node must have the same primary key
+  // (types and orders) and the same distribution.
+  plan_common.StorageTableDesc table_desc = 1;
+  // Ids of the columns read from the table, in read order. Must include every primary key column.
+  repeated int32 column_ids = 2;
+  // Positions, in the read columns, of the columns emitted by the node (the columns the consumer
+  // of the edge reads). Both sides must produce the same output types.
+  repeated uint32 output_indices = 3;
+}
+
+// Fork (alter a view in place): placed on the edge of a high cut. When its actor is newly added,
+// it merges, vnode by vnode, the old stored copy of the flow and the new version written by the
+// shadow, both read at the committed snapshot of the epoch before its first barrier, and emits
+// the changelog that turns the old copy into the new one. It then passes its input through.
+message ReconcileNode {
+  // The old stored copy of the flow (MV table, join side, agg result...).
+  ReconcileSide old_copy = 1;
+  // The new version of the flow (the staging table built by the shadow).
+  ReconcileSide new_copy = 2;
+}
+
 message ProjectNode {
   repeated expr.ExprNode select_list = 1;
   // this two field is expressing a list of usize pair, which means when project receives a
@@ -1240,6 +1263,8 @@ message StreamNode {
     IcebergWithPkIndexWriterNode iceberg_with_pk_index_writer = 156;
     IcebergWithPkIndexPositionDeleteMergerNode iceberg_with_pk_index_position_delete_merger = 157;
     CompactionResolverNode compaction_resolver = 159;
+    // Fork: numbers from 300 up are kept for fork nodes, away from upstream's next numbers.
+    ReconcileNode reconcile = 300;
   }
   // The id for the operator. This is local per mview.
   // TODO: should better be a uint32.
