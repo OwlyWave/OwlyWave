@@ -344,6 +344,16 @@ impl CatalogWriter for MockCatalogWriter {
         Ok(())
     }
 
+    async fn alter_materialized_view_in_place(
+        &self,
+        _table: PbTable,
+        _graph: StreamFragmentGraph,
+        _shadow_job_id: JobId,
+        _dependencies: HashSet<ObjectId>,
+    ) -> Result<()> {
+        unreachable!()
+    }
+
     async fn replace_materialized_view(
         &self,
         mut table: PbTable,
