@@ -1,0 +1,905 @@
+# Modifier une vue en place sans tout recalculer en aval
+
+> Statut : conception validée le 2026-12-09. Développement commencé le 2026-12-14 sur la
+> branche `fork/alter-view-in-place` (section 14).
+
+## 1. Résumé
+
+On veut pouvoir écrire `ALTER VIEW v AS …`, `CREATE OR REPLACE VIEW v AS …` ou
+`ALTER MATERIALIZED VIEW mv AS …` sur un objet qui a des descendants, **sans reconstruire
+toute la descendance**, et en recalculant le moins possible.
+
+Le travail se fait sur le **graphe global des fragments de streaming**, pas MV par MV :
+
+1. **Vue simple** : elle n'a pas d'état. Sa nouvelle définition est reportée dans les plans
+   de chaque MV qui l'intègre, directement ou par d'autres vues simples.
+2. **Appariement** : les nouveaux plans sont comparés aux fragments en place. Un fragment
+   inchangé continue de tourner tel quel, avec ses acteurs et ses états. Seuls les fragments
+   modifiés sont recalculés.
+3. **Propagation par arête** : on suit les arêtes de sortie des fragments modifiés. Si la
+   signature d'une arête change, le fragment consommateur est recalculé à son tour. Sinon,
+   la propagation s'arrête au premier endroit où le flux est **stocké en entier** (table de
+   MV, côté de jointure, résultats d'agrégat…). On y calcule le différentiel entre l'ancienne
+   et la nouvelle version du flux, puis on l'injecte dans le consommateur comme un flux de
+   changements ordinaire.
+4. **Ombre puis bascule** : les fragments recalculés sont d'abord construits à côté (une
+   « ombre »). Puis, dans **une seule époque**, ils remplacent les anciens, les différentiels
+   sont calculés, et l'aval les absorbe entièrement.
+
+La frontière entre MV n'a donc rien de particulier. C'est une arête comme une autre entre le
+fragment Materialize d'une MV et le fragment de scan de sa consommatrice. Une MV en aval
+n'est recalculée qu'en partie, seulement sur les fragments que la modification atteint
+vraiment.
+
+Décisions prises le 2026-12-09 :
+
+| Sujet | Décision |
+|---|---|
+| Granularité | **Fragments** pour l'exécution (ombre, remplacement, rebranchement). **Tables d'état** pour décider ce qu'on recalcule et ce qu'on garde (section 4.3). |
+| Publication | **Atomique** : le différentiel et tout le travail qu'il déclenche en aval tiennent dans une seule époque. Aucun lecteur, sink transactionnel ni souscription ne voit d'état intermédiaire. **Pas de limite de taille** : l'époque déborde sur le stockage objet au lieu de s'accumuler en mémoire (section 7.3). |
+| Nom et identifiant | Le nom d'une MV est toujours conservé. Son identifiant est conservé quand la signature de sa sortie ne change pas, et change sinon (section 8). |
+| Ordre de réalisation | Recalcul partiel dans un seul job d'abord, puis propagation entre jobs (section 12). |
+| V2 | Plusieurs modifications dans une **transaction DDL** (`BEGIN` / `COMMIT` / `ROLLBACK`), pour mettre en commun ombres, différentiels et bascule (section 11). |
+| Upstream | Conception proposable upstream, même si on ne la propose probablement pas : pas de dépendance au code propre au fork, briques upstream réutilisées, point d'entrée `ALTER MATERIALIZED VIEW AS` d'upstream. |
+
+## 2. Vocabulaire
+
+| Terme | Sens |
+|---|---|
+| **Fragment** | Chaîne d'opérateurs exécutée sans échange réseau, répliquée en acteurs. C'est l'unité que le meta sait créer, remplacer et rebrancher. |
+| **Arête** | Lien entre deux fragments : échange hash, broadcast ou `NoShuffle`, y compris entre le Materialize d'une MV et le scan de sa consommatrice. |
+| **Signature d'une arête** | Les propriétés du flux sur lesquelles le consommateur a été planifié (section 4.2). |
+| **Arête stockée** | Arête dont le flux est persisté en entier dans une table d'état : la table de la MV, le côté d'une jointure, les résultats d'un agrégat… (section 4.1). |
+| **Fragment modifié** | Fragment du nouveau plan sans équivalent exact parmi les fragments en place. |
+| **Coupe basse** | Arête stockée qui alimente la zone recalculée. L'ombre lit son snapshot plutôt que de recalculer en dessous. |
+| **Coupe haute** | Arête stockée à signature inchangée où la zone recalculée s'arrête. Le différentiel y est calculé, puis injecté dans le consommateur. |
+| **Zone recalculée** | Les fragments compris entre les coupes basses et les coupes hautes. |
+| **Ombre** | Les fragments de la zone recalculée, construits à côté des anciens et alimentés par les coupes basses. |
+| **Staging** | Table où l'ombre écrit la nouvelle version du flux d'une coupe haute, au format de l'ancienne copie stockée. |
+| **Bascule** | L'époque unique, entre les barrières `B` et `B+1`, où l'ombre remplace les anciens fragments et où tout le différentiel est publié puis absorbé. |
+| **Réconciliation** | Pendant la bascule, le calcul du différentiel entre la copie stockée et le staging, vnode par vnode, et son injection dans le consommateur. |
+
+## 3. Ce qui existe déjà
+
+| Brique | Où | Ce qu'on en garde |
+|---|---|---|
+| `ALTER MATERIALIZED VIEW … AS` (réservé aux builds debug) | [alter_mv.rs](../../src/frontend/src/handler/alter_mv.rs), [mod.rs:1213](../../src/frontend/src/handler/mod.rs#L1213) | Remplace le plan d'une MV **en réutilisant tous ses états internes**, sans rien recalculer, et seulement si la table est identique. Les anciennes lignes ne sont pas recalculées : ce n'est pas la solution. On garde le point d'entrée SQL, la vérification de compatibilité et l'appel `replace_materialized_view`. |
+| Réaffectation des tables internes | [fragment.rs](../../src/meta/src/stream/stream_graph/fragment.rs) (`TODO(alter-mv)`, `fit_internal_table_ids_with_mapping`) | Donne les tables d'état de l'ancien job au nouveau. À étendre en réaffectation partielle, table par table. |
+| Remplacement de job (`ReplaceStreamJob`) | [command.rs](../../src/meta/src/barrier/command.rs), [ddl_controller.rs](../../src/meta/src/rpc/ddl_controller.rs) | Remplace **tous** les fragments d'un job en une barrière, en gardant son identifiant, et rebranche l'amont et l'aval. Base de la bascule, à restreindre aux seuls fragments modifiés. |
+| Mutations de barrière `AddMutation` et `UpdateMutation` | [stream_plan.proto](../../proto/stream_plan.proto) | Ajoutent des dispatchers à n'importe quel acteur, ajoutent ou retirent des acteurs aval, rebranchent les merges. Le runtime sait donc déjà remplacer une partie seulement des fragments d'un graphe. |
+| Snapshot backfill | [snapshot_backfill/](../../src/stream/src/executor/backfill/snapshot_backfill) | Lit un snapshot figé puis le change log Hummock de sa table amont (`batch_iter_log_with_pk_bounds`), sans freiner l'amont. Base de la lecture des coupes basses. |
+| Arrangement backfill | [arrangement_backfill.rs](../../src/stream/src/executor/backfill/arrangement_backfill.rs) | Lit le snapshot d'une table et, en parallèle, le flux vivant de son fragment producteur. Variante de lecture des coupes basses (section 6.3). |
+| Débordement d'une époque non committée | [spiller.rs](../../src/storage/src/hummock/event_handler/uploader/spiller.rs), `mem_table_spill_threshold`, `max_dirty_groups_heap_size` du HashAgg | Une époque peut dépasser la mémoire. C'est ce qui permet une bascule atomique sans limite de taille (section 7.3). |
+| MV « refreshable » : staging et table de progression | [materialize.rs](../../src/stream/src/executor/mview/materialize.rs), [refresh_progress_table.rs](../../src/stream/src/executor/mview/refresh_progress_table.rs) | Calcule déjà un différentiel par marquage puis balayage. Sert de modèle. Sa table de progression est inutile avec une bascule atomique, puisqu'un crash annule toute l'époque. |
+| Conflit `Overwrite` dans Materialize | [cache.rs](../../src/stream/src/executor/mview/cache.rs) | Émet U-/U+ quand la clé existe, **même pour une ligne identique**. Il faudra un mode « rien si identique ». |
+| `output_indices` des dispatchers et des scans | [stream_plan.proto](../../proto/stream_plan.proto) | Déjà utilisé par `ALTER TABLE ADD COLUMN` pour qu'un consommateur ignore une colonne ajoutée. Absorbe les évolutions compatibles (section 4.2). |
+| `ALTER … SWAP WITH` | [alter_swap_rename.rs](../../src/frontend/src/handler/alter_swap_rename.rs) | Échange de noms dans le catalogue. Sert quand la sortie d'une MV change de signature (section 8). |
+
+## 4. Modèle : le graphe de fragments
+
+### 4.1 Arêtes stockées
+
+Tout le mécanisme repose sur un fait simple : on ne peut calculer un différentiel que là où
+l'ancienne version d'un flux existe en entier. Selon l'opérateur, cette copie se trouve
+du côté du producteur (sa sortie) ou du consommateur (son entrée) :
+
+| Opérateur | Ce que son état contient | Arête stockée |
+|---|---|---|
+| Materialize | sa sortie complète, par pk | sortie (la table de la MV) |
+| HashJoin | chaque entrée complète, par clé de jointure + pk (colonnes utiles seulement) | chaque entrée |
+| DynamicFilter | l'entrée gauche complète | entrée gauche |
+| OverWindow | les partitions d'entrée complètes | entrée |
+| HashAgg / SimpleAgg | la table de résultats (une ligne par groupe) | sortie |
+| GroupTopN / TopN | au moins les N premiers par groupe | sortie (dérivable) |
+| Agrégats à entrée matérialisée (`min`, `max`, `string_agg`…) | une partie des colonnes de l'entrée | non (copie partielle) |
+| AppendOnlyDedup | les clés seulement | non |
+| Project, Filter, Union, Exchange | rien | non |
+| États nettoyés par watermark ou TTL | une copie tronquée | non |
+
+Une copie partielle (colonnes élaguées) convient tant que le nouveau plan ne lit pas
+d'autres colonnes.
+
+### 4.2 Signature d'une arête
+
+Le consommateur d'une arête a été planifié en supposant certaines propriétés du flux. La
+signature les regroupe :
+
+| Élément | Pourquoi le consommateur en dépend |
+|---|---|
+| Colonnes : nom, type, `column_id`, colonnes cachées | Les opérateurs référencent les colonnes par position, les scans par id. |
+| Clé de flux et ordre | Les clés de flux et les clés d'état du consommateur en sont dérivées. |
+| Distribution : clés de hachage, nombre de vnodes, type d'échange | Un échange `NoShuffle` n'est valide que si le producteur est déjà distribué comme il faut. |
+| Append-only | Le consommateur a pu choisir des opérateurs append-only, qui ne savent pas traiter une suppression. |
+| Colonnes de watermark | Le consommateur nettoie son état selon ces watermarks. |
+| Mode d'émission (EOWC) | Change la forme du flux. |
+
+La compatibilité se juge **selon l'usage du consommateur** :
+
+| Changement | Consommateur qui n'utilise pas la colonne | Consommateur qui l'utilise |
+|---|---|---|
+| Colonne ajoutée | compatible (`output_indices`) | sans objet |
+| Colonne supprimée | compatible (`output_indices`) | recalcul |
+| Type de colonne changé | compatible | recalcul |
+| Clé de flux, distribution, append-only | recalcul | recalcul |
+
+Le nouveau plan doit **reproduire** ces propriétés sur les arêtes qu'on veut garder, même si
+le planner aurait choisi autrement. En particulier, le Materialize garde la pk, la
+distribution et les `column_id` d'origine (le `TODO(alter-mv)` sur le `ColumnIdGenerator`
+dans [alter_mv.rs](../../src/frontend/src/handler/alter_mv.rs) va dans ce sens). La pk
+d'origine doit rester une clé du nouveau résultat : la clé de flux dérivée du nouveau plan
+doit être incluse dans ses colonnes.
+
+### 4.3 Pourquoi les fragments, et pourquoi les tables d'état
+
+| Granularité | Recalcul | Exécution |
+|---|---|---|
+| MV | Grossier : une MV en aval dont l'entrée change de signature est recalculée en entier, même ses branches que la modification n'atteint pas. | Simple : un job entier à la fois. |
+| Opérateur | Fin. | Impossible tel quel : les opérateurs d'un fragment sont chaînés dans le même acteur. |
+| **Fragment pour l'exécution, table d'état pour le recalcul** | Fin : on garde chaque table d'état dont le contenu attendu ne change pas. | Le meta crée, remplace et rebranche des fragments, et les mutations de barrière le permettent déjà (section 3). |
+
+Pour combiner les deux, on aligne les coupes sur des limites de fragments. Quand une coupe
+tombe au milieu d'un fragment, le nouveau plan insère à cet endroit un échange `NoShuffle`,
+qui ne change pas la distribution et coûte peu. L'ancien fragment est alors remplacé par
+deux fragments. Ses tables d'état sont gardées si leur contenu attendu ne change pas, et
+seule la partie modifiée est recalculée.
+
+Les acteurs des fragments inchangés ne sont **jamais redémarrés**. Leurs caches restent
+chauds, ce qui raccourcit l'époque de bascule, donc le gel de la base (section 7.3).
+
+## 5. Calcul de la zone recalculée
+
+### 5.1 Appariement des fragments
+
+1. On replanifie chaque MV touchée avec l'**ancien plan comme gabarit** : le planner garde
+   l'ordre des jointures, les échanges et les choix d'opérateurs partout où la nouvelle
+   définition le permet. Sans ce mode, une petite modification SQL peut réordonner tout le
+   plan, et l'appariement ne trouve presque rien en commun.
+2. On calcule une empreinte pour chaque fragment, de bas en haut. Elle couvre ses opérateurs
+   (type, expressions, schémas, clés), le format de ses tables d'état et les empreintes des
+   fragments qui l'alimentent. Pour une entrée qui vient d'un autre job, on prend l'identité
+   du fragment producteur.
+3. Un fragment du nouveau plan dont l'empreinte existe en place est **apparié** : il reste
+   tel quel. Les autres sont des fragments modifiés.
+4. Dans un fragment modifié, chaque table d'état dont le sous-plan d'alimentation a la même
+   empreinte, avec le même format, est **réutilisable**. Exemple : une jointure dont un seul
+   côté change garde l'autre côté.
+
+L'appariement est la partie la plus risquée : une erreur réutilise un état qui ne correspond
+pas au nouveau plan, et le résultat est faux. L'empreinte doit donc être stricte, et en cas
+de doute on n'apparie pas.
+
+### 5.2 Propagation
+
+```mermaid
+flowchart TD
+    start([Fragments modifiés])
+    out[Arête de sortie]
+    sig{Signature<br/>inchangée ?}
+    stored{Arête<br/>stockée ?}
+    up[Coupe haute]
+    grow[Consommateur<br/>recalculé]
+    in[Arête d'entrée]
+    instored{Arête<br/>stockée ?}
+    low[Coupe basse]
+    down[Producteur<br/>recalculé]
+
+    start -->|pour chaque| out
+    out --> sig
+    sig -->|oui| stored
+    sig -->|non| grow
+    stored -->|oui| up
+    stored -->|non| grow
+    grow -->|boucle| out
+    start -->|pour chaque| in
+    grow -->|aussi| in
+    in --> instored
+    instored -->|oui| low
+    instored -->|non| down
+    down -->|boucle| in
+
+    classDef step fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
+    classDef ask fill:#b45309,stroke:#78350f,color:#ffffff
+    classDef stop fill:#7e22ce,stroke:#581c87,color:#ffffff
+    class start,out,grow,in,down step
+    class sig,stored,instored ask
+    class up,low stop
+```
+
+- **Vers le haut** : une arête de sortie s'arrête en coupe haute si sa signature est
+  inchangée **et** si elle est stockée. Si elle n'est pas stockée, il n'y a rien à comparer :
+  le consommateur est recalculé jusqu'à la prochaine arête stockée, même si la signature ne
+  change pas.
+- **Vers le bas** : chaque entrée d'un fragment recalculé qui vient d'un fragment inchangé
+  doit être lisible en entier. Si elle est stockée, c'est une coupe basse : l'ombre lit son
+  snapshot, éventuellement dans l'ancienne table d'état du consommateur (par exemple l'ancien
+  côté droit d'une jointure). Sinon, le producteur est recalculé aussi, jusqu'à une arête
+  stockée ou une table.
+- **Entre jobs** : la propagation traverse les arêtes Materialize → scan comme les autres.
+  Une MV en aval n'est recalculée que sur les fragments atteints.
+- **`SELECT *`** : un consommateur qui replanifie un `SELECT *` garde la **liste de colonnes
+  d'origine**, comme PostgreSQL qui développe `*` à la création. Sans cela, une colonne
+  ajoutée changerait toutes les signatures en aval.
+- **Résultat** : un plan d'impact complet, calculé **avant** de toucher à quoi que ce soit.
+  `EXPLAIN ALTER …` affiche les fragments gardés, recalculés, les tables réutilisées, les
+  coupes et une estimation du volume à recalculer.
+
+### 5.3 Exemple entre deux MV
+
+`mv_a` passe d'une ligne par client à une ligne par (client, contrat) : sa clé primaire
+change. `mv_b` joint `mv_a` à un agrégat lourd des ventes par région, puis compte par
+segment :
+
+```sql
+CREATE MATERIALIZED VIEW mv_b AS
+SELECT a.segment, count(*) AS n, sum(s.total) AS total
+FROM mv_a a
+JOIN (SELECT region, sum(amount) AS total FROM ventes GROUP BY region) s USING (region)
+GROUP BY a.segment;
+```
+
+```mermaid
+flowchart LR
+    subgraph ja [mv_a]
+        a1[Scan clients]
+        a2[Materialize]
+    end
+    subgraph jb [mv_b]
+        b1[Scan mv_a]
+        v1[Scan ventes]
+        v2[HashAgg région]
+        b2[HashJoin]
+        b3[HashAgg segment]
+    end
+    aval[Aval de mv_b]
+
+    a1 -->|pk changée| a2
+    a2 -->|pk changée| b1
+    b1 -->|côté gauche| b2
+    v1 -->|ventes| v2
+    v2 -->|côté droit gardé| b2
+    b2 -->|jointure| b3
+    b3 -->|différentiel| aval
+
+    classDef keep fill:#475569,stroke:#1e293b,color:#ffffff
+    classDef recompute fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
+    classDef cut fill:#7e22ce,stroke:#581c87,color:#ffffff
+    classDef delta fill:#15803d,stroke:#14532d,color:#ffffff
+    class v1,v2 keep
+    class a1,a2,b1,b2 recompute
+    class b3 cut
+    class aval delta
+
+    style ja fill:#1d4ed81a,stroke:#1d4ed8
+    style jb fill:#7e22ce1a,stroke:#7e22ce
+```
+
+| Couleur | Rôle |
+|---|---|
+| Gris | Gardé tel quel : acteurs et états intacts. |
+| Bleu | Recalculé dans l'ombre. |
+| Violet | Recalculé, avec une coupe haute à sa sortie : le différentiel y est calculé. |
+| Vert | Reçoit seulement le différentiel et le traite de façon incrémentale. |
+
+- La signature de la sortie de `mv_a` change (clé primaire). `mv_a` est donc remplacée
+  (section 8), et le scan de `mv_b` est recalculé.
+- La clé du côté gauche de la jointure change aussi : la jointure est recalculée. Son
+  **côté droit** est alimenté par le même sous-plan qu'avant (agrégat des ventes par
+  région). C'est une coupe basse : l'ombre de la jointure lit l'ancien état droit, au lieu de
+  relancer l'agrégat sur toute la table `ventes`. Les fragments de l'agrégat des ventes ne
+  sont pas touchés.
+- Le dernier agrégat produit toujours une ligne par segment, avec les mêmes colonnes : la
+  sortie de `mv_b` garde sa signature. C'est la coupe haute. La réconciliation compare la
+  table de `mv_b` au staging et publie le différentiel à l'aval.
+- À la granularité MV, on aurait recalculé tout `mv_b`, y compris l'agrégat des ventes.
+
+### 5.4 Exemple dans un seul fragment
+
+```mermaid
+flowchart BT
+    subgraph keep [Inchangé : états gardés]
+        t1[(t1)]
+        agg[HashAgg]
+        t2[(t2)]
+    end
+    subgraph shadow [Ombre : seul recalcul]
+        f[Filter x > 20]
+        stg[(Staging)]
+    end
+    subgraph above [Inchangé au-dessus]
+        rec{Réconciliation}
+        join[HashJoin]
+        mat[Materialize]
+    end
+
+    t1 -->|flux vivant| agg
+    agg -->|entrée gauche| join
+    t2 -->|snapshot + log| f
+    f -->|écrit| stg
+    stg -->|nouvelle copie| rec
+    rec -->|différentiel| join
+    join -->|changements| mat
+
+    classDef base fill:#475569,stroke:#1e293b,color:#ffffff
+    classDef recompute fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
+    classDef frontier fill:#7e22ce,stroke:#581c87,color:#ffffff
+    classDef delta fill:#15803d,stroke:#14532d,color:#ffffff
+    class t1,t2,agg base
+    class f,stg recompute
+    class rec frontier
+    class join,mat delta
+
+    style keep fill:#4755691a,stroke:#475569
+    style shadow fill:#1d4ed81a,stroke:#1d4ed8
+    style above fill:#15803d1a,stroke:#15803d
+```
+
+Ancienne définition : `Filter x > 10`. Nouvelle définition : `Filter x > 20`.
+
+- La coupe basse est la table `t2`. La coupe haute est l'**entrée droite de la jointure** :
+  son état contient exactement l'ancienne sortie du filtre.
+- Si le filtre est chaîné dans le même fragment que la jointure, le nouveau plan insère un
+  `NoShuffle` sous la jointure (section 4.3). Le filtre forme alors seul la zone recalculée.
+- L'ombre ne recalcule que le filtre sur `t2`. Elle écrit un staging au format de l'état
+  droit de la jointure (clé de jointure + pk, mêmes colonnes, même distribution).
+- La réconciliation trouve les lignes où `10 < x ≤ 20` et les injecte comme suppressions
+  dans l'entrée droite. La jointure met à jour son état et ses tables de degrés, puis émet
+  les retraits correspondants.
+- L'agrégat sur `t1` et l'état gauche de la jointure ne sont jamais relus ni recalculés.
+
+Si c'était l'agrégat qui changeait (par exemple `sum(a)` devenu
+`sum(a) FILTER (WHERE b > 0)`), la coupe haute serait sa table de résultats, une arête
+stockée côté sortie.
+
+## 6. Déroulé d'exécution
+
+### 6.1 Phases
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Planif
+    Planif --> Ombre : plan accepté
+    Ombre --> Rattrapage : snapshots lus
+    Rattrapage --> Bascule : ombre à jour
+    Bascule --> Nettoyage : époque committée
+    Bascule --> Rattrapage : crash avant commit
+    Nettoyage --> [*]
+    Ombre --> Annule : CANCEL
+    Rattrapage --> Annule : CANCEL
+    Annule --> [*]
+```
+
+| Phase | Ce qui se passe | Annulable ? |
+|---|---|---|
+| Planification | Replanification avec gabarit, appariement, propagation, coupes, verrou DDL sur les objets touchés. | oui |
+| Ombre | Les fragments de la zone recalculée sont créés à côté des anciens, avec leurs propres tables d'état. Ils lisent les coupes basses et écrivent le staging de chaque coupe haute. Les tables réutilisables d'un fragment modifié sont copiées dans l'ombre. Les anciens fragments continuent de servir lectures et consommateurs. | oui : on supprime l'ombre |
+| Rattrapage | L'ombre consomme les changements des coupes basses jusqu'à suivre les barrières vivantes. | oui |
+| Bascule | Une seule époque, ouverte par la barrière `B` et close par `B+1`, toutes deux des checkpoints. Les anciens fragments modifiés s'arrêtent. L'ombre est adoptée par les jobs concernés. Chaque coupe haute est réconciliée, et l'aval absorbe tout le différentiel. Le catalogue et tous les états sont committés ensemble avec `B+1`. | non une fois committée. Un crash avant le commit ramène à l'état d'avant `B`, et la bascule est relancée. |
+| Nettoyage | Suppression des stagings, des tables d'état abandonnées et des change logs temporaires. | sans objet |
+
+### 6.2 Époque de bascule
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as Meta
+    participant O as Fragments modifiés
+    participant S as Ombre
+    participant R as Réconciliation
+    participant C as Aval
+
+    rect rgba(37, 99, 235, 0.14)
+    Note over O,S: Ombre et rattrapage
+    O->>C: flux vivant (ancienne définition)
+    S->>S: coupes basses vers staging
+    end
+
+    M->>O: barrière B (checkpoint) : stop
+    M->>S: barrière B : adoptée par le job
+    M->>C: barrière B : merges rebranchés sur R
+    R->>R: attend le commit de B.prev
+
+    rect rgba(126, 34, 206, 0.14)
+    Note over R,C: Époque de bascule
+    loop pour chaque vnode
+        R->>R: fusion copie stockée et staging
+        R->>C: Insert, Delete, U-/U+
+    end
+    C->>C: absorption (états, Materialize, sinks)
+    end
+
+    M->>R: barrière B+1 (checkpoint)
+    R->>C: B+1, une fois la fusion finie
+    C->>M: B+1 collectée
+    M->>M: commit : catalogue et états
+```
+
+- Les fragments inchangés ne reçoivent qu'une mise à jour de dispatchers ou de merges
+  (`UpdateMutation`). Ils ne redémarrent pas.
+- Le staging et la copie stockée sont lus au **même snapshot committé**, celui de `B.prev`.
+  C'est cette égalité d'époque qui rend le différentiel exact.
+- Les sources continuent d'envoyer des données pendant l'époque de bascule. La
+  réconciliation **ne lit son entrée vivante qu'après avoir fini sa fusion**. En attendant,
+  la contre-pression retient l'amont, sans rien garder en mémoire. Les changements vivants
+  sont ensuite appliqués par-dessus le différentiel, dans la même époque. Il n'y a donc
+  aucune position à suivre.
+- Tant que `B+1` n'est pas committée, rien n'est visible. Une lecture batch lit soit le
+  snapshot d'avant `B`, soit celui d'après `B+1`.
+
+### 6.3 Lecture des coupes basses
+
+| Variante | Fonctionnement | Avantage | Inconvénient |
+|---|---|---|---|
+| **Change log (recommandée)** | Snapshot backfill sur la table de la coupe basse, avec un change log Hummock activé temporairement sur cette table. | L'ombre ne freine jamais les fragments en place. | Il faut activer et retirer un change log sur des tables internes. |
+| Branchement direct | Un dispatcher est ajouté au fragment producteur (`AddMutation`), et l'ombre lit snapshot et flux vivant comme l'arrangement backfill. | Pas de change log. | L'ombre et la production sont couplées : une ombre lente freine la production. |
+
+### 6.4 Variante sans ombre séparée
+
+Quand la zone recalculée est très petite, on peut se passer d'ombre. Le recalcul se fait
+alors dans l'époque de bascule elle-même, depuis le snapshot des coupes basses, juste avant
+la fusion. C'est plus simple : pas de fragments cachés, pas de rattrapage. En contrepartie,
+l'époque de bascule, et donc le gel de la base (section 7.3), dure aussi le temps du
+recalcul. Cette variante ne vaut que pour un recalcul de quelques secondes. Le choix peut
+être automatique, selon le volume estimé de la zone recalculée.
+
+## 7. Calcul et publication du différentiel
+
+### 7.1 Fusion triée par vnode
+
+La copie stockée et le staging ont la même clé et la même distribution (imposées en
+section 4.2). Dans Hummock, les deux sont donc triées par `(vnode, clé)`. Pour chaque vnode,
+une fusion des deux parcours donne le différentiel en une passe séquentielle, sans mémoire
+supplémentaire :
+
+```mermaid
+flowchart LR
+    old[(Copie stockée)]
+    stg[(Staging)]
+    merge{Fusion<br/>par clé}
+    ins[Insert]
+    del[Delete]
+    upd[U- / U+]
+    skip[rien]
+    down[Consommateur]
+
+    old -->|snapshot B.prev| merge
+    stg -->|snapshot B.prev| merge
+    merge -->|clé seulement à droite| ins
+    merge -->|clé seulement à gauche| del
+    merge -->|lignes différentes| upd
+    merge -->|lignes égales| skip
+    ins -->|émis| down
+    del -->|émis| down
+    upd -->|émis| down
+
+    classDef store fill:#475569,stroke:#1e293b,color:#ffffff
+    classDef op fill:#7e22ce,stroke:#581c87,color:#ffffff
+    classDef out fill:#15803d,stroke:#14532d,color:#ffffff
+    classDef none fill:#64748b,stroke:#334155,color:#ffffff
+    class old,stg store
+    class merge op
+    class ins,del,upd,down out
+    class skip none
+```
+
+- La réconciliation attend que `B.prev` soit committée avant de lire, comme le snapshot
+  backfill le fait déjà pour son amont.
+- C'est le consommateur qui applique le différentiel à sa propre table d'état : le
+  Materialize à sa table, la jointure à son côté. Ces écritures de l'époque de bascule ne
+  perturbent pas la lecture au snapshot `B.prev`.
+- Vu du consommateur, la réconciliation est un flux d'entrée ordinaire. La jointure,
+  l'agrégat ou le Materialize ne changent pas.
+- Il faut un mode « rien si identique » : le conflit `Overwrite` actuel émet U-/U+ même pour
+  une ligne identique.
+
+Variante écartée : rejouer le staging dans le consommateur en `Overwrite`, noter les clés
+vues, puis balayer les clés absentes, comme les tables refreshables. Elle fait une lecture
+aléatoire par ligne au lieu d'un parcours séquentiel, et ajoute une table de clés.
+
+### 7.2 Différentiel projeté
+
+Quand une arête compatible (section 4.2) part d'un fragment dont la sortie change de schéma,
+le consommateur a quand même besoin d'un différentiel : le contenu des colonnes qu'il lit
+peut changer. La réconciliation compare alors la copie stockée et le staging **sur ces seules
+colonnes**, avec la même clé, et publie le différentiel projeté sur cette arête.
+
+### 7.3 Bascule atomique sans limite de taille
+
+L'époque de bascule contient tout le différentiel et tout le travail qu'il déclenche en aval.
+Rien n'oblige à garder cette époque en mémoire :
+
+| Où les données s'accumulent | Ce qui borne la mémoire aujourd'hui |
+|---|---|
+| Canaux entre acteurs | Contre-pression par permis : un producteur attend que son consommateur suive. |
+| Fusion de réconciliation | Deux itérateurs par vnode, lus par lots. |
+| Écritures d'une state table dans l'époque | Le mem-table se vide dans le shared buffer au-delà de `mem_table_spill_threshold`. |
+| Shared buffer Hummock (données non committées) | Le spiller de l'uploader écrit des SST non committées dans le stockage objet avant la fin de l'époque. |
+| Groupes modifiés d'un HashAgg | Vidés en cours d'époque au-delà de `max_dirty_groups_heap_size`. |
+
+Ce qu'il faut traiter avant d'enlever toute limite :
+
+- **Exécuteur de sink** : il garde tous les chunks entre deux barrières en mémoire quand
+  `force_compaction` est actif, ou quand la clé de flux diffère de la pk du sink
+  ([sink.rs](../../src/stream/src/executor/sink.rs)). Pendant la bascule, il faut faire
+  cette compaction avec débordement sur disque, ou passer par le log store découplé.
+- **Audit des autres opérateurs** qui gardent des données jusqu'à la barrière sans
+  débordement prévu, par exemple les tampons EOWC, les caches de GroupTopN ou d'OverWindow.
+  Pour chacun : borné, débordable, ou cause de refus.
+- **Test d'époque géante** sous mémoire contrainte : un différentiel de plusieurs fois la
+  mémoire du compute node, absorbé en entier, sans OOM.
+
+Conséquences d'une époque longue, à accepter :
+
+- **Gel de la base** : les barrières sont gérées par base (`DatabaseCheckpointControl`).
+  Pendant l'absorption, aucune autre donnée de **cette base** n'est committée. Les barrières
+  suivantes attendent, dans la limite de `in_flight_barrier_nums`, et les sources subissent
+  la contre-pression (Kafka garde ses offsets, le slot CDC prend du retard). Toutes les MV de
+  la base gèlent pendant ce temps, pas seulement celles qui sont touchées. Les autres bases
+  continuent normalement.
+- **Reprise** : un crash pendant l'époque annule toute l'époque. On revient à l'état d'avant
+  `B`, ombre comprise, et la bascule est relancée. Après N échecs, la bascule est abandonnée :
+  les anciens fragments restent en place et l'opération est annulable.
+- **Alertes** : la latence de barrière est très élevée pendant la bascule. Il faut la
+  signaler comme attendue (vue de progression, journal).
+- **Sinks** : l'atomicité vue d'un service distant dépend du sink. Un sink qui committe par
+  checkpoint (Iceberg, Kafka exactly-once lu en `read_committed`, etc.) livre le différentiel
+  en une transaction. Un sink sans transaction (webhook, Kafka at-least-once, etc.) envoie
+  ses messages au fil de l'époque, éventuellement plusieurs par clé. Pour qu'il ne livre
+  qu'après le commit, il faut passer par le log store découplé, et vérifier que son lecteur
+  ne lit que des époques committées.
+
+**Option ultérieure, si le gel est trop long** : une atomicité *logique* sur plusieurs
+époques physiques. Les époques sont committées normalement (mémoire et reprise bornées),
+mais les tables touchées et leur aval restent visibles au snapshot d'avant `B`, et les sinks
+retiennent leurs livraisons jusqu'à la dernière époque. C'est nettement plus complexe : une
+lecture batch qui mêle des tables touchées et d'autres tables lirait deux snapshots
+différents.
+
+## 8. Quand la sortie d'une MV change de signature
+
+Dans l'exemple de la section 5.3, la table de `mv_a` change de clé primaire. L'ancienne table
+et le staging n'ont pas le même format, donc la table de `mv_a` ne peut pas recevoir un
+différentiel.
+
+- L'ombre de `mv_a` devient la MV et l'ancienne est supprimée. Ses consommateurs compatibles
+  sont rebranchés avec de nouveaux `output_indices` et reçoivent un différentiel projeté
+  (section 7.2). Les autres sont recalculés (section 5.2).
+- Le **nom** est conservé dans tous les cas : l'ombre prend le nom de l'ancienne MV par un
+  échange dans le catalogue, sans aucune copie.
+- C'est l'**identifiant** qui change. Dans RisingWave, l'identifiant d'une MV est aussi celui
+  de sa table de stockage, et ses clés dans Hummock sont préfixées par cet identifiant.
+  L'ombre écrit sous son propre identifiant. Garder l'ancien imposerait soit de réécrire
+  toutes les lignes sous l'ancien préfixe (une recopie), soit de dissocier l'identifiant de
+  l'objet de celui de sa table, ce qui touche beaucoup de code. De toute façon, quand la clé
+  primaire ou la distribution change, toutes les clés changent.
+- Changer l'identifiant a peu d'effets. Le meta rebranche les arêtes. Il reste à recopier
+  droits, commentaires et propriétaire, et à relier de nouveau les vues simples et les
+  index. Les clients désignent les objets par leur nom (dbt aussi) : seul un outil qui
+  retient l'OID PostgreSQL verrait la différence.
+- Une souscription sur `mv_a` lit le change log de sa table, et son schéma change. Première
+  version : on refuse l'opération si `mv_a` a une souscription.
+- Quand la signature de sortie ne change pas, la MV garde au contraire son identifiant et sa
+  table : le différentiel y est écrit en place, ce qui préserve souscriptions et index.
+
+## 9. Garanties et limites
+
+### 9.1 Ce que voient les lecteurs
+
+| Lecteur | Avant le commit de `B+1` | Après |
+|---|---|---|
+| `SELECT` sur une MV touchée ou en aval | ancienne définition | nouvelle définition |
+| Souscription | ancien flux | reçoit le différentiel en une seule époque |
+| Sink transactionnel (commit par checkpoint) | normal | reçoit le différentiel en une seule transaction |
+| Sink sans transaction | normal | messages envoyés au fil de l'époque de bascule (section 7.3) |
+| Sink append-only en aval | normal | suppressions perdues (`force_append_only`) ou refus |
+
+Aucun lecteur batch ne voit d'état intermédiaire : il lit un snapshot committé, d'avant ou
+d'après la bascule.
+
+### 9.2 Cas à refuser en première version
+
+| Cas | Raison |
+|---|---|
+| Coupe basse impossible : source sans table, ou dont la rétention a expiré | L'ombre ne peut pas relire l'historique. |
+| Fragment recalculé qui nettoie son état par watermark, TTL ou filtre temporel | Le recalcul ne retrouve pas le même historique que l'ancien fragment. Le différentiel émettrait des corrections sur des clés que l'aval a déjà oubliées. |
+| Coupe haute append-only dont le différentiel contient des suppressions ou des mises à jour | Le consommateur utilise des opérateurs append-only. Il faut remonter la coupe, ou refuser. |
+| Consommateur qui nettoie son état par watermark sur une colonne touchée par le différentiel | Les corrections sous son watermark seraient ignorées : résultat faux. Il faut détecter ce cas et étendre la zone recalculée. |
+| Sink, index ou souscription dont le **plan** doit changer | Pas d'état à comparer pour un sink. Une version ultérieure pourra traiter une simple projection ou un filtre. |
+| Fonctions non déterministes (`now()`, `proctime()`, `random()`) dans la zone recalculée | Le différentiel contiendra des écarts dus au seul recalcul. On les accepte avec un avertissement. |
+| MV en rafraîchissement batch (`refresh_interval_sec`) | Déjà refusé par `ALTER MATERIALIZED VIEW`. |
+| Objet touché dans une autre base | Une bascule ne couvre qu'une base. |
+
+### 9.3 Coût
+
+| Ressource | Ordre de grandeur |
+|---|---|
+| Calcul | Recalcul de la seule zone recalculée, puis traitement incrémental du différentiel en aval. |
+| Stockage temporaire | Les tables d'état de l'ombre, les copies des tables réutilisables et les stagings, jusqu'au nettoyage. |
+| Réconciliation | Un parcours séquentiel des deux tables de chaque coupe haute. Aucun travail en aval si le différentiel est vide. |
+| Gel de la base | Durée de l'absorption du différentiel par l'aval (section 7.3). |
+
+### 9.4 Concurrence avec d'autres DDL
+
+- De la planification à la fin de la bascule, `DROP` et `ALTER` sont refusés sur les objets
+  touchés. Un nouveau consommateur d'un fragment recalculé est refusé aussi (première
+  version), car il se brancherait sur l'ancien fragment.
+- `CANCEL` est possible jusqu'à la bascule. Un crash pendant la bascule ramène à l'état
+  d'avant `B`. Une fois l'époque de bascule committée, la seule façon de revenir en arrière
+  est un nouvel `ALTER` avec l'ancienne définition.
+
+## 10. Vues simples
+
+Une vue simple n'a ni fragment ni état. `ALTER VIEW v` ou `CREATE OR REPLACE VIEW v` :
+
+1. trouve toutes les MV, sinks et index qui l'intègrent, directement ou par d'autres vues
+   simples ;
+2. les replanifie avec la nouvelle définition de `v`, chacun avec son ancien plan comme
+   gabarit ;
+3. traite le tout comme **un seul** `ALTER` : un seul appariement, une seule propagation,
+   une seule bascule pour tous les jobs touchés ;
+4. met à jour la définition de `v` et des vues simples qui en dépendent, dans le même
+   commit que la bascule.
+
+Comme pour PostgreSQL, les colonnes de `v` sont celles fixées à la création des objets qui
+l'utilisent : un `SELECT *` sur `v` garde sa liste de colonnes d'origine.
+
+## 11. V2 : plusieurs modifications dans une transaction DDL
+
+### 11.1 Idée
+
+Pouvoir écrire :
+
+```sql
+SET ddl_transaction = on;
+BEGIN;
+ALTER MATERIALIZED VIEW mv_a AS SELECT …;
+CREATE OR REPLACE VIEW v AS SELECT …;
+ALTER MATERIALIZED VIEW mv_c AS SELECT …;
+COMMIT;   -- ou ROLLBACK
+```
+
+et que les trois modifications soient appliquées **en une seule opération** : un seul
+appariement, une seule ombre, une seule bascule, et des différentiels mis en commun.
+
+### 11.2 Ce que ça apporte par rapport à des `ALTER` successifs
+
+| Point | `ALTER` successifs | Transaction |
+|---|---|---|
+| Fragments touchés par plusieurs modifications | Recalculés une fois par modification. | Recalculés une seule fois, avec toutes les modifications. |
+| Objets situés entre deux objets modifiés | Absorbent un différentiel par modification. | Absorbent un seul différentiel, et ne sont jamais recalculés (section 11.4). |
+| Gel de la base | Un par `ALTER`. | Un seul. |
+| États intermédiaires | Visibles entre deux `ALTER`, par exemple `mv_c` nouvelle définition sur `mv_a` ancienne. Un sink voit passer cet état. | Aucun : tout est committé dans la même époque. |
+| Modifications qui ne valent qu'ensemble | Impossibles. Exemple : retirer de `mv_a` une colonne que `mv_b` lit. Seul, l'`ALTER` de `mv_a` est refusé ou force un recalcul de `mv_b`. | Possibles : la nouvelle définition de `mv_b` fait partie de la même transaction. |
+| Retour arrière | Il faut défaire chaque `ALTER` déjà appliqué. | `ROLLBACK` avant `COMMIT` : rien n'a été exécuté. |
+
+Le moteur des sections 4 à 10 traite déjà plusieurs jobs à la fois (vues simples, lot 5). La
+V2 ajoute surtout la couche SQL et le catalogue en attente côté frontend.
+
+### 11.3 Exemple : deux modifications sur une chaîne
+
+```mermaid
+flowchart LR
+    t[(t)]
+    a[mv_a]
+    b[mv_b]
+    c[mv_c]
+    s>sink]
+
+    t -->|lu par| a
+    a -->|différentiel A| b
+    b -->|différentiel de b| c
+    c -->|un seul envoi| s
+
+    classDef base fill:#475569,stroke:#1e293b,color:#ffffff
+    classDef altered fill:#c2410c,stroke:#7c2d12,color:#ffffff
+    classDef delta fill:#15803d,stroke:#14532d,color:#ffffff
+    class t base
+    class a,c altered
+    class b,s delta
+```
+
+On modifie `mv_a` et `mv_c`, toutes deux sans changer leur signature de sortie, dans la même
+transaction. `mv_b` n'est pas modifiée.
+
+- L'ombre de `mv_a` est construite comme d'habitude.
+- L'ombre de `mv_c` est construite sur l'état **actuel** de `mv_b`. Inutile de recalculer
+  `mv_b` : les nouveaux fragments de `mv_c` sont des opérateurs de streaming ordinaires, qui
+  sauront absorber plus tard les changements de `mv_b`.
+- Pendant l'époque de bascule :
+  1. la réconciliation de `mv_a` émet le différentiel A, que `mv_b` absorbe de façon
+     incrémentale ;
+  2. la réconciliation de `mv_c` émet d'abord son propre différentiel (nouvelle définition
+     appliquée à l'ancien `mv_b`) ;
+  3. elle lit seulement ensuite son entrée vivante : les changements de `mv_b`, déjà traités
+     par les nouveaux fragments de `mv_c`.
+- L'aval de `mv_c` reçoit la somme des deux effets dans la même époque. Un sink
+  transactionnel les livre en une seule transaction.
+
+Si les deux modifications touchent la même MV (par exemple une vue simple et une MV qui
+l'utilise), leurs zones recalculées se recouvrent. Les fragments communs n'ont alors qu'une
+ombre, qui intègre les deux modifications.
+
+### 11.4 Sémantique SQL
+
+| Point | Proposition |
+|---|---|
+| Activation | Explicite, par une variable de session `ddl_transaction` (désactivée par défaut). Aujourd'hui `BEGIN` en lecture-écriture n'a volontairement aucun effet ([transaction.rs](../../src/frontend/src/handler/transaction.rs)), pour les pilotes qui l'envoient d'eux-mêmes. Lui donner un sens par défaut changerait leur comportement. `BEGIN READ ONLY` ne change pas. |
+| Instructions acceptées (V2) | `ALTER VIEW … AS`, `CREATE OR REPLACE VIEW`, `ALTER MATERIALIZED VIEW … AS`, leur `EXPLAIN`, `SET` et `SHOW` de session. Toute autre instruction est refusée et met la transaction en échec. |
+| Validation | Chaque instruction est analysée, liée et planifiée **tout de suite**, sur un catalogue en attente propre à la session : une instruction voit les modifications des précédentes. Une erreur dans l'instruction elle-même met la transaction en échec, comme dans PostgreSQL : les instructions suivantes sont refusées jusqu'au `ROLLBACK`. |
+| Effet sur les dépendants | Vérifié **au `COMMIT`**, pas à chaque instruction. Ainsi l'ordre des instructions n'a pas d'importance : on peut retirer de `mv_a` une colonne que `mv_b` lit, puis corriger `mv_b` plus loin dans la même transaction. PostgreSQL, lui, vérifie les dépendants à chaque instruction et impose de modifier les consommateurs avant les producteurs. On s'en écarte volontairement, sans changer la syntaxe. Le `COMMIT` en échec liste tous les dépendants incompatibles. |
+| `EXPLAIN` | `EXPLAIN ALTER …` dans la transaction affiche le plan d'impact **cumulé** (fragments gardés et recalculés, coupes, volume estimé). |
+| `SELECT` | Refusé dans la transaction : lire un objet en attente demanderait de l'exécuter. |
+| `COMMIT` | Lance une seule opération (section 6) pour tout l'ensemble. Il attend la fin de la bascule, comme un `CREATE MATERIALIZED VIEW` au premier plan. Avec `background_ddl`, il rend la main une fois le plan accepté, et le suivi passe par `rw_alter_progress`. |
+| `ROLLBACK` | Abandonne le catalogue en attente. Rien n'a été exécuté. |
+| Atomicité | Tout ou rien. Un échec avant la bascule annule l'ensemble, et une bascule committée applique l'ensemble. `CANCEL` reste possible jusqu'à la bascule. |
+| Concurrence | Optimiste. La transaction note la version de catalogue de chaque objet lu. Au `COMMIT`, si l'un d'eux a changé, le `COMMIT` échoue avec l'erreur `40001` (serialization failure), et le client recommence. Les verrous DDL ne sont pris qu'au `COMMIT`. |
+| Reprise | Le meta persiste l'opération comme une seule unité : après un crash, elle reprend ou s'annule en bloc. |
+
+### 11.5 Syntaxe : uniquement PostgreSQL standard
+
+| Besoin | Syntaxe |
+|---|---|
+| Ouvrir, valider, annuler | `BEGIN` ou `START TRANSACTION`, `COMMIT` ou `END`, `ROLLBACK` ou `ABORT`. |
+| Activer le mode | `SET ddl_transaction = on`. La syntaxe `SET` est standard. La variable est propre à RisingWave, comme ses autres variables de session. |
+| Préparer puis basculer plus tard (facultatif) | `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED` (section 11.6). |
+
+PostgreSQL applique les DDL de façon transactionnelle par défaut, sans variable. Quand
+RisingWave acceptera assez d'instructions dans une transaction (`CREATE` et `DROP` en plus
+des `ALTER`), le mode pourra être activé par défaut, ce qui le rapprochera encore de
+PostgreSQL.
+
+Il n'y a **pas** de transaction partagée entre sessions : PostgreSQL ne permet pas à
+plusieurs sessions d'écrire dans la même transaction, et `PREPARE TRANSACTION` (section 11.6)
+n'y change rien. Il détache une transaction de **sa** session, mais aucune autre session ne
+peut y ajouter d'instructions.
+
+Le regroupement relève donc du client de déploiement. dbt déploie ses modèles sur plusieurs
+sessions et ne convient pas tel quel. Pour ce cas d'usage, un outil de déploiement dédié le
+remplace. Il lui suffit :
+
+1. de calculer la liste des vues et MV à modifier ;
+2. d'ouvrir **une seule session** et d'envoyer `BEGIN`, puis toutes les instructions, dans
+   n'importe quel ordre grâce à la vérification des dépendants au `COMMIT` (section 11.4) ;
+3. d'afficher éventuellement `EXPLAIN` cumulé pour relecture ;
+4. de terminer par `COMMIT`, ou par `PREPARE TRANSACTION` pour basculer plus tard.
+
+### 11.6 Validation en deux phases (facultatif)
+
+PostgreSQL permet de détacher une transaction de sa session avec `PREPARE TRANSACTION`, puis
+de la valider plus tard, depuis n'importe quelle session, avec `COMMIT PREPARED`. Ces deux
+phases correspondent naturellement à celles de l'opération :
+
+| Instruction standard | Effet ici |
+|---|---|
+| `PREPARE TRANSACTION 'alter_42'` | Planification, verrous, construction de l'ombre et rattrapage. La session est libérée, et l'ombre continue de suivre le flux vivant. |
+| `COMMIT PREPARED 'alter_42'` | La bascule, au moment choisi : par exemple en heure creuse, puisque la base gèle pendant l'absorption (section 7.3). |
+| `ROLLBACK PREPARED 'alter_42'` | Suppression de l'ombre. Rien n'a été appliqué. |
+| `SELECT * FROM pg_prepared_xacts` | Liste des opérations préparées. Il faut exposer cette vue système standard. |
+
+On sépare ainsi la partie longue mais sans effet visible (construire l'ombre) de la partie
+courte mais visible (la bascule et son gel), sans sortir de la syntaxe standard.
+
+Ce mécanisme ne regroupe pas plusieurs sessions : la transaction préparée est celle d'une
+seule session, construite entièrement avant le `PREPARE TRANSACTION`.
+
+## 12. Plan d'implémentation
+
+On commence par le recalcul partiel dans un seul job : une MV modifiée dont la sortie garde
+sa signature. Son aval n'ajoute pas de travail : le différentiel traverse le Materialize et
+l'aval l'absorbe dans la même époque, comme n'importe quel flux. Le jalon 1 couvre donc déjà
+les MV qui ont une descendance.
+
+```mermaid
+flowchart LR
+    l0[Lot 0<br/>Appariement]
+    l1[Lot 1<br/>Ombre]
+    l2[Lot 2<br/>Réconciliation]
+    l3[Lot 3<br/>Bascule]
+    l4[Lot 4<br/>Époques géantes]
+    j1([Jalon 1])
+    l5[Lot 5<br/>Entre jobs et vues]
+    l6[Lot 6<br/>Signature de MV]
+
+    l0 -->|coupes| l1
+    l1 -->|staging| l3
+    l2 -->|exécuteur| l3
+    l3 -->|bascule| l4
+    l4 -->|ALTER MV| j1
+    j1 -->|socle| l5
+    l5 -->|propagation| l6
+    l7[V2 Lot 7<br/>Transactions DDL]
+    l8[V2 Lot 8<br/>Deux phases]
+    l5 -->|multi-jobs| l7
+    l7 -->|préparation| l8
+
+    classDef lot fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
+    classDef par fill:#7e22ce,stroke:#581c87,color:#ffffff
+    classDef mile fill:#15803d,stroke:#14532d,color:#ffffff
+    class l0,l1,l3,l4,l5,l6 lot
+    class l2 par
+    class j1 mile
+    classDef v2 fill:#c2410c,stroke:#7c2d12,color:#ffffff
+    class l7,l8 v2
+```
+
+Le lot 2 ne dépend que du format des tables : il peut avancer en parallèle des lots 0 et 1.
+
+| Lot | Contenu | Fichiers principaux | Tests |
+|---|---|---|---|
+| **0. Appariement et coupes** | Planification avec ancien plan comme gabarit. Empreinte des fragments et des tables d'état, appariement dans le meta (qui connaît les fragments en place). Propagation et coupes dans un job. Insertion de `NoShuffle` aux coupes. Signatures d'arêtes. `EXPLAIN ALTER`. | [alter_mv.rs](../../src/frontend/src/handler/alter_mv.rs), [create_mv.rs](../../src/frontend/src/handler/create_mv.rs), optimiseur du frontend, [fragment.rs](../../src/meta/src/stream/stream_graph/fragment.rs) | Tests de planner : petites modifications SQL → forme du plan conservée, fragments appariés et coupes attendus. |
+| **1. Ombre** | Création des fragments de la zone recalculée à côté des anciens. Lecture des coupes basses par snapshot backfill et change log temporaire. Copie des tables réutilisables. Staging au format de chaque coupe haute. Verrou DDL, `CANCEL`, vue de progression (`rw_alter_progress`). | [snapshot_backfill/](../../src/stream/src/executor/backfill/snapshot_backfill), [ddl_controller.rs](../../src/meta/src/rpc/ddl_controller.rs) | SLT : création, rattrapage, annulation. |
+| **2. Exécuteur de réconciliation** | Fusion par vnode au snapshot `B.prev` (après son commit), « rien si identique », différentiel projeté, insertion sur l'arête de la coupe haute. | nouvel exécuteur sous [executor/](../../src/stream/src/executor), [stream_plan.proto](../../proto/stream_plan.proto) | Tests unitaires et fuzz : le changelog émis transforme exactement la copie stockée en staging. |
+| **3. Bascule par fragments** | Commande de barrière qui ne remplace que les fragments modifiés : arrêt des anciens, adoption de l'ombre par le job, réaffectation des tables d'état table par table, rebranchement des fragments inchangés par `UpdateMutation`. Checkpoints forcés sur `B` et `B+1`. Catalogue committé avec `B+1`. | [command.rs](../../src/meta/src/barrier/command.rs), [ddl_controller.rs](../../src/meta/src/rpc/ddl_controller.rs), [fragment.rs](../../src/meta/src/stream/stream_graph/fragment.rs), [actor.rs](../../src/meta/src/stream/stream_graph/actor.rs) | SLT de l'exemple de la section 5.4 avec trois niveaux d'aval. Résultat identique à un recréé de zéro. Vérification que les acteurs inchangés n'ont pas redémarré. |
+| **4. Époques géantes et reprise** | Compaction du sink avec débordement, audit des opérateurs qui gardent des données jusqu'à la barrière, livraison après commit pour les sinks découplés. Crash pendant la bascule → retour avant `B` et nouvelle tentative, abandon après N échecs. | [sink.rs](../../src/stream/src/executor/sink.rs), opérateurs audités, récupération côté meta | Test d'époque géante sous mémoire contrainte. Tests de récupération madsim : crash pendant l'ombre, pendant la bascule, juste avant le commit. |
+| **Jalon 1** | `ALTER MATERIALIZED VIEW … AS` sur une MV dont la sortie garde sa signature, aval quelconque, en ne recalculant que les fragments modifiés. | | |
+| **5. Entre jobs et vues simples** | Propagation à travers les arêtes Materialize → scan, ombre et bascule couvrant plusieurs jobs, `ALTER VIEW` et `CREATE OR REPLACE VIEW` (section 10). | lots 0 à 4, [create_view.rs](../../src/frontend/src/handler/create_view.rs) | SLT de l'exemple de la section 5.3 : les fragments de l'agrégat des ventes ne redémarrent pas. |
+| **6. Signature de sortie d'une MV** | Échange de nom, nouvel identifiant, différentiel projeté pour les consommateurs compatibles, nouvelle liaison des vues simples et des index, copie des droits et commentaires. | lots 0 à 5, [alter_swap_rename.rs](../../src/frontend/src/handler/alter_swap_rename.rs) | SLT : colonne ajoutée, type changé, clé primaire changée. |
+| **V2 — 7. Transactions DDL** | Variable `ddl_transaction`, catalogue en attente dans la session, liste des instructions acceptées, état « en échec », `EXPLAIN` cumulé, contrôle optimiste des versions de catalogue au `COMMIT`, API meta qui reçoit un lot de nouvelles définitions (le moteur du lot 5 est déjà multi-jobs). | [transaction.rs](../../src/frontend/src/handler/transaction.rs), [session/transaction.rs](../../src/frontend/src/session/transaction.rs), catalogue du frontend, [ddl_controller.rs](../../src/meta/src/rpc/ddl_controller.rs) | SLT de l'exemple de la section 11.3. `ROLLBACK`, erreur au milieu, conflit concurrent (`40001`). |
+| **V2 — 8. Deux phases (facultatif)** | `PREPARE TRANSACTION` (ombre construite et maintenue sans session), `COMMIT PREPARED` (bascule), `ROLLBACK PREPARED`, vue `pg_prepared_xacts`. | [transaction.rs](../../src/frontend/src/handler/transaction.rs), meta | SLT : préparer, se déconnecter, basculer depuis une autre session ; annuler une opération préparée ; reprise après crash d'une opération préparée. |
+
+Test d'acceptation commun à tous les lots : pour chaque scénario, l'état de chaque MV après
+l'`ALTER` doit être identique à celui obtenu en supprimant puis recréant toute la
+descendance. Les longues suites passent par le workflow de validation GitHub.
+
+## 13. Questions ouvertes
+
+Les décisions déjà prises sont en section 1.
+
+1. **Gel de la base** : pendant que l'aval absorbe le différentiel, plus rien n'est committé
+   dans la base (section 7.3). Ce gel est-il acceptable, au moins pour commencer ? Sinon,
+   il faudra l'atomicité logique sur plusieurs époques, nettement plus complexe.
+2. **Sinks sans transaction en aval** : accepter qu'ils envoient leurs messages au fil de
+   l'époque de bascule, imposer une livraison après commit par le log store découplé, ou
+   refuser l'opération ?
+3. **Lecture des coupes basses (section 6.3)** : change log temporaire (ombre découplée) ou
+   branchement direct (plus simple, mais l'ombre peut freiner la production) ?
+4. **Échecs répétés de la bascule** : combien de tentatives avant d'abandonner ? Faut-il
+   garder l'ombre pour réessayer plus tard, ou la supprimer ?
+5. **Nouveaux consommateurs pendant l'opération** : les refuser (proposé) ou les intégrer
+   dynamiquement à la zone recalculée ?
+6. **Variante sans ombre (section 6.4)** : seuil automatique selon le volume estimé, ou choix
+   explicite (`WITH (mode = 'shadow' | 'inplace')`) ?
+7. **V2, activation** : `SET ddl_transaction = on`, désactivé par défaut tant que seuls les
+   `ALTER` sont acceptés dans une transaction. Activé par défaut plus tard, comme dans
+   PostgreSQL ?
+8. **V2, deux phases (section 11.6)** : utile pour choisir le moment du gel ? À faire dès la
+   V2, ou plus tard ?
+
+## 14. Branche de développement
+
+| | |
+|---|---|
+| Branche | `fork/alter-view-in-place`, couche moteur du fork (voir [branches.md](branches.md)) |
+| Base | tag upstream `v3.1.2`, comme toutes les branches `fork/*` |
+| Branches de travail | `work/alter-view-in-place-matching` (lot 0) et `work/alter-view-in-place-reconcile` (lot 2), fusionnées dans la branche principale quand leurs tests passent |
+| Intégration | pas encore dans `scripts/fork/rebuild-integration.sh` : la branche n'y entre qu'au jalon 1, quand `ALTER MATERIALIZED VIEW … AS` fonctionne de bout en bout |
+| Activation | variable de session `alter_in_place`, désactivée par défaut. Désactivée, le comportement est exactement celui d'upstream |
+
+### 14.1 Règles de la branche
+
+- **Aucun changement de comportement par défaut.** Tant que la variable est désactivée,
+  les plans, les catalogues et les messages échangés sont ceux d'upstream. Le nouveau code
+  n'est atteint que par la nouvelle variable ou par `EXPLAIN ALTER`.
+- **Protobuf** : uniquement des ajouts (nouveaux messages, nouveaux champs). Les numéros de
+  champ sont pris au-dessus des plus grands numéros utilisés dans `integration/v3.1.2-planner`,
+  pour ne pas entrer en collision avec les autres branches du fork.
+- **Indépendance** : la branche se construit et passe ses tests seule sur le tag, et se
+  fusionne sans conflit avec les autres branches `fork/*`.
+
+### 14.2 Tests de non-régression
+
+| Niveau | Ce qui est vérifié | Où |
+|---|---|---|
+| Tests unitaires des nouveaux modules | Appariement, coupes, signatures d'arêtes, exécuteur de réconciliation (dont un test aléatoire : le changelog émis transforme exactement la copie stockée en staging) | local, puis workflow de vérification `check/**` |
+| Tests du planner | Les sorties attendues existantes sont inchangées. Nouveaux cas `EXPLAIN ALTER` | local (`./risedev run-planner-test`), puis `check/**` |
+| Tests unitaires des crates touchées | `frontend`, `meta`, `stream` : rien ne régresse | workflow de vérification `check/**` |
+| Suites de bout en bout | Toute la suite SLT, streaming compris, sur l'intégration plus cette branche, avec la variable désactivée : mêmes résultats que l'intégration seule | workflow de validation `validate/**` |
+| Clippy et format | `./risedev c` | `check/**` |
+
+### 14.3 Avancement
+
+| Lot | Branche de travail | État |
+|---|---|---|
+| 0. Appariement et coupes | `work/alter-view-in-place-matching` | en cours |
+| 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | en cours |
+| 1, 3, 4, puis 5 à 8 | | à faire |
