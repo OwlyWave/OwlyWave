@@ -1,8 +1,9 @@
 # Shadow of an in-place alteration of a materialized view (`alter_in_place`, lot 1 of
 # docs/fork/alter-view-in-place.md): the recomputed fragments are built next to the running ones,
-# with a staging table in the format of the stored copy of the high cut. The switch-over is not
-# implemented yet: by default the shadow is dropped once it has caught up and the statement
-# fails; `alter_in_place_keep_shadow` keeps it as `<view>__alter_in_place_shadow`.
+# with a staging table in the format of the stored copy of the high cut. `alter_in_place_keep_shadow`
+# keeps it as `<view>__alter_in_place_shadow`, without switch-over. The switch-over itself is
+# tested in switch.slt: here it is refused (high cut on a NoShuffle edge), the shadow is dropped
+# and the statement fails.
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
@@ -35,12 +36,12 @@ select count(*) from mv_filter;
 ----
 400
 
-######## Default: the shadow is built, then dropped, and the view is unchanged.
+######## Refused switch-over: the shadow is built, then dropped, and the view is unchanged.
 
 statement ok
 set alter_in_place = true;
 
-statement error the switch-over is not implemented yet
+statement error the high cut is on a NoShuffle edge
 alter materialized view mv_filter as select k, a from t1 where a > 300;
 
 query T
@@ -278,7 +279,7 @@ select count(*) from mv_filter where a = 1000;
 ----
 1
 
-statement error the switch-over is not implemented yet
+statement error the high cut is on a NoShuffle edge
 alter materialized view mv_filter as select k, a from t1 where a > 300;
 
 ######## With the variable off, ALTER MATERIALIZED VIEW behaves as upstream.
