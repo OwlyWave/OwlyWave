@@ -140,9 +140,10 @@ pub struct PostgresConfig {
     /// wins.
     #[serde(default)]
     pub write_mode: PostgresWriteMode,
-    /// `wal_retention.max_bytes`: the sink holds its writes while the slots of the CDC sources of
-    /// RisingWave on the target database retain more WAL than this size (default 32GB, `off` or
-    /// `0` to disable; see [`crate::sink::postgres_wal_retention`]).
+    /// `wal_retention.max_bytes`: the sink holds its writes while a slot of a CDC source of
+    /// RisingWave on the target database retains more WAL than 95 % of `max_slot_wal_keep_size`
+    /// of the target server, or than this size when it is smaller (`off` or `0` to disable; see
+    /// [`crate::sink::postgres_wal_retention`]).
     /// Also accepted in the connection of the group, like the two options below.
     #[serde(default, rename = "wal_retention.max_bytes")]
     pub wal_retention_max_bytes: Option<String>,
@@ -466,7 +467,7 @@ impl PostgresSink {
             self.validate_batch_statements().await?;
         }
 
-        // Only a budget set explicitly must be measurable: the default one fails open.
+        // Only a threshold set explicitly must be measurable: the default one fails open.
         if self.config.wal_retention()?.is_some()
             && is_explicit_budget(self.config.wal_retention_max_bytes.as_deref())
         {

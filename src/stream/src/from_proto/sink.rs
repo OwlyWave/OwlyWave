@@ -276,9 +276,10 @@ impl ExecutorBuilder for SinkExecutorBuilder {
         let (mut sink_param, columns) =
             build_sink_param(sink_desc, properties_with_secret, connector)?;
 
-        // The default budget of retained WAL of a Postgres sink holds the sink by not reading its
-        // log store: without a decoupled log store, it would hold the barriers of the graph. It
-        // does not apply then (a budget set explicitly is refused when such a sink is created).
+        // The default limit of retained WAL of a Postgres sink (from `max_slot_wal_keep_size` of
+        // the target) holds the sink by not reading its log store: without a decoupled log store,
+        // it would hold the barriers of the graph. It does not apply then (a threshold set
+        // explicitly is refused when such a sink is created).
         if connector == POSTGRES_SINK
             && matches!(
                 node.log_store_type(),
@@ -290,7 +291,7 @@ impl ExecutorBuilder for SinkExecutorBuilder {
         {
             tracing::info!(
                 sink_id = %sink_id,
-                "postgres sink without sink_decouple: the default budget of retained WAL does not apply"
+                "postgres sink without sink_decouple: the default limit of retained WAL does not apply"
             );
             sink_param.properties.insert(
                 WAL_RETENTION_MAX_BYTES_OPTION.to_owned(),
