@@ -40,6 +40,7 @@ use risingwave_pb::stream_plan::{
 
 use super::canonical::{canonical_table, canonicalize};
 use super::*;
+use crate::catalog::{FragmentTypeFlag, FragmentTypeMask};
 
 const MV_TABLE_ID: u32 = 42;
 const T1: u32 = 1;
@@ -681,23 +682,29 @@ fn test_aggregate_change_under_join() {
     );
 }
 
+fn agg_cut_on_producer_plan(agg_filter: Option<i64>) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    let s1 = b.scan(T1, 2);
+    b.fragment(1, s1);
+    let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+    let agg = b.hash_agg(x1, agg_filter);
+    let project = b.project(agg, vec![input_ref(1), input_ref(0)]);
+    let mat = b.materialize(project);
+    b.fragment(0, mat);
+    b.build()
+}
+
 /// An aggregation change below a projection: the projection does not store its input, but
 /// the aggregation stores its whole output (value states only, same format), so the high cut
 /// is on the producer side.
 #[test]
 fn test_aggregate_change_cut_on_producer_state() {
-    fn plan(agg_filter: Option<i64>) -> PbStreamFragmentGraph {
-        let mut b = Builder::default();
-        let s1 = b.scan(T1, 2);
-        b.fragment(1, s1);
-        let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
-        let agg = b.hash_agg(x1, agg_filter);
-        let project = b.project(agg, vec![input_ref(1), input_ref(0)]);
-        let mat = b.materialize(project);
-        b.fragment(0, mat);
-        b.build()
-    }
-    let d = diff(&plan(None), &mv_table(2), &plan(Some(5)), &mv_table(2));
+    let d = diff(
+        &agg_cut_on_producer_plan(None),
+        &mv_table(2),
+        &agg_cut_on_producer_plan(Some(5)),
+        &mv_table(2),
+    );
     assert!(d.is_supported(), "{:?}", d.refusals());
     assert_eq!(d.high_cuts().len(), 1);
     let cut = &d.high_cuts()[0];
@@ -716,48 +723,54 @@ fn test_aggregate_change_cut_on_producer_state() {
     );
 }
 
+fn key_change_left_of_join_plan(left_has_extra_column: bool) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    // f4: scan "ventes"; f3: aggregation by region.
+    let s_sales = b.scan(T2, 2);
+    b.fragment(4, s_sales);
+    let x4 = b.exchange(4, 3, DispatcherType::Hash, 2);
+    let sales_agg = b.hash_agg(x4, None);
+    b.fragment(3, sales_agg);
+    // f2: scan "clients" and projection.
+    let s_clients = b.scan(T1, 2);
+    let exprs = if left_has_extra_column {
+        vec![input_ref(0), input_ref(1), input_ref(1)]
+    } else {
+        vec![input_ref(0), input_ref(1)]
+    };
+    let project = b.project(s_clients, exprs);
+    b.fragment(2, project);
+    // f1: join.
+    let ncols_left = if left_has_extra_column { 3 } else { 2 };
+    let x2 = b.exchange(2, 1, DispatcherType::Hash, ncols_left);
+    let x3 = b.exchange(3, 1, DispatcherType::Hash, 2);
+    let mut join = b.hash_join(x2, x3);
+    // The join outputs the same columns in both versions.
+    if let Some(NodeBody::HashJoin(j)) = join.node_body.as_mut() {
+        j.output_indices = vec![0, 1];
+    }
+    join.fields = fields(2);
+    b.fragment(1, join);
+    // f0: aggregation by segment, then the materialized view.
+    let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+    let seg_agg = b.hash_agg(x1, None);
+    let mat = b.materialize(seg_agg);
+    b.fragment(0, mat);
+    b.build()
+}
+
 /// Section 5.3 within one job: the left input of a join changes its key columns, the right
 /// input is a heavy aggregation. The join is recomputed and reads its old right state (low
 /// cut, table copied into the shadow); the aggregation above the join is recomputed because
 /// the join output is not stored; the high cut is the materialized view table.
 #[test]
 fn test_key_change_left_of_join_keeps_right_aggregate() {
-    fn plan(left_has_extra_column: bool) -> PbStreamFragmentGraph {
-        let mut b = Builder::default();
-        // f4: scan "ventes"; f3: aggregation by region.
-        let s_sales = b.scan(T2, 2);
-        b.fragment(4, s_sales);
-        let x4 = b.exchange(4, 3, DispatcherType::Hash, 2);
-        let sales_agg = b.hash_agg(x4, None);
-        b.fragment(3, sales_agg);
-        // f2: scan "clients" and projection.
-        let s_clients = b.scan(T1, 2);
-        let exprs = if left_has_extra_column {
-            vec![input_ref(0), input_ref(1), input_ref(1)]
-        } else {
-            vec![input_ref(0), input_ref(1)]
-        };
-        let project = b.project(s_clients, exprs);
-        b.fragment(2, project);
-        // f1: join.
-        let ncols_left = if left_has_extra_column { 3 } else { 2 };
-        let x2 = b.exchange(2, 1, DispatcherType::Hash, ncols_left);
-        let x3 = b.exchange(3, 1, DispatcherType::Hash, 2);
-        let mut join = b.hash_join(x2, x3);
-        // The join outputs the same columns in both versions.
-        if let Some(NodeBody::HashJoin(j)) = join.node_body.as_mut() {
-            j.output_indices = vec![0, 1];
-        }
-        join.fields = fields(2);
-        b.fragment(1, join);
-        // f0: aggregation by segment, then the materialized view.
-        let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
-        let seg_agg = b.hash_agg(x1, None);
-        let mat = b.materialize(seg_agg);
-        b.fragment(0, mat);
-        b.build()
-    }
-    let d = diff(&plan(false), &mv_table(2), &plan(true), &mv_table(2));
+    let d = diff(
+        &key_change_left_of_join_plan(false),
+        &mv_table(2),
+        &key_change_left_of_join_plan(true),
+        &mv_table(2),
+    );
     assert!(d.is_supported(), "{:?}", d.refusals());
     assert_eq!(
         recomputed_names(&d),
@@ -952,4 +965,419 @@ fn test_warn_non_deterministic_function_in_zone() {
         "{:?}",
         d.warnings()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shadow
+// ---------------------------------------------------------------------------------------------
+
+fn shadow_options(job_table: &PbTable) -> ShadowOptions<'_> {
+    ShadowOptions {
+        job_table,
+        name: "mv__alter_in_place_shadow".to_owned(),
+        definition: "CREATE MATERIALIZED VIEW mv__alter_in_place_shadow AS ...".to_owned(),
+        vnode_count: 64,
+    }
+}
+
+/// Role in the shadow of the fragment `plan_fragment_id` of the new plan (after insertions).
+fn shadow_role(shadow: &ShadowPlan, plan_fragment_id: u32) -> Option<ShadowFragmentRole> {
+    shadow
+        .fragments
+        .iter()
+        .find(|f| f.plan_fragment_id == Some(plan_fragment_id))
+        .map(|f| f.role)
+}
+
+fn has_edge(graph: &PbStreamFragmentGraph, upstream: u32, downstream: u32) -> bool {
+    graph
+        .edges
+        .iter()
+        .any(|e| e.upstream_id.as_raw_id() == upstream && e.downstream_id.as_raw_id() == downstream)
+}
+
+/// Checks that the shadow graph is a well-formed job whose single output is the staging
+/// fragment, and returns it as a plan graph.
+fn check_shadow_graph(shadow: &ShadowPlan) -> PlanGraph {
+    let plan = PlanGraph::from_fragment_graph(&shadow.graph, Some(&shadow.staging_table))
+        .expect("the shadow graph is well formed");
+    let root = &plan.ops[plan.root];
+    assert_eq!(root.pos.fragment_id, shadow.staging_fragment_id);
+    assert_eq!(root.name, "Materialize");
+    assert_eq!(shadow.graph.fragments.len(), shadow.fragments.len());
+    assert_eq!(shadow.graph.max_parallelism, 64);
+    // Exactly one fragment writes a table of a materialized view.
+    let mviews: Vec<_> = shadow
+        .graph
+        .fragments
+        .values()
+        .filter(|f| FragmentTypeMask::from(f.fragment_type_mask).contains(FragmentTypeFlag::Mview))
+        .map(|f| f.fragment_id.as_raw_id())
+        .collect();
+    assert_eq!(mviews, vec![shadow.staging_fragment_id]);
+    // Local ids are `0..n`, as the meta service requires.
+    let mut ids: Vec<u32> = shadow
+        .graph
+        .fragments
+        .keys()
+        .map(|id| id.as_raw_id())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..shadow.fragments.len() as u32).collect::<Vec<_>>());
+    let mut table_ids = Vec::new();
+    for (id, fragment) in &shadow.graph.fragments {
+        assert_eq!(*id, fragment.fragment_id);
+        let mut fragment = fragment.clone();
+        crate::util::stream_graph_visitor::visit_internal_tables(&mut fragment, |t, _| {
+            table_ids.push(t.id.as_raw_id())
+        });
+    }
+    table_ids.sort_unstable();
+    assert_eq!(
+        table_ids,
+        (0..shadow.graph.table_ids_cnt).collect::<Vec<_>>()
+    );
+    plan
+}
+
+/// Section 5.4: the shadow is the new filter and the scan it reads; the staging table has the
+/// format of the right side of the join and is fed by a hash exchange on the join key.
+#[test]
+fn test_shadow_filter_change_under_hash_join() {
+    let old = join_over_filter(10);
+    let new = join_over_filter(20);
+    let job_table = mv_table(4);
+    let d = diff(&old, &job_table, &new, &job_table);
+    let shadow = d.build_shadow(new, &shadow_options(&job_table)).unwrap();
+    println!("{}", shadow.explain_lines().join("\n"));
+
+    // The filter moved into fragment 4 of the new plan by the insertion. In the shadow graph,
+    // the scan (f2), the filter (f4) and the staging fragment are renumbered 0, 1, 2.
+    assert_eq!(shadow.insertions.len(), 1);
+    assert_eq!(shadow.insertions[0].1, 4);
+    assert_eq!(shadow.producer_fragment_id, 1);
+    assert_eq!(shadow.consumer_fragment_id, 0);
+    assert_eq!(shadow.staging_fragment_id, 2);
+    assert_eq!(
+        shadow.fragments,
+        vec![
+            ShadowFragment {
+                fragment_id: 0,
+                plan_fragment_id: Some(2),
+                role: ShadowFragmentRole::Recomputed
+            },
+            ShadowFragment {
+                fragment_id: 1,
+                plan_fragment_id: Some(4),
+                role: ShadowFragmentRole::Recomputed
+            },
+            ShadowFragment {
+                fragment_id: 2,
+                plan_fragment_id: None,
+                role: ShadowFragmentRole::Staging
+            },
+        ]
+    );
+    assert!(has_edge(&shadow.graph, 0, 1));
+    assert!(has_edge(&shadow.graph, 1, 2));
+    assert_eq!(shadow.graph.edges.len(), 2);
+    assert!(shadow.dropped_edges.is_empty());
+    let staging_edge = shadow
+        .graph
+        .edges
+        .iter()
+        .find(|e| e.downstream_id.as_raw_id() == 2)
+        .unwrap();
+    let strategy = staging_edge.dispatch_strategy.as_ref().unwrap();
+    assert_eq!(strategy.r#type, DispatcherType::Hash as i32);
+    assert_eq!(strategy.dist_key_indices, vec![0]);
+
+    // The staging table has the layout of the stored copy (right side of the join).
+    let stored = match &shadow.high_cut.stored_copy {
+        StoredCopy::ConsumerState { role, .. } => role.clone(),
+        other => panic!("unexpected stored copy {other:?}"),
+    };
+    assert_eq!(stored, "HashJoinRight");
+    let staging = &shadow.staging_table;
+    let format = &shadow.high_cut.staging_format;
+    assert_eq!(staging.pk, format.pk);
+    assert_eq!(staging.distribution_key, format.distribution_key);
+    assert_eq!(staging.columns.len(), format.columns.len());
+    assert_eq!(staging.table_type, PbTableType::MaterializedView as i32);
+    assert_eq!(staging.name, "mv__alter_in_place_shadow");
+    assert!(staging.id.is_placeholder());
+    assert_eq!(staging.maybe_vnode_count, Some(0));
+    assert_eq!(
+        staging.handle_pk_conflict_behavior,
+        risingwave_pb::catalog::PbHandleConflictBehavior::NoCheck as i32
+    );
+
+    // The low cut is the scan of `t2`; `t1` is not read by the shadow.
+    assert_eq!(
+        shadow.low_cut_reads,
+        vec![LowCutRead::DirectBranch {
+            table_id: T2,
+            scan_type: "ARRANGEMENT_BACKFILL".to_owned()
+        }]
+    );
+    let plan = check_shadow_graph(&shadow);
+    let scans: Vec<_> = plan
+        .ops
+        .iter()
+        .filter(|op| op.name == "StreamScan")
+        .collect();
+    assert_eq!(scans.len(), 1);
+    // No operator of the kept fragments is in the shadow.
+    assert!(
+        !plan
+            .ops
+            .iter()
+            .any(|op| op.name == "HashJoin" || op.name == "HashAgg")
+    );
+}
+
+/// With snapshot backfill, the low cut is read from the change log of the upstream table.
+#[test]
+fn test_shadow_low_cut_by_snapshot_backfill() {
+    fn with_snapshot_backfill(mut graph: PbStreamFragmentGraph) -> PbStreamFragmentGraph {
+        for fragment in graph.fragments.values_mut() {
+            crate::util::stream_graph_visitor::visit_stream_node_mut(
+                fragment.node.as_mut().unwrap(),
+                |body| {
+                    if let NodeBody::StreamScan(scan) = body {
+                        scan.stream_scan_type = StreamScanType::SnapshotBackfill as i32;
+                    }
+                },
+            );
+        }
+        graph
+    }
+    let old = with_snapshot_backfill(join_over_filter(10));
+    let new = with_snapshot_backfill(join_over_filter(20));
+    let job_table = mv_table(4);
+    let d = diff(&old, &job_table, &new, &job_table);
+    let shadow = d.build_shadow(new, &shadow_options(&job_table)).unwrap();
+    assert_eq!(
+        shadow.low_cut_reads,
+        vec![LowCutRead::SnapshotBackfill { table_id: T2 }]
+    );
+    check_shadow_graph(&shadow);
+}
+
+/// A cut on the producer side: the staging table has the format of the result table of the
+/// recomputed aggregation.
+#[test]
+fn test_shadow_cut_on_producer_state() {
+    let job_table = mv_table(2);
+    let new = agg_cut_on_producer_plan(Some(5));
+    let d = diff(
+        &agg_cut_on_producer_plan(None),
+        &job_table,
+        &new,
+        &job_table,
+    );
+    let shadow = d.build_shadow(new, &shadow_options(&job_table)).unwrap();
+    println!("{}", shadow.explain_lines().join("\n"));
+    assert!(matches!(
+        &shadow.high_cut.stored_copy,
+        StoredCopy::ProducerState { role, .. } if role == "HashAggState"
+    ));
+    // Scan, aggregation (moved by the insertion) and staging.
+    assert_eq!(shadow.fragments.len(), 3);
+    assert_eq!(
+        shadow_role(&shadow, 1),
+        Some(ShadowFragmentRole::Recomputed)
+    );
+    assert_eq!(
+        shadow.fragments[shadow.producer_fragment_id as usize].role,
+        ShadowFragmentRole::Recomputed
+    );
+    assert_eq!(shadow_role(&shadow, 0), None);
+    assert_eq!(shadow.staging_table.pk, shadow.high_cut.staging_format.pk);
+    check_shadow_graph(&shadow);
+}
+
+/// Section 5.3 within one job: the join reads its old right side (low cut on an internal state
+/// table). Without a change log on internal tables, the shadow rebuilds the sales aggregation
+/// and its scan below the cut; the high cut is the table of the view.
+#[test]
+fn test_shadow_rebuilds_below_internal_low_cut() {
+    let job_table = mv_table(2);
+    let new = key_change_left_of_join_plan(true);
+    let d = diff(
+        &key_change_left_of_join_plan(false),
+        &job_table,
+        &new,
+        &job_table,
+    );
+    let shadow = d.build_shadow(new, &shadow_options(&job_table)).unwrap();
+    println!("{}", shadow.explain_lines().join("\n"));
+    assert_eq!(
+        shadow_role(&shadow, 3),
+        Some(ShadowFragmentRole::RebuiltBelowLowCut)
+    );
+    assert_eq!(
+        shadow_role(&shadow, 4),
+        Some(ShadowFragmentRole::RebuiltBelowLowCut)
+    );
+    assert_eq!(
+        shadow_role(&shadow, 1),
+        Some(ShadowFragmentRole::Recomputed)
+    );
+    assert_eq!(
+        shadow_role(&shadow, 2),
+        Some(ShadowFragmentRole::Recomputed)
+    );
+    // Fragment 0 keeps the `Materialize` of the view; the aggregation moved below it.
+    assert_eq!(shadow_role(&shadow, 0), None);
+    assert!(shadow.low_cut_reads.iter().any(|r| matches!(
+        r,
+        LowCutRead::RebuiltBelow { cut } if cut.consumer.to_string() == "HashJoin@f1"
+    )));
+    // The staging table has the format of the table of the view.
+    assert!(matches!(
+        &shadow.high_cut.stored_copy,
+        StoredCopy::ConsumerState { role, .. } if role == "Materialize"
+    ));
+    assert_eq!(shadow.staging_table.columns.len(), 2);
+    let plan = check_shadow_graph(&shadow);
+    assert_eq!(
+        plan.ops.iter().filter(|op| op.name == "HashAgg").count(),
+        2,
+        "both aggregations are in the shadow"
+    );
+}
+
+/// The shadow has a single output: two high cuts are refused for now.
+#[test]
+fn test_shadow_refuses_several_high_cuts() {
+    fn plan(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s1 = b.scan(T1, 2);
+        b.fragment(1, s1);
+        let s2 = b.scan(T2, 2);
+        b.fragment(2, s2);
+        let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+        let x2 = b.exchange(2, 0, DispatcherType::Hash, 2);
+        let f1 = b.filter_gt(x1, threshold);
+        let f2 = b.filter_gt(x2, threshold);
+        let join = b.hash_join(f1, f2);
+        let mat = b.materialize(join);
+        b.fragment(0, mat);
+        b.build()
+    }
+    let job_table = mv_table(4);
+    let new = plan(20);
+    let d = diff(&plan(10), &job_table, &new, &job_table);
+    assert!(d.is_supported(), "{:?}", d.refusals());
+    assert_eq!(d.high_cuts().len(), 2);
+    let err = d
+        .build_shadow(new, &shadow_options(&job_table))
+        .unwrap_err();
+    assert!(err.0.contains("2 high cuts"), "{err}");
+}
+
+/// An unchanged plan has no shadow.
+#[test]
+fn test_shadow_refuses_unchanged_plan() {
+    let job_table = mv_table(4);
+    let new = join_over_filter(10);
+    let d = diff(&join_over_filter(10), &job_table, &new, &job_table);
+    let err = d
+        .build_shadow(new, &shadow_options(&job_table))
+        .unwrap_err();
+    assert!(err.0.contains("nothing to recompute"), "{err}");
+}
+
+#[test]
+fn test_staging_table_catalog() {
+    let job_table = PbTable {
+        schema_id: 3.into(),
+        database_id: 4.into(),
+        owner: 5.into(),
+        create_type: risingwave_pb::catalog::PbCreateType::Background as i32,
+        ..mv_table(3)
+    };
+    let mut format = table(9, 3, &[1, 0]);
+    format.distribution_key = vec![1];
+    format.dist_key_in_pk = vec![0];
+    format.read_prefix_len_hint = 1;
+    // Internal tables may repeat a column name.
+    format.columns[2].column_desc.as_mut().unwrap().name = "c0".to_owned();
+    let options = shadow_options(&job_table);
+
+    let staging = staging_table_catalog(&format, &fields(3), &[1], &options).unwrap();
+    assert!(staging.id.is_placeholder());
+    assert_eq!(staging.name, options.name);
+    assert_eq!(staging.definition, options.definition);
+    assert_eq!(
+        (staging.schema_id, staging.database_id, staging.owner),
+        (job_table.schema_id, job_table.database_id, job_table.owner)
+    );
+    assert_eq!(staging.create_type, job_table.create_type);
+    assert_eq!(staging.table_type, PbTableType::MaterializedView as i32);
+    assert_eq!(staging.pk, format.pk);
+    assert_eq!(staging.distribution_key, vec![1]);
+    assert_eq!(staging.dist_key_in_pk, vec![0]);
+    assert_eq!(staging.read_prefix_len_hint, 1);
+    assert_eq!(staging.value_indices, format.value_indices);
+    assert_eq!(staging.stream_key, vec![1]);
+    let names: Vec<_> = staging
+        .columns
+        .iter()
+        .map(|c| c.column_desc.as_ref().unwrap().name.clone())
+        .collect();
+    assert_eq!(names, vec!["c0", "c1", "c0_1"]);
+    let ids: Vec<_> = staging
+        .columns
+        .iter()
+        .map(|c| c.column_desc.as_ref().unwrap().column_id)
+        .collect();
+    assert_eq!(ids, vec![0, 1, 2]);
+
+    // The producer must output the columns of the stored copy.
+    let err = staging_table_catalog(&format, &fields(2), &[0], &options).unwrap_err();
+    assert!(err.0.contains("3 columns"), "{err}");
+    let mut other_types = fields(3);
+    other_types[1].data_type = Some(PbDataType {
+        type_name: TypeName::Varchar as i32,
+        is_nullable: true,
+        ..Default::default()
+    });
+    let err = staging_table_catalog(&format, &other_types, &[0], &options).unwrap_err();
+    assert!(err.0.contains("column 1"), "{err}");
+}
+
+#[test]
+fn test_relocate_after_insertions() {
+    let insertions = vec![
+        (
+            NoShuffleInsertion {
+                fragment_id: 0,
+                consumer_path: vec![0],
+                input: 1,
+            },
+            7,
+        ),
+        (
+            NoShuffleInsertion {
+                fragment_id: 0,
+                consumer_path: vec![0, 1, 0],
+                input: 0,
+            },
+            8,
+        ),
+    ];
+    let pos = |fragment_id, path: &[u32]| OperatorPos {
+        fragment_id,
+        path: path.to_vec(),
+    };
+    assert_eq!(relocate(&insertions, &pos(0, &[0])), pos(0, &[0]));
+    assert_eq!(relocate(&insertions, &pos(0, &[0, 1])), pos(7, &[]));
+    assert_eq!(relocate(&insertions, &pos(0, &[0, 1, 0])), pos(7, &[0]));
+    assert_eq!(
+        relocate(&insertions, &pos(0, &[0, 1, 0, 0, 1])),
+        pos(8, &[1])
+    );
+    assert_eq!(relocate(&insertions, &pos(1, &[0, 1])), pos(1, &[0, 1]));
 }

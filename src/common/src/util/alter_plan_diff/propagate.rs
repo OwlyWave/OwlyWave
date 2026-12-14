@@ -726,7 +726,7 @@ impl<'a> Ctx<'a> {
 }
 
 /// Returns why an operator cannot be recomputed in the shadow, if it cannot (section 9.2).
-fn zone_refusal(op: &Operator) -> Option<String> {
+pub(super) fn zone_refusal(op: &Operator) -> Option<String> {
     if op.opaque {
         return Some("reads an input of another job that cannot be identified".to_owned());
     }

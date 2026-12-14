@@ -42,10 +42,15 @@ mod display;
 mod graph;
 mod no_shuffle;
 mod propagate;
+mod shadow;
 #[cfg(test)]
 mod tests;
 
 pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, deploy_for_test};
+pub use shadow::{
+    LowCutRead, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan, ShadowRefusal,
+    relocate, staging_table_catalog,
+};
 
 /// Position of an operator in a fragment graph: the fragment, then the path of input indices
 /// from the root node of the fragment (`StreamNode::input` indices).
