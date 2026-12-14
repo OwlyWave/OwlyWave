@@ -116,7 +116,7 @@ SELECT * FROM pg_catalog.pg_settings where name='dummy';
 query TT
 SELECT min(name) name, context FROM pg_catalog.pg_settings GROUP BY context;
 ----
-application_name	user
+alter_in_place	user
 backup_storage_directory	postmaster
 block_size_kb	internal
 
