@@ -136,6 +136,9 @@ pub struct ShadowPlan {
     pub producer_fragment_id: u32,
     /// The kept fragment that consumes the high cut, in the new plan after insertions.
     pub consumer_fragment_id: u32,
+    /// The dispatch strategy of the edge of the high cut in the new plan (producer to
+    /// consumer), which the switch-over installs in place of the edge to the staging fragment.
+    pub high_cut_strategy: DispatchStrategy,
     /// The fragments of the shadow graph, ordered by id.
     pub fragments: Vec<ShadowFragment>,
     pub low_cut_reads: Vec<LowCutRead>,
@@ -517,16 +520,20 @@ impl AlterPlanDiff {
             .collect();
         let mut dropped_edges = Vec::new();
         let mut edges = Vec::new();
+        let mut high_cut_strategy = None;
         for edge in std::mem::take(&mut graph.edges) {
             let (u, d) = (edge.upstream_id.as_raw_id(), edge.downstream_id.as_raw_id());
             match (shadow_fragments.contains(&u), shadow_fragments.contains(&d)) {
                 (true, true) => edges.push(edge),
-                (true, false) if (u, d) != (producer_fragment_id, consumer_fragment_id) => {
-                    dropped_edges.push((u, d))
+                (true, false) if (u, d) == (producer_fragment_id, consumer_fragment_id) => {
+                    high_cut_strategy = edge.dispatch_strategy
                 }
+                (true, false) => dropped_edges.push((u, d)),
                 _ => {}
             }
         }
+        let high_cut_strategy = high_cut_strategy
+            .ok_or_else(|| refuse!("no edge of the new plan carries the high cut"))?;
         let mut kept_fragments: BTreeMap<FragmentId, StreamFragment> = BTreeMap::new();
         for (id, fragment) in std::mem::take(&mut graph.fragments) {
             if shadow_fragments.contains(&id.as_raw_id()) {
@@ -626,6 +633,7 @@ impl AlterPlanDiff {
             high_cut: high_cut.clone(),
             producer_fragment_id: renumbered[&producer_fragment_id],
             consumer_fragment_id,
+            high_cut_strategy,
             fragments,
             low_cut_reads,
             insertions,

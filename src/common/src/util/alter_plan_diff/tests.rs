@@ -111,7 +111,7 @@ fn table(local_id: u32, ncols: usize, pk: &[u32]) -> PbTable {
                 column_index: i,
                 order_type: Some(PbOrderType {
                     direction: PbDirection::Ascending as i32,
-                    ..Default::default()
+                    nulls_are: risingwave_pb::common::PbNullsAre::Largest as i32,
                 }),
             })
             .collect(),
@@ -1380,4 +1380,287 @@ fn test_relocate_after_insertions() {
         pos(8, &[1])
     );
     assert_eq!(relocate(&insertions, &pos(1, &[0, 1])), pos(1, &[0, 1]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Switch-over
+// ---------------------------------------------------------------------------------------------
+
+/// The join of section 5.4 with the filter in the scan fragment of `t2`, as the planner builds
+/// it: the high cut is the hash exchange from the scan fragment to the join.
+///
+/// - f0: `Materialize <- HashJoin(Exchange f1, Exchange f2)`
+/// - f1: `HashAgg <- Exchange f3`
+/// - f2: `Filter(x > threshold) <- scan of t2`
+/// - f3: scan of `t1`
+fn join_over_scan_filter(threshold: i64) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    let s1 = b.scan(T1, 2);
+    b.fragment(3, s1);
+    let x3 = b.exchange(3, 1, DispatcherType::Hash, 2);
+    let agg = b.hash_agg(x3, None);
+    b.fragment(1, agg);
+    let s2 = b.scan(T2, 2);
+    let filter = b.filter_gt(s2, threshold);
+    b.fragment(2, filter);
+    let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+    let x2 = b.exchange(2, 0, DispatcherType::Hash, 2);
+    let join = b.hash_join(x1, x2);
+    let mat = b.materialize(join);
+    b.fragment(0, mat);
+    b.build()
+}
+
+const SHADOW_FRAGMENT_BASE: u32 = 200;
+const STAGING_TABLE_ID: u32 = 2999;
+
+/// Deploys the shadow job as the meta service would: fragments `200 + local id`, internal
+/// tables `2000 + local id`, staging table `2999`.
+fn deploy_shadow(
+    shadow: &ShadowPlan,
+) -> risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo {
+    let mut staging = shadow.staging_table.clone();
+    staging.id = TableId::new(STAGING_TABLE_ID);
+    staging.maybe_vnode_count = Some(256);
+    deploy_for_test(&shadow.graph, Some(&staging), SHADOW_FRAGMENT_BASE, 2000)
+}
+
+/// Plans the switch from `old` to `new`, with a shadow job built from `shadow_of` (normally
+/// `new`).
+fn plan_switch(
+    old: &PbStreamFragmentGraph,
+    new: &PbStreamFragmentGraph,
+    shadow_of: &PbStreamFragmentGraph,
+) -> std::result::Result<SwitchPlan, ShadowRefusal> {
+    let job_table = mv_table(4);
+    let deployed = deploy_for_test(old, Some(&job_table), 100, 1000);
+    let shadow_diff = diff(old, &job_table, shadow_of, &job_table);
+    let shadow = shadow_diff.build_shadow(shadow_of.clone(), &shadow_options(&job_table))?;
+    let shadow_job = deploy_shadow(&shadow);
+    let plan = AlterPlanDiff::plan_switch(
+        &deployed,
+        &shadow_job,
+        new.clone(),
+        &shadow_options(&job_table),
+    );
+    if let Ok(plan) = &plan {
+        println!("{}", plan.explain_lines().join("\n"));
+    }
+    plan
+}
+
+/// Section 5.4 with the filter in the scan fragment: the scan fragment is replaced by the
+/// shadow's, the join and everything else keep running, and the reconcile node merges the right
+/// side of the join with the staging table.
+#[test]
+fn test_switch_filter_change_under_hash_join() {
+    let old = join_over_scan_filter(10);
+    let new = join_over_scan_filter(20);
+    let plan = plan_switch(&old, &new, &new).unwrap();
+
+    assert_eq!(plan.replaced_fragments, vec![102]);
+    assert_eq!(plan.kept_fragments, vec![100, 101, 103]);
+    assert_eq!(plan.consumer_fragment, 100);
+    assert_eq!(plan.old_producer_fragment, 102);
+    // Shadow: the scan and filter (local 0), the staging fragment (local 1).
+    assert_eq!(plan.adopted_fragments, vec![200]);
+    assert_eq!(plan.producer_fragment, 200);
+    assert_eq!(plan.staging_fragment, 201);
+    assert_eq!(plan.staging_table_id, STAGING_TABLE_ID);
+    assert_eq!(plan.high_cut_strategy.r#type(), DispatcherType::Hash);
+    assert_eq!(plan.high_cut_strategy.dist_key_indices, vec![0]);
+    assert_eq!(plan.staging_strategy.r#type(), DispatcherType::Hash);
+    assert_eq!(plan.staging_strategy.dist_key_indices, vec![0]);
+
+    // The stored copy is the right side of the join in place.
+    let deployed = deploy_for_test(&old, Some(&mv_table(4)), 100, 1000);
+    let join_node = deployed.fragments[0].actors[0].node.as_ref().unwrap();
+    let Some(NodeBody::Materialize(_)) = join_node.node_body.as_ref() else {
+        panic!("fragment 100 is the materialize fragment");
+    };
+    let Some(NodeBody::HashJoin(join)) = join_node.input[0].node_body.as_ref() else {
+        panic!("the materialize reads the join");
+    };
+    let right_table_id = join.right_table.as_ref().unwrap().id.as_raw_id();
+    assert_eq!(plan.stored_copy_table_id, right_table_id);
+
+    // The reconcile node reads the exchange from the producer.
+    let node = &plan.reconcile_node;
+    let Some(NodeBody::Reconcile(reconcile)) = node.node_body.as_ref() else {
+        panic!("not a reconcile node: {node:?}");
+    };
+    assert!(reconcile.merge_at_first_barrier);
+    let old_copy = reconcile.old_copy.as_ref().unwrap();
+    let new_copy = reconcile.new_copy.as_ref().unwrap();
+    assert_eq!(
+        old_copy.table_desc.as_ref().unwrap().table_id.as_raw_id(),
+        right_table_id
+    );
+    assert_eq!(
+        new_copy.table_desc.as_ref().unwrap().table_id.as_raw_id(),
+        STAGING_TABLE_ID
+    );
+    assert_eq!(old_copy.column_ids, vec![0, 1]);
+    assert_eq!(old_copy.output_indices, vec![0, 1]);
+    assert_eq!(new_copy.output_indices, vec![0, 1]);
+    assert_eq!(node.input.len(), 1);
+    let Some(NodeBody::Merge(merge)) = node.input[0].node_body.as_ref() else {
+        panic!("the reconcile reads an exchange");
+    };
+    assert_eq!(
+        merge.upstream_fragment_id.as_raw_id(),
+        plan.producer_fragment
+    );
+    assert_eq!(node.fields.len(), 2);
+
+    // The state table of the old scan and the staging table are dropped; the state table of
+    // the shadow's scan is adopted.
+    let old_scan_table = deployed.fragments[2].actors[0].node.as_ref().unwrap().input[0]
+        .node_body
+        .as_ref()
+        .map(|b| match b {
+            NodeBody::StreamScan(scan) => scan.state_table.as_ref().unwrap().id.as_raw_id(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .unwrap();
+    assert_eq!(
+        plan.dropped_state_table_ids,
+        vec![old_scan_table, STAGING_TABLE_ID]
+    );
+    assert_eq!(plan.adopted_state_table_ids.len(), 1);
+    assert!(plan.adopted_state_table_ids[0] >= 2000);
+}
+
+/// The switch-over checks that the shadow job in place is the shadow of the definition: a
+/// shadow built for another threshold is refused.
+#[test]
+fn test_switch_refuses_shadow_of_another_definition() {
+    let old = join_over_scan_filter(10);
+    let err =
+        plan_switch(&old, &join_over_scan_filter(30), &join_over_scan_filter(20)).unwrap_err();
+    assert!(err.0.contains("not the shadow of this definition"), "{err}");
+}
+
+/// The join of section 5.4 with the filter chained in the join fragment: the cut needs a
+/// `NoShuffle` insertion in the fragment of the join, whose kept part would have to be rebuilt.
+#[test]
+fn test_switch_refuses_split_consumer() {
+    let err = plan_switch(
+        &join_over_filter(10),
+        &join_over_filter(20),
+        &join_over_filter(20),
+    )
+    .unwrap_err();
+    assert!(
+        err.0.contains("splits a fragment in place") || err.0.contains("NoShuffle"),
+        "{err}"
+    );
+}
+
+/// An aggregation change under a join, with a hash exchange between them: the aggregation and
+/// the scan it reads are recomputed, the join absorbs the diff on its left side.
+#[test]
+fn test_switch_aggregate_change_under_join() {
+    fn plan(agg_filter: Option<i64>) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s1 = b.scan(T1, 2);
+        b.fragment(3, s1);
+        let x3 = b.exchange(3, 1, DispatcherType::Hash, 2);
+        let agg = b.hash_agg(x3, agg_filter);
+        b.fragment(1, agg);
+        let s2 = b.scan(T2, 2);
+        let filter = b.filter_gt(s2, 10);
+        b.fragment(2, filter);
+        let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+        let x2 = b.exchange(2, 0, DispatcherType::Hash, 2);
+        let join = b.hash_join(x1, x2);
+        let mat = b.materialize(join);
+        b.fragment(0, mat);
+        b.build()
+    }
+    let switch = plan_switch(&plan(None), &plan(Some(0)), &plan(Some(0))).unwrap();
+    assert_eq!(switch.replaced_fragments, vec![101, 103]);
+    assert_eq!(switch.kept_fragments, vec![100, 102]);
+    assert_eq!(switch.consumer_fragment, 100);
+    assert_eq!(switch.old_producer_fragment, 101);
+    assert_eq!(switch.adopted_fragments.len(), 2);
+    assert!(switch.adopted_fragments.contains(&switch.producer_fragment));
+    assert!(!switch.adopted_fragments.contains(&switch.staging_fragment));
+    // The old aggregation's state, the old scan's state and the staging table are dropped.
+    assert_eq!(switch.dropped_state_table_ids.len(), 3);
+    assert_eq!(switch.adopted_state_table_ids.len(), 2);
+}
+
+/// Operators downstream of the high cut that would hold the switch epoch in memory, or drop
+/// corrections, are refused.
+#[test]
+fn test_downstream_refusal() {
+    let mut b = Builder::default();
+    let s = b.scan(T1, 2);
+    let filter = b.filter_gt(s, 1);
+    let join = {
+        let x = b.exchange(1, 0, DispatcherType::Hash, 2);
+        b.hash_join(x, filter)
+    };
+    assert_eq!(downstream_refusal(&join), None);
+
+    let mut cleaned = b.table(2, &[0]);
+    cleaned.retention_seconds = Some(10);
+    let agg = b.node(
+        NodeBody::HashAgg(Box::new(HashAggNode {
+            group_key: vec![0],
+            intermediate_state_table: Some(cleaned),
+            ..Default::default()
+        })),
+        vec![],
+        2,
+    );
+    assert!(downstream_refusal(&agg).unwrap().contains("TTL"));
+
+    let eowc = b.node(
+        NodeBody::HashAgg(Box::new(HashAggNode {
+            group_key: vec![0],
+            emit_on_window_close: true,
+            ..Default::default()
+        })),
+        vec![],
+        2,
+    );
+    assert!(downstream_refusal(&eowc).is_some());
+
+    let sink =
+        |downstream_pk: Vec<u32>, force: bool, sink_type: risingwave_pb::catalog::PbSinkType| {
+            let mut properties = std::collections::BTreeMap::new();
+            if force {
+                properties.insert("force_compaction".to_owned(), "true".to_owned());
+            }
+            StreamNode {
+                stream_key: vec![0],
+                node_body: Some(NodeBody::Sink(Box::new(
+                    risingwave_pb::stream_plan::SinkNode {
+                        sink_desc: Some(risingwave_pb::stream_plan::SinkDesc {
+                            name: "s".to_owned(),
+                            downstream_pk,
+                            properties: properties.into_iter().collect(),
+                            sink_type: sink_type as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ))),
+                ..Default::default()
+            }
+        };
+    use risingwave_pb::catalog::PbSinkType;
+    assert_eq!(
+        downstream_refusal(&sink(vec![], false, PbSinkType::AppendOnly)),
+        None
+    );
+    assert_eq!(
+        downstream_refusal(&sink(vec![0], false, PbSinkType::Upsert)),
+        None
+    );
+    assert!(downstream_refusal(&sink(vec![1], false, PbSinkType::Upsert)).is_some());
+    assert!(downstream_refusal(&sink(vec![0], true, PbSinkType::Upsert)).is_some());
+    assert!(downstream_refusal(&sink(vec![], false, PbSinkType::Retract)).is_some());
 }

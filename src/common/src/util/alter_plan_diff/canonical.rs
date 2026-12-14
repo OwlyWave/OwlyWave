@@ -196,7 +196,7 @@ pub(super) fn canonical_table(table: &PbTable, keep_column_names: bool) -> PbTab
 }
 
 /// Whether the table forgets rows by watermark or TTL.
-fn is_cleaned(table: &PbTable) -> bool {
+pub(super) fn is_cleaned(table: &PbTable) -> bool {
     #[expect(deprecated)]
     let deprecated = table.cleaned_by_watermark || table.clean_watermark_index_in_pk.is_some();
     deprecated || !table.clean_watermark_indices.is_empty() || table.retention_seconds.is_some()
