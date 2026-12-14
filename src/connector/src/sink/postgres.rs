@@ -1074,12 +1074,13 @@ impl LogSinker for PostgresSinkWriter {
         log_reader.start_from(None).await?;
         loop {
             // While the target server retains too much WAL, the sink stops reading its log
-            // store: the log store grows in the storage and the barriers go on (the budget
-            // requires a decoupled sink).
-            if let Some(wal_retention) = &mut self.wal_retention {
-                wal_retention.wait_writable().await;
-            }
-            let (epoch, item) = log_reader.next_item().await?;
+            // store, and does not write a chunk it was waiting for when the hold started: the
+            // log store grows in the storage and the barriers go on (the budget requires a
+            // decoupled sink).
+            let (epoch, item) = match &mut self.wal_retention {
+                Some(wal_retention) => wal_retention.next_item(&mut log_reader).await?,
+                None => log_reader.next_item().await?,
+            };
             match item {
                 LogStoreReadItem::StreamChunk { chunk, chunk_id } => {
                     if let Some(group) = &self.group {

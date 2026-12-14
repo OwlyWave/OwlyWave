@@ -72,6 +72,8 @@ use thiserror_ext::AsReport;
 use tokio::sync::watch;
 
 use crate::connector_common::{PgConnectionConfig, TcpKeepaliveConfig, create_pg_client};
+use crate::sink::SinkLogReader;
+use crate::sink::log_store::{LogStoreReadItem, LogStoreResult};
 use crate::source::UPSTREAM_SOURCE_KEY;
 use crate::source::cdc::POSTGRES_CDC_CONNECTOR;
 
@@ -404,7 +406,8 @@ static MONITORS: LazyLock<Mutex<HashMap<TargetKey, Weak<Monitor>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The registration of a sink with the monitor of its target database. The sink waits for
-/// [`WalRetentionMember::wait_writable`] before it reads its log store. Dropping the member
+/// [`WalRetentionMember::wait_writable`] before it reads its log store, or reads it with
+/// [`WalRetentionMember::next_item`]. Dropping the member
 /// removes its settings; the monitor stops with its last member.
 pub struct WalRetentionMember {
     monitor: Arc<Monitor>,
@@ -473,6 +476,22 @@ impl WalRetentionMember {
         }
         // The sender lives as long as the monitor, which this member keeps alive.
         let _ = self.held.wait_for(|held| !*held).await;
+    }
+
+    /// Reads the next item of the log store of a sink once the sinks may write. The sink is
+    /// usually waiting for its next item when a hold starts: a chunk received then waits for
+    /// the end of the hold before it is handed to the sink, otherwise the sink would write it
+    /// while held. Barriers are handed over at once: they write nothing.
+    pub async fn next_item<R: SinkLogReader>(
+        &mut self,
+        log_reader: &mut R,
+    ) -> LogStoreResult<(u64, LogStoreReadItem)> {
+        self.wait_writable().await;
+        let (epoch, item) = log_reader.next_item().await?;
+        if matches!(item, LogStoreReadItem::StreamChunk { .. }) {
+            self.wait_writable().await;
+        }
+        Ok((epoch, item))
     }
 
     #[cfg(test)]
@@ -1658,6 +1677,97 @@ mod tests {
         assert_eq!(c.monitor.settings(), Some(settings(100, 80)));
         assert!(!c.is_held());
         drop(other);
+    }
+
+    /// A log store whose items are sent by the test.
+    struct ChannelLogReader(tokio::sync::mpsc::UnboundedReceiver<(u64, LogStoreReadItem)>);
+
+    impl SinkLogReader for ChannelLogReader {
+        async fn start_from(&mut self, _start_offset: Option<u64>) -> LogStoreResult<()> {
+            Ok(())
+        }
+
+        async fn next_item(&mut self) -> LogStoreResult<(u64, LogStoreReadItem)> {
+            self.0.recv().await.ok_or_else(|| anyhow!("closed"))
+        }
+
+        fn truncate(
+            &mut self,
+            _offset: crate::sink::log_store::TruncateOffset,
+        ) -> LogStoreResult<()> {
+            Ok(())
+        }
+    }
+
+    // A hold that starts while the sink waits for its next item holds the chunk it then
+    // receives, not the barriers. Nothing listens on the port, no CDC slot: the monitor lets
+    // the sinks write at its first read, the next one is 5 s away.
+    #[tokio::test]
+    async fn test_hold_started_while_waiting_for_an_item() {
+        use risingwave_common::array::StreamChunk;
+        use risingwave_common::array::stream_chunk::StreamChunkTestExt;
+
+        let barrier = || LogStoreReadItem::Barrier {
+            is_checkpoint: true,
+            new_vnode_bitmap: None,
+            is_stop: false,
+            schema_change: None,
+        };
+        let chunk = || LogStoreReadItem::StreamChunk {
+            chunk: StreamChunk::from_pretty(" i\n + 1"),
+            chunk_id: 0,
+        };
+        let member = WalRetentionMember::join(
+            settings(100, 80),
+            connection("127.0.0.1", 1, "hold_while_waiting_db", "a"),
+            None,
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let monitor = member.monitor.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            let mut member = member;
+            let mut log_reader = ChannelLogReader(rx);
+            let mut epochs = vec![];
+            for _ in 0..3 {
+                epochs.push(member.next_item(&mut log_reader).await.unwrap().0);
+            }
+            epochs
+        });
+        // The reader waits for its first item, then the hold starts.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        monitor.held.send_replace(true);
+        // A barrier goes through.
+        tx.send((1, barrier())).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A chunk sent while the reader is blocked before reading.
+        tx.send((2, chunk())).unwrap();
+        tx.send((2, barrier())).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!reader.is_finished());
+        monitor.held.send_replace(false);
+        assert_eq!(reader.await.unwrap(), vec![1, 2, 2]);
+
+        // The chunk is received while not held, the hold starts before it is handed over.
+        let member = WalRetentionMember::join(
+            settings(100, 80),
+            connection("127.0.0.1", 1, "hold_while_waiting_db", "b"),
+            None,
+        );
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            let mut member = member;
+            let mut log_reader = ChannelLogReader(rx);
+            member.next_item(&mut log_reader).await.unwrap().0
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The member is blocked in the read of the log store: start the hold, then send.
+        monitor.held.send_replace(true);
+        tx.send((3, chunk())).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!reader.is_finished());
+        monitor.held.send_replace(false);
+        assert_eq!(reader.await.unwrap(), 3);
     }
 
     // A monitor that can not read the retained WAL lets the sinks write and counts the failures.
