@@ -871,7 +871,7 @@ Les décisions déjà prises sont en section 1.
 |---|---|
 | Branche | `fork/alter-view-in-place`, couche moteur du fork (voir [branches.md](branches.md)) |
 | Base | tag upstream `v3.1.2`, comme toutes les branches `fork/*` |
-| Branches de travail | `work/alter-view-in-place-matching` (lot 0) et `work/alter-view-in-place-reconcile` (lot 2), fusionnées dans la branche principale quand leurs tests passent |
+| Branches de travail | `work/alter-view-in-place-matching` (lot 0), `work/alter-view-in-place-reconcile` (lot 2) et `work/alter-view-in-place-shadow` (lot 1), fusionnées dans la branche principale quand leurs tests passent |
 | Intégration | pas encore dans `scripts/fork/rebuild-integration.sh` : la branche n'y entre qu'au jalon 1, quand `ALTER MATERIALIZED VIEW … AS` fonctionne de bout en bout |
 | Activation | variable de session `alter_in_place`, désactivée par défaut. Désactivée, le comportement est exactement celui d'upstream |
 
@@ -918,8 +918,9 @@ Les décisions déjà prises sont en section 1.
 |---|---|---|
 | 0. Appariement et coupes | `work/alter-view-in-place-matching` | fait le 2026-12-14, tests locaux passés (voir 14.4) |
 | 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14, tests unitaires locaux verts ; suites complètes et clippy à passer sur `check/**` |
+| 1. Ombre | `work/alter-view-in-place-shadow` | fait le 2026-12-14 avec une seule coupe haute, tests locaux verts (voir plus bas) ; suites complètes et clippy à passer sur `check/**` |
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | fait le 2026-12-14 : audit, compaction du sink avec débordement (réglage désactivé par défaut), MaterializedExprs borné ; tests unitaires locaux verts (voir 14.5). La moitié reprise (crash pendant la bascule) vient après le lot 3 |
-| 1, 3, puis 5 à 8 | | à faire |
+| 3, puis 5 à 8 | | à faire |
 
 **Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
 
@@ -963,6 +964,81 @@ ajoute l'acteur par une `AddMutation` ; les deux tables doivent avoir la même c
 distribution (seuls la pk et les vnodes lus sont vérifiés) ; les watermarks reçus pendant
 une pause sont retenus puis émis après le changelog.
 
+
+**Lot 1, ce qui est livré** ([shadow.rs](../../src/common/src/util/alter_plan_diff/shadow.rs),
+[alter_mv_in_place.rs](../../src/frontend/src/handler/alter_mv_in_place.rs)) :
+
+- **L'ombre est un job de streaming séparé**, une MV nommée `<vue>__alter_in_place_shadow`
+  dans le schéma de la vue. `AlterPlanDiff::build_shadow` la construit à partir du nouveau
+  graphe : insertions de `NoShuffle`, puis les fragments qui portent la zone recalculée, puis
+  un fragment de staging (`Materialize` sur un échange hash selon la clé de distribution de la
+  copie stockée, `Simple` si elle est vide). La table de ce job **est** le staging : colonnes,
+  pk, clé de distribution, `value_indices`, `read_prefix_len_hint` et `dist_key_in_pk` de la
+  copie stockée, conflit `NoCheck`, `max_parallelism` égal au nombre de vnodes de la vue. Les
+  identifiants locaux des fragments et des tables internes sont renumérotés `0..n` (le meta
+  l'exige) ; `ShadowFragment::plan_fragment_id` garde le lien avec le nouveau plan. Le meta
+  attribue les identifiants globaux par décalage : l'ordre des fragments est conservé.
+- **Création** par le RPC existant `create_materialized_view`, avec en dépendances celles de
+  la nouvelle définition plus la vue elle-même. Aucun changement du meta ni du protobuf :
+  catalogue, barrières, progression (`rw_ddl_progress`), annulation et reprise des jobs en
+  création sont ceux d'upstream.
+- **Coupes basses** (`LowCutRead`) : une table amont est lue par le scan du nouveau plan. Avec
+  `streaming_use_snapshot_backfill` (par défaut), c'est le snapshot backfill : snapshot puis
+  change log de la table amont, activé par le meta le temps du backfill, donc l'option
+  « change log » de la section 6.3, sans freiner les fragments en place. Si le planner choisit
+  un autre backfill, l'ombre le signale comme branchement direct. Une coupe basse sur une
+  **table interne** du job (côté de jointure, résultat d'agrégat) demanderait un change log sur
+  une table interne, que Hummock ne sait pas activer : l'ombre **reconstruit** alors le
+  producteur inchangé sous la coupe, jusqu'à ses scans (`RebuiltBelow`). Même flux, plus de
+  calcul ; les opérateurs reconstruits passent les mêmes refus que la zone (source, watermark,
+  TTL…). Les tables `CopyIntoShadow` sont donc reconstruites et non copiées.
+- **Fin de l'opération** (pas de bascule avant le lot 3) : l'`ALTER` attend que l'ombre ait
+  rattrapé son amont (DDL au premier plan), la supprime, puis échoue avec « the switch-over is
+  not implemented yet ». La vue n'est pas modifiée. Avec la variable de test
+  `alter_in_place_keep_shadow`, l'ombre est gardée pour inspection et suit son amont ; avec
+  `background_ddl` en plus, l'`ALTER` rend la main dès la création.
+- **Verrou DDL** : la vue ne peut pas être supprimée sans `CASCADE` tant que l'ombre existe
+  (dépendance), et tout `ALTER MATERIALIZED VIEW … AS` de la vue, en place ou non, est refusé
+  tant qu'une ombre existe (vérification par nom dans le frontend, qui ne se déclenche jamais
+  sans `alter_in_place`). **Annulation** : `Ctrl-C`, ou `DROP MATERIALIZED VIEW` / `CANCEL
+  JOBS` sur l'ombre en création, comme pour toute MV en création.
+- **Refus propres au lot 1** : plusieurs coupes hautes (le job d'ombre n'a qu'une sortie),
+  copie stockée distribuée par colonne de vnode, sortie du producteur qui ne correspond pas
+  colonne à colonne à la copie stockée, plan inchangé (rien à recalculer ; la mise à jour de la
+  seule définition n'existe pas encore), `ALTER` d'une ombre.
+- **Tests** : 8 tests unitaires de l'ombre dans `cargo test -p risingwave_common --lib
+  alter_plan_diff` (20 au total) : filtre sous une jointure (5.4), snapshot backfill, coupe côté
+  producteur, reconstruction sous une coupe basse interne (5.3 dans un job), refus de deux
+  coupes hautes et du plan inchangé, catalogue du staging, relocalisation après insertions.
+  SLT [shadow.slt](../../e2e_test/streaming/alter_in_place/shadow.slt) : ombre construite
+  puis supprimée, vue inchangée ; refus ; staging égal (multiplicités comprises) à une MV
+  fraîche de la nouvelle définition, pour une coupe sur la table de la vue et pour une coupe
+  sur le côté droit d'une jointure ; suivi des insertions et suppressions ; verrou DDL ;
+  rattrapage en arrière-plan sous insertions concurrentes ; annulation d'une ombre en création
+  (`backfill_rate_limit = 0`) ; comportement d'upstream avec la variable désactivée.
+
+Points laissés au lot 3 (bascule), avec ce que l'ombre fournit :
+
+- Fragments `Recomputed` de l'ombre : adoptés par le job de la vue (changement de job, tables
+  internes rattachées à la vue). Les fragments en place listés par
+  `AlterPlanDiff::replaced_fragments` s'arrêtent et leurs tables sont supprimées, sauf les
+  copies stockées.
+- Fragments `RebuiltBelowLowCut` : soit supprimés, en rebranchant les merges des fragments
+  adoptés sur les producteurs en place (`UpdateMutation`), soit gardés à la place des
+  anciens ; les deux donnent le même flux.
+- Fragment de staging : remplacé par un nœud `Reconcile` sur l'arête de la coupe haute, entre
+  le fragment producteur adopté (`ShadowPlan::producer_fragment_id`) et le fragment gardé
+  (`consumer_fragment_id`), avec la stratégie de dispatch de cette arête ; `old_copy` = la copie
+  stockée (`StoredCopy::old_table_id`), `new_copy` = la table de l'ombre. L'acteur doit être
+  ajouté par `AddMutation` (signal « nouvellement ajouté » du lot 2). Le staging est supprimé
+  au nettoyage.
+- Le meta doit recalculer le diff et l'ombre sur sa propre vue des fragments : aujourd'hui
+  tout est calculé dans le frontend, entre `ListTableFragments` et la création, sans verrou
+  contre un DDL concurrent sur la vue entre les deux.
+- Questions ouvertes : un renommage de la vue pendant l'opération perd le lien par nom avec
+  l'ombre (à remplacer par un lien stocké) ; le nombre de vnodes du staging n'est pas vérifié
+  après création ; les arêtes d'un fragment reconstruit vers des fragments gardés sont
+  ignorées (`dropped_edges`) ; une seule coupe haute par ombre.
 
 ### 14.4 Lot 0 : ce qui est en place
 

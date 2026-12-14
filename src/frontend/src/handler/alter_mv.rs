@@ -73,19 +73,25 @@ pub async fn handle_alter_mv(
 ) -> Result<RwPgResponse> {
     let session = handler_args.session.clone();
     let original_catalog = fetch_mv_catalog_for_alter(session.as_ref(), &name)?;
-    let (table, graph) = gen_alter_mv_plan(handler_args, name, new_query, &original_catalog)?;
+    super::alter_mv_in_place::check_no_alter_in_place_in_progress(
+        session.as_ref(),
+        &original_catalog,
+    )?;
+    let (table, graph, _dependencies) =
+        gen_alter_mv_plan(handler_args, name, new_query, &original_catalog)?;
     replace_mv_after_check(session, table, graph, original_catalog).await
 }
 
 /// Plans the new definition of a materialized view for `ALTER MATERIALIZED VIEW ... AS`:
-/// returns the new table catalog, with the id and vnode count of the original one, and the new
-/// fragment graph. The columns, options and emit mode of the original definition are kept.
+/// returns the new table catalog, with the id and vnode count of the original one, the new
+/// fragment graph and the objects the new definition depends on. The columns, options and emit
+/// mode of the original definition are kept.
 pub(super) fn gen_alter_mv_plan(
     handler_args: HandlerArgs,
     name: ObjectName,
     new_query: Box<Query>,
     original_catalog: &TableCatalog,
-) -> Result<(TableCatalog, StreamFragmentGraph)> {
+) -> Result<(TableCatalog, StreamFragmentGraph, HashSet<ObjectId>)> {
     let session = handler_args.session;
 
     // Retrieve the original MV definition and parse it to AST
@@ -155,7 +161,7 @@ fn gen_alter_mv_bound(
     columns: Vec<Ident>,
     emit_mode: Option<EmitMode>,
     original_catalog: &TableCatalog,
-) -> Result<(TableCatalog, StreamFragmentGraph)> {
+) -> Result<(TableCatalog, StreamFragmentGraph, HashSet<ObjectId>)> {
     // Kept as in upstream's `handle_alter_mv_bound`, whose checks move here: other changes of
     // the fork to these checks read the session under this name.
     #[allow(unused_variables)]
@@ -163,7 +169,7 @@ fn gen_alter_mv_bound(
 
     // TODO(alter-mv): use `ColumnIdGenerator` to generate IDs for MV columns, in order to
     // support schema changes.
-    let (mut table, graph, _dependencies, _resource_group, refresh_interval_sec) = {
+    let (mut table, graph, dependencies, _resource_group, refresh_interval_sec) = {
         create_mv::gen_create_mv_graph(
             handler_args,
             name,
@@ -192,7 +198,7 @@ fn gen_alter_mv_bound(
     table.id = original_catalog.id;
     table.vnode_count = VnodeCount::set(original_catalog.vnode_count());
 
-    Ok((table, graph))
+    Ok((table, graph, dependencies))
 }
 
 async fn replace_mv_after_check(
