@@ -1,19 +1,23 @@
-# The budget of retained WAL of Postgres sinks (`wal_retention.max_bytes`, 32GB by default, `off`
-# or `0` to disable; the default does not apply to a sink that is not decoupled): the sinks writing into
-# a database hold their writes while the replication slots of the Postgres CDC sources of
-# RisingWave on that database retain more WAL than the budget, and write again under
-# `wal_retention.resume_bytes`. Other slots are ignored: a slot that nobody consumes, with a lag
-# above the budget, does not hold the sinks. A CDC source of RisingWave on the target database
-# (given another spelling of the host: the server is recognized by its identifier) confirms its
-# position only when its tables change or at its heartbeat (every 5 minutes by default): 24MB of
-# writes to another table make its slot exceed the budget and the sinks hold. While they are held,
-# the rest of the graph keeps checkpointing (FLUSH returns, a materialized view is up to date);
-# once a change of the captured table moves the slot, the sinks deliver every row exactly once.
+# The limit of retained WAL of Postgres sinks: the decoupled sinks writing into a database hold
+# their writes while a replication slot of a Postgres CDC source of RisingWave on that database
+# retains more WAL than 95 % of `max_slot_wal_keep_size` of the server (read at every poll), or
+# than `wal_retention.max_bytes` when it is smaller, and write again under the resume size
+# (`wal_retention.resume_bytes`, default 80 % of the threshold). `wal_retention.max_bytes = 'off'`
+# disables the hold of a sink; the default limit does not apply to a sink that is not decoupled.
+# With `max_slot_wal_keep_size = -1` and no `wal_retention.max_bytes`, nothing holds. Other slots
+# are ignored: a slot that nobody consumes, with a lag above the threshold, does not hold the
+# sinks. A CDC source of RisingWave on the target database (given another spelling of the host:
+# the server is recognized by its identifier) confirms its position only when its tables change
+# or at its heartbeat: writes to another table make its slot exceed the threshold and the sinks
+# hold. While they are held, the rest of the graph keeps checkpointing (FLUSH returns, a
+# materialized view is up to date); once the slot moves or the limit of the server is raised, the
+# sinks deliver every row exactly once.
 #
-# Needs a Postgres server with `wal_level = logical` on localhost (the CDC source reads it as
-# 127.0.0.1), reachable with the PG* environment variables (PGPORT, PGUSER, PGPASSWORD), whose
-# user can create databases and replication slots and run CHECKPOINT, and `curl` to read the
-# metrics of the compute node (port 1222).
+# Needs a Postgres server (13 or later) with `wal_level = logical` on localhost (the CDC source
+# reads it as 127.0.0.1), reachable with the PG* environment variables (PGPORT, PGUSER,
+# PGPASSWORD), whose user is a superuser (CREATE DATABASE, replication slots, CHECKPOINT, ALTER
+# SYSTEM: the test changes `max_slot_wal_keep_size` and resets it at the end), and `curl` to read
+# the metrics of the compute node (port 1222).
 
 control substitution on
 
@@ -32,11 +36,15 @@ PGDATABASE=postgres psql -tAc "SELECT count(pg_drop_replication_slot(slot_name))
 system ok
 PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS sink_wal_retention WITH (FORCE)"
 
+# A limit of 1GB per slot: 95 % of it is above every threshold set below, which apply.
+system ok
+PGDATABASE=postgres psql -qc "ALTER SYSTEM SET max_slot_wal_keep_size = '1GB'" -c "SELECT pg_reload_conf()"
+
 system ok
 PGDATABASE=postgres psql -c "CREATE DATABASE sink_wal_retention"
 
 system ok
-PGDATABASE=sink_wal_retention psql -c "CREATE TABLE appended (id INT, v INT); CREATE TABLE target (id INT PRIMARY KEY, v INT); CREATE TABLE captured (id INT PRIMARY KEY, v INT); INSERT INTO captured VALUES (1, 0); CREATE TABLE filler (b TEXT); CREATE TABLE defaulted (id INT PRIMARY KEY, v INT); CREATE TABLE unbudgeted (id INT PRIMARY KEY, v INT); CREATE TABLE coupled (id INT PRIMARY KEY, v INT);"
+PGDATABASE=sink_wal_retention psql -c "CREATE TABLE appended (id INT, v INT); CREATE TABLE target (id INT PRIMARY KEY, v INT); CREATE TABLE captured (id INT PRIMARY KEY, v INT); INSERT INTO captured VALUES (1, 0); CREATE TABLE filler (b TEXT); CREATE TABLE defaulted (id INT PRIMARY KEY, v INT); CREATE TABLE unbudgeted (id INT PRIMARY KEY, v INT); CREATE TABLE coupled (id INT PRIMARY KEY, v INT); CREATE TABLE derived (id INT PRIMARY KEY, v INT);"
 
 statement ok
 drop sink if exists wr_append;
@@ -52,6 +60,9 @@ drop sink if exists wr_off;
 
 statement ok
 drop sink if exists wr_coupled;
+
+statement ok
+drop sink if exists wr_derived;
 
 statement ok
 drop materialized view if exists wr_count;
@@ -84,14 +95,6 @@ CREATE SINK wr_upsert FROM wr_src WITH (
     wal_retention.max_bytes = '1MB', wal_retention.resume_bytes = '2MB'
 );
 
-# The resume size applies to the default maximum too.
-statement error must not be greater than
-CREATE SINK wr_upsert FROM wr_src WITH (
-    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
-    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
-    table = 'target', type = 'upsert', primary_key = 'id', wal_retention.resume_bytes = '64GB'
-);
-
 statement error failed to parse
 CREATE SINK wr_upsert FROM wr_src WITH (
     connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
@@ -121,19 +124,13 @@ CREATE SINK wr_coupled FROM wr_src WITH (
 statement ok
 SET sink_decouple = default;
 
-# Without option, a decoupled sink has the default budget of 32GB.
+# Without option, a decoupled sink has the default limit, from the server.
 statement ok
 CREATE SINK wr_default FROM wr_src WITH (
     connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
     user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
     table = 'defaulted', type = 'upsert', primary_key = 'id'
 );
-
-system ok retry 30 backoff 1s
-curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_max_bytes{' | grep 'sink_wal_retention"' | cut -d' ' -f2
-----
-34359738368
-
 
 # `off` disables the budget of a sink: it writes while the others are held below.
 statement ok
@@ -143,9 +140,9 @@ CREATE SINK wr_off FROM wr_src WITH (
     table = 'unbudgeted', type = 'upsert', primary_key = 'id', wal_retention.max_bytes = 'off'
 );
 
-# The budget of the connection applies to its sinks; a sink may give its own values. The three
-# sinks with a budget write into the same database and share one budget, with the smallest
-# values: 16MB, resume at 1MB, read every 200ms.
+# The threshold of the connection applies to its sinks; a sink may give its own values. The three
+# sinks with a limit write into the same database and share one limit, with the smallest values:
+# 16MB (smaller than 95 % of 1GB), resume at 1MB, read every 200ms.
 statement ok
 CREATE CONNECTION wr_conn WITH (
     type = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
@@ -180,12 +177,6 @@ system ok retry 30 backoff 1s
 PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM appended) || '/' || (SELECT count(*) FROM target) || '/' || (SELECT count(*) FROM defaulted) || '/' || (SELECT count(*) FROM unbudgeted) || '/' || (SELECT count(*) FROM coupled)"
 ----
 100/100/100/100/100
-
-
-system ok retry 30 backoff 1s
-curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_max_bytes{' | grep 'sink_wal_retention"' | cut -d' ' -f2
-----
-16777216
 
 
 system ok
@@ -249,6 +240,13 @@ system ok retry 30 backoff 1s
 curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_slots{' | grep 'sink_wal_retention"' | cut -d' ' -f2
 ----
 1
+
+
+# The limit of the server and the threshold in force: 1GB, 16MB.
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1222/metrics | grep -E '^postgres_sink_wal_retention_(slot_keep_size_bytes|max_bytes)\{' | grep 'sink_wal_retention"' | sort | cut -d' ' -f2 | paste -sd' '
+----
+16777216 1073741824
 
 
 # 25MB of writes to a table that the source does not capture: its slot does not move until its
@@ -333,11 +331,115 @@ system ok
 test "$(curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_held_milliseconds{' | grep 'sink_wal_retention"' | cut -d' ' -f2)" -gt 2000
 
 
+# Without `wal_retention.max_bytes`, the limit of the server applies. The foreign slot goes away
+# first, it would be invalidated by the limit below.
 statement ok
 drop sink wr_append;
 
 statement ok
 drop sink wr_upsert;
+
+statement ok
+drop connection wr_conn;
+
+system ok
+PGDATABASE=sink_wal_retention psql -tAc "SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots WHERE slot_name = 'sink_wal_retention_foreign'"
+----
+1
+
+
+statement ok
+CREATE SINK wr_derived FROM wr_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_retention',
+    table = 'derived', type = 'upsert', primary_key = 'id', wal_retention.poll_interval = '200ms'
+);
+
+system ok retry 30 backoff 1s
+PGDATABASE=sink_wal_retention psql -tAc "SELECT count(*) FROM derived"
+----
+200
+
+
+# A limit of 32MB (two WAL segments): the sinks hold above 95 % of it, 31876710 bytes, read at
+# the next poll after the reload.
+system ok
+PGDATABASE=postgres psql -qc "ALTER SYSTEM SET max_slot_wal_keep_size = '32MB'" -c "SELECT pg_reload_conf()"
+
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1222/metrics | grep -E '^postgres_sink_wal_retention_(slot_keep_size_bytes|max_bytes|held)\{' | grep 'sink_wal_retention"' | sort | cut -d' ' -f2 | paste -sd' '
+----
+0 31876710 33554432
+
+
+# About 16MB of writes to a table that the source does not capture, then about 1MB at a time
+# until the sinks hold: the slot stays under the limit of the server (beyond it, the next
+# checkpoint of Postgres would invalidate the slot).
+system ok
+PGDATABASE=sink_wal_retention psql -c "INSERT INTO filler SELECT repeat(md5(i::text), 32) FROM generate_series(1, 15000) AS s(i)"
+
+system ok retry 120 backoff 1s
+PGDATABASE=sink_wal_retention psql -qc "INSERT INTO filler SELECT repeat(md5(i::text), 32) FROM generate_series(1, 800) AS s(i)" && sleep 1 && curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_held{' | grep 'sink_wal_retention"' | cut -d' ' -f2
+----
+1
+
+
+statement ok
+INSERT INTO wr_src SELECT i, i * 10 FROM generate_series(201, 230) AS s(i);
+
+statement ok
+FLUSH;
+
+system ok
+sleep 3
+
+system ok
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM derived) || '/' || (SELECT count(*) FROM defaulted)"
+----
+200/200
+
+
+system ok retry 30 backoff 1s
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM unbudgeted) || '/' || (SELECT count(*) FROM coupled)"
+----
+230/230
+
+
+# The slot of the source is still within the limit.
+system ok
+PGDATABASE=sink_wal_retention psql -tAc "SELECT wal_status IN ('reserved', 'extended') FROM pg_replication_slots WHERE slot_name = 'sink_wal_retention_rw'"
+----
+t
+
+
+# A higher limit (a reload, no restart): the sinks write again at the next poll.
+system ok
+PGDATABASE=postgres psql -qc "ALTER SYSTEM SET max_slot_wal_keep_size = '1GB'" -c "SELECT pg_reload_conf()"
+
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_held{' | grep 'sink_wal_retention"' | cut -d' ' -f2
+----
+0
+
+
+system ok retry 60 backoff 1s
+PGDATABASE=sink_wal_retention psql -tAc "SELECT (SELECT count(*) FROM derived) || '/' || (SELECT count(*) FROM defaulted) || '/' || (SELECT count(*) FROM derived t WHERE t.v <> (CASE WHEN t.id <= 50 THEN -t.id * 10 ELSE t.id * 10 END))"
+----
+230/230/0
+
+
+# `-1`: the slots retain WAL without limit, nothing holds the sinks (threshold 0).
+system ok
+PGDATABASE=postgres psql -qc "ALTER SYSTEM RESET max_slot_wal_keep_size" -c "SELECT pg_reload_conf()"
+
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1222/metrics | grep -E '^postgres_sink_wal_retention_(slot_keep_size_bytes|max_bytes|held)\{' | grep 'sink_wal_retention"' | sort | cut -d' ' -f2 | paste -sd' '
+----
+0 0 -1
+
+
+statement ok
+drop sink wr_derived;
 
 statement ok
 drop sink wr_default;
@@ -355,9 +457,6 @@ statement ok
 drop table wr_src;
 
 statement ok
-drop connection wr_conn;
-
-statement ok
 drop table wr_captured;
 
 statement ok
@@ -371,3 +470,6 @@ PGDATABASE=postgres psql -tAc "SELECT count(pg_drop_replication_slot(slot_name))
 
 system ok
 PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS sink_wal_retention WITH (FORCE)"
+
+system ok
+PGDATABASE=postgres psql -qc "ALTER SYSTEM RESET max_slot_wal_keep_size" -c "SELECT pg_reload_conf()"

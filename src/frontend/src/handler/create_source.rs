@@ -51,7 +51,9 @@ use risingwave_connector::schema::schema_registry::{
     SCHEMA_REGISTRY_RETRIES_MAX_KEY, SCHEMA_REGISTRY_USERNAME, SchemaRegistryConfig,
     name_strategy_from_str,
 };
-use risingwave_connector::source::cdc::native::{CDC_ENGINE_KEY, CdcEngine};
+use risingwave_connector::source::cdc::native::{
+    CDC_ENGINE_KEY, CdcEngine, options_requiring_debezium,
+};
 use risingwave_connector::source::cdc::{
     CDC_BACKFILL_ENABLE_KEY, CDC_MONGODB_STRONG_SCHEMA_KEY, CDC_SHARING_MODE_KEY,
     CDC_SNAPSHOT_BACKFILL, CDC_SNAPSHOT_MODE_KEY, CDC_TRANSACTIONAL_KEY,
@@ -79,8 +81,9 @@ use risingwave_pb::plan_common::{EncodeType, FormatType, SourceRefreshMode};
 use risingwave_pb::stream_plan::PbStreamFragmentGraph;
 use risingwave_pb::telemetry::TelemetryDatabaseObject;
 use risingwave_sqlparser::ast::{
-    ColumnDef, ColumnOption, CreateSourceStatement, Encode, Format, FormatEncodeOptions,
-    ObjectName, SourceWatermark, SqlOptionValue, TableConstraint, Value, get_delimiter,
+    ColumnDef, ColumnOption, CreateSourceStatement, Encode, Format, FormatEncodeOptions, Ident,
+    ObjectName, SourceWatermark, SqlOption, SqlOptionValue, Statement, TableConstraint, Value,
+    get_delimiter,
 };
 use risingwave_sqlparser::parser::{IncludeOption, IncludeOptionItem};
 use thiserror_ext::AsReport;
@@ -1193,9 +1196,81 @@ HINT: use `CREATE TABLE <name> WITH (...)` instead of `CREATE TABLE <name> (<col
     Ok(source)
 }
 
+/// Resolve the engine of a new `postgres-cdc` source created without the `cdc.engine` option,
+/// and write it into both the options and the definition of the source, so that the catalog and
+/// `SHOW CREATE SOURCE` tell the engine chosen at creation, which never changes afterwards.
+///
+/// The native engine is chosen, unless the source has an option that only the Debezium based
+/// engine implements, in which case it gets Debezium and a notice explains why. An explicit
+/// `cdc.engine` is kept as is, the options that the native engine ignores are then reported.
+///
+/// Returns the notice to send to the user, if any.
+fn resolve_default_cdc_engine(
+    handler_args: &mut HandlerArgs,
+    stmt: &mut CreateSourceStatement,
+) -> Option<String> {
+    let options = &handler_args.with_options;
+    if options.get_connector().as_deref() != Some(POSTGRES_CDC_CONNECTOR) {
+        return None;
+    }
+    let requiring_debezium =
+        options_requiring_debezium(options.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+
+    if let Some(engine) = options.get(CDC_ENGINE_KEY) {
+        // `auto.schema.change` with the native engine is rejected later.
+        let ignored = requiring_debezium
+            .into_iter()
+            .filter(|key| key != AUTO_SCHEMA_CHANGE_KEY)
+            .collect_vec();
+        return (matches!(CdcEngine::from_option(Some(engine)), Ok(CdcEngine::Native))
+            && !ignored.is_empty())
+        .then(|| {
+            format!(
+                "the options {} are ignored by the native engine ('{}' = '{}')",
+                ignored.iter().map(|key| format!("'{}'", key)).join(", "),
+                CDC_ENGINE_KEY,
+                CdcEngine::NATIVE
+            )
+        });
+    }
+
+    let (engine, notice) = if requiring_debezium.is_empty() {
+        (CdcEngine::NATIVE, None)
+    } else {
+        (
+            CdcEngine::DEBEZIUM,
+            Some(format!(
+                "the source uses the Debezium based engine ('{}' = '{}') instead of the native \
+                 one, because the native engine does not support the options {}",
+                CDC_ENGINE_KEY,
+                CdcEngine::DEBEZIUM,
+                requiring_debezium
+                    .iter()
+                    .map(|key| format!("'{}'", key))
+                    .join(", ")
+            )),
+        )
+    };
+    handler_args
+        .with_options
+        .insert(CDC_ENGINE_KEY.to_owned(), engine.to_owned());
+    stmt.with_properties.0.push(SqlOption {
+        name: ObjectName(
+            CDC_ENGINE_KEY
+                .split('.')
+                .map(Ident::new_unchecked)
+                .collect(),
+        ),
+        value: SqlOptionValue::Value(Value::SingleQuotedString(engine.to_owned())),
+    });
+    handler_args.normalized_sql =
+        HandlerArgs::normalize_sql(&Statement::CreateSource { stmt: stmt.clone() });
+    notice
+}
+
 pub async fn handle_create_source(
     mut handler_args: HandlerArgs,
-    stmt: CreateSourceStatement,
+    mut stmt: CreateSourceStatement,
 ) -> Result<RwPgResponse> {
     let session = handler_args.session.clone();
 
@@ -1220,6 +1295,10 @@ pub async fn handle_create_source(
 
     if stmt.cdc_table_info.is_some() {
         return handle_create_cdc_table_source(handler_args, stmt).await;
+    }
+
+    if let Some(notice) = resolve_default_cdc_engine(&mut handler_args, &mut stmt) {
+        session.notice_to_user(notice);
     }
 
     let overwrite_options = OverwriteOptions::new(&mut handler_args);
@@ -1810,6 +1889,111 @@ pub mod tests {
             ]
         "#]]
         .assert_debug_eq(&columns);
+    }
+
+    #[tokio::test]
+    async fn test_postgres_cdc_default_engine() {
+        use pgwire::pg_server::Session;
+
+        let frontend = LocalFrontend::new(Default::default()).await;
+        let session = frontend.session_ref();
+        // Creates a `postgres-cdc` source with the given extra options, and returns its
+        // `cdc.engine` option, its definition and the notices sent to the user.
+        let create = async |name: &str, extra: &str| {
+            let sql = format!(
+                "CREATE SOURCE {name} WITH (connector = 'postgres-cdc', hostname = 'localhost', \
+                 port = '5432', username = 'u', password = 'p', database.name = 'd', \
+                 slot.name = 's'{extra}) FORMAT PLAIN ENCODE JSON"
+            );
+            frontend
+                .run_sql_with_session(session.clone(), sql)
+                .await
+                .unwrap();
+            let mut notices = vec![];
+            while let Ok(notice) =
+                tokio::time::timeout(std::time::Duration::from_millis(10), session.next_notice())
+                    .await
+            {
+                notices.push(notice);
+            }
+            let catalog_reader = session.env().catalog_reader().read_guard();
+            let (source, _) = catalog_reader
+                .get_source_by_name(
+                    DEFAULT_DATABASE_NAME,
+                    SchemaPath::Name(DEFAULT_SCHEMA_NAME),
+                    name,
+                )
+                .unwrap();
+            (
+                source.with_properties.get("cdc.engine").cloned(),
+                source.definition.clone(),
+                notices.join("\n"),
+            )
+        };
+
+        // No engine: native, written into the options and the definition.
+        let (engine, definition, notices) = create("s_default", "").await;
+        assert_eq!(engine.as_deref(), Some("native"));
+        assert!(definition.contains("cdc.engine = 'native'"), "{definition}");
+        assert!(!notices.contains("engine"), "{notices}");
+
+        // Options implemented by Debezium only: Debezium, with a notice.
+        let (engine, definition, notices) = create(
+            "s_dbz_option",
+            ", debezium.time.precision.mode = 'connect', debezium.heartbeat.interval.ms = '1000'",
+        )
+        .await;
+        assert_eq!(engine.as_deref(), Some("debezium"));
+        assert!(
+            definition.contains("cdc.engine = 'debezium'"),
+            "{definition}"
+        );
+        assert!(
+            notices.contains("does not support the options 'debezium.time.precision.mode'"),
+            "{notices}"
+        );
+
+        // An explicit engine is kept as is, once.
+        let (engine, definition, notices) =
+            create("s_explicit_dbz", ", cdc.engine = 'debezium'").await;
+        assert_eq!(engine.as_deref(), Some("debezium"));
+        assert_eq!(definition.matches("cdc.engine").count(), 1, "{definition}");
+        assert!(!notices.contains("engine"), "{notices}");
+
+        // An explicit native engine is kept, the options it ignores are reported.
+        let (engine, definition, notices) = create(
+            "s_explicit_native",
+            ", cdc.engine = 'native', debezium.include.unknown.datatypes = 'true'",
+        )
+        .await;
+        assert_eq!(engine.as_deref(), Some("native"));
+        assert_eq!(definition.matches("cdc.engine").count(), 1, "{definition}");
+        assert!(
+            notices.contains(
+                "the options 'debezium.include.unknown.datatypes' are ignored by the native engine"
+            ),
+            "{notices}"
+        );
+
+        // Other connectors are left alone.
+        frontend
+            .run_sql_with_session(
+                session.clone(),
+                "CREATE SOURCE s_mysql WITH (connector = 'mysql-cdc') FORMAT PLAIN ENCODE JSON"
+                    .to_owned(),
+            )
+            .await
+            .unwrap();
+        let catalog_reader = session.env().catalog_reader().read_guard();
+        let (source, _) = catalog_reader
+            .get_source_by_name(
+                DEFAULT_DATABASE_NAME,
+                SchemaPath::Name(DEFAULT_SCHEMA_NAME),
+                "s_mysql",
+            )
+            .unwrap();
+        assert!(!source.with_properties.contains_key("cdc.engine"));
+        assert!(!source.definition.contains("cdc.engine"));
     }
 
     #[tokio::test]

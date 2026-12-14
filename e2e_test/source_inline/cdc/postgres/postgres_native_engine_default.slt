@@ -1,0 +1,208 @@
+# The engine of a new `postgres-cdc` source is chosen at its creation and written into its
+# definition: the native engine by default, the Debezium based engine (with a notice) when the
+# source has an option that only Debezium implements, and the engine given by `cdc.engine` when
+# there is one.
+
+control substitution on
+
+statement ok
+drop source if exists pg_native_default_src cascade;
+
+statement ok
+drop source if exists pg_native_default_src_dbz_opt cascade;
+
+statement ok
+drop source if exists pg_native_default_src_schema_change cascade;
+
+statement ok
+drop source if exists pg_native_default_src_explicit_dbz cascade;
+
+statement ok
+drop source if exists pg_native_default_src_explicit_native cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name LIKE 'pg_native_default_slot_%' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name LIKE 'pg_native_default_slot_%';
+    DROP PUBLICATION IF EXISTS pg_native_default_pub;
+    DROP TABLE IF EXISTS public.pg_native_default CASCADE;
+    CREATE TABLE public.pg_native_default (id int PRIMARY KEY, v text);
+    INSERT INTO public.pg_native_default VALUES (1, 'snapshot');
+    CREATE PUBLICATION pg_native_default_pub FOR TABLE public.pg_native_default;
+    "
+
+# Without `cdc.engine`, the native engine is chosen and written into the definition.
+statement ok
+create source pg_native_default_src with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'pg_native_default_pub',
+    publication.create.enable = 'false',
+    slot.name = 'pg_native_default_slot_native'
+);
+
+query T
+select definition like '%cdc.engine = ''native''%' from rw_sources where name = 'pg_native_default_src';
+----
+t
+
+statement ok
+create table pg_native_default (*) from pg_native_default_src table 'public.pg_native_default';
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "INSERT INTO public.pg_native_default VALUES (2, 'stream');"
+
+query IT retry 30 backoff 1s
+select id, v from pg_native_default order by id;
+----
+1 snapshot
+2 stream
+
+# The slot is read by the native engine, whose connection is named `risingwave-cdc-<source id>`.
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -At -c "
+    SELECT r.application_name LIKE 'risingwave-cdc-%'
+    FROM pg_replication_slots s JOIN pg_stat_replication r ON r.pid = s.active_pid
+    WHERE s.slot_name = 'pg_native_default_slot_native';"
+----
+t
+
+
+# An option passed through to Debezium that the native engine does not implement selects the
+# Debezium based engine, with a notice.
+system ok
+psql -v ON_ERROR_STOP=1 "postgres://root@$RISEDEV_RW_FRONTEND_LISTEN_ADDRESS:$RISEDEV_RW_FRONTEND_PORT/dev" -c "
+    create source pg_native_default_src_dbz_opt with (
+        connector = 'postgres-cdc',
+        hostname = '${PGHOST:-localhost}',
+        port = '${PGPORT:-5432}',
+        username = '${PGUSER:-$USER}',
+        password = '${PGPASSWORD:-}',
+        database.name = '${PGDATABASE:-postgres}',
+        schema.name = 'public',
+        publication.name = 'pg_native_default_pub',
+        publication.create.enable = 'false',
+        slot.name = 'pg_native_default_slot_dbz_opt',
+        debezium.include.unknown.datatypes = 'true'
+    );" 2>&1 | grep -o "because the native engine does not support the options .*"
+----
+because the native engine does not support the options 'debezium.include.unknown.datatypes'
+
+
+query T
+select definition like '%cdc.engine = ''debezium''%' from rw_sources where name = 'pg_native_default_src_dbz_opt';
+----
+t
+
+# So does `auto.schema.change`.
+statement ok
+create source pg_native_default_src_schema_change with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'pg_native_default_pub',
+    publication.create.enable = 'false',
+    slot.name = 'pg_native_default_slot_schema_change',
+    auto.schema.change = 'true'
+);
+
+query T
+select definition like '%cdc.engine = ''debezium''%' from rw_sources where name = 'pg_native_default_src_schema_change';
+----
+t
+
+# An explicit engine is kept, and not written twice.
+statement ok
+create source pg_native_default_src_explicit_dbz with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'pg_native_default_pub',
+    publication.create.enable = 'false',
+    slot.name = 'pg_native_default_slot_explicit_dbz',
+    cdc.engine = 'debezium'
+);
+
+query TI
+select
+    definition like '%cdc.engine = ''debezium''%',
+    (length(definition) - length(replace(definition, 'cdc.engine', ''))) / length('cdc.engine')
+from rw_sources where name = 'pg_native_default_src_explicit_dbz';
+----
+t 1
+
+# With an explicit native engine, the options that it does not implement are ignored, with a
+# notice.
+system ok
+psql -v ON_ERROR_STOP=1 "postgres://root@$RISEDEV_RW_FRONTEND_LISTEN_ADDRESS:$RISEDEV_RW_FRONTEND_PORT/dev" -c "
+    create source pg_native_default_src_explicit_native with (
+        connector = 'postgres-cdc',
+        hostname = '${PGHOST:-localhost}',
+        port = '${PGPORT:-5432}',
+        username = '${PGUSER:-$USER}',
+        password = '${PGPASSWORD:-}',
+        database.name = '${PGDATABASE:-postgres}',
+        schema.name = 'public',
+        publication.name = 'pg_native_default_pub',
+        publication.create.enable = 'false',
+        slot.name = 'pg_native_default_slot_explicit_native',
+        debezium.include.unknown.datatypes = 'true',
+        cdc.engine = 'native'
+    );" 2>&1 | grep -o "the options .* are ignored by the native engine"
+----
+the options 'debezium.include.unknown.datatypes' are ignored by the native engine
+
+
+query TI
+select
+    definition like '%cdc.engine = ''native''%',
+    (length(definition) - length(replace(definition, 'cdc.engine', ''))) / length('cdc.engine')
+from rw_sources where name = 'pg_native_default_src_explicit_native';
+----
+t 1
+
+statement ok
+drop source pg_native_default_src cascade;
+
+statement ok
+drop source pg_native_default_src_dbz_opt cascade;
+
+statement ok
+drop source pg_native_default_src_schema_change cascade;
+
+statement ok
+drop source pg_native_default_src_explicit_dbz cascade;
+
+statement ok
+drop source pg_native_default_src_explicit_native cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name LIKE 'pg_native_default_slot_%' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name LIKE 'pg_native_default_slot_%';
+    DROP PUBLICATION IF EXISTS pg_native_default_pub;
+    DROP TABLE IF EXISTS public.pg_native_default CASCADE;
+    "

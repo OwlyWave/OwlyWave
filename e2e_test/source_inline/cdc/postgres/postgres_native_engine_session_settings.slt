@@ -1,0 +1,105 @@
+# The native engine of Postgres CDC (`cdc.engine = 'native'`) converts the text form of the
+# replicated values, which depends on settings of the session of the walsender. The defaults of
+# the role (or of the database) set by `ALTER ROLE ... SET` apply to that session, so the engine
+# pins the settings it depends on. The role used here prints `bytea` in the `escape` form and,
+# if the upstream server has such a locale, `money` with ',' as the decimal separator.
+
+control substitution on
+
+statement ok
+drop source if exists pg_native_guc_src cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_native_guc_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_native_guc_slot';
+    DROP PUBLICATION IF EXISTS pg_native_guc_pub;
+    DROP TABLE IF EXISTS public.pg_native_guc CASCADE;
+    DROP ROLE IF EXISTS rw_native_guc_user;
+    CREATE ROLE rw_native_guc_user LOGIN REPLICATION PASSWORD 'rw_native_guc_user';
+    ALTER ROLE rw_native_guc_user SET bytea_output = 'escape';
+    CREATE TABLE public.pg_native_guc (id int PRIMARY KEY, b bytea, m money);
+    INSERT INTO public.pg_native_guc VALUES (0, NULL, NULL);
+    GRANT SELECT ON public.pg_native_guc TO rw_native_guc_user;
+    CREATE PUBLICATION pg_native_guc_pub FOR TABLE public.pg_native_guc;
+    "
+
+# A locale with ',' as the decimal separator of `money`, when the server has one (the stock
+# Debian based images only have `en_US`). `ALTER ROLE ... SET lc_monetary` checks the locale.
+system ok
+for locale in de_DE.UTF-8 de_DE.utf8 fr_FR.UTF-8 fr_FR.utf8 nl_NL.UTF-8 nl_NL.utf8; do
+    if PGDATABASE=${PGDATABASE:-postgres} psql -q -c "ALTER ROLE rw_native_guc_user SET lc_monetary = '$locale'" 2>/dev/null; then
+        echo "lc_monetary of the role: $locale" >&2
+        break
+    fi
+done
+
+# The settings of the role apply to its sessions.
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -At -U rw_native_guc_user -c "SELECT '\x0a'::bytea"
+----
+\012
+
+
+statement ok
+create source pg_native_guc_src with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = 'rw_native_guc_user',
+    password = 'rw_native_guc_user',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'pg_native_guc_pub',
+    publication.create.enable = 'false',
+    slot.name = 'pg_native_guc_slot',
+    cdc.engine = 'native'
+);
+
+statement ok
+create table pg_native_guc (*) from pg_native_guc_src table 'public.pg_native_guc';
+
+# The values must come from the replication stream: the backfill reads `money` columns as NULL
+# (with both engines, the snapshot reader cannot decode `money`). So the rows are written once
+# the backfill has read the first row of the table.
+query I retry 30 backoff 1s
+select count(*) from pg_native_guc;
+----
+1
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    INSERT INTO public.pg_native_guc VALUES (1, NULL, NULL), (2, NULL, NULL), (3, NULL, NULL);
+    UPDATE public.pg_native_guc SET b = '\x00ff5c27410a', m = 1234.56 WHERE id = 1;
+    UPDATE public.pg_native_guc SET b = '\x', m = -7.25 WHERE id = 2;
+    UPDATE public.pg_native_guc SET b = 'plain text', m = 1000000.01 WHERE id = 3;
+    "
+
+query ITT retry 30 backoff 1s
+select id, b, m from pg_native_guc where id > 0 order by id;
+----
+1 \x00ff5c27410a 1234.56
+2 \x -7.25
+3 \x706c61696e2074657874 1000000.01
+
+statement ok
+drop source pg_native_guc_src cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_native_guc_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_native_guc_slot';
+    DROP PUBLICATION IF EXISTS pg_native_guc_pub;
+    DROP TABLE IF EXISTS public.pg_native_guc CASCADE;
+    DROP ROLE IF EXISTS rw_native_guc_user;
+    "

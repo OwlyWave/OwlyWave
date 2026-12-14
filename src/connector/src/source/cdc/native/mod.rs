@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The native engine of the Postgres CDC source, selected by `cdc.engine = 'native'`.
+//! The native engine of the Postgres CDC source, selected by `cdc.engine = 'native'`, which the
+//! frontend sets by default on the new `postgres-cdc` sources (see [`CdcEngine`]).
 //!
 //! It reads the logical replication stream of the upstream database directly, instead of
 //! running the Debezium connector in the embedded JVM, and validates the sources and their
@@ -58,9 +59,59 @@ fn primary_key_columns_query(relation: &str) -> String {
     )
 }
 
+/// The options with the `debezium.` prefix that are honoured by the native engine.
+const NATIVE_DEBEZIUM_OPTIONS: &[&str] = &[
+    // The interval of the heartbeats, same default as the Debezium based engine.
+    "debezium.heartbeat.interval.ms",
+    // Set by the frontend on every shared CDC source, the native engine never takes a snapshot.
+    super::CDC_SNAPSHOT_MODE_KEY,
+];
+
+/// The options with the `debezium.` prefix that only size the queues of the embedded JVM. They
+/// do not change the ingested data, and do not apply to the native engine, which has no JVM.
+const JVM_ONLY_DEBEZIUM_OPTIONS: &[&str] = &[
+    "debezium.max.batch.size",
+    "debezium.max.queue.size",
+    "debezium.max.queue.size.in.bytes",
+    "debezium.queue.memory.ratio",
+];
+
+/// The options of a `postgres-cdc` source that require the Debezium based engine, because the
+/// native engine does not implement them: `auto.schema.change = 'true'`, and the options passed
+/// through to the Debezium connector (`debezium.*`) but those honoured by the native engine or
+/// only sizing the queues of the JVM. Returns the names of the options found, sorted.
+pub fn options_requiring_debezium<'a>(
+    options: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    let mut found = options
+        .into_iter()
+        .filter(|(key, value)| {
+            if *key == crate::AUTO_SCHEMA_CHANGE_KEY {
+                value.eq_ignore_ascii_case("true")
+            } else {
+                key.starts_with("debezium.")
+                    && !NATIVE_DEBEZIUM_OPTIONS.contains(key)
+                    && !JVM_ONLY_DEBEZIUM_OPTIONS.contains(key)
+            }
+        })
+        .map(|(key, _)| key.to_owned())
+        .collect::<Vec<_>>();
+    found.sort();
+    found
+}
+
+/// The engine of a `postgres-cdc` source.
+///
+/// New sources get the native engine by default: the frontend writes `cdc.engine` into the
+/// options of every new `postgres-cdc` source, `native` unless it has an option that requires
+/// Debezium (see [`options_requiring_debezium`]). The default of this type, used when the option
+/// is missing, stays [`CdcEngine::Debezium`] on purpose: the sources created before the native
+/// engine became the default have no `cdc.engine` option, and they must keep running on the
+/// engine they were created with after an upgrade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CdcEngine {
-    /// The Debezium connector running in the embedded JVM.
+    /// The Debezium connector running in the embedded JVM. The engine of the sources that have
+    /// no `cdc.engine` option, i.e. created before the native engine became the default.
     #[default]
     Debezium,
     /// The reader implemented in Rust, see the [module](self) documentation.
@@ -178,6 +229,40 @@ mod tests {
             CdcEngine::Native
         );
         assert!(CdcEngine::from_option(Some("rust")).is_err());
+    }
+
+    #[test]
+    fn test_options_requiring_debezium() {
+        let check = |options: &[(&str, &str)]| options_requiring_debezium(options.iter().copied());
+        // the options of a typical source, and the ones honoured or not applicable
+        assert!(
+            check(&[
+                ("connector", "postgres-cdc"),
+                ("hostname", "localhost"),
+                ("slot.name", "s"),
+                ("publication.create.enable", "false"),
+                ("ssl.mode", "required"),
+                ("auto.schema.change", "false"),
+                ("debezium.heartbeat.interval.ms", "1000"),
+                ("debezium.snapshot.mode", "rw_cdc_backfill"),
+                ("debezium.max.queue.size", "100"),
+                ("debezium.queue.memory.ratio", "0.1"),
+            ])
+            .is_empty()
+        );
+        assert_eq!(
+            check(&[
+                ("connector", "postgres-cdc"),
+                ("debezium.time.precision.mode", "connect"),
+                ("auto.schema.change", "TRUE"),
+                ("debezium.include.unknown.datatypes", "true"),
+            ]),
+            vec![
+                "auto.schema.change",
+                "debezium.include.unknown.datatypes",
+                "debezium.time.precision.mode"
+            ]
+        );
     }
 
     #[test]

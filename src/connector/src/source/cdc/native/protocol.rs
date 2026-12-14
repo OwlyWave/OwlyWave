@@ -92,11 +92,22 @@ impl ReplicationConnection {
             ("application_name", application_name),
             ("client_encoding", "UTF8"),
             // The session settings below decide the text format of the replicated values,
-            // which `value.rs` relies on.
+            // which `value.rs` relies on. They are pinned here because the walsender of a
+            // `replication=database` connection applies the `ALTER ROLE/DATABASE ... SET`
+            // defaults, which the startup options override.
             ("DateStyle", "ISO"),
             ("IntervalStyle", "iso_8601"),
             ("TimeZone", "UTC"),
             ("extra_float_digits", "3"),
+            // `value.rs` only decodes the hex form of `bytea`, not the `escape` one.
+            ("bytea_output", "hex"),
+            // `money` is printed with the decimal separator of this locale: with `C` it is
+            // always `.`, which `value.rs` expects. The `C` locale exists on every server.
+            ("lc_monetary", "C"),
+            // The other types converted by `value.rs` have a text format that does not depend
+            // on any session setting: numbers (`lc_numeric` only affects `to_char`), `xml`
+            // (printed as stored, `xmloption` only affects the input), arrays, `jsonb`,
+            // `uuid`, enums, and the hex EWKB of the `PostGIS` types.
         ];
         frontend::startup_message(params, &mut self.write_buf)?;
         self.flush().await?;
