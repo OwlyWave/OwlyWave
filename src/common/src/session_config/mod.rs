@@ -562,6 +562,14 @@ pub struct SessionConfig {
     /// - `DELETE` will only include key columns and pad the rest with NULL, instead of emitting complete rows.
     #[parameter(default = false)]
     upsert_dml: bool,
+
+    /// Alter materialized views in place, recomputing only the fragments that the new
+    /// definition modifies. Experimental and not executable yet: when enabled,
+    /// `ALTER MATERIALIZED VIEW ... AS` reports the in-place plan (as
+    /// `EXPLAIN ALTER MATERIALIZED VIEW ... AS` does) instead of replacing the view.
+    /// Defaults to false, which keeps the upstream behavior.
+    #[parameter(default = false)]
+    alter_in_place: bool,
 }
 
 fn check_iceberg_engine_connection(val: &str) -> Result<(), String> {

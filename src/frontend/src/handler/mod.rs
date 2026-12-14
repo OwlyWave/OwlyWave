@@ -46,6 +46,7 @@ mod alter_compaction_group;
 mod alter_connection_props;
 mod alter_database_param;
 mod alter_mv;
+mod alter_mv_in_place;
 mod alter_owner;
 mod alter_parallelism;
 mod alter_rename;
@@ -1213,6 +1214,14 @@ pub async fn handle(
                 AlterViewOperation::AsQuery { query } => {
                     if !materialized {
                         bail_not_implemented!("ALTER VIEW AS QUERY");
+                    }
+                    if handler_args.session.config().alter_in_place() {
+                        return alter_mv_in_place::handle_alter_mv_in_place(
+                            handler_args,
+                            name,
+                            query,
+                        )
+                        .await;
                     }
                     // `ALTER MATERIALIZED VIEW AS QUERY` is only available in development build now.
                     if !cfg!(debug_assertions) {

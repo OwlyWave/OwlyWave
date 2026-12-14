@@ -19,6 +19,7 @@ use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::{ConflictBehavior, FunctionId, SecretId};
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::ObjectId;
+use risingwave_pb::stream_plan::PbStreamFragmentGraph as StreamFragmentGraph;
 use risingwave_sqlparser::ast::{EmitMode, Ident, ObjectName, Query, Statement};
 
 use super::{HandlerArgs, RwPgResponse};
@@ -72,6 +73,20 @@ pub async fn handle_alter_mv(
 ) -> Result<RwPgResponse> {
     let session = handler_args.session.clone();
     let original_catalog = fetch_mv_catalog_for_alter(session.as_ref(), &name)?;
+    let (table, graph) = gen_alter_mv_plan(handler_args, name, new_query, &original_catalog)?;
+    replace_mv_after_check(session, table, graph, original_catalog).await
+}
+
+/// Plans the new definition of a materialized view for `ALTER MATERIALIZED VIEW ... AS`:
+/// returns the new table catalog, with the id and vnode count of the original one, and the new
+/// fragment graph. The columns, options and emit mode of the original definition are kept.
+pub(super) fn gen_alter_mv_plan(
+    handler_args: HandlerArgs,
+    name: ObjectName,
+    new_query: Box<Query>,
+    original_catalog: &TableCatalog,
+) -> Result<(TableCatalog, StreamFragmentGraph)> {
+    let session = handler_args.session;
 
     // Retrieve the original MV definition and parse it to AST
     let original_definition = original_catalog.create_sql_ast()?;
@@ -104,7 +119,7 @@ pub async fn handle_alter_mv(
         with_options,
         emit_mode: emit_mode.clone(),
     };
-    let handler_args = HandlerArgs::new(session.clone(), &new_definition, Arc::from(""))?;
+    let handler_args = HandlerArgs::new(session, &new_definition, Arc::from(""))?;
 
     let (dependent_relations, dependent_udfs, dependent_secrets, bound_query) = {
         let mut binder = Binder::new_for_stream(handler_args.session.as_ref());
@@ -117,7 +132,7 @@ pub async fn handle_alter_mv(
         )
     };
 
-    handle_alter_mv_bound(
+    gen_alter_mv_bound(
         handler_args,
         name,
         bound_query,
@@ -128,10 +143,9 @@ pub async fn handle_alter_mv(
         emit_mode,
         original_catalog,
     )
-    .await
 }
 
-async fn handle_alter_mv_bound(
+fn gen_alter_mv_bound(
     handler_args: HandlerArgs,
     name: ObjectName,
     query: BoundQuery,
@@ -140,10 +154,8 @@ async fn handle_alter_mv_bound(
     dependent_secrets: HashSet<SecretId>,
     columns: Vec<Ident>,
     emit_mode: Option<EmitMode>,
-    original_catalog: Arc<TableCatalog>,
-) -> Result<RwPgResponse> {
-    let session = handler_args.session.clone();
-
+    original_catalog: &TableCatalog,
+) -> Result<(TableCatalog, StreamFragmentGraph)> {
     // TODO(alter-mv): use `ColumnIdGenerator` to generate IDs for MV columns, in order to
     // support schema changes.
     let (mut table, graph, _dependencies, _resource_group, refresh_interval_sec) = {
@@ -175,6 +187,15 @@ async fn handle_alter_mv_bound(
     table.id = original_catalog.id;
     table.vnode_count = VnodeCount::set(original_catalog.vnode_count());
 
+    Ok((table, graph))
+}
+
+async fn replace_mv_after_check(
+    session: Arc<SessionImpl>,
+    table: TableCatalog,
+    graph: StreamFragmentGraph,
+    original_catalog: Arc<TableCatalog>,
+) -> Result<RwPgResponse> {
     // TODO(alter-mv): check changes on dependencies
 
     // Validate if the new table is compatible with the original one.
