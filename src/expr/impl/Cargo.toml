@@ -12,7 +12,7 @@ repository = { workspace = true }
 ignored = ["chrono-tz", "futures-async-stream"]
 
 [features]
-udf = ["arrow-udf-runtime", "tonic", "ginepro", "zstd"]
+udf = ["arrow-udf-runtime", "tonic", "ginepro", "zstd", "url"]
 
 [dependencies]
 aho-corasick = "1"
@@ -50,6 +50,7 @@ openssl = { workspace = true }
 prometheus = "0.14"
 rand = { workspace = true }
 regex = { workspace = true }
+reqwest = { workspace = true }
 risingwave_common = { workspace = true }
 risingwave_common_estimate_size = { workspace = true }
 risingwave_expr = { workspace = true }
@@ -67,14 +68,17 @@ thiserror = { workspace = true }
 thiserror-ext = { workspace = true }
 tokio = { workspace = true }
 # For arrow-udf-runtime/remote
-tonic = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true, features = ["tls-native-roots"] }
 tracing = "0.1"
+url = { version = "2", optional = true }
+uuid = { version = "1", features = ["v4"] }
 zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(not(madsim))'.dependencies]
 workspace-hack = { path = "../../workspace-hack" }
 
 [dev-dependencies]
+axum = { workspace = true }
 criterion = { workspace = true }
 expect-test = "1"
 hex-literal = "1.1.0"

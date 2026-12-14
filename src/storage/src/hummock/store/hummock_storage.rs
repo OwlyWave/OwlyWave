@@ -22,6 +22,7 @@ use bytes::Bytes;
 use itertools::Itertools;
 use risingwave_common::array::VectorRef;
 use risingwave_common::catalog::{TableId, TableOption};
+use risingwave_common::config::Role;
 use risingwave_common::dispatch_distance_measurement;
 use risingwave_common::util::epoch::is_max_epoch;
 use risingwave_common_service::{NotificationClient, ObserverManager};
@@ -50,8 +51,10 @@ use crate::hummock::compactor::{
     CompactionAwaitTreeRegRef, CompactorContext, new_compaction_await_tree_reg_ref,
 };
 use crate::hummock::event_handler::hummock_event_handler::{BufferTracker, HummockEventSender};
+use crate::hummock::event_handler::refiller::TableCacheRefillMonitorSnapshot;
 use crate::hummock::event_handler::{
-    HummockEvent, HummockEventHandler, HummockVersionUpdate, ReadOnlyReadVersionMapping,
+    HummockEvent, HummockEventHandler, HummockObserverEvent, HummockVersionUpdate,
+    ReadOnlyReadVersionMapping,
 };
 use crate::hummock::iterator::change_log::ChangeLogIterator;
 use crate::hummock::local_version::pinned_version::{PinnedVersion, start_pinned_version_worker};
@@ -92,8 +95,8 @@ impl Drop for HummockStorageShutdownGuard {
 #[derive(Clone)]
 pub struct HummockStorage {
     hummock_event_sender: HummockEventSender,
-    // only used in test for setting hummock version in uploader
-    _version_update_sender: UnboundedSender<HummockVersionUpdate>,
+    // Only used in tests to inject observer events such as version updates.
+    _observer_event_sender: UnboundedSender<HummockObserverEvent>,
 
     context: CompactorContext,
 
@@ -154,6 +157,7 @@ impl HummockStorage {
     /// Creates a [`HummockStorage`].
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
+        role: Role,
         options: Arc<StorageOpts>,
         sstable_store: SstableStoreRef,
         hummock_meta_client: Arc<dyn HummockMetaClient>,
@@ -175,27 +179,28 @@ impl HummockStorage {
         .await
         .map_err(HummockError::read_backup_error)?;
         let write_limiter = Arc::new(WriteLimiter::default());
-        let (version_update_tx, mut version_update_rx) = unbounded_channel();
-
+        let (observer_event_tx, mut observer_event_rx) = unbounded_channel();
         let observer_manager = ObserverManager::new(
             notification_client,
             HummockObserverNode::new(
+                role,
                 compaction_catalog_manager_ref.clone(),
                 backup_reader.clone(),
-                version_update_tx.clone(),
+                observer_event_tx.clone(),
                 write_limiter.clone(),
             ),
         )
         .await;
         observer_manager.start().await;
 
-        let hummock_version = match version_update_rx.recv().await {
-            Some(HummockVersionUpdate::PinnedVersion(version)) => *version,
+        let hummock_version = match observer_event_rx.recv().await {
+            Some(HummockObserverEvent::VersionUpdate(HummockVersionUpdate::PinnedVersion(
+                version,
+            ))) => *version,
             _ => unreachable!(
                 "the hummock observer manager is the first one to take the event tx. Should be full hummock version"
             ),
         };
-
         let (pin_version_tx, pin_version_rx) = unbounded_channel();
         let pinned_version = PinnedVersion::new(hummock_version, pin_version_tx);
         tokio::spawn(start_pinned_version_worker(
@@ -214,7 +219,8 @@ impl HummockStorage {
         );
 
         let hummock_event_handler = HummockEventHandler::new(
-            version_update_rx,
+            role,
+            observer_event_rx,
             pinned_version,
             compactor_context.clone(),
             compaction_catalog_manager_ref.clone(),
@@ -235,7 +241,7 @@ impl HummockStorage {
             buffer_tracker: hummock_event_handler.buffer_tracker().clone(),
             version_update_notifier_tx: hummock_event_handler.version_update_notifier_tx(),
             hummock_event_sender: event_tx.clone(),
-            _version_update_sender: version_update_tx,
+            _observer_event_sender: observer_event_tx,
             recent_versions: hummock_event_handler.recent_versions(),
             hummock_version_reader: HummockVersionReader::new(
                 sstable_store,
@@ -444,13 +450,42 @@ impl HummockStorageReadSnapshot {
         epoch: u64,
         table_id: TableId,
     ) -> StorageResult<PinnedVersion> {
+        // The version that the snapshot of a batch query took when it was created.
+        if let Some(version) = &self.batch_query_version
+            && table_id == self.table_id
+            && matches!(self.epoch, HummockReadEpoch::BatchQueryCommitted(e, _) if e == epoch)
+        {
+            return Ok(version.clone());
+        }
         match self
             .recent_versions
             .load()
             .get_safe_version(table_id, epoch)
         {
             Some(version) => Ok(version),
-            None => self.get_time_travel_version(epoch, table_id).await,
+            None => {
+                // The table has moved on since the snapshot was taken, and the node dropped the
+                // versions in between. A batch query in this state has run for too long: fetching
+                // the version from the meta node for each of its reads would make it crawl.
+                if matches!(self.epoch, HummockReadEpoch::BatchQueryCommitted(_, _))
+                    && !self.batch_read_stale_snapshot_from_meta
+                    && self
+                        .recent_versions
+                        .load()
+                        .latest_version()
+                        .state_table_info
+                        .info()
+                        .contains_key(&table_id)
+                {
+                    return Err(HummockError::batch_snapshot_too_old(
+                        table_id,
+                        epoch,
+                        self.max_cached_recent_versions_number,
+                    )
+                    .into());
+                }
+                self.get_time_travel_version(epoch, table_id).await
+            }
         }
     }
 
@@ -616,8 +651,29 @@ impl HummockStorage {
             .send(HummockEvent::StartEpoch { epoch, table_ids });
     }
 
+    /// Abandon an epoch previously started with `start_epoch` for tables that will not seal it,
+    /// because their fragment sleeps under selective barrier injection. Nothing must have been
+    /// written to these tables in this epoch.
+    pub fn abandon_epoch(&self, epoch: HummockEpoch, table_ids: HashSet<TableId>) {
+        let _ = self
+            .hummock_event_sender
+            .send(HummockEvent::AbandonEpoch { epoch, table_ids });
+    }
+
     pub fn sstable_store(&self) -> SstableStoreRef {
         self.context.sstable_store.clone()
+    }
+
+    pub async fn table_cache_refill_monitor_snapshot(
+        &self,
+    ) -> HummockResult<TableCacheRefillMonitorSnapshot> {
+        let (tx, rx) = oneshot::channel();
+        self.hummock_event_sender
+            .send(HummockEvent::GetTableCacheRefillMonitorSnapshot { result_tx: tx })
+            .map_err(|_| HummockError::other("failed to send table cache refill monitor query"))?;
+        rx.await.map_err(|_| {
+            HummockError::other("failed to receive table cache refill monitor snapshot")
+        })
     }
 
     pub fn object_id_manager(&self) -> &ObjectIdManagerRef {
@@ -679,6 +735,13 @@ pub struct HummockStorageReadSnapshot {
     backup_reader: BackupReaderRef,
     hummock_meta_client: Arc<dyn HummockMetaClient>,
     simple_time_travel_version_cache: Arc<SimpleTimeTravelVersionCache>,
+    /// See `StorageOpts::batch_read_stale_snapshot_from_meta`.
+    batch_read_stale_snapshot_from_meta: bool,
+    max_cached_recent_versions_number: usize,
+    /// The version that a batch query reads, taken when the snapshot is created. The snapshot
+    /// and its clones keep it for as long as they live, so that the query can still read it
+    /// after the node dropped it from its recent versions.
+    batch_query_version: Option<PinnedVersion>,
 }
 
 impl StateStoreGet for HummockStorageReadSnapshot {
@@ -893,9 +956,9 @@ impl HummockStorage {
                 {
                     let recent_versions = self.recent_versions.load();
                     let latest_version = recent_versions.latest_version();
-                    if latest_version.id >= wait_version_id
-                        && let Some(committed_epoch) =
-                            latest_version.table_committed_epoch(table_id)
+                    // An existing table is readable once its committed epoch is sufficient,
+                    // even if unrelated version updates have not been applied locally yet.
+                    if let Some(committed_epoch) = latest_version.table_committed_epoch(table_id)
                         && committed_epoch >= wait_epoch
                     {
                         return Ok(());
@@ -904,20 +967,20 @@ impl HummockStorage {
                 wait_for_update(
                     &self.version_update_notifier_tx,
                     |version| {
-                        if wait_version_id > version.id() {
-                            return Ok(false);
+                        if let Some(committed_epoch) = version.table_committed_epoch(table_id) {
+                            return Ok(committed_epoch >= wait_epoch);
                         }
-                        let committed_epoch =
-                            version.table_committed_epoch(table_id).ok_or_else(|| {
-                                // In batch query, since we have ensured that the current version must be after the
-                                // `wait_version_id`, when seeing that the table_id not exist in the latest version,
-                                // the table must have been dropped.
-                                HummockError::wait_epoch(format!(
-                                    "table id {} has been dropped",
-                                    table_id
-                                ))
-                            })?;
-                        Ok(committed_epoch >= wait_epoch)
+                        // The table existed in `wait_version_id`. Before reaching that version,
+                        // its absence may mean registration has not arrived yet; afterwards,
+                        // the table must have been dropped.
+                        if version.id() < wait_version_id {
+                            Ok(false)
+                        } else {
+                            Err(HummockError::wait_epoch(format!(
+                                "table id {} has been dropped",
+                                table_id
+                            )))
+                        }
                     },
                     || {
                         format!(
@@ -959,6 +1022,13 @@ impl StateStore for HummockStorage {
         options: NewReadSnapshotOptions,
     ) -> StorageResult<Self::ReadSnapshot> {
         self.try_wait_epoch_impl(epoch, options.table_id).await?;
+        let batch_query_version = match epoch {
+            HummockReadEpoch::BatchQueryCommitted(epoch, _) => self
+                .recent_versions
+                .load()
+                .get_safe_version(options.table_id, epoch),
+            _ => None,
+        };
         Ok(HummockStorageReadSnapshot {
             epoch,
             table_id: options.table_id,
@@ -969,6 +1039,15 @@ impl StateStore for HummockStorage {
             backup_reader: self.backup_reader.clone(),
             hummock_meta_client: self.hummock_meta_client.clone(),
             simple_time_travel_version_cache: self.simple_time_travel_version_cache.clone(),
+            batch_read_stale_snapshot_from_meta: self
+                .context
+                .storage_opts
+                .batch_read_stale_snapshot_from_meta,
+            max_cached_recent_versions_number: self
+                .context
+                .storage_opts
+                .max_cached_recent_versions_number,
+            batch_query_version,
         })
     }
 
@@ -999,8 +1078,10 @@ impl HummockStorage {
     pub async fn update_version_and_wait(&self, version: HummockVersion) {
         use tokio::task::yield_now;
         let version_id = version.id;
-        self._version_update_sender
-            .send(HummockVersionUpdate::PinnedVersion(Box::new(version)))
+        self._observer_event_sender
+            .send(HummockObserverEvent::VersionUpdate(
+                HummockVersionUpdate::PinnedVersion(Box::new(version)),
+            ))
             .unwrap();
         loop {
             if self.recent_versions.load().latest_version().id() >= version_id {
@@ -1034,6 +1115,7 @@ impl HummockStorage {
         )));
 
         Self::new(
+            Role::Both,
             options,
             sstable_store,
             hummock_meta_client,

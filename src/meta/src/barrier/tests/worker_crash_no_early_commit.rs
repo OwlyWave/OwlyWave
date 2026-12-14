@@ -20,7 +20,7 @@ use anyhow::anyhow;
 use futures::StreamExt;
 use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::hash::VirtualNode;
-use risingwave_common::id::{JobId, SinkId};
+use risingwave_common::id::{JobId, PartialGraphId, SinkId};
 use risingwave_common::util::epoch::test_epoch;
 use risingwave_meta_model::fragment::DistributionType;
 use risingwave_meta_model::{
@@ -194,6 +194,13 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
     ) -> MetaResult<()> {
         unimplemented!()
     }
+
+    fn advance_iceberg_pk_index_sink_committed_epochs(
+        &self,
+        _epochs: impl IntoIterator<Item = (PartialGraphId, u64)>,
+    ) {
+        unimplemented!()
+    }
 }
 
 #[tokio::test]
@@ -354,7 +361,7 @@ async fn test_barrier_manager_worker_crash_no_early_commit() {
         ]),
         state_table_log_epochs: HashMap::new(),
         mv_depended_subscriptions: HashMap::new(),
-        background_jobs: HashSet::new(),
+        creating_jobs: HashSet::new(),
         hummock_version_stats: HummockVersionStats::default(),
         database_infos: vec![Database {
             id: database_id,

@@ -38,10 +38,11 @@ use crate::connector_common::{SslMode, create_pg_client, pg_connection_config_fr
 use crate::error::ConnectorResult;
 use crate::sink::sqlserver::SqlServerClient;
 use crate::source::cdc::external::mysql::build_mysql_connection_pool;
+use crate::source::cdc::native::{CDC_ENGINE_KEY, CdcEngine, validate_postgres_source};
 use crate::source::cdc::split::{extract_binlog_file_seq, parse_sql_server_lsn_str};
 use crate::source::cdc::{
-    CdcProperties, CdcSourceTypeTrait, Citus, DebeziumCdcSplit, Mongodb, Mysql, Postgres,
-    SqlServer, table_schema_exclude_additional_columns,
+    CdcProperties, CdcSourceType, CdcSourceTypeTrait, Citus, DebeziumCdcSplit, Mongodb, Mysql,
+    Postgres, SqlServer, table_schema_exclude_additional_columns,
 };
 use crate::source::monitor::metrics::EnumeratorMetrics;
 use crate::source::{SourceEnumeratorContextRef, SplitEnumerator};
@@ -101,7 +102,6 @@ where
             SourceType::from(T::source_type())
         );
 
-        let jvm = Jvm::get_or_init()?;
         let source_id = context.info.source_id;
 
         // Extract fields before moving props
@@ -112,45 +112,63 @@ where
         let properties_arc_for_validation = properties_arc.clone();
         let table_schema_for_validation = props.table_schema;
 
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            execute_with_jni_env(jvm, |env| {
-                let validate_source_request = ValidateSourceRequest {
-                    source_id: source_id.as_raw_id() as u64,
-                    source_type: source_type_pb as _,
-                    properties: (*properties_arc_for_validation).clone(),
-                    table_schema: Some(table_schema_exclude_additional_columns(
-                        &table_schema_for_validation,
-                    )),
-                    is_source_job: props.is_cdc_source_job,
-                    is_backfill_table: props.is_backfill_table,
-                };
+        // The sources read by the native engine are validated without the JVM.
+        let is_native_engine = matches!(T::source_type(), CdcSourceType::Postgres)
+            && CdcEngine::from_option(properties_arc.get(CDC_ENGINE_KEY).map(|v| v.as_str()))?
+                == CdcEngine::Native;
+        if is_native_engine {
+            validate_postgres_source(
+                &properties_arc,
+                &table_schema_exclude_additional_columns(&table_schema_for_validation),
+                props.is_cdc_source_job,
+            )
+            .await
+            .context("source validation failed")?;
+        } else {
+            let jvm = Jvm::get_or_init()?;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                execute_with_jni_env(jvm, |env| {
+                    let validate_source_request = ValidateSourceRequest {
+                        source_id: source_id.as_raw_id() as u64,
+                        source_type: source_type_pb as _,
+                        properties: (*properties_arc_for_validation).clone(),
+                        table_schema: Some(table_schema_exclude_additional_columns(
+                            &table_schema_for_validation,
+                        )),
+                        is_source_job: props.is_cdc_source_job,
+                        is_backfill_table: props.is_backfill_table,
+                    };
 
-                let validate_source_request_bytes =
-                    env.byte_array_from_slice(&Message::encode_to_vec(&validate_source_request))?;
+                    let validate_source_request_bytes = env
+                        .byte_array_from_slice(&Message::encode_to_vec(&validate_source_request))?;
 
-                let validate_source_response_bytes = call_static_method!(
-                    env,
-                    {com.risingwave.connector.source.JniSourceValidateHandler},
-                    {byte[] validate(byte[] validateSourceRequestBytes)},
-                    &validate_source_request_bytes
-                )?;
+                    let validate_source_response_bytes = call_static_method!(
+                        env,
+                        {com.risingwave.connector.source.JniSourceValidateHandler},
+                        {byte[] validate(byte[] validateSourceRequestBytes)},
+                        &validate_source_request_bytes
+                    )?;
 
-                let validate_source_response: ValidateSourceResponse = Message::decode(
-                    risingwave_jni_core::to_guarded_slice(&validate_source_response_bytes, env)?
+                    let validate_source_response: ValidateSourceResponse = Message::decode(
+                        risingwave_jni_core::to_guarded_slice(
+                            &validate_source_response_bytes,
+                            env,
+                        )?
                         .deref(),
-                )?;
+                    )?;
 
-                if let Some(error) = validate_source_response.error {
-                    return Err(
-                        anyhow!(error.error_message).context("source cannot pass validation")
-                    );
-                }
+                    if let Some(error) = validate_source_response.error {
+                        return Err(
+                            anyhow!(error.error_message).context("source validation failed")
+                        );
+                    }
 
-                Ok(())
+                    Ok(())
+                })
             })
-        })
-        .await
-        .context("failed to validate source")??;
+            .await
+            .context("failed to validate source")??;
+        }
 
         tracing::debug!("validate cdc source properties success");
         Ok(Self {
@@ -228,7 +246,7 @@ impl<T: CdcSourceTypeTrait> DebeziumSplitEnumerator<T> {
             }
             None => {
                 tracing::warn!(
-                    "No replication slot found when querying LSNs for source {}",
+                    "no replication slot was found while querying LSNs for source {}",
                     self.source_id
                 );
             }
@@ -243,19 +261,19 @@ impl<T: CdcSourceTypeTrait> DebeziumSplitEnumerator<T> {
         let slot_name = self
             .properties
             .get("slot.name")
-            .ok_or_else(|| anyhow::anyhow!("slot.name not found in CDC properties"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing `slot.name` in CDC properties"))?;
 
         // No TCP keepalive for CDC enumerator
         let client = create_pg_client(&pg_conn, None)
             .await
-            .context("Failed to create PostgreSQL client")?;
+            .context("failed to create the PostgreSQL client")?;
 
         let query = "SELECT confirmed_flush_lsn, pg_current_wal_lsn() \
             FROM pg_replication_slots WHERE slot_name = $1";
         let row = client
             .query_opt(query, &[&slot_name])
             .await
-            .context("PostgreSQL query LSNs error")?;
+            .context("failed to query PostgreSQL LSNs")?;
         match row {
             Some(row) => {
                 let confirmed_flush_lsn: Option<PgLsn> = row.get(0);
@@ -267,7 +285,7 @@ impl<T: CdcSourceTypeTrait> DebeziumSplitEnumerator<T> {
                 )))
             }
             None => {
-                tracing::warn!("No replication slot found with name: {}", slot_name);
+                tracing::warn!("no replication slot found with name: {}", slot_name);
                 Ok(None)
             }
         }
@@ -278,25 +296,25 @@ impl<T: CdcSourceTypeTrait> DebeziumSplitEnumerator<T> {
         let hostname = self
             .properties
             .get("hostname")
-            .ok_or_else(|| anyhow!("hostname not found in CDC properties"))?;
+            .ok_or_else(|| anyhow!("missing `hostname` in CDC properties"))?;
         let port = self
             .properties
             .get("port")
-            .ok_or_else(|| anyhow!("port not found in CDC properties"))?
+            .ok_or_else(|| anyhow!("missing `port` in CDC properties"))?
             .parse::<u16>()
-            .context("failed to parse port as u16")?;
+            .context("failed to parse `port` as a u16")?;
         let username = self
             .properties
             .get("username")
-            .ok_or_else(|| anyhow!("username not found in CDC properties"))?;
+            .ok_or_else(|| anyhow!("missing `username` in CDC properties"))?;
         let password = self
             .properties
             .get("password")
-            .ok_or_else(|| anyhow!("password not found in CDC properties"))?;
+            .ok_or_else(|| anyhow!("missing `password` in CDC properties"))?;
         let database = self
             .properties
             .get("database.name")
-            .ok_or_else(|| anyhow!("database.name not found in CDC properties"))?;
+            .ok_or_else(|| anyhow!("missing `database.name` in CDC properties"))?;
 
         let mut config = Config::new();
         config.host(hostname);
@@ -374,7 +392,6 @@ impl<T: CdcSourceTypeTrait> DebeziumSplitEnumerator<T> {
                 )
                 .set(value);
             }
-
             if let Some(value) = Self::sql_server_lsn_to_i64(&max_lsn) {
                 get_or_create_guarded_int_gauge(
                     &mut self.sqlserver_cdc_upstream_max_lsn,
@@ -436,7 +453,11 @@ impl DebeziumSplitEnumerator<Mysql> {
         if let Some((oldest_file, oldest_size)) = binlog_files.first()
             && let Some(seq) = extract_binlog_file_seq(oldest_file)
         {
-            let labels = vec![hostname.to_owned(), port.to_owned()];
+            let labels = vec![
+                self.source_id.to_string(),
+                hostname.to_owned(),
+                port.to_owned(),
+            ];
             get_or_create_guarded_int_gauge(
                 &mut self.mysql_cdc_binlog_file_seq_min,
                 &self.metrics.mysql_cdc_binlog_file_seq_min,
@@ -456,7 +477,11 @@ impl DebeziumSplitEnumerator<Mysql> {
         if let Some((newest_file, newest_size)) = binlog_files.last()
             && let Some(seq) = extract_binlog_file_seq(newest_file)
         {
-            let labels = vec![hostname.to_owned(), port.to_owned()];
+            let labels = vec![
+                self.source_id.to_string(),
+                hostname.to_owned(),
+                port.to_owned(),
+            ];
             get_or_create_guarded_int_gauge(
                 &mut self.mysql_cdc_binlog_file_seq_max,
                 &self.metrics.mysql_cdc_binlog_file_seq_max,
@@ -489,25 +514,25 @@ impl DebeziumSplitEnumerator<Mysql> {
         let hostname = self
             .properties
             .get("hostname")
-            .ok_or_else(|| anyhow::anyhow!("hostname not found in CDC properties"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing `hostname` in CDC properties"))?;
         let port = self
             .properties
             .get("port")
-            .ok_or_else(|| anyhow::anyhow!("port not found in CDC properties"))?
+            .ok_or_else(|| anyhow::anyhow!("missing `port` in CDC properties"))?
             .parse::<u16>()
-            .context("failed to parse port as u16")?;
+            .context("failed to parse `port` as a u16")?;
         let username = self
             .properties
             .get("username")
-            .ok_or_else(|| anyhow::anyhow!("username not found in CDC properties"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing `username` in CDC properties"))?;
         let password = self
             .properties
             .get("password")
-            .ok_or_else(|| anyhow::anyhow!("password not found in CDC properties"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing `password` in CDC properties"))?;
         let database = self
             .properties
             .get("database.name")
-            .ok_or_else(|| anyhow::anyhow!("database.name not found in CDC properties"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing `database.name` in CDC properties"))?;
 
         // Get SSL mode configuration (default to Disabled if not specified)
         let ssl_mode = self
@@ -522,7 +547,7 @@ impl DebeziumSplitEnumerator<Mysql> {
         let mut conn = pool
             .get_conn()
             .await
-            .context("Failed to connect to MySQL")?;
+            .context("failed to connect to MySQL")?;
 
         // Query binlog files using SHOW BINARY LOGS.
         // MySQL 8.0+ may return 3 columns (Log_name, File_size, Encrypted), while some variants
@@ -531,20 +556,20 @@ impl DebeziumSplitEnumerator<Mysql> {
         let rows: Vec<Row> = conn
             .query("SHOW BINARY LOGS")
             .await
-            .context("Failed to execute SHOW BINARY LOGS")?;
+            .context("failed to execute `SHOW BINARY LOGS`")?;
         let query_result = rows
             .into_iter()
             .map(|mut row| -> ConnectorResult<(String, u64)> {
                 let log_name = row
                     .take_opt::<String, _>(0)
                     .transpose()
-                    .context("SHOW BINARY LOGS: failed to decode Log_name")?
-                    .ok_or_else(|| anyhow!("SHOW BINARY LOGS: missing Log_name column"))?;
+                    .context("`SHOW BINARY LOGS`: failed to decode `Log_name`")?
+                    .ok_or_else(|| anyhow!("`SHOW BINARY LOGS`: missing `Log_name` column"))?;
                 let file_size = row
                     .take_opt::<u64, _>(1)
                     .transpose()
-                    .context("SHOW BINARY LOGS: failed to decode File_size")?
-                    .ok_or_else(|| anyhow!("SHOW BINARY LOGS: missing File_size column"))?;
+                    .context("`SHOW BINARY LOGS`: failed to decode `File_size`")?
+                    .ok_or_else(|| anyhow!("`SHOW BINARY LOGS`: missing `File_size` column"))?;
                 Ok((log_name, file_size))
             })
             .collect::<ConnectorResult<Vec<_>>>()?;

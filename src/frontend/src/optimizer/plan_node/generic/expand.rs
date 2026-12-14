@@ -37,6 +37,11 @@ pub struct Expand<PlanRef> {
     // `column_subsets` has many `subset`s which specifies the columns that need to be
     // reserved and other columns will be filled with NULL.
     pub column_subsets: Vec<Vec<usize>>,
+    /// Fork (`*_merge_union_scans_conditional_copies`): for each subset, an input column of type
+    /// boolean: the copy of a row for that subset is made only when the column is `TRUE` in the
+    /// row (`NULL` and `FALSE` drop it, as a filter does). `None` for a subset copied for every
+    /// row; an empty vector when no subset has a condition.
+    pub conditions: Vec<Option<usize>>,
     pub input: PlanRef,
 }
 
@@ -48,8 +53,19 @@ impl<PlanRef: GenericPlanRef> Expand<PlanRef> {
     pub fn clone_with_input<OtherPlanRef>(&self, input: OtherPlanRef) -> Expand<OtherPlanRef> {
         Expand {
             column_subsets: self.column_subsets.clone(),
+            conditions: self.conditions.clone(),
             input,
         }
+    }
+
+    /// Whether the copies of some subset are made only for the rows that satisfy a condition.
+    pub fn has_conditions(&self) -> bool {
+        self.conditions.iter().any(Option::is_some)
+    }
+
+    /// The condition column of the subset `i`, if any.
+    pub fn condition(&self, i: usize) -> Option<usize> {
+        self.conditions.get(i).copied().flatten()
     }
 }
 
@@ -94,7 +110,23 @@ impl<PlanRef: GenericPlanRef> GenericPlanNode for Expand<PlanRef> {
 
 impl<PlanRef: GenericPlanRef> DistillUnit for Expand<PlanRef> {
     fn distill_with_name<'a>(&self, name: impl Into<Str<'a>>) -> XmlNode<'a> {
-        childless_record(name, vec![("column_subsets", self.column_subsets_pretty())])
+        let mut fields = vec![("column_subsets", self.column_subsets_pretty())];
+        if self.has_conditions() {
+            let schema = self.input.schema();
+            fields.push((
+                "conditions",
+                Pretty::Array(
+                    self.conditions
+                        .iter()
+                        .map(|condition| match condition {
+                            Some(column) => Pretty::display(&FieldDisplay(&schema.fields[*column])),
+                            None => Pretty::from("true"),
+                        })
+                        .collect(),
+                ),
+            ));
+        }
+        childless_record(name, fields)
     }
 }
 

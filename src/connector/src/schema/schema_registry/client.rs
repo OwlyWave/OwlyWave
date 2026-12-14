@@ -170,7 +170,10 @@ impl Client {
             .collect_vec();
         if valid_urls.is_empty() {
             return Err(SchemaRegistryClientError::InvalidOption(
-                invalid_option_error!("non-base: {}", url.iter().join(" ")),
+                invalid_option_error!(
+                    "the following schema registry URLs are not valid base URLs: {}",
+                    url.iter().join(" ")
+                ),
             ));
         } else {
             tracing::debug!(
@@ -341,31 +344,5 @@ impl Client {
         let origin_subject = subjects.remove(0);
 
         Ok((origin_subject, subjects))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    #[ignore]
-    async fn test_get_subject() {
-        let url = Url::parse("http://localhost:8081").unwrap();
-        let client = Client::new(
-            vec![url],
-            &SchemaRegistryConfig {
-                username: None,
-                password: None,
-                ca_pem_path: None,
-                retry_config: SchemaRegistryRetryConfig::default(),
-            },
-        )
-        .unwrap();
-        let subject = client
-            .get_subject_and_references("proto_c_bin-value")
-            .await
-            .unwrap();
-        println!("{:?}", subject);
     }
 }

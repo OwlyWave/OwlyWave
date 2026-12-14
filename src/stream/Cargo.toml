@@ -36,7 +36,6 @@ glob = "0.3"
 hashbrown = { workspace = true }
 hytra = "0.1.2"
 iceberg = { workspace = true }
-indexmap = "2"
 itertools = { workspace = true }
 jsonbb = { workspace = true }
 maplit = "1.0.2"
@@ -69,7 +68,7 @@ strum_macros = "0.28"
 thiserror = { workspace = true }
 thiserror-ext = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
-tokio-metrics = "0.4.0"
+tokio-metrics = "0.5.1"
 tokio-retry = "0.3"
 tokio-stream = { workspace = true }
 tonic = { workspace = true }

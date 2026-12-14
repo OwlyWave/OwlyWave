@@ -1,0 +1,84 @@
+# Tests for `NarrowJoinInputsRule` (`streaming_narrow_join_inputs`): a jsonb column of a join
+# input read above the join only through fields is replaced by the fields below the join.
+- id: setup
+  sql: |
+    set streaming_narrow_join_inputs = true;
+    create table item (id int primary key, grp_id int, body jsonb, other jsonb);
+    create table grp (id int primary key, name varchar, meta jsonb);
+  expected_outputs: []
+- id: setup_off
+  sql: |
+    set streaming_narrow_join_inputs = false;
+    create table item (id int primary key, grp_id int, body jsonb, other jsonb);
+    create table grp (id int primary key, name varchar, meta jsonb);
+  expected_outputs: []
+
+- name: off - the join state keeps the whole document
+  before: [setup_off]
+  sql: |
+    select t.id, t.body ->> 'a' as a, o.name from item t join grp o on t.grp_id = o.id;
+  expected_outputs:
+  - stream_plan
+
+- name: two fields of one column
+  before: [setup]
+  sql: |
+    select t.id, t.body ->> 'a' as a, t.body -> 'b' ->> 'c' as c, o.name from item t join grp o on t.grp_id = o.id;
+  expected_outputs:
+  - stream_plan
+
+- name: fields of both sides of a left join, and an index
+  before: [setup]
+  sql: |
+    select t.id, t.body -> 0 as e0, o.meta ->> 'region' as region from item t left join grp o on t.grp_id = o.id;
+  expected_outputs:
+  - stream_plan
+
+- name: a prefix path is computed below, the longer one above from it
+  before: [setup]
+  sql: |
+    select t.id, t.body -> 'b' as b, t.body -> 'b' ->> 'c' as c, o.name from item t join grp o on t.grp_id = o.id;
+  expected_outputs:
+  - stream_plan
+
+- name: a cast of a field stays above the join, the field goes below
+  before: [setup]
+  sql: |
+    select t.id, (t.body ->> 'n')::int as n, o.name from item t join grp o on t.grp_id = o.id;
+  expected_outputs:
+  - stream_plan
+
+- name: through two joins
+  before: [setup]
+  sql: |
+    select t.id, t.body ->> 'a' as a, o.name, o2.name as name2 from item t join grp o on t.grp_id = o.id join grp o2 on (t.other ->> 'x')::int = o2.id;
+  expected_outputs:
+  - stream_plan
+
+- name: kept - the column is also read whole
+  before: [setup]
+  sql: |
+    select t.id, t.body ->> 'a' as a, t.body, o.name from item t join grp o on t.grp_id = o.id;
+  expected_outputs:
+  - stream_plan
+
+- name: kept - overlapping paths, one as text
+  before: [setup]
+  sql: |
+    select t.id, t.body ->> 'b' as b, t.body -> 'b' ->> 'c' as c, o.name from item t join grp o on t.grp_id = o.id;
+  expected_outputs:
+  - stream_plan
+
+- name: kept - a key that is not a constant
+  before: [setup]
+  sql: |
+    select t.id, t.body ->> o.name as v from item t join grp o on t.grp_id = o.id;
+  expected_outputs:
+  - stream_plan
+
+- name: full outer join
+  before: [setup]
+  sql: |
+    select t.body ->> 'a' as a, o.meta ->> 'b' as b from item t full join grp o on t.grp_id = o.id;
+  expected_outputs:
+  - stream_plan

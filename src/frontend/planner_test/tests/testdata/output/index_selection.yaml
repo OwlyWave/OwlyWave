@@ -104,6 +104,25 @@
     BatchExchange { order: [], dist: Single }
     └─BatchScan { table: idx1, columns: [idx1.a, idx1.b, idx1.c], scan_ranges: [idx1.a = Int32(1), idx1.a = Int32(2), idx1.a = Int32(3)], distribution: UpstreamHashShard(idx1.a) }
 - sql: |
+    create table t1 (a int primary key, b numeric, c bigint);
+    select * from t1 where a = some('{1}')
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchScan { table: t1, columns: [t1.a, t1.b, t1.c], scan_ranges: [t1.a = Int32(1)], distribution: UpstreamHashShard(t1.a) }
+- sql: |
+    create table t1 (a int primary key, b numeric, c bigint);
+    select * from t1 where a = some(array[1::bigint])
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchScan { table: t1, columns: [t1.a, t1.b, t1.c], scan_ranges: [t1.a = Int32(1)], distribution: UpstreamHashShard(t1.a) }
+- sql: |
+    create table t1 (a int, b numeric, c bigint);
+    create index idx1 on t1(a, b) include(c);
+    select * from t1 where a = some('{1,2,3}')
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchScan { table: idx1, columns: [idx1.a, idx1.b, idx1.c], scan_ranges: [idx1.a = Int32(1), idx1.a = Int32(2), idx1.a = Int32(3)], distribution: UpstreamHashShard(idx1.a) }
+- sql: |
     create table t1 (a int, b numeric, c bigint);
     create index idx1 on t1(a, b) include(c);
     select * from t1 where a between 1 and 8
@@ -659,13 +678,14 @@
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [1:Int32] }
-      └─BatchFilter { predicate: (mc.id = 1:Int32) AND (mc.tag = 'x':Varchar) }
-        └─BatchScan { table: mc, columns: [mc.id, mc.tag], distribution: Single }
+      └─BatchLookupJoin { type: Inner, predicate: mc_idx.mc._row_id IS NOT DISTINCT FROM mc._row_id AND (mc.tag = 'x':Varchar), output: [], lookup table: mc }
+        └─BatchExchange { order: [], dist: Single }
+          └─BatchScan { table: mc_idx, columns: [mc_idx.mc._row_id], scan_ranges: [mc_idx.id = Int32(1)], distribution: SomeShard }
   batch_local_plan: |-
-    BatchExchange { order: [], dist: Single }
-    └─BatchProject { exprs: [1:Int32] }
-      └─BatchFilter { predicate: (mc.id = 1:Int32) AND (mc.tag = 'x':Varchar) }
-        └─BatchScan { table: mc, columns: [mc.id, mc.tag], distribution: SomeShard }
+    BatchProject { exprs: [1:Int32] }
+    └─BatchLookupJoin { type: Inner, predicate: mc_idx.mc._row_id IS NOT DISTINCT FROM mc._row_id AND (mc.tag = 'x':Varchar), output: [], lookup table: mc }
+      └─BatchExchange { order: [], dist: Single }
+        └─BatchScan { table: mc_idx, columns: [mc_idx.mc._row_id], scan_ranges: [mc_idx.id = Int32(1)], distribution: SomeShard }
 - name: create index to include all columns by default
   sql: |
     create table t1 (a int, b numeric, c bigint);
@@ -723,6 +743,23 @@
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchScan { table: idx, columns: [idx.a, idx.b, idx.c, idx.d], scan_ranges: [idx.a >= Utf8("ABC") AND idx.a < Utf8("ABD")], distribution: UpstreamHashShard(idx.a) }
+- name: trailing underscore LIKE keeps residual filter with index range
+  sql: |
+    create table t1 (a varchar);
+    create index idx on t1(a);
+    select * from t1 where a like 'ABC_'
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchFilter { predicate: Like(idx.a, 'ABC_':Varchar) }
+      └─BatchScan { table: idx, columns: [idx.a], scan_ranges: [idx.a >= Utf8("ABC") AND idx.a < Utf8("ABD")], distribution: UpstreamHashShard(idx.a) }
+- name: escaped underscore prefix LIKE uses index range without residual filter
+  sql: |
+    create table t1 (a varchar);
+    create index idx on t1(a);
+    select * from t1 where a like 'ABC\_%'
+  batch_plan: |-
+    BatchExchange { order: [], dist: Single }
+    └─BatchScan { table: idx, columns: [idx.a], scan_ranges: [idx.a >= Utf8("ABC_") AND idx.a < Utf8("ABC`")], distribution: UpstreamHashShard(idx.a) }
 - sql: |
     create table t1 (a varchar, b int, c int, d int);
     create index idx on t1(a);
@@ -784,9 +821,10 @@
   batch_plan: |-
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [(t1.v1 + 1:Int32) as $expr1, (t2.v2 + 2:Int32) as $expr2] }
-      └─BatchLookupJoin { type: Inner, predicate: t1.k1 = t2.k2, output: all, lookup table: t2 }
+      └─BatchLookupJoin { type: Inner, predicate: t1.k1 = t2.k2 AND IsNotNull(t2.k2), output: all, lookup table: t2 }
         └─BatchExchange { order: [], dist: UpstreamHashShard(t1.k1) }
-          └─BatchScan { table: t1, columns: [t1.k1, t1.v1], distribution: UpstreamHashShard(t1.k1) }
+          └─BatchFilter { predicate: IsNotNull(t1.k1) }
+            └─BatchScan { table: t1, columns: [t1.k1, t1.v1], distribution: UpstreamHashShard(t1.k1) }
 - sql: |
     create table t1 (c1 varchar,c2 int,c3 timestamp);
     create table t2 (d1 int,d2 varchar);
@@ -796,9 +834,10 @@
     BatchExchange { order: [], dist: Single }
     └─BatchProject { exprs: [t2.d1, t2.d2, idx_t1.c1, idx_t1.c2, idx_t1.c3, $expr1, ($expr1 + '00:10:00':Interval) as $expr2] }
       └─BatchProject { exprs: [t2.d1, t2.d2, idx_t1.c1, idx_t1.c2, idx_t1.c3, TumbleStart(idx_t1.c3, '00:10:00':Interval) as $expr1] }
-        └─BatchLookupJoin { type: Inner, predicate: t2.d1 = idx_t1.c2, output: all, lookup table: idx_t1 }
+        └─BatchLookupJoin { type: Inner, predicate: t2.d1 = idx_t1.c2 AND IsNotNull(idx_t1.c2), output: all, lookup table: idx_t1 }
           └─BatchExchange { order: [], dist: UpstreamHashShard(t2.d1) }
-            └─BatchScan { table: t2, columns: [t2.d1, t2.d2], distribution: SomeShard }
+            └─BatchFilter { predicate: IsNotNull(t2.d1) }
+              └─BatchScan { table: t2, columns: [t2.d1, t2.d2], distribution: SomeShard }
 - sql: |
     create table t (j jsonb, v1 int, v2 int);
     create index idx1 on t(j->>'k1');

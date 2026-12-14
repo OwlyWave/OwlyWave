@@ -1,0 +1,193 @@
+# Tests for `streaming_sink_derived_key_shard` (`StreamSink`: no shuffle before a sink whose input
+# is hashed by deterministic functions of the key it shards by) and
+# `streaming_exists_gate_dynamic_filter` (`LogicalJoin::logical_rewrite_for_stream`: an
+# uncorrelated `[NOT] EXISTS` tested by a dynamic filter on `count(*)`, which keeps the
+# distribution of the outer side).
+- id: setup
+  sql: |
+    set streaming_allow_cross_join = true;
+    set streaming_broadcast_small_join_side = true;
+    create table facts (id int primary key, v int, w varchar);
+    create table done (id int primary key);
+    create table flag (x int);
+    create table rates (name varchar primary key, rate int);
+  expected_outputs: []
+
+# The shape of an append-only export: the rows not exported yet, written only while a one-row
+# flag table has a row.
+- name: gated append-only sink - both off (salted gate and a shuffle by the stream key)
+  before: [setup]
+  sql: |
+    explain create sink s as
+    with pending as (select * from facts f where not exists (select 1 from done d where d.id = f.id))
+    select id, v, w from pending where exists (select 1 from flag)
+    with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+  expected_outputs:
+  - explain_output
+- name: gated append-only sink - derived key shard only (the salt is a function of the key)
+  before: [setup]
+  sql: |
+    set streaming_sink_derived_key_shard = true;
+    explain create sink s as
+    with pending as (select * from facts f where not exists (select 1 from done d where d.id = f.id))
+    select id, v, w from pending where exists (select 1 from flag)
+    with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+  expected_outputs:
+  - explain_output
+- name: gated append-only sink - dynamic filter gate only
+  before: [setup]
+  sql: |
+    set streaming_exists_gate_dynamic_filter = true;
+    explain create sink s as
+    with pending as (select * from facts f where not exists (select 1 from done d where d.id = f.id))
+    select id, v, w from pending where exists (select 1 from flag)
+    with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+  expected_outputs:
+  - explain_output
+- name: gated append-only sink - both on
+  before: [setup]
+  sql: |
+    set streaming_exists_gate_dynamic_filter = true;
+    set streaming_sink_derived_key_shard = true;
+    explain create sink s as
+    with pending as (select * from facts f where not exists (select 1 from done d where d.id = f.id))
+    select id, v, w from pending where exists (select 1 from flag)
+    with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+  expected_outputs:
+  - explain_output
+- name: gated append-only sink - derived key shard with sink decouple (log store on the hidden key)
+  before: [setup]
+  sql: |
+    set streaming_sink_derived_key_shard = true;
+    set sink_decouple = true;
+    explain (distsql) create sink s as
+    with pending as (select * from facts f where not exists (select 1 from done d where d.id = f.id))
+    select id, v, w from pending where exists (select 1 from flag)
+    with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+  expected_outputs:
+  - explain_output
+- name: gated upsert sink - both off
+  before: [setup]
+  sql: |
+    explain create sink s as
+    select id, v, w from facts where exists (select 1 from flag)
+    with (connector = 'blackhole', type = 'upsert', primary_key = 'id');
+  expected_outputs:
+  - explain_output
+- name: gated upsert sink - derived key shard (downstream key = stream key)
+  before: [setup]
+  sql: |
+    set streaming_sink_derived_key_shard = true;
+    explain create sink s as
+    select id, v, w from facts where exists (select 1 from flag)
+    with (connector = 'blackhole', type = 'upsert', primary_key = 'id');
+  expected_outputs:
+  - explain_output
+- name: gated upsert sink - dynamic filter gate
+  before: [setup]
+  sql: |
+    set streaming_exists_gate_dynamic_filter = true;
+    explain create sink s as
+    select id, v, w from facts where exists (select 1 from flag)
+    with (connector = 'blackhole', type = 'upsert', primary_key = 'id');
+  expected_outputs:
+  - explain_output
+
+# Gates in materialized views.
+- name: exists gate - dynamic filter
+  before: [setup]
+  sql: |
+    set streaming_exists_gate_dynamic_filter = true;
+    select id, v from facts where exists (select 1 from flag);
+  expected_outputs:
+  - stream_plan
+  - stream_dist_plan
+- name: not exists gate - dynamic filter
+  before: [setup]
+  sql: |
+    set streaming_exists_gate_dynamic_filter = true;
+    select id, v from facts where not exists (select 1 from flag);
+  expected_outputs:
+  - stream_plan
+- name: exists gate with a correlation fixed to a constant - dynamic filter
+  before: [setup]
+  sql: |
+    set streaming_exists_gate_dynamic_filter = true;
+    select f.id, f.v from (select id, v, 1 as one from facts) f
+    where exists (select 1 from flag where flag.x = 1 and flag.x = f.one);
+  expected_outputs:
+  - stream_plan
+- name: exists gate without streaming_broadcast_small_join_side - dynamic filter
+  sql: |
+    set streaming_allow_cross_join = true;
+    set streaming_exists_gate_dynamic_filter = true;
+    create table facts (id int primary key, v int);
+    create table flag (x int);
+    select id, v from facts where exists (select 1 from flag);
+  expected_outputs:
+  - stream_plan
+- name: correlated exists - unchanged
+  before: [setup]
+  sql: |
+    set streaming_exists_gate_dynamic_filter = true;
+    select id, v from facts f where exists (select 1 from done d where d.id = f.id);
+  expected_outputs:
+  - stream_plan
+- name: exists with a condition between the sides - unchanged
+  before: [setup]
+  sql: |
+    set streaming_exists_gate_dynamic_filter = true;
+    select id, v from facts f where exists (select 1 from flag where flag.x > f.v);
+  expected_outputs:
+  - stream_plan
+
+# The salt of a broadcast cross join is a function of the stream key of the large side.
+- name: broadcast cross join into an append-only sink - derived key shard off
+  before: [setup]
+  sql: |
+    explain create sink s as
+    select f.id, f.v, r.rate from (select id, v, 1 as one from facts) f
+    join (select rate, 1 as one from rates where name = 'main') r on f.one = r.one
+    with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+  expected_outputs:
+  - explain_output
+- name: broadcast cross join into an append-only sink - derived key shard on
+  before: [setup]
+  sql: |
+    set streaming_sink_derived_key_shard = true;
+    explain create sink s as
+    select f.id, f.v, r.rate from (select id, v, 1 as one from facts) f
+    join (select rate, 1 as one from rates where name = 'main') r on f.one = r.one
+    with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+  expected_outputs:
+  - explain_output
+- name: broadcast cross join into an append-only sink - derived key shard on (fragment graph)
+  before: [setup]
+  sql: |
+    set streaming_sink_derived_key_shard = true;
+    explain (distsql) create sink s as
+    select f.id, f.v, r.rate from (select id, v, 1 as one from facts) f
+    join (select rate, 1 as one from rates where name = 'main') r on f.one = r.one
+    with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+  expected_outputs:
+  - explain_output
+- name: broadcast cross join into an upsert sink keyed by another column - shuffle kept
+  before: [setup]
+  sql: |
+    set streaming_sink_derived_key_shard = true;
+    set streaming_unsafe_allow_upsert_sink_pk_mismatch = true;
+    explain create sink s as
+    select f.id, f.v, r.rate from (select id, v, 1 as one from facts) f
+    join (select rate, 1 as one from rates where name = 'main') r on f.one = r.one
+    with (connector = 'blackhole', type = 'upsert', primary_key = 'v');
+  expected_outputs:
+  - explain_output
+- name: sink over an aggregation hashed by its group key - unchanged
+  before: [setup]
+  sql: |
+    set streaming_sink_derived_key_shard = true;
+    explain create sink s as
+    select v, count(*) as c from facts group by v
+    with (connector = 'blackhole', type = 'upsert', primary_key = 'v');
+  expected_outputs:
+  - explain_output

@@ -27,6 +27,10 @@ impl ExpandToProjectRule {
 impl Rule<Logical> for ExpandToProjectRule {
     fn apply(&self, plan: PlanRef) -> Option<PlanRef> {
         let expand: &LogicalExpand = plan.as_logical_expand()?;
+        // A conditional copy is not a projection.
+        if expand.has_conditions() {
+            return None;
+        }
         let (input, column_subsets) = expand.clone().decompose();
         assert!(!column_subsets.is_empty());
         if column_subsets.len() > 1 {

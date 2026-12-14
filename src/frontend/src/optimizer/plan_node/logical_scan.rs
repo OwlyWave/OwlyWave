@@ -35,11 +35,12 @@ use crate::catalog::index_catalog::{IndexType, TableIndex, VectorIndex};
 use crate::error::{ErrorCode, Result};
 use crate::expr::{CorrelatedInputRef, ExprImpl, ExprRewriter, ExprVisitor, InputRef};
 use crate::optimizer::ApplyResult;
+use crate::optimizer::cardinality_learning::leaf_key;
 use crate::optimizer::optimizer_context::OptimizerContextRef;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::plan_node_meta::AnyPlanNodeMeta;
 use crate::optimizer::plan_node::{
-    BatchSeqScan, ColumnPruningContext, LogicalFilter, LogicalProject, LogicalValues,
+    BatchSeqScan, ColumnPruningContext, LearningLeaf, LogicalFilter, LogicalProject, LogicalValues,
     PredicatePushdownContext, RewriteStreamContext, ToStreamContext,
 };
 use crate::optimizer::property::{Cardinality, FunctionalDependencySet, Order, WatermarkColumns};
@@ -146,6 +147,11 @@ impl LogicalScan {
     /// The cardinality of the table **without** applying the predicate.
     pub fn table_cardinality(&self) -> Cardinality {
         self.core.table_catalog.cardinality
+    }
+
+    /// Fork: the proven unique keys of the scanned materialized view, as output columns.
+    pub fn proven_unique_keys(&self) -> Vec<Vec<usize>> {
+        self.core.proven_unique_keys()
     }
 
     pub fn table(&self) -> &Arc<TableCatalog> {
@@ -326,7 +332,10 @@ impl LogicalScan {
 
         predicate = predicate.rewrite_expr(&mut inverse_mapping);
 
-        let scan_without_predicate = generic::TableScan::new(
+        // Keep the stream key of this scan. It may have been extended with the primary key of the
+        // table in `logical_rewrite_for_stream`, and the operators above the scan were planned
+        // with it: a narrower stream key here would break their distribution requirements.
+        let scan_without_predicate = generic::TableScan::new_inner(
             self.required_col_idx().clone(),
             self.core.table_catalog.clone(),
             self.table_indexes().to_vec(),
@@ -334,6 +343,7 @@ impl LogicalScan {
             self.ctx(),
             Condition::true_cond(),
             self.as_of(),
+            self.core.table_scan_stream_key().map(ToOwned::to_owned),
         );
         let project_expr = if self.required_col_idx() != self.output_col_idx() {
             Some(self.output_idx_to_input_ref())
@@ -355,6 +365,12 @@ impl LogicalScan {
             self.core.table_scan_stream_key().map(ToOwned::to_owned),
         )
         .into()
+    }
+
+    /// Fork: the stream key that the scan was given instead of the primary key of the table, if
+    /// any.
+    pub fn table_scan_stream_key(&self) -> Option<Vec<usize>> {
+        self.core.table_scan_stream_key().map(ToOwned::to_owned)
     }
 
     pub fn clone_with_output_indices(&self, output_col_idx: Vec<usize>) -> Self {
@@ -520,9 +536,26 @@ impl PredicatePushdown for LogicalScan {
 
 impl LogicalScan {
     fn to_batch_inner_with_required(&self, required_order: &Order) -> Result<BatchPlanRef> {
+        // The relation of this scan for the cardinality feedback learning
+        // (`batch_cardinality_feedback_learning`), keyed as during planning; only computed when
+        // batch queries are observed.
+        let learning_key = {
+            let ctx = self.base.ctx();
+            let config = ctx.session_ctx().config();
+            (config.batch_cardinality_feedback() || config.batch_cardinality_feedback_learning())
+                .then(|| leaf_key(self.table(), self.predicate()))
+        };
         if self.predicate().always_true() {
-            required_order
-                .enforce_if_not_satisfies(BatchSeqScan::new(self.core.clone(), vec![], None).into())
+            let leaf = learning_key.map(|key| LearningLeaf {
+                key,
+                filtered: false,
+                remainder: false,
+            });
+            required_order.enforce_if_not_satisfies(
+                BatchSeqScan::new(self.core.clone(), vec![], None)
+                    .with_learning_leaf(leaf)
+                    .into(),
+            )
         } else {
             let (scan_ranges, predicate) = self.predicate().clone().split_to_scan_ranges(
                 self.table(),
@@ -535,8 +568,15 @@ impl LogicalScan {
                 LogicalValues::create(vec![], scan.core.schema(), scan.core.ctx).to_batch()?
             } else {
                 let (scan, predicate, project_expr) = scan.predicate_pull_up();
+                let leaf = learning_key.map(|key| LearningLeaf {
+                    key,
+                    filtered: true,
+                    remainder: !predicate.always_true(),
+                });
 
-                let mut plan: BatchPlanRef = BatchSeqScan::new(scan, scan_ranges, None).into();
+                let mut plan: BatchPlanRef = BatchSeqScan::new(scan, scan_ranges, None)
+                    .with_learning_leaf(leaf)
+                    .into();
                 if !predicate.always_true() {
                     plan = BatchFilter::new(generic::Filter::new(predicate, plan)).into();
                 }

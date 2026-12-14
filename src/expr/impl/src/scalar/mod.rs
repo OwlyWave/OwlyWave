@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod ai_decide;
 mod ai_model;
 mod arithmetic_op;
 mod array;
@@ -89,6 +90,7 @@ mod timestamptz;
 pub use timestamptz::{time_zone_err, timestamptz_interval_add_internal};
 mod to_char;
 mod to_jsonb;
+mod variant;
 mod vnode;
 pub use to_jsonb::*;
 mod encrypt;

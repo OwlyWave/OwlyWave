@@ -38,10 +38,10 @@ use crate::datafusion::{
 use crate::error::{ErrorCode, Result};
 use crate::handler::HandlerArgs;
 use crate::handler::create_table::handle_create_table_plan;
-use crate::optimizer::OptimizerContext;
 use crate::optimizer::backfill_order_strategy::explain_backfill_order_in_dot_format;
 use crate::optimizer::plan_node::generic::GenericPlanRef;
 use crate::optimizer::plan_node::{BatchPlanRef, Explain, StreamPlanRef};
+use crate::optimizer::{OptimizerContext, selectivity_estimator};
 use crate::scheduler::BatchPlanFragmenter;
 use crate::stream_fragmenter::{GraphJobType, build_graph};
 use crate::utils::{explain_stream_graph, explain_stream_graph_as_dot};
@@ -96,7 +96,7 @@ pub async fn do_handle_explain(
             } => {
                 let format_encode = format_encode.map(|s| s.into_v2_with_warning());
 
-                let (plan, _source, table, _job_type, _) = handle_create_table_plan(
+                let (plan, _source, table, _job_type, _) = Box::pin(handle_create_table_plan(
                     handler_args,
                     explain_options,
                     format_encode,
@@ -115,7 +115,7 @@ pub async fn do_handle_explain(
                     include_column_options,
                     webhook_info,
                     risingwave_common::catalog::Engine::Hummock,
-                )
+                ))
                 .await?;
                 let context = plan.ctx();
                 (
@@ -456,8 +456,42 @@ pub async fn handle_explain(
         .into());
     }
 
+    // Fork (`streaming_restrict_optional_side`): as when the view is created, it is planned
+    // once to find the selectivity estimates that its plan asks for, which are resolved before
+    // the plan that is explained (see `selectivity_estimator`).
+    let session = handler_args.session.clone();
+    let estimates = {
+        let config = session.config();
+        config.streaming_restrict_optional_side()
+            && config.streaming_restrict_optional_side_assumed_selectivity_percent() < 0
+            && matches!(
+                stmt,
+                Statement::CreateView {
+                    materialized: true,
+                    ..
+                }
+            )
+    };
+    if estimates {
+        selectivity_estimator::clear(&session);
+        let mut discarded = Vec::new();
+        let _ = Box::pin(do_handle_explain(
+            handler_args.clone(),
+            options,
+            stmt.clone(),
+            &mut discarded,
+        ))
+        .await;
+        if selectivity_estimator::has_requests(&session) {
+            selectivity_estimator::resolve_requests(&handler_args).await;
+        }
+    }
+
     let mut blocks = Vec::new();
     let result = Box::pin(do_handle_explain(handler_args, options, stmt, &mut blocks)).await;
+    if estimates {
+        selectivity_estimator::clear(&session);
+    }
 
     if let Err(e) = result {
         if options.trace {

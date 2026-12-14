@@ -17,6 +17,9 @@
 mod mqtt_common;
 pub use mqtt_common::{MqttCommon, QualityOfService as MqttQualityOfService};
 
+mod pubsub_common;
+pub(crate) use pubsub_common::resolve_pubsub_project_id;
+
 mod common;
 pub use common::{
     AwsAuthProps, AwsPrivateLinkItem, DISABLE_DEFAULT_CREDENTIAL, KafkaCommon,
@@ -27,7 +30,8 @@ pub use common::{
 mod connection;
 pub use connection::{
     ConfluentSchemaRegistryConnection, Connection, ElasticsearchConnection, IcebergConnection,
-    KafkaConnection, SCHEMA_REGISTRY_CONNECTION_TYPE, read_kafka_log_level, validate_connection,
+    KafkaConnection, PostgresConnection, SCHEMA_REGISTRY_CONNECTION_TYPE, read_kafka_log_level,
+    validate_connection,
 };
 pub use iceberg::compaction::{IcebergCommittedSnapshot, IcebergSinkCompactionUpdate};
 
@@ -36,6 +40,8 @@ mod iceberg;
 mod maybe_tls_connector;
 pub mod postgres;
 
+#[cfg(test)]
+pub(crate) use iceberg::mock_catalog;
 pub use iceberg::{
     IcebergCatalogKind, IcebergCatalogRuntime, IcebergCommon, IcebergTableIdentifier,
     ResolvedIcebergCatalogConfig, iceberg_java_catalog_props_from_options,

@@ -34,8 +34,13 @@ use risingwave_storage::StateStore;
 use risingwave_storage::compaction_catalog_manager::CompactionCatalogAgentRef;
 use risingwave_storage::hummock::compactor::CompactorContext;
 use risingwave_storage::hummock::compactor::compactor_runner::compact_with_agent;
+use risingwave_storage::hummock::iterator::test_utils::mock_sstable_store;
 use risingwave_storage::hummock::test_utils::{ReadOptions, *};
-use risingwave_storage::hummock::{CachePolicy, GetObjectId, ObjectIdManager};
+use risingwave_storage::hummock::value::HummockValue;
+use risingwave_storage::hummock::{
+    CachePolicy, GetObjectId, ObjectIdManager, get_from_sstable_info,
+};
+use risingwave_storage::monitor::StoreLocalStatistic;
 use risingwave_storage::store::*;
 use serial_test::serial;
 
@@ -44,6 +49,94 @@ use crate::compactor_tests::tests::{flush_and_commit, get_compactor_context};
 use crate::get_notification_client_for_test;
 use crate::local_state_store_test_utils::LocalStateStoreTestExt;
 use crate::test_utils::gen_key_from_bytes;
+
+#[cfg(feature = "sync_point")]
+struct SyncPointActionGuard(sync_point::SyncPoint);
+
+#[cfg(feature = "sync_point")]
+impl Drop for SyncPointActionGuard {
+    fn drop(&mut self) {
+        sync_point::remove_action(self.0);
+    }
+}
+
+#[tokio::test]
+async fn test_get_from_sstable_info_success_settles_nested_stats_once() {
+    let sstable_store = mock_sstable_store().await;
+    let (_sstable, sstable_info) = gen_test_sstable(
+        default_builder_opt_for_test(),
+        0,
+        (0..10).map(|idx| (test_key_of(idx), HummockValue::put(test_value_of(idx)))),
+        sstable_store.clone(),
+    )
+    .await;
+    let mut parent_stats = StoreLocalStatistic {
+        cache_data_block_total: 7,
+        ..Default::default()
+    };
+    let full_key = test_key_of(0);
+    let read_options = risingwave_storage::store::ReadOptions::default();
+
+    let iter = get_from_sstable_info(
+        sstable_store,
+        &sstable_info,
+        full_key.to_ref(),
+        &read_options,
+        None,
+        &mut parent_stats,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(iter);
+
+    assert_eq!(parent_stats.cache_data_block_total, 8);
+}
+
+#[tokio::test]
+#[cfg(feature = "sync_point")]
+#[serial]
+async fn test_get_from_sstable_info_cancellation_settles_nested_stats() {
+    const PAUSE: &str = "SSTABLE_ITERATOR::SEEK::BEFORE_NEXT_BLOCK";
+    const PAUSED: &str = "SSTABLE_ITERATOR::SEEK::BEFORE_NEXT_BLOCK::PAUSED";
+
+    sync_point::reset();
+    sync_point::hook(PAUSE, || async {
+        sync_point::on(PAUSED).await;
+        futures::future::pending::<()>().await;
+    });
+    let _pause_cleanup = SyncPointActionGuard(PAUSE);
+
+    let sstable_store = mock_sstable_store().await;
+    let (_sstable, sstable_info) = gen_test_sstable(
+        default_builder_opt_for_test(),
+        0,
+        (0..10).map(|idx| (test_key_of(idx), HummockValue::put(test_value_of(idx)))),
+        sstable_store.clone(),
+    )
+    .await;
+    let mut parent_stats = StoreLocalStatistic::default();
+    let full_key = test_key_of(10);
+    let read_options = risingwave_storage::store::ReadOptions::default();
+    let mut get = Box::pin(get_from_sstable_info(
+        sstable_store,
+        &sstable_info,
+        full_key.to_ref(),
+        &read_options,
+        None,
+        &mut parent_stats,
+    ));
+
+    tokio::select! {
+        result = sync_point::wait_timeout(PAUSED, Duration::from_secs(10)) => {
+            result.expect("GET did not reach the cancellation hook");
+        }
+        _ = get.as_mut() => panic!("GET completed before cancellation"),
+    }
+    drop(get);
+
+    assert_eq!(parent_stats.cache_data_block_total, 1);
+}
 
 #[tokio::test]
 #[cfg(feature = "sync_point")]
@@ -107,6 +200,79 @@ async fn test_syncpoints_object_id_manager() {
     leader_task.await.unwrap();
     for follower_task in follower_tasks {
         follower_task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[cfg(feature = "sync_point")]
+#[serial]
+async fn test_syncpoints_object_id_manager_leader_cancellation() {
+    let (_env, hummock_manager_ref, _cluster_manager_ref, worker_id) =
+        setup_compute_env(8080).await;
+    let hummock_meta_client: Arc<dyn HummockMetaClient> = Arc::new(MockHummockMetaClient::new(
+        hummock_manager_ref,
+        worker_id as _,
+    ));
+
+    for pause in [
+        "MAP_NEXT_SST_OBJECT_ID.BEFORE_FETCH",
+        "MAP_NEXT_SST_OBJECT_ID.BEFORE_FILL_CACHE",
+    ] {
+        for follower_count in [0, 3] {
+            sync_point::reset();
+            let object_id_manager = Arc::new(ObjectIdManager::new(hummock_meta_client.clone(), 5));
+            sync_point::hook(pause, || async {
+                sync_point::on("MAP_NEXT_SST_OBJECT_ID.LEADER_PAUSED").await;
+                futures::future::pending::<()>().await;
+            });
+            let pause_cleanup = SyncPointActionGuard(pause);
+
+            let leader_task = tokio::spawn({
+                let object_id_manager = object_id_manager.clone();
+                async move { object_id_manager.get_new_sst_object_id().await }
+            });
+            sync_point::wait_timeout(
+                "MAP_NEXT_SST_OBJECT_ID.LEADER_PAUSED",
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+
+            let mut follower_tasks = vec![];
+            for _ in 0..follower_count {
+                follower_tasks.push(tokio::spawn({
+                    let object_id_manager = object_id_manager.clone();
+                    async move { object_id_manager.get_new_sst_object_id().await.unwrap() }
+                }));
+                sync_point::wait_timeout(
+                    "MAP_NEXT_SST_OBJECT_ID.AS_FOLLOWER",
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+            }
+
+            // Allow a replacement leader to fetch, then cancel the suspended leader.
+            drop(pause_cleanup);
+            leader_task.abort();
+            assert!(leader_task.await.unwrap_err().is_cancelled());
+
+            // Existing followers must wake, and later callers must also be able to refill.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut ids = vec![];
+                for follower_task in follower_tasks {
+                    ids.push(follower_task.await.unwrap());
+                }
+                for _ in 0..10 {
+                    ids.push(object_id_manager.get_new_sst_object_id().await.unwrap());
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                assert_eq!(ids.len(), follower_count + 10);
+            })
+            .await
+            .expect("object ID allocation stalled after leader cancellation");
+        }
     }
 }
 

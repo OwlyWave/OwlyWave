@@ -35,9 +35,12 @@ pub mod uploader;
 pub(crate) use hummock_event_handler::HummockEventHandler;
 use risingwave_hummock_sdk::vector_index::VectorIndexAdd;
 use risingwave_hummock_sdk::version::{HummockVersion, HummockVersionDelta};
+use risingwave_pb::meta::PbTableRefillRuntimeConfig;
+use risingwave_pb::meta::subscribe_response::Operation;
 
 use super::store::version::HummockReadVersion;
 use crate::hummock::event_handler::hummock_event_handler::HummockEventSender;
+use crate::hummock::event_handler::refiller::TableCacheRefillMonitorSnapshot;
 use crate::hummock::event_handler::uploader::SyncedData;
 use crate::hummock::utils::MemoryTracker;
 
@@ -52,6 +55,12 @@ pub struct BufferWriteRequest {
 pub enum HummockVersionUpdate {
     VersionDeltas(Vec<HummockVersionDelta>),
     PinnedVersion(Box<HummockVersion>),
+}
+
+#[derive(Debug)]
+pub enum HummockObserverEvent {
+    VersionUpdate(HummockVersionUpdate),
+    TableRefillRuntimeConfig(Operation, PbTableRefillRuntimeConfig),
 }
 
 pub enum HummockEvent {
@@ -77,6 +86,13 @@ pub enum HummockEvent {
     },
 
     StartEpoch {
+        epoch: HummockEpoch,
+        table_ids: HashSet<TableId>,
+    },
+
+    /// Abandon an epoch started by `StartEpoch` for tables that will not seal it, because their
+    /// fragment sleeps under selective barrier injection. The epoch must be empty for them.
+    AbandonEpoch {
         epoch: HummockEpoch,
         table_ids: HashSet<TableId>,
     },
@@ -126,6 +142,10 @@ pub enum HummockEvent {
     GetMinUncommittedObjectId {
         result_tx: oneshot::Sender<Option<HummockRawObjectId>>,
     },
+
+    GetTableCacheRefillMonitorSnapshot {
+        result_tx: oneshot::Sender<TableCacheRefillMonitorSnapshot>,
+    },
 }
 
 impl HummockEvent {
@@ -146,6 +166,10 @@ impl HummockEvent {
 
             HummockEvent::StartEpoch { epoch, table_ids } => {
                 format!("StartEpoch {} {:?}", epoch, table_ids)
+            }
+
+            HummockEvent::AbandonEpoch { epoch, table_ids } => {
+                format!("AbandonEpoch {} {:?}", epoch, table_ids)
             }
 
             HummockEvent::InitEpoch {
@@ -193,6 +217,9 @@ impl HummockEvent {
             HummockEvent::GetMinUncommittedObjectId { .. } => {
                 "GetMinUncommittedObjectId".to_owned()
             }
+            HummockEvent::GetTableCacheRefillMonitorSnapshot { .. } => {
+                "GetTableCacheRefillMonitorSnapshot".to_owned()
+            }
             HummockEvent::RegisterVectorWriter { .. } => "RegisterVectorWriter".to_owned(),
             HummockEvent::VectorWriterSealEpoch { .. } => "VectorWriterSealEpoch".to_owned(),
             HummockEvent::DropVectorWriter { .. } => "DropVectorWriter".to_owned(),
@@ -207,6 +234,7 @@ impl HummockEvent {
             HummockEvent::Shutdown => "Shutdown",
             HummockEvent::ImmToUploader { .. } => "ImmToUploader",
             HummockEvent::StartEpoch { .. } => "StartEpoch",
+            HummockEvent::AbandonEpoch { .. } => "AbandonEpoch",
             HummockEvent::InitEpoch { .. } => "InitEpoch",
             HummockEvent::LocalSealEpoch { .. } => "LocalSealEpoch",
             #[cfg(any(test, feature = "test"))]
@@ -217,6 +245,9 @@ impl HummockEvent {
             HummockEvent::VectorWriterSealEpoch { .. } => "VectorWriterSealEpoch",
             HummockEvent::DropVectorWriter { .. } => "DropVectorWriter",
             HummockEvent::GetMinUncommittedObjectId { .. } => "GetMinUncommittedObjectId",
+            HummockEvent::GetTableCacheRefillMonitorSnapshot { .. } => {
+                "GetTableCacheRefillMonitorSnapshot"
+            }
         }
     }
 }

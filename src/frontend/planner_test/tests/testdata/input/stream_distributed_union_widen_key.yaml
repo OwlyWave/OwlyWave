@@ -1,0 +1,67 @@
+# Tests for `streaming_distributed_union_widen_key`: the inputs of a `UNION ALL` are shuffled
+# directly by the columns that the operator above needs also when they are not part of the stream
+# key of the union; these columns are added to its stream key. One exchange (and one fragment)
+# fewer per union.
+- id: setup_off
+  sql: |
+    set streaming_distributed_union_widen_key = false;
+    create table a (id int primary key, g int, v int);
+    create table b (id int primary key, g int, v int);
+    create table d (g int primary key, label varchar);
+  expected_outputs: []
+- id: setup
+  sql: |
+    set streaming_distributed_union_widen_key = true;
+    create table a (id int primary key, g int, v int);
+    create table b (id int primary key, g int, v int);
+    create table d (g int primary key, label varchar);
+  expected_outputs: []
+- name: aggregation grouped by a column that is not in the key of the union
+  before: [setup]
+  sql: |
+    select g, sum(v) as s, count(*) as n from (select g, v from a union all select g, v from b) u group by g;
+  expected_outputs:
+  - stream_plan
+- name: off - aggregation grouped by a column that is not in the key of the union
+  before: [setup_off]
+  sql: |
+    select g, sum(v) as s, count(*) as n from (select g, v from a union all select g, v from b) u group by g;
+  expected_outputs:
+  - stream_plan
+- name: join on a column that is not in the key of the union
+  before: [setup]
+  sql: |
+    select u.id, u.v, d.label from (select id, g, v from a union all select id, g, v from b) u join d on u.g = d.g;
+  expected_outputs:
+  - stream_plan
+- name: off - join on a column that is not in the key of the union
+  before: [setup_off]
+  sql: |
+    select u.id, u.v, d.label from (select id, g, v from a union all select id, g, v from b) u join d on u.g = d.g;
+  expected_outputs:
+  - stream_plan
+- name: top-n per group of a column that is not in the key of the union
+  before: [setup]
+  sql: |
+    select g, id, v from (select *, row_number() over (partition by g order by v desc, id) as rn from (select id, g, v from a union all select id, g, v from b) u) t where rn <= 2;
+  expected_outputs:
+  - stream_plan
+- name: through a projection of columns
+  before: [setup]
+  sql: |
+    select g, min(v2) as m from (select g, v + 1 as v2 from (select g, v from a union all select g, v from b) u) t group by g;
+  expected_outputs:
+  - stream_plan
+# Unchanged: `streaming_distributed_union` alone shuffles by `id`.
+- name: the key is already in the stream key of the union
+  before: [setup]
+  sql: |
+    select id, sum(v) as s from (select id, v from a union all select id, v from b) u group by id;
+  expected_outputs:
+  - stream_plan
+- name: kept - grouped by a computed column
+  before: [setup]
+  sql: |
+    select g2, count(*) as n from (select g % 7 as g2 from (select g from a union all select g from b) u) t group by g2;
+  expected_outputs:
+  - stream_plan

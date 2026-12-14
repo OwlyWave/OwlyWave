@@ -171,6 +171,34 @@ async fn handle_alter_mv_bound(
     // Always set the conflict handler to avoid producing inconsistent changes to downstream.
     table.conflict_behavior = ConflictBehavior::Overwrite;
 
+    // Fork (`streaming_reduce_covered_outer_joins`): the rows of an altered view are those of its
+    // former query, changed by the new one. An inclusion proven for either query does not hold
+    // for them, so an altered view records none, and a view with recorded inclusions (created
+    // with the variable on) that other objects read is not altered: the plan of a job that reads
+    // it may rely on them. Which jobs do is not recorded (a sink has no catalog of planning
+    // metadata to hold it), hence every object that reads the view counts.
+    if !original_catalog.proven_inclusions.is_empty() {
+        let object_id = original_catalog.id.as_object_id();
+        let reader = session.env().catalog_reader().read_guard();
+        if reader
+            .iter_object_dependencies()
+            .any(|dependency| dependency.referenced_object_id == object_id)
+        {
+            return Err(ErrorCode::NotSupported(
+                "altering the query of a materialized view with recorded inclusions that other \
+                 objects read"
+                    .to_owned(),
+                "The view was created with `streaming_reduce_covered_outer_joins` on, which \
+                 recorded inclusions that the plans of the jobs that read it may rely on. \
+                 Recreate the view instead: drop the objects that read it, then alter it or \
+                 drop and create it again, and create these objects again."
+                    .to_owned(),
+            )
+            .into());
+        }
+    }
+    table.proven_inclusions.clear();
+
     // Set some fields ourselves so that the meta service does not need to maintain them.
     table.id = original_catalog.id;
     table.vnode_count = VnodeCount::set(original_catalog.vnode_count());
@@ -207,6 +235,8 @@ async fn handle_alter_mv_bound(
             create_type,
             stream_job_status,
             conflict_behavior,
+            // Fork: an altered view records no inclusion (see above).
+            proven_inclusions,
         );
 
         if new_table != original_table {

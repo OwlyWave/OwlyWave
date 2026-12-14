@@ -423,6 +423,11 @@ impl Binder {
                 ("jsonb_set", raw_call(ExprType::JsonbSet)),
                 ("jsonb_populate_map", raw_call(ExprType::JsonbPopulateMap)),
                 ("jsonb_to_array", raw_call(ExprType::JsonbToArray)),
+                // variant
+                ("to_variant", raw_call(ExprType::ToVariant)),
+                ("variant_get", raw_call(ExprType::VariantGet)),
+                ("try_variant_get", raw_call(ExprType::TryVariantGet)),
+                ("variant_typeof", raw_call(ExprType::VariantTypeof)),
                 // map
                 ("map_from_entries", raw_call(ExprType::MapFromEntries)),
                 ("map_access", raw_call(ExprType::MapAccess)),
@@ -781,6 +786,8 @@ impl Binder {
                 ("pg_sleep", raw_call(ExprType::PgSleep)),
                 ("pg_sleep_for", raw_call(ExprType::PgSleepFor)),
                 ("random", raw_call(ExprType::Random)),
+                ("clock_timestamp", raw_call(ExprType::ClockTimestamp)),
+                ("gen_random_uuid", raw_call(ExprType::GenRandomUuid)),
                 // TODO: implement pg_sleep_until
                 // ("pg_sleep_until", raw_call(ExprType::PgSleepUntil)),
 
@@ -791,6 +798,12 @@ impl Binder {
                 })),
 
                 // AI model functions
+                ("ai_decide", raw(|_, inputs| super::ai_decide::bind(inputs))),
+                ("ai_questions", raw(|_, inputs| super::ai_decide::questions(inputs))),
+                ("ai_prob_question", raw(|_, inputs| super::ai_decide::question("noul", inputs))),
+                ("ai_choice_question", raw(|_, inputs| super::ai_decide::question("choice", inputs))),
+                ("ai_score_question", raw(|_, inputs| super::ai_decide::question("score", inputs))),
+                ("ai_option", raw(|_, inputs| super::ai_decide::option(inputs))),
                 ("openai_embedding", guard_by_len(|_binder, [arg0, arg1]| {
                     // check if the first two arguments are constants
                     if let ExprImpl::Literal(config) = &arg0 && let Some(ScalarImpl::Jsonb(_config)) = config.get_data() {

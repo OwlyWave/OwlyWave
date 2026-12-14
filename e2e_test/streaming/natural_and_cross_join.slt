@@ -33,12 +33,19 @@ SELECT e.employee_name, d.department_name
 FROM employees e NATURAL JOIN departments d
 ORDER BY employee_name;
 
-# Nested-loop joins are not supported in the streaming mode.
+# Nested-loop joins are not supported in the streaming mode (fork: unless
+# `streaming_allow_cross_join`, on by default, plans them on a constant key).
+statement ok
+SET streaming_allow_cross_join = false;
+
 statement error
 CREATE MATERIALIZED VIEW employee_department_cross_join AS
 SELECT e.employee_name, d.department_name
 FROM employees e CROSS JOIN departments d
 ORDER BY e.employee_name, d.department_name;
+
+statement ok
+SET streaming_allow_cross_join = true;
 
 # Test NATURAL JOIN
 query TT rowsort

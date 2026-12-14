@@ -83,6 +83,7 @@ pub struct HummockStateStoreMetrics {
     pub uploader_per_table_imm_count: RelabeledGuardedIntGaugeVec,
 
     // memory
+    pub replicated_imm_size: UintGauge,
     pub per_table_imm_size: RelabeledGuardedIntGaugeVec,
     pub per_table_imm_count: RelabeledGuardedIntGaugeVec,
     pub mem_table_spill_counts: RelabeledGuardedIntCounterVec,
@@ -90,6 +91,9 @@ pub struct HummockStateStoreMetrics {
 
     // block statistics
     pub block_efficiency_histogram: Histogram,
+    /// Bytes of blocks that left the block cache while something still holds them (iterators,
+    /// the disk cache writer): memory that the block cache no longer counts.
+    pub block_cache_evicted_held_bytes: IntGauge,
 
     pub event_handler_pending_event: IntGaugeVec,
     pub event_handler_latency: HistogramVec,
@@ -474,6 +478,15 @@ impl HummockStateStoreMetrics {
             metric_level,
         );
 
+        let replicated_imm_size = UintGauge::new(
+            "state_store_replicated_imm_size",
+            "Total retained replicated immutable memtable size",
+        )
+        .unwrap();
+        registry
+            .register(Box::new(replicated_imm_size.clone()))
+            .unwrap();
+
         let per_table_imm_size = register_guarded_int_gauge_vec_with_registry!(
             "state_store_per_table_imm_size",
             "Total imm size per table",
@@ -582,6 +595,13 @@ impl HummockStateStoreMetrics {
         );
         let block_efficiency_histogram = register_histogram_with_registry!(opts, registry).unwrap();
 
+        let block_cache_evicted_held_bytes = register_int_gauge_with_registry!(
+            "state_store_block_cache_evicted_held_bytes",
+            "Bytes of blocks that left the block cache while they are still held",
+            registry
+        )
+        .unwrap();
+
         let event_handler_pending_event = register_int_gauge_vec_with_registry!(
             "state_store_event_handler_pending_event",
             "The number of sent but unhandled events",
@@ -650,12 +670,14 @@ impl HummockStateStoreMetrics {
             uploader_wait_poll_latency,
             uploader_per_table_imm_size,
             uploader_per_table_imm_count,
+            replicated_imm_size,
             per_table_imm_size,
             per_table_imm_count,
             mem_table_spill_counts,
             old_value_size,
 
             block_efficiency_histogram,
+            block_cache_evicted_held_bytes,
             event_handler_pending_event,
             event_handler_latency,
             safe_version_hit,

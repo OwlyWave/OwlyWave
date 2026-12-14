@@ -29,6 +29,14 @@
 
 pub mod id;
 
+/// The encoded `FileDescriptorSet` of all the protos of RisingWave.
+///
+/// Fork: used by the meta migration that translates the expressions persisted by the builds
+/// which stored the volatility of a user-defined function as an enum, to walk stored messages on
+/// the wire without decoding them into the generated types.
+pub const FILE_DESCRIPTOR_SET: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/file_descriptor_set.bin"));
+
 use std::str::FromStr;
 
 use event_recovery::RecoveryEvent;
@@ -559,8 +567,8 @@ impl stream_plan::PbStreamScanType {
             PbStreamScanType::Unspecified => {
                 unreachable!()
             }
-            // todo: should this be true?
-            PbStreamScanType::UpstreamOnly => false,
+            // `UpstreamOnly` has no snapshot or backfill state to restore.
+            PbStreamScanType::UpstreamOnly => true,
             PbStreamScanType::ArrangementBackfill => true,
             PbStreamScanType::CrossDbSnapshotBackfill => true,
             PbStreamScanType::SnapshotBackfill => !is_online,

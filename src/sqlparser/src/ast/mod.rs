@@ -30,9 +30,10 @@ use winnow::ModalResult;
 pub use self::data_type::{DataType, StructField};
 pub use self::ddl::{
     AlterColumnOperation, AlterCompactionGroupOperation, AlterConnectionOperation,
-    AlterDatabaseOperation, AlterFragmentOperation, AlterFunctionOperation, AlterSchemaOperation,
-    AlterSecretOperation, AlterTableOperation, ColumnDef, ColumnOption, ColumnOptionDef,
-    ReferentialAction, SourceWatermark, TableConstraint, WebhookSourceInfo,
+    AlterDatabaseOperation, AlterFragmentOperation, AlterFunctionOperation, AlterRateLimit,
+    AlterRateLimitType, AlterSchemaOperation, AlterSecretOperation, AlterTableOperation, ColumnDef,
+    ColumnOption, ColumnOptionDef, ReferentialAction, SourceWatermark, TableConstraint,
+    WebhookSourceInfo,
 };
 pub use self::legacy_source::{CompatibleFormatEncode, get_delimiter};
 pub use self::operator::{BinaryOperator, QualifiedOperator, UnaryOperator};
@@ -2136,7 +2137,11 @@ impl Statement {
                 }
                 if let Some(info) = cdc_table_info {
                     write!(f, " FROM {}", info.source_name)?;
-                    write!(f, " TABLE '{}'", info.external_table_name)?;
+                    write!(
+                        f,
+                        " TABLE '{}'",
+                        value::escape_single_quote_string(&info.external_table_name)
+                    )?;
                 }
                 if let Some(info) = webhook_info
                     && let Some(signature_expr) = &info.signature_expr
@@ -3294,6 +3299,16 @@ pub struct SqlOption {
     pub value: SqlOptionValue,
 }
 
+impl SqlOption {
+    /// Creates an option whose value is a typed secret reference.
+    pub fn from_secret_ref(name: &str, secret_ref: SecretRefValue) -> Self {
+        Self {
+            name: ObjectName(name.split('.').map(Ident::from_real_value).collect()),
+            value: SqlOptionValue::SecretRef(secret_ref),
+        }
+    }
+}
+
 impl fmt::Display for SqlOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let should_redact = REDACT_SQL_OPTION_KEYWORDS
@@ -3744,6 +3759,15 @@ impl fmt::Display for CreateFunctionBody {
 pub struct CreateFunctionWithOptions {
     /// Always retry on network errors.
     pub always_retry_on_network_error: Option<bool>,
+    /// Unsafe: skip materializing evaluated results of this function for retractable streams.
+    /// Re-evaluation can produce inconsistent results or fail if the function is not truly pure.
+    /// This option is independent of `IMMUTABLE`: declaring a function `IMMUTABLE` alone still
+    /// allows materialization, which can avoid repeatedly evaluating an expensive function.
+    pub unsafe_skip_materializing_exprs: Option<bool>,
+    /// Fork. Unsafe: the user asserts that the function is injective in all its arguments
+    /// jointly (two calls with different arguments never return the same value). The planner
+    /// derives functional dependencies and unique keys from it; a collision gives wrong results.
+    pub unsafe_assume_injective: Option<bool>,
     /// Use async functions (only available for JS UDF)
     pub r#async: Option<bool>,
     /// Call in batch mode (only available for JS UDF)
@@ -3760,6 +3784,18 @@ impl TryFrom<Vec<SqlOption>> for CreateFunctionWithOptions {
             match option.name.to_string().to_lowercase().as_str() {
                 "always_retry_on_network_error" => {
                     options.always_retry_on_network_error = Some(matches!(
+                        option.value,
+                        SqlOptionValue::Value(Value::Boolean(true))
+                    ));
+                }
+                "unsafe_skip_materializing_exprs" => {
+                    options.unsafe_skip_materializing_exprs = Some(matches!(
+                        option.value,
+                        SqlOptionValue::Value(Value::Boolean(true))
+                    ));
+                }
+                "unsafe_assume_injective" => {
+                    options.unsafe_assume_injective = Some(matches!(
                         option.value,
                         SqlOptionValue::Value(Value::Boolean(true))
                     ));
@@ -3793,6 +3829,12 @@ impl Display for CreateFunctionWithOptions {
         let mut options = vec![];
         if let Some(v) = self.always_retry_on_network_error {
             options.push(format!("always_retry_on_network_error = {}", v));
+        }
+        if let Some(v) = self.unsafe_skip_materializing_exprs {
+            options.push(format!("unsafe_skip_materializing_exprs = {}", v));
+        }
+        if let Some(v) = self.unsafe_assume_injective {
+            options.push(format!("unsafe_assume_injective = {}", v));
         }
         if let Some(v) = self.r#async {
             options.push(format!("async = {}", v));
@@ -3890,6 +3932,10 @@ impl fmt::Display for SetVariableValueSingle {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AsOf {
     ProcessTime,
+    /// Internal marker for a process-time temporal join whose lookup side is broadcast to all join
+    /// actors. It stays on the lookup relation so optimizer rewrites cannot detach the strategy
+    /// from that relation; [`crate::ast::Join`]'s `Display` renders the modifier in join position.
+    ProcessTimeBroadcast,
     // used by time travel
     ProcessTimeWithInterval((String, DateTimeField)),
     // the number of seconds that have elapsed since the Unix epoch, which is January 1, 1970 at 00:00:00 Coordinated Universal Time (UTC).
@@ -3903,7 +3949,9 @@ impl fmt::Display for AsOf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use AsOf::*;
         match self {
-            ProcessTime => write!(f, " FOR SYSTEM_TIME AS OF PROCTIME()"),
+            ProcessTime | ProcessTimeBroadcast => {
+                write!(f, " FOR SYSTEM_TIME AS OF PROCTIME()")
+            }
             ProcessTimeWithInterval((value, leading_field)) => write!(
                 f,
                 " FOR SYSTEM_TIME AS OF NOW() - '{}' {}",
@@ -4138,6 +4186,8 @@ mod tests {
             },
             with_options: CreateFunctionWithOptions {
                 always_retry_on_network_error: None,
+                unsafe_skip_materializing_exprs: None,
+                unsafe_assume_injective: None,
                 r#async: None,
                 batch: None,
             },
@@ -4163,13 +4213,42 @@ mod tests {
             },
             with_options: CreateFunctionWithOptions {
                 always_retry_on_network_error: Some(true),
+                unsafe_skip_materializing_exprs: Some(true),
+                unsafe_assume_injective: Some(true),
                 r#async: None,
                 batch: None,
             },
         };
         assert_eq!(
-            "CREATE FUNCTION foo(INT) RETURNS INT LANGUAGE python IMMUTABLE AS 'SELECT 1' WITH ( always_retry_on_network_error = true )",
+            "CREATE FUNCTION foo(INT) RETURNS INT LANGUAGE python IMMUTABLE AS 'SELECT 1' WITH ( always_retry_on_network_error = true, unsafe_skip_materializing_exprs = true, unsafe_assume_injective = true )",
             format!("{}", create_function)
         );
+    }
+
+    #[test]
+    fn test_sql_option_from_secret_ref() {
+        let text_option = SqlOption::from_secret_ref(
+            "password",
+            SecretRefValue {
+                secret_name: ObjectName(vec![
+                    Ident::from_real_value("public"),
+                    Ident::from_real_value("s2"),
+                ]),
+                ref_as: SecretRefAsType::Text,
+            },
+        );
+
+        assert!(matches!(text_option.value, SqlOptionValue::SecretRef(_)));
+        assert_eq!(text_option.to_string(), "password = secret public.s2");
+
+        let file_option = SqlOption::from_secret_ref(
+            "certificate",
+            SecretRefValue {
+                secret_name: ObjectName(vec![Ident::from_real_value("cert")]),
+                ref_as: SecretRefAsType::File,
+            },
+        );
+
+        assert_eq!(file_option.to_string(), "certificate = secret cert AS FILE");
     }
 }

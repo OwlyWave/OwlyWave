@@ -1,0 +1,539 @@
+# Checks the branches that the integration branches of the fork are made of.
+#
+# Every `fork/*` branch stands alone on top of the upstream tag: it builds and passes the unit
+# tests of the main crates without the other branches. Every `planner/*` branch (one rewrite rule
+# of the planner) stands alone on top of the engine integration branch: the unit tests of the
+# frontend and the planner tests pass with this rule and the ones it is based on, without the
+# other rules. A last job rebuilds both integration branches with
+# `scripts/fork/rebuild-integration.sh` and `scripts/fork/rebuild-planner-integration.sh` to check
+# that the branches still merge.
+#
+# When the planner tests of a branch fail, the job attaches the expected outputs generated on
+# that branch (artifact `planner-outputs-<branch>`, a patch for `git apply`).
+#
+# The end-to-end validation runs on the integration branch (`fork-validation.yml`).
+#
+# To run it, push a commit that holds this file to a branch named `check/<anything>`; the
+# `fork/*` and `planner/*` branches and the integration branches are read from the repository,
+# so push them first. The tag is read from the upstream repository.
+# `check/planner-only/<anything>` skips the `fork/*` branches and `check/fork-only/<anything>`
+# the `planner/*` branches. The branches checked are the ones that the rebuild scripts list.
+#
+# To check a change of several branches before publishing any of them, push to
+# `check/candidates/<anything>` a commit whose parents are the candidate commits and whose
+# message holds one line `<branch> <commit>` per candidate (for instance
+# `planner/common 0123...`, with the full commit id). Only these branches are checked, each at
+# its candidate, and the integration branches are rebuilt with the candidates in place of the
+# branches of the repository (`scripts/fork/branch-under-check.sh`).
+name: Fork Branches Check
+
+permissions:
+  contents: read
+  # Lists and downloads the compiler cache saved by earlier runs (scripts/fork/sccache-artifact.sh).
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'Upstream tag that the fork branches start from'
+        required: false
+        type: string
+        default: 'v3.1.2'
+      engine:
+        description: 'Engine integration branch that the planner branches start from'
+        required: false
+        type: string
+        default: 'integration/v3.1.2-engine'
+      planner:
+        description: 'Planner integration branch (the engine integration branch plus the planner branches)'
+        required: false
+        type: string
+        default: 'integration/v3.1.2-planner'
+      scope:
+        description: 'all, fork (only the fork/* branches) or planner (only the planner/* branches)'
+        required: false
+        type: string
+        default: 'all'
+  push:
+    branches:
+      - 'check/**'
+
+concurrency:
+  group: fork-branches-check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE: ${{ inputs.base || 'v3.1.2' }}
+  ENGINE: ${{ inputs.engine || 'integration/v3.1.2-engine' }}
+  PLANNER: ${{ inputs.planner || 'integration/v3.1.2-planner' }}
+  # The fork does not hold the upstream tags.
+  UPSTREAM: https://github.com/risingwavelabs/risingwave.git
+
+jobs:
+  plan:
+    name: List the branches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      fork: ${{ steps.list.outputs.fork }}
+      planner: ${{ steps.list.outputs.planner }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: List the branches to check
+        id: list
+        run: |
+          # The branches of the rebuild scripts, in their order.
+          list() {
+            sed -n '/^BRANCHES=(/,/^)/p' "$1" | sed -e 's/#.*//' -e '/[()]/d' | awk 'NF {print $1}'
+          }
+          # The branches without code of the product are not built.
+          fork="$(list scripts/fork/rebuild-integration.sh | grep -vxE 'docs|ci-multiarch-image|ci-validation')"
+          planner="$(list scripts/fork/rebuild-planner-integration.sh)"
+          planner+=$'\n'"$(sed -n 's/^LAST=//p' scripts/fork/rebuild-planner-integration.sh)"
+          if [[ "$GITHUB_REF_NAME" == check/candidates/* ]]; then
+            # Only the candidates that the message of the commit lists.
+            git log -1 --format=%B > "$RUNNER_TEMP/message"
+            fork="$(grep -xFf <(sed -n 's|^fork/\([^ ]*\) [0-9a-f]\{40\}$|\1|p' "$RUNNER_TEMP/message") <<< "$fork" || true)"
+            planner="$(grep -xFf <(sed -n 's|^planner/\([^ ]*\) [0-9a-f]\{40\}$|\1|p' "$RUNNER_TEMP/message") <<< "$planner" || true)"
+          fi
+          json() { jq -R . | jq -sc 'map(select(length > 0))'; }
+          echo "fork=$(json <<< "$fork")" >> "$GITHUB_OUTPUT"
+          echo "planner=$(json <<< "$planner")" >> "$GITHUB_OUTPUT"
+          echo "fork/*: $(wc -w <<< "$fork") branches, planner/*: $(wc -w <<< "$planner") branches" >> "$GITHUB_STEP_SUMMARY"
+
+  branch:
+    name: fork/${{ matrix.branch }}
+    needs: plan
+    if: ${{ (inputs.scope || 'all') != 'planner' && !startsWith(github.ref_name, 'check/planner-only/') && needs.plan.outputs.fork != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.plan.outputs.fork) }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      # Without debug info the test binaries fit the disk and the memory of a hosted runner.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      # Size limit of the compiler cache; the least recently used entries go first.
+      SCCACHE_CACHE_SIZE: 6G
+      # The server keeps its statistics until the end of the job (a link can last more than
+      # the default idle timeout of 10 minutes).
+      SCCACHE_IDLE_TIMEOUT: '0'
+      # One branch saves the compiler cache for the next runs: the branches share the tag and
+      # most of their dependencies, and an artifact name is unique within a run.
+      SAVE_SCCACHE: ${{ matrix.branch == 'selective-barriers' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check out the branch
+        run: |
+          commit="$(scripts/fork/branch-under-check.sh "fork/${{ matrix.branch }}")"
+          git checkout --quiet --detach "$commit"
+          git log -1 --oneline
+
+      - name: Check that the branch starts from the tag
+        run: |
+          git fetch --quiet "$UPSTREAM" "refs/tags/$BASE:refs/tags/$BASE"
+          test "$(git merge-base HEAD "$BASE")" = "$(git rev-parse "$BASE^{commit}")"
+          git log --oneline "$BASE..HEAD"
+
+      - name: Free disk space and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker image prune --all --force || true
+          sudo fallocate -l 16G /swapfile-build
+          sudo chmod 600 /swapfile-build
+          sudo mkswap /swapfile-build
+          sudo swapon /swapfile-build
+          df -h /
+          free -h
+
+      - name: Install build dependencies
+        run: |
+          # A mirror of Ubuntu can be unreachable for an hour: each of the 5 rounds tries several
+          # mirrors in turn. The script comes from the commit of this workflow: the branch
+          # checked out here does not have it.
+          git fetch --quiet origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:scripts/fork/apt-install-with-mirrors.sh" > "$RUNNER_TEMP/apt-install-with-mirrors.sh"
+          sudo --preserve-env=APT_MIRRORS bash "$RUNNER_TEMP/apt-install-with-mirrors.sh" --rounds 5 \
+            build-essential pkg-config make cmake lld protobuf-compiler libprotobuf-dev \
+            curl git unzip \
+            libssl-dev libsasl2-dev python3.12 python3.12-dev libblas-dev liblapack-dev libomp-dev
+
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- --no-modify-path --default-toolchain none -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install --profile minimal
+          rustup show
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-amd64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-amd64-
+
+      - name: Install cargo-nextest
+        run: |
+          # The download of the installer fails now and then (HTTP errors from the CDN): retry it.
+          for i in 1 2 3 4 5; do
+            curl -L --proto '=https' --tlsv1.2 -sSf \
+              https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh \
+              | bash && break
+            [ "$i" = 5 ] && exit 1
+            sleep $((i * 15))
+          done
+          cargo binstall -y --locked cargo-nextest
+
+      # Only the dependencies of the tested crates and of the binary come from the cache: a test
+      # binary is not cacheable.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.19.0
+          disable_annotations: 'true'
+
+      - name: Restore the compiler cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The script comes from the commit of this workflow, like the mirror script.
+          git show "$GITHUB_SHA:scripts/fork/sccache-artifact.sh" > "$RUNNER_TEMP/sccache-artifact.sh"
+          bash "$RUNNER_TEMP/sccache-artifact.sh" setup
+          SCCACHE_DIR="$RUNNER_TEMP/sccache" \
+            bash "$RUNNER_TEMP/sccache-artifact.sh" restore sccache-check-amd64 sccache-unit-tests-amd64
+
+      # `--locked`: a branch that needs a dependency must carry its own lines of `Cargo.lock`.
+      - name: Library tests
+        id: lib
+        run: |
+          cargo nextest run --locked --no-fail-fast --lib \
+            -p risingwave_meta -p risingwave_stream -p risingwave_storage \
+            -p risingwave_batch -p risingwave_batch_executors -p risingwave_frontend \
+            -p risingwave_connector -p risingwave_common -p risingwave_expr \
+            -p risingwave_license -p risingwave_rt
+
+      - name: Planner tests
+        id: planner
+        if: ${{ !cancelled() && steps.lib.outcome != 'skipped' }}
+        run: cargo nextest run --locked --no-fail-fast -p risingwave_planner_test
+
+      - name: Generate the expected outputs of the planner tests
+        id: regenerate
+        if: ${{ !cancelled() && steps.planner.outcome == 'failure' }}
+        run: |
+          # The same as `./risedev do-apply-planner-test`; the patch is attached to the run.
+          UPDATE_EXPECT=1 cargo nextest run --locked --no-fail-fast -p risingwave_planner_test --retries 0 || true
+          testdata=src/frontend/planner_test/tests/testdata
+          for f in "$testdata"/output/*; do
+            [ -f "$testdata/input/$(basename "$f")" ] || rm "$f"
+          done
+          git add -A "$testdata/output"
+          git diff --cached --binary > "$RUNNER_TEMP/planner-outputs.patch"
+          git diff --cached --stat | tail -n 1
+
+      - name: Attach the generated outputs
+        if: ${{ !cancelled() && steps.regenerate.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: planner-outputs-${{ matrix.branch }}
+          path: ${{ runner.temp }}/planner-outputs.patch
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Storage integration tests
+        id: hummock
+        if: ${{ !cancelled() && steps.lib.outcome != 'skipped' }}
+        run: cargo nextest run --locked --no-fail-fast -p risingwave_hummock_test --features test
+
+      - name: Build the all-in-one binary
+        id: binary
+        if: ${{ !cancelled() && steps.lib.outcome != 'skipped' }}
+        run: cargo build --locked -p risingwave_cmd_all
+
+      - name: Pack the compiler cache
+        # The cache only saves time: failing to save it does not fail the job.
+        continue-on-error: true
+        id: sccache_pack
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          du -sh target "$SCCACHE_DIR" 2>/dev/null || true
+          sccache --show-stats | tee "$RUNNER_TEMP/sccache-stats.txt"
+          {
+            echo "### Compiler cache"
+            echo '```'
+            cat "$RUNNER_TEMP/sccache-stats.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$SAVE_SCCACHE" == true && "${{ steps.binary.outcome }}" == success ]]; then
+            rm -rf target
+            bash "$RUNNER_TEMP/sccache-artifact.sh" pack "$RUNNER_TEMP/sccache.tar"
+          fi
+
+      - name: Save the compiler cache
+        # The cache only saves time: failing to save it does not fail the job.
+        continue-on-error: true
+        if: ${{ !cancelled() && env.SAVE_SCCACHE == 'true' && steps.binary.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sccache-check-amd64
+          path: ${{ runner.temp }}/sccache.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo "## fork/${{ matrix.branch }}"
+            echo ""
+            echo "| Step | Result |"
+            echo "|---|---|"
+            echo "| Library tests | ${{ steps.lib.outcome }} |"
+            echo "| Planner tests | ${{ steps.planner.outcome }} |"
+            echo "| Storage integration tests | ${{ steps.hummock.outcome }} |"
+            echo "| All-in-one binary | ${{ steps.binary.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  planner:
+    name: planner/${{ matrix.branch }}
+    needs: plan
+    if: ${{ (inputs.scope || 'all') != 'fork' && !startsWith(github.ref_name, 'check/fork-only/') && needs.plan.outputs.planner != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.plan.outputs.planner) }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      # Without debug info the test binaries fit the disk and the memory of a hosted runner.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      # Size limit of the compiler cache; the least recently used entries go first.
+      SCCACHE_CACHE_SIZE: 6G
+      # The server keeps its statistics until the end of the job (a link can last more than
+      # the default idle timeout of 10 minutes).
+      SCCACHE_IDLE_TIMEOUT: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check out the branch
+        run: |
+          engine="$(scripts/fork/branch-under-check.sh "$ENGINE")"
+          commit="$(scripts/fork/branch-under-check.sh "planner/${{ matrix.branch }}")"
+          echo "ENGINE_COMMIT=$engine" >> "$GITHUB_ENV"
+          git checkout --quiet --detach "$commit"
+          git log -1 --oneline
+
+      - name: Check that the branch starts from the engine integration branch
+        run: |
+          start="$(git merge-base HEAD "$ENGINE_COMMIT")"
+          git rev-list --first-parent "$ENGINE_COMMIT" > "$RUNNER_TEMP/engine-commits"
+          grep -qx "$start" "$RUNNER_TEMP/engine-commits"
+          git log --oneline --first-parent "$start..HEAD"
+
+      - name: Free disk space and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker image prune --all --force || true
+          sudo fallocate -l 16G /swapfile-build
+          sudo chmod 600 /swapfile-build
+          sudo mkswap /swapfile-build
+          sudo swapon /swapfile-build
+          df -h /
+          free -h
+
+      - name: Install build dependencies
+        run: |
+          # A mirror of Ubuntu can be unreachable for an hour: each of the 5 rounds tries several
+          # mirrors in turn. The script comes from the commit of this workflow: the branch
+          # checked out here does not have it.
+          git fetch --quiet origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:scripts/fork/apt-install-with-mirrors.sh" > "$RUNNER_TEMP/apt-install-with-mirrors.sh"
+          sudo --preserve-env=APT_MIRRORS bash "$RUNNER_TEMP/apt-install-with-mirrors.sh" --rounds 5 \
+            build-essential pkg-config make cmake lld protobuf-compiler libprotobuf-dev \
+            curl git unzip \
+            libssl-dev libsasl2-dev python3.12 python3.12-dev libblas-dev liblapack-dev libomp-dev
+
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- --no-modify-path --default-toolchain none -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install --profile minimal
+          rustup show
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-amd64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-amd64-
+
+      - name: Install cargo-nextest
+        run: |
+          # The download of the installer fails now and then (HTTP errors from the CDN): retry it.
+          for i in 1 2 3 4 5; do
+            curl -L --proto '=https' --tlsv1.2 -sSf \
+              https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh \
+              | bash && break
+            [ "$i" = 5 ] && exit 1
+            sleep $((i * 15))
+          done
+          cargo binstall -y --locked cargo-nextest
+
+      # Only the dependencies of the tested crates and of the binary come from the cache: a test
+      # binary is not cacheable.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.19.0
+          disable_annotations: 'true'
+
+      - name: Restore the compiler cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The script comes from the commit of this workflow, like the mirror script.
+          git show "$GITHUB_SHA:scripts/fork/sccache-artifact.sh" > "$RUNNER_TEMP/sccache-artifact.sh"
+          bash "$RUNNER_TEMP/sccache-artifact.sh" setup
+          SCCACHE_DIR="$RUNNER_TEMP/sccache" \
+            bash "$RUNNER_TEMP/sccache-artifact.sh" restore sccache-unit-tests-amd64 sccache-check-amd64
+
+      # The crates that the rules of the planner change: the frontend, the session variables
+      # (`risingwave_common`) and the batch executors that some rules come with.
+      - name: Library tests
+        id: lib
+        run: |
+          cargo nextest run --locked --no-fail-fast --lib \
+            -p risingwave_frontend -p risingwave_common -p risingwave_batch_executors
+
+      - name: Planner tests
+        id: planner
+        if: ${{ !cancelled() && steps.lib.outcome != 'skipped' }}
+        run: cargo nextest run --locked --no-fail-fast -p risingwave_planner_test
+
+      - name: Generate the expected outputs of the planner tests
+        id: regenerate
+        if: ${{ !cancelled() && steps.planner.outcome == 'failure' }}
+        run: |
+          # The same as `./risedev do-apply-planner-test`; the patch is attached to the run.
+          UPDATE_EXPECT=1 cargo nextest run --locked --no-fail-fast -p risingwave_planner_test --retries 0 || true
+          testdata=src/frontend/planner_test/tests/testdata
+          for f in "$testdata"/output/*; do
+            [ -f "$testdata/input/$(basename "$f")" ] || rm "$f"
+          done
+          git add -A "$testdata/output"
+          git diff --cached --binary > "$RUNNER_TEMP/planner-outputs.patch"
+          git diff --cached --stat | tail -n 1
+
+      - name: Attach the generated outputs
+        if: ${{ !cancelled() && steps.regenerate.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: planner-outputs-${{ matrix.branch }}
+          path: ${{ runner.temp }}/planner-outputs.patch
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo "## planner/${{ matrix.branch }}"
+            echo ""
+            echo "| Step | Result |"
+            echo "|---|---|"
+            echo "| Library tests | ${{ steps.lib.outcome }} |"
+            echo "| Planner tests | ${{ steps.planner.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+  rebuild:
+    name: Rebuild the integration branches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Prepare the rebuild
+        run: |
+          # The scripts are copied: the rebuild checks out trees that may hold other versions.
+          cp scripts/fork/rebuild-integration.sh scripts/fork/rebuild-planner-integration.sh "$RUNNER_TEMP/"
+          if [[ "$GITHUB_REF_NAME" == check/candidates/* ]]; then
+            # The candidates take the place of the branches of the repository in this clone.
+            git log -1 --format=%B | awk 'NF == 2 && $2 ~ /^[0-9a-f]+$/ && length($2) == 40' > "$RUNNER_TEMP/candidates"
+            while read -r branch commit; do
+              git update-ref "refs/remotes/origin/$branch" "$commit"
+            done < "$RUNNER_TEMP/candidates"
+            echo "$(wc -l < "$RUNNER_TEMP/candidates") candidates" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Merge the fork branches on top of the tag
+        run: |
+          git config user.name "fork-branches-check"
+          git config user.email "fork-branches-check@users.noreply.github.com"
+          git fetch --quiet "$UPSTREAM" "refs/tags/$BASE:refs/tags/$BASE"
+          "$RUNNER_TEMP/rebuild-integration.sh" "$BASE" rebuilt origin
+          # The engine integration branch, when it exists, is this merge.
+          if git rev-parse --verify --quiet "origin/$ENGINE^{commit}" > /dev/null \
+            && ! git diff --quiet "origin/$ENGINE" rebuilt; then
+            echo "::error::$ENGINE differs from the merge of the fork branches"
+            git diff --stat "origin/$ENGINE" rebuilt | tail -n 20
+            exit 1
+          fi
+          {
+            echo "## Integration branch rebuilt from $BASE"
+            echo ""
+            echo '```'
+            git log --first-parent --oneline "$BASE..rebuilt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Merge the planner branches on top of the engine integration branch
+        if: ${{ (inputs.scope || 'all') != 'fork' && !startsWith(github.ref_name, 'check/fork-only/') }}
+        run: |
+          "$RUNNER_TEMP/rebuild-planner-integration.sh" "origin/$ENGINE" rebuilt-planner origin
+          # The planner integration branch, when it exists, is this merge.
+          if git rev-parse --verify --quiet "origin/$PLANNER^{commit}" > /dev/null \
+            && ! git diff --quiet "origin/$PLANNER" rebuilt-planner; then
+            echo "::error::$PLANNER differs from the merge of the planner branches"
+            git diff --stat "origin/$PLANNER" rebuilt-planner | tail -n 20
+            exit 1
+          fi
+          {
+            echo "## Planner integration branch rebuilt from $ENGINE"
+            echo ""
+            echo '```'
+            git log --first-parent --oneline "origin/$ENGINE..rebuilt-planner"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -25,7 +25,7 @@ use futures::pin_mut;
 use futures::stream::BoxStream;
 use futures_async_stream::try_stream;
 use risingwave_common::bail;
-use risingwave_common::catalog::{ColumnDesc, Field, Schema};
+use risingwave_common::catalog::{CdcKeyComparison, ColumnDesc, Field, Schema};
 use risingwave_common::row::OwnedRow;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_pb::catalog::table::CdcTableType as PbCdcTableType;
@@ -35,7 +35,6 @@ use serde::{Deserialize, Serialize};
 use crate::WithPropertiesExt;
 use crate::connector_common::{PgConnectionConfig, PostgresExternalTable, SslMode};
 use crate::error::{ConnectorError, ConnectorResult};
-use crate::parser::mysql_row_to_owned_row;
 use crate::source::CdcTableSnapshotSplit;
 use crate::source::cdc::CdcSourceType;
 use crate::source::cdc::external::mock_external_table::MockExternalTableReader;
@@ -82,6 +81,16 @@ impl ExternalCdcTableType {
         matches!(self, Self::MySql | Self::Postgres)
     }
 
+    pub fn get_cdc_offset_parser(&self) -> ConnectorResult<CdcOffsetParseFunc> {
+        match self {
+            Self::MySql => Ok(MySqlExternalTableReader::get_cdc_offset_parser()),
+            Self::Postgres => Ok(PostgresExternalTableReader::get_cdc_offset_parser()),
+            Self::SqlServer => Ok(SqlServerExternalTableReader::get_cdc_offset_parser()),
+            Self::Mock => Ok(MockExternalTableReader::get_cdc_offset_parser()),
+            _ => bail!("invalid external table type: {:?}", *self),
+        }
+    }
+
     pub async fn create_table_reader(
         &self,
         config: ExternalTableConfig,
@@ -91,7 +100,7 @@ impl ExternalCdcTableType {
     ) -> ConnectorResult<ExternalTableReaderImpl> {
         match self {
             Self::MySql => Ok(ExternalTableReaderImpl::MySql(
-                MySqlExternalTableReader::new(config, schema).await?,
+                MySqlExternalTableReader::new(config, schema, pk_indices).await?,
             )),
             Self::Postgres => Ok(ExternalTableReaderImpl::Postgres(
                 PostgresExternalTableReader::new(config, schema, pk_indices, schema_table_name)
@@ -279,6 +288,11 @@ pub enum ExternalTableReaderImpl {
 pub struct ExternalTableConfig {
     pub connector: String,
 
+    /// Skip CDC primary-key ordering validation, accepting possible snapshot/CDC inconsistencies.
+    /// This does not change snapshot ordering expressions or relax type decoding.
+    #[serde(default, deserialize_with = "crate::deserialize_bool_from_string")]
+    pub bypass_pk_order_validation: bool,
+
     #[serde(rename = "hostname")]
     pub host: String,
     pub port: String,
@@ -321,6 +335,10 @@ impl ExternalTableConfig {
             LocalSecretManager::global().fill_secrets(connect_properties, secret_refs)?;
         let json_value = serde_json::to_value(options_with_secret)?;
         let config = serde_json::from_value::<ExternalTableConfig>(json_value)?;
+        if config.bypass_pk_order_validation {
+            tracing::warn!(connector = %config.connector, table = %config.table,
+                "CDC primary-key ordering validation is bypassed; snapshot/CDC ordering may be inconsistent");
+        }
         Ok(config)
     }
 
@@ -383,6 +401,17 @@ impl ExternalTableReader for ExternalTableReaderImpl {
 }
 
 impl ExternalTableReaderImpl {
+    /// Recover comparison semantics for primary-key columns from the live reader.
+    pub fn pk_column_comparisons(
+        &self,
+        pk_names: &[String],
+    ) -> ConnectorResult<Vec<CdcKeyComparison>> {
+        match self {
+            ExternalTableReaderImpl::MySql(mysql) => mysql.pk_column_comparisons(pk_names),
+            _ => Ok(vec![CdcKeyComparison::Native; pk_names.len()]),
+        }
+    }
+
     pub fn get_cdc_offset_parser(&self) -> CdcOffsetParseFunc {
         match self {
             ExternalTableReaderImpl::MySql(_) => MySqlExternalTableReader::get_cdc_offset_parser(),
@@ -491,8 +520,14 @@ impl ExternalTableImpl {
             CdcSourceType::Postgres => {
                 let pg_conn = config.pg_connection_config()?;
                 Ok(ExternalTableImpl::Postgres(
-                    PostgresExternalTable::connect(&pg_conn, &config.schema, &config.table, false)
-                        .await?,
+                    PostgresExternalTable::connect(
+                        &pg_conn,
+                        &config.schema,
+                        &config.table,
+                        false,
+                        Some("SELECT"),
+                    )
+                    .await?,
                 ))
             }
             CdcSourceType::SqlServer => Ok(ExternalTableImpl::SqlServer(
@@ -517,6 +552,91 @@ impl ExternalTableImpl {
             ExternalTableImpl::SqlServer(sql_server) => sql_server.pk_names(),
         }
     }
+
+    /// Return CDC backfill comparison semantics in the requested `pk_names` order.
+    /// Reuses metadata loaded by [`Self::connect`], without querying upstream again.
+    ///
+    /// MySQL `BIGINT UNSIGNED` keys use `UnsignedInt64` to preserve upstream ordering
+    /// when represented as signed `i64` values; other types use `Native`. MySQL names
+    /// are matched case-insensitively, and missing upstream PK names return an error.
+    /// PostgreSQL and SQL Server return `Native` for every requested name.
+    pub fn pk_column_comparisons(
+        &self,
+        pk_names: &[String],
+    ) -> ConnectorResult<Vec<CdcKeyComparison>> {
+        match self {
+            ExternalTableImpl::MySql(mysql) => mysql.pk_column_comparisons(pk_names),
+            ExternalTableImpl::Postgres(_) | ExternalTableImpl::SqlServer(_) => {
+                Ok(vec![CdcKeyComparison::Native; pk_names.len()])
+            }
+        }
+    }
+
+    /// Checks, when a CDC table is created, that its backfill can read the upstream table in
+    /// the order RisingWave compares its primary key (`pk_names`, in the order of the RisingWave
+    /// table): the checks of the reader of the backfill, run before the table exists. Only
+    /// Postgres for now.
+    pub async fn check_backfill_pk_ordering(
+        config: &ExternalTableConfig,
+        pk_names: &[String],
+    ) -> ConnectorResult<()> {
+        match CdcSourceType::from(config.connector.as_str()) {
+            CdcSourceType::Postgres => {
+                PostgresExternalTableReader::check_pk_ordering_for_backfill(config, pk_names).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Discover CDC backfill comparison semantics without loading the full table schema.
+    /// Used when SQL defines the columns explicitly, so there is no existing table
+    /// instance whose metadata can be reused via [`Self::pk_column_comparisons`].
+    ///
+    /// For MySQL, queries upstream PK names and types and returns the same comparison
+    /// modes in the requested `pk_names` order, with case-insensitive name matching and
+    /// an error for missing upstream PK names. Other connectors return `Native` for
+    /// every requested name without querying upstream.
+    pub async fn discover_pk_column_comparisons(
+        config: &ExternalTableConfig,
+        pk_names: &[String],
+    ) -> ConnectorResult<Vec<CdcKeyComparison>> {
+        match CdcSourceType::from(config.connector.as_str()) {
+            CdcSourceType::Mysql => {
+                MySqlExternalTable::discover_pk_column_comparisons(config, pk_names).await
+            }
+            _ => Ok(vec![CdcKeyComparison::Native; pk_names.len()]),
+        }
+    }
 }
 
 pub const CDC_TABLE_SPLIT_ID_START: i64 = 1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bypass_pk_order_validation_config() {
+        // Connection properties arrive from persisted CDC table descriptors as strings.
+        let mut properties = serde_json::json!({
+            "connector": "postgres-cdc", "hostname": "localhost", "port": "5432",
+            "username": "user", "password": "", "database.name": "db", "table.name": "t"
+        });
+        assert!(
+            !serde_json::from_value::<ExternalTableConfig>(properties.clone())
+                .unwrap()
+                .bypass_pk_order_validation
+        );
+        for (value, expected) in [("true", true), ("false", false), ("TRUE", true)] {
+            properties["bypass_pk_order_validation"] = value.into();
+            assert_eq!(
+                serde_json::from_value::<ExternalTableConfig>(properties.clone())
+                    .unwrap()
+                    .bypass_pk_order_validation,
+                expected
+            );
+        }
+        properties["bypass_pk_order_validation"] = "typo".into();
+        assert!(serde_json::from_value::<ExternalTableConfig>(properties).is_err());
+    }
+}

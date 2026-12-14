@@ -40,7 +40,9 @@ use risingwave_pb::id::PartialGraphId;
 use risingwave_pb::source::{PbCdcTableSnapshotSplits, PbCdcTableSnapshotSplitsWithGeneration};
 use risingwave_pb::stream_plan::barrier_mutation::Mutation;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
-use risingwave_pb::stream_plan::{AddMutation, Barrier, BarrierMutation};
+use risingwave_pb::stream_plan::{
+    AddMutation, Barrier, BarrierMutation, IcebergPkIndexCompactionContext, PbSelectiveBarrierInfo,
+};
 use risingwave_pb::stream_service::inject_barrier_request::build_actor_info::UpstreamActors;
 use risingwave_pb::stream_service::inject_barrier_request::{
     BuildActorInfo, FragmentBuildActorInfo,
@@ -94,7 +96,7 @@ use crate::stream::{
 };
 use crate::{MetaError, MetaResult};
 
-pub(super) fn to_partial_graph_id(
+pub(crate) fn to_partial_graph_id(
     database_id: DatabaseId,
     creating_job_id: Option<JobId>,
 ) -> PartialGraphId {
@@ -261,12 +263,18 @@ impl ControlStreamManager {
                     // It may happen that the dns information of newly registered worker node
                     // has not been propagated to the meta node and cause error. Wait for a while and retry
                     let delay = backoff.next().unwrap();
-                    error!(attempt = i, backoff_delay = ?delay, err = %e.as_report(), ?node_host, "fail to resolve worker node address");
+                    error!(
+                        attempt = i,
+                        backoff_delay = ?delay,
+                        err = %e.as_report(),
+                        ?node_host,
+                        "failed to resolve the worker node address",
+                    );
                     sleep(delay).await;
                 }
             }
         }
-        error!(?node_host, "fail to create worker node after retry");
+        error!(?node_host, "failed to create the worker node after retries");
         assert!(
             self.workers
                 .insert(
@@ -319,7 +327,7 @@ impl ControlStreamManager {
                         return handle;
                     }
                     Err(e) => {
-                        warn!(e = %e.as_report(), ?node, attempt, "fail to create control stream worker");
+                        warn!(e = %e.as_report(), ?node, attempt, "failed to create the control stream worker");
                     }
                 }
             }
@@ -636,7 +644,7 @@ impl PartialGraphRecoverer<'_> {
         fragment_relations: &FragmentDownstreamRelation,
         stream_actors: &HashMap<ActorId, StreamActor>,
         source_splits: &mut HashMap<ActorId, Vec<SplitImpl>>,
-        background_jobs: &mut HashSet<JobId>,
+        creating_jobs: &mut HashSet<JobId>,
         mv_depended_subscriptions: &mut HashMap<TableId, HashMap<SubscriptionId, u64>>,
         is_paused: bool,
         hummock_version_stats: &HummockVersionStats,
@@ -767,7 +775,7 @@ impl PartialGraphRecoverer<'_> {
         let mut snapshot_backfill_jobs = HashMap::new();
 
         for (job_id, job_fragments) in jobs {
-            if background_jobs.remove(&job_id) {
+            if creating_jobs.remove(&job_id) {
                 if job_fragments.values().any(|fragment| {
                     fragment
                         .fragment_type_mask
@@ -882,8 +890,8 @@ impl PartialGraphRecoverer<'_> {
         let database_jobs: HashMap<JobId, InflightStreamingJobInfo> = {
             database_jobs
                 .into_iter()
-                .map(|(job_id, (fragment_infos, is_background_creating))| {
-                    let status = if is_background_creating {
+                .map(|(job_id, (fragment_infos, is_creating))| {
+                    let status = if is_creating {
                         let backfill_ordering = job_backfill_orders(job_extra_info, job_id);
                         let backfill_ordering = StreamFragmentGraph::extend_fragment_backfill_ordering_with_locality_backfill(
                             backfill_ordering,
@@ -947,38 +955,21 @@ impl PartialGraphRecoverer<'_> {
         }?;
 
         let control_stream_manager = self.control_stream_manager();
-        let mut builder = FragmentEdgeBuilder::new(
-            database_jobs
-                .values()
-                .flat_map(|job| {
-                    let partial_graph_id = to_partial_graph_id(database_id, None);
-                    job.fragment_infos().map(move |info| {
-                        (
-                            info.fragment_id,
-                            EdgeBuilderFragmentInfo::from_inflight(
-                                info,
-                                partial_graph_id,
-                                control_stream_manager,
-                            ),
-                        )
-                    })
-                })
-                .chain(ongoing_snapshot_backfill_jobs.iter().flat_map(
-                    |(job_id, (fragments, ..))| {
-                        let partial_graph_id = to_partial_graph_id(database_id, Some(*job_id));
-                        fragments.values().map(move |fragment| {
-                            (
-                                fragment.fragment_id,
-                                EdgeBuilderFragmentInfo::from_inflight(
-                                    fragment,
-                                    partial_graph_id,
-                                    control_stream_manager,
-                                ),
-                            )
-                        })
-                    },
-                )),
-        );
+        let mut builder = FragmentEdgeBuilder::new(database_jobs.values().flat_map(|job| {
+            let partial_graph_id = to_partial_graph_id(database_id, None);
+            job.fragment_infos().map(move |info| {
+                (
+                    info.fragment_id,
+                    EdgeBuilderFragmentInfo::from_inflight(
+                        info,
+                        partial_graph_id,
+                        control_stream_manager,
+                    ),
+                )
+            })
+        }));
+        // The edges from the database graph to the creating snapshot backfill jobs are not
+        // recovered: they are installed again when a job starts consuming upstream.
         builder.add_relations(fragment_relations);
         let mut edges = builder.build();
 
@@ -1057,22 +1048,42 @@ impl PartialGraphRecoverer<'_> {
         for (job_id, (info, upstream_table_ids, committed_epoch, snapshot_epoch)) in
             ongoing_snapshot_backfill_jobs
         {
-            let node_actors = edges.collect_actors_to_create(info.values().map(|fragment_infos| {
+            // Only the internal edges of the job are recovered.
+            let job_partial_graph_id = to_partial_graph_id(database_id, Some(job_id));
+            let mut job_edge_builder = FragmentEdgeBuilder::new(info.values().map(|fragment| {
                 (
-                    fragment_infos.fragment_id,
-                    &fragment_infos.nodes,
-                    fragment_infos.actors.iter().map(move |(actor_id, actor)| {
-                        (
-                            stream_actors.get(actor_id).expect("should exist"),
-                            actor.worker_id,
-                        )
-                    }),
-                    vec![], // no subscribers for backfilling jobs,
+                    fragment.fragment_id,
+                    EdgeBuilderFragmentInfo::from_inflight(
+                        fragment,
+                        job_partial_graph_id,
+                        self.control_stream_manager(),
+                    ),
                 )
             }));
+            for (fragment_id, relations) in fragment_relations {
+                if info.contains_key(fragment_id) {
+                    for relation in relations {
+                        job_edge_builder.add_edge(*fragment_id, relation);
+                    }
+                }
+            }
+            let mut job_edges = job_edge_builder.build();
+            let node_actors =
+                job_edges.collect_actors_to_create(info.values().map(|fragment_infos| {
+                    (
+                        fragment_infos.fragment_id,
+                        &fragment_infos.nodes,
+                        fragment_infos.actors.iter().map(move |(actor_id, actor)| {
+                            (
+                                stream_actors.get(actor_id).expect("should exist"),
+                                actor.worker_id,
+                            )
+                        }),
+                        vec![], // no subscribers for backfilling jobs,
+                    )
+                }));
 
-            let database_job_source_splits =
-                collect_source_splits(database_jobs.values().flatten(), source_splits);
+            let job_source_splits = collect_source_splits(info.values(), source_splits);
             assert!(
                 !cdc_table_snapshot_splits.contains_key(&job_id),
                 "snapshot backfill job {job_id} should not have cdc backfill"
@@ -1092,7 +1103,7 @@ impl PartialGraphRecoverer<'_> {
                     },
                 );
             let mutation = build_mutation(
-                &database_job_source_splits,
+                &job_source_splits,
                 Default::default(), // no cdc backfill job for
                 &job_backfill_orders,
                 false,
@@ -1123,7 +1134,7 @@ impl PartialGraphRecoverer<'_> {
         // Recover batch refresh jobs (both idle and consuming snapshot).
         // Actors were already rendered by `render_runtime_info()`.
         for (job_id, render_result) in batch_refresh {
-            background_jobs.remove(&job_id);
+            creating_jobs.remove(&job_id);
             debug!(%job_id, "recovered batch refresh job");
 
             // Resolve committed epoch from state tables.
@@ -1253,11 +1264,13 @@ impl ControlStreamManager {
         &mut self,
         partial_graph_id: PartialGraphId,
         mutation: Option<Mutation>,
+        iceberg_pk_index_compaction: Option<IcebergPkIndexCompactionContext>,
         barrier_info: &BarrierInfo,
         node_actors: &HashMap<WorkerId, HashSet<ActorId>>,
         table_ids_to_sync: impl Iterator<Item = TableId>,
         nodes_to_sync_table: impl Iterator<Item = WorkerId>,
         mut new_actors: Option<StreamJobActorsToCreate>,
+        selective: Option<PbSelectiveBarrierInfo>,
     ) -> MetaResult<NodeToCollect> {
         fail_point!("inject_barrier_err", |_| risingwave_common::bail!(
             "inject_barrier_err"
@@ -1274,7 +1287,10 @@ impl ControlStreamManager {
 
         node_actors.iter()
             .try_for_each(|(worker_id, actor_ids_to_collect)| {
-                assert!(!actor_ids_to_collect.is_empty(), "empty actor_ids_to_collect on worker {worker_id} in node_actors {node_actors:?}");
+                // A selective barrier may wake no actor on a worker. It is still sent to keep the
+                // epoch chain of the worker contiguous, so that it abandons the epochs of tables
+                // that fall asleep.
+                assert!(selective.is_some() || !actor_ids_to_collect.is_empty(), "empty actor_ids_to_collect on worker {worker_id} in node_actors {node_actors:?}");
                 let table_ids_to_sync = if nodes_to_sync_table.contains(worker_id) {
                     table_ids_to_sync.clone()
                 } else {
@@ -1301,6 +1317,8 @@ impl ControlStreamManager {
                         tracing_context: TracingContext::from_span(barrier_info.curr_epoch.span())
                             .to_protobuf(),
                         kind: barrier_info.kind.to_protobuf() as i32,
+                        iceberg_pk_index_compaction,
+                        selective: selective.clone(),
                     };
 
                     node.handle
@@ -1400,7 +1418,7 @@ impl ControlStreamManager {
                     ),
                 }).is_err() {
                 let (database_id, creating_job_id) = from_partial_graph_id(partial_graph_id);
-                warn!(%database_id, ?creating_job_id, worker_id = %node.worker_id, "fail to add partial graph to worker")
+                warn!(%database_id, ?creating_job_id, worker_id = %node.worker_id, "failed to add the partial graph to the worker")
             }
         });
     }

@@ -45,6 +45,7 @@ use crate::barrier::checkpoint::recovery::{
     DatabaseRecoveringState, DatabaseStatusAction, EnterInitializing, EnterRunning,
     RecoveringStateAction,
 };
+use crate::barrier::checkpoint::selective::SelectiveBarrierState;
 use crate::barrier::checkpoint::state::{ApplyCommandInfo, BarrierWorkerState};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompleteBarrierTask};
 use crate::barrier::info::{InflightDatabaseInfo, SharedActorInfos};
@@ -52,7 +53,7 @@ use crate::barrier::notifier::Notifier;
 use crate::barrier::partial_graph::{CollectedBarrier, PartialGraphManager, PartialGraphStat};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::rpc::{from_partial_graph_id, to_partial_graph_id};
-use crate::barrier::schedule::{NewBarrier, PeriodicBarriers};
+use crate::barrier::schedule::{NewBarrier, PeriodicBarriers, allows_intermediate_barrier};
 use crate::barrier::utils::{BarrierItemCollector, collect_independent_job_commit_epoch_info};
 use crate::barrier::{
     BackfillProgress, Command, CreateStreamingJobType, FragmentBackfillProgress, Reschedule,
@@ -96,7 +97,7 @@ pub(crate) struct CheckpointControl {
     pub(crate) env: MetaSrvEnv,
     pub(super) databases: HashMap<DatabaseId, DatabaseCheckpointControlStatus>,
     pub(super) hummock_version_stats: HummockVersionStats,
-    /// The max barrier nums in flight
+    /// The maximum number of pending barriers in each partial graph.
     pub(crate) in_flight_barrier_nums: usize,
 }
 
@@ -234,23 +235,17 @@ impl CheckpointControl {
     /// return Some(failed `database_id` -> `err`)
     pub(crate) fn handle_new_barrier(
         &mut self,
-        new_barrier: NewBarrier,
+        mut new_barrier: NewBarrier<'_>,
         partial_graph_manager: &mut PartialGraphManager,
         worker_nodes: &HashMap<WorkerId, WorkerNode>,
     ) -> MetaResult<()> {
-        let NewBarrier {
-            database_id,
-            command,
-            span,
-            checkpoint,
-        } = new_barrier;
-
-        if let Some((mut command, notifiers)) = command {
+        let database_id = new_barrier.database_id;
+        if let Some((command, _)) = &mut new_barrier.command {
             if let &mut Command::CreateStreamingJob {
                 ref mut cross_db_snapshot_backfill_info,
                 ref info,
                 ..
-            } = &mut command
+            } = command
             {
                 for (table_id, snapshot_epoch) in
                     &mut cross_db_snapshot_backfill_info.upstream_mv_table_id_to_backfill_epoch
@@ -276,9 +271,10 @@ impl CheckpointControl {
                         let err: MetaError =
                             anyhow!("database of cross db upstream table {} not found", table_id)
                                 .into();
-                        for notifier in notifiers {
-                            notifier.notify_start_failed(err.clone());
-                        }
+                        let (_, notifier) = new_barrier
+                            .command
+                            .expect("matched command should still exist");
+                        notifier.notify_start_failed(err);
 
                         return Ok(());
                     }
@@ -289,7 +285,7 @@ impl CheckpointControl {
                 Entry::Occupied(entry) => entry
                     .into_mut()
                     .expect_running("should not have command when not running"),
-                Entry::Vacant(entry) => match &command {
+                Entry::Vacant(entry) => match &*command {
                     Command::CreateStreamingJob { info, job_type, .. } => {
                         let CreateStreamingJobType::Normal = job_type else {
                             if cfg!(debug_assertions) {
@@ -297,9 +293,11 @@ impl CheckpointControl {
                                     "unexpected first job of type {job_type:?} with info {info:?}"
                                 );
                             } else {
-                                for notifier in notifiers {
-                                    notifier.notify_start_failed(anyhow!("unexpected job_type {job_type:?} for first job {} in database {database_id}", info.streaming_job.id()).into());
-                                }
+                                let err = anyhow!("unexpected job_type {job_type:?} for first job {} in database {database_id}", info.streaming_job.id()).into();
+                                let (_, notifier) = new_barrier
+                                    .command
+                                    .expect("matched command should still exist");
+                                notifier.notify_start_failed(err);
                                 return Ok(());
                             }
                         };
@@ -321,11 +319,11 @@ impl CheckpointControl {
                     | Command::Resume
                     | Command::DropStreamingJobs { .. }
                     | Command::DropSubscription { .. } => {
-                        for mut notifier in notifiers {
-                            notifier.notify_started();
-                            notifier.notify_collected();
-                        }
                         warn!(?command, "skip command for empty database");
+                        let (_, notifier) = new_barrier
+                            .command
+                            .expect("matched command should still exist");
+                        notifier.start().started();
                         return Ok(());
                     }
                     Command::RescheduleIntent { .. }
@@ -347,10 +345,12 @@ impl CheckpointControl {
                                 database_id, command
                             )
                         } else {
-                            warn!(%database_id, ?command, "database not exist when handling command");
-                            for notifier in notifiers {
-                                notifier.notify_start_failed(anyhow!("database {database_id} not exist when handling command {command:?}").into());
-                            }
+                            warn!(%database_id, ?command, "database does not exist while handling the command");
+                            let err = anyhow!("database {database_id} does not exist while handling command {command:?}").into();
+                            let (_, notifier) = new_barrier
+                                .command
+                                .expect("matched command should still exist");
+                            notifier.notify_start_failed(err);
                             return Ok(());
                         }
                     }
@@ -358,9 +358,7 @@ impl CheckpointControl {
             };
 
             database.handle_new_barrier(
-                Some((command, notifiers)),
-                checkpoint,
-                span,
+                new_barrier,
                 partial_graph_manager,
                 &self.hummock_version_stats,
                 worker_nodes,
@@ -378,16 +376,22 @@ impl CheckpointControl {
                 // Skip new barrier for database which is not running.
                 return Ok(());
             };
-            if partial_graph_manager.inflight_barrier_num(database.partial_graph_id)
+            if partial_graph_manager.pending_barrier_num(database.partial_graph_id)
                 >= self.in_flight_barrier_nums
             {
                 // Skip new barrier with no explicit command when the database should pause inject additional barrier
                 return Ok(());
             }
+            if new_barrier.intermediate
+                && !allows_intermediate_barrier(
+                    partial_graph_manager.pending_barrier_num(database.partial_graph_id),
+                )
+            {
+                // The database is late: an intermediate barrier would only add to the backlog.
+                return Ok(());
+            }
             database.handle_new_barrier(
-                None,
-                checkpoint,
-                span,
+                new_barrier,
                 partial_graph_manager,
                 &self.hummock_version_stats,
                 worker_nodes,
@@ -592,6 +596,30 @@ impl CheckpointControl {
         }
     }
 
+    /// Selective barriers: fragments of a database hold input data and wait for a barrier.
+    /// Returns the database when one of them is not released, i.e. its data waits for the next
+    /// barrier.
+    pub(crate) fn on_pending_input(
+        &mut self,
+        partial_graph_id: PartialGraphId,
+        fragment_ids: Vec<FragmentId>,
+    ) -> Option<DatabaseId> {
+        let (database_id, independent_job_id) = from_partial_graph_id(partial_graph_id);
+        if independent_job_id.is_some() {
+            return None;
+        }
+        if let Some(DatabaseCheckpointControlStatus::Running(database)) =
+            self.databases.get_mut(&database_id)
+        {
+            database
+                .selective
+                .on_ring(fragment_ids)
+                .then_some(database_id)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn on_partial_graph_initialized(
         &mut self,
         partial_graph_id: PartialGraphId,
@@ -767,6 +795,10 @@ pub(in crate::barrier) struct DatabaseCheckpointControl {
 
     pub(super) database_info: InflightDatabaseInfo,
     pub independent_checkpoint_job_controls: HashMap<JobId, IndependentCheckpointJobControl>,
+
+    /// Selective barrier scheduler state. Reset on recovery, since a new
+    /// `DatabaseCheckpointControl` is created.
+    pub(super) selective: SelectiveBarrierState,
 }
 
 impl DatabaseCheckpointControl {
@@ -781,6 +813,7 @@ impl DatabaseCheckpointControl {
             last_committed_barrier_time: None,
             database_info: InflightDatabaseInfo::empty(database_id, shared_actor_infos),
             independent_checkpoint_job_controls: Default::default(),
+            selective: Default::default(),
         }
     }
 
@@ -801,6 +834,7 @@ impl DatabaseCheckpointControl {
             last_committed_barrier_time: None,
             database_info,
             independent_checkpoint_job_controls,
+            selective: Default::default(),
         }
     }
 
@@ -1003,7 +1037,7 @@ impl DatabaseCheckpointControl {
                         {
                             let resps = resps.into_values().collect_vec();
                             if is_finish_epoch {
-                                assert!(info.notifiers.is_empty());
+                                assert!(info.notifier.is_none());
                                 finished_jobs.push((*job_id, epoch, resps));
                                 continue;
                             };
@@ -1011,8 +1045,8 @@ impl DatabaseCheckpointControl {
                         }
                     }
                     IndependentCheckpointJobControl::BatchRefresh(batch_refresh_job) => {
-                        if let Some((epoch, resps, info, tracking_job)) =
-                            batch_refresh_job.start_completing(partial_graph_manager)
+                        if let Some((epoch, resps, info, tracking_job)) = batch_refresh_job
+                            .start_completing(partial_graph_manager, committed_epoch)
                         {
                             let resps = resps.into_values().collect_vec();
                             if let Some(tracking_job) = tracking_job {
@@ -1199,19 +1233,18 @@ impl DatabaseCheckpointControl {
     /// Handle the new barrier from the scheduled queue and inject it.
     fn handle_new_barrier(
         &mut self,
-        command: Option<(Command, Vec<Notifier>)>,
-        checkpoint: bool,
-        span: tracing::Span,
+        mut new_barrier: NewBarrier<'_>,
         partial_graph_manager: &mut PartialGraphManager,
         hummock_version_stats: &HummockVersionStats,
         worker_nodes: &HashMap<WorkerId, WorkerNode>,
     ) -> MetaResult<()> {
         let curr_epoch = self.state.in_flight_prev_epoch().next();
 
-        let (command, mut notifiers) = if let Some((command, notifiers)) = command {
-            (Some(command), notifiers)
+        let (mut command, notifier) = if let Some((command, notifier)) = new_barrier.command.take()
+        {
+            (Some(command), Some(notifier))
         } else {
-            (None, vec![])
+            (None, None)
         };
 
         debug_assert!(
@@ -1225,61 +1258,55 @@ impl DatabaseCheckpointControl {
             "reschedule intent should be resolved before injection"
         );
 
+        let mut notifier_start = notifier.map(Notifier::start);
         if let Some(Command::DropStreamingJobs {
             streaming_job_ids, ..
         }) = &command
         {
-            if streaming_job_ids.len() > 1 {
-                for job_to_cancel in streaming_job_ids {
-                    if self
-                        .independent_checkpoint_job_controls
-                        .contains_key(job_to_cancel)
-                    {
-                        warn!(
-                            job_id = %job_to_cancel,
-                            "ignore multi-job cancel command on creating snapshot backfill streaming job"
-                        );
-                        for notifier in notifiers {
-                            notifier
-                                .notify_start_failed(anyhow!("cannot cancel creating snapshot backfill streaming job with other jobs, \
-                                the job will continue creating until created or recovery. Please cancel the snapshot backfilling job in a single DDL ").into());
-                        }
-                        return Ok(());
-                    }
+            let blocked_job_ids = streaming_job_ids
+                .iter()
+                .copied()
+                .filter(|job_id| {
+                    self.independent_checkpoint_job_controls
+                        .get(job_id)
+                        .is_some_and(|job| !job.can_drop())
+                })
+                .collect_vec();
+            if !blocked_job_ids.is_empty() {
+                warn!(
+                    ?blocked_job_ids,
+                    "reject dropping snapshot backfill jobs while activating their upstream edges"
+                );
+                let err: MetaError = anyhow!(
+                    "cannot drop snapshot backfill jobs {:?} while they are starting to consume \
+                     upstream; database recovery is being triggered to force the catalog drop to \
+                     take effect",
+                    blocked_job_ids
+                )
+                .into();
+                if let Some(notifier) = notifier_start {
+                    notifier.notify_start_failed(err.clone());
                 }
-            } else if let Some(job_to_drop) = streaming_job_ids.iter().next()
-                && let Some(job) = self
-                    .independent_checkpoint_job_controls
-                    .get_mut(job_to_drop)
-            {
-                let dropped = job.drop(&mut notifiers, partial_graph_manager);
-                if dropped {
-                    return Ok(());
-                }
+                return Err(err);
             }
         }
-
-        if let Some(Command::Throttle { jobs, .. }) = &command
-            && jobs.len() > 1
-            && let Some(independent_job_id) = jobs
-                .iter()
-                .find(|job| self.independent_checkpoint_job_controls.contains_key(*job))
+        if let Some(Command::DropStreamingJobs {
+            streaming_job_ids, ..
+        }) = &mut command
         {
-            warn!(
-                job_id = %independent_job_id,
-                "ignore multi-job throttle command on independent checkpoint job"
-            );
-            for notifier in notifiers {
-                notifier.notify_start_failed(
-                    anyhow!(
-                        "cannot alter rate limit for independent checkpoint job with other jobs, \
-                                the original rate limit will be kept during recovery."
-                    )
-                    .into(),
-                );
+            streaming_job_ids.retain(|job_id| {
+                let Some(job) = self.independent_checkpoint_job_controls.get_mut(job_id) else {
+                    return true;
+                };
+                !job.drop(notifier_start.as_mut(), partial_graph_manager)
+            });
+            if streaming_job_ids.is_empty() {
+                if let Some(notifier) = notifier_start {
+                    notifier.started();
+                }
+                return Ok(());
             }
-            return Ok(());
-        };
+        }
 
         if let Some(Command::RescheduleIntent {
             reschedule_plan: Some(reschedule_plan),
@@ -1299,7 +1326,7 @@ impl DatabaseCheckpointControl {
                     blocked_reschedule_job_ids = ?blocked_reschedule_job_ids,
                     "reject reschedule fragments related to creating unreschedulable backfill jobs"
                 );
-                for notifier in notifiers {
+                if let Some(notifier) = notifier_start {
                     notifier.notify_start_failed(
                         anyhow!(
                             "cannot reschedule jobs {:?} when creating jobs with unreschedulable backfill fragments",
@@ -1322,9 +1349,8 @@ impl DatabaseCheckpointControl {
             // Drop the guard to remove the metric series of this database.
             self.last_committed_barrier_time = None;
             // skip the command when there is nothing to do with the barrier
-            for mut notifier in notifiers {
-                notifier.notify_started();
-                notifier.notify_collected();
+            if let Some(notifier) = notifier_start {
+                notifier.started();
             }
             return Ok(());
         };
@@ -1338,7 +1364,7 @@ impl DatabaseCheckpointControl {
             && self.state.is_paused()
         {
             warn!("cannot create streaming job with snapshot backfill when paused");
-            for notifier in notifiers {
+            if let Some(notifier) = notifier_start {
                 notifier.notify_start_failed(
                     anyhow!("cannot create streaming job with snapshot backfill when paused",)
                         .into(),
@@ -1347,34 +1373,39 @@ impl DatabaseCheckpointControl {
             return Ok(());
         }
 
-        let barrier_info = self.state.next_barrier_info(checkpoint, curr_epoch);
+        let barrier_info = self
+            .state
+            .next_barrier_info(new_barrier.checkpoint, curr_epoch);
         // Tracing related stuff
         barrier_info.prev_epoch.span().in_scope(|| {
             tracing::info!(target: "rw_tracing", epoch = barrier_info.curr_epoch(), "new barrier enqueued");
         });
-        span.record("epoch", barrier_info.curr_epoch());
+        new_barrier.span.record("epoch", barrier_info.curr_epoch());
 
         let epoch = barrier_info.epoch();
         let ApplyCommandInfo { jobs_to_wait } = match self.apply_command(
             command,
-            &mut notifiers,
+            &mut notifier_start,
             barrier_info,
             partial_graph_manager,
+            new_barrier.periodic_barriers,
             hummock_version_stats,
             worker_nodes,
         ) {
             Ok(info) => {
-                assert!(notifiers.is_empty());
+                assert!(notifier_start.is_none());
                 info
             }
             Err(err) => {
-                for notifier in notifiers {
+                if let Some(notifier) = notifier_start {
                     notifier.notify_start_failed(err.clone());
                 }
                 fail_point!("inject_barrier_err_success");
                 return Err(err);
             }
         };
+
+        new_barrier.injected();
 
         // Record the in-flight barrier.
         self.enqueue_command(epoch, jobs_to_wait);

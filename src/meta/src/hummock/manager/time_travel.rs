@@ -46,7 +46,10 @@ use crate::hummock::error::{Error, Result};
 impl HummockManager {
     pub(crate) async fn init_time_travel_state(&self) -> Result<()> {
         let sql_store = self.env.meta_store_ref();
-        let mut guard = self.versioning.write().await;
+        let mut guard = self
+            .versioning
+            .write_with_process_name("init_time_travel_state")
+            .await;
         guard.mark_next_time_travel_version_snapshot();
 
         guard.last_time_travel_snapshot_sst_ids = HashSet::new();
@@ -79,6 +82,19 @@ impl HummockManager {
 
         let epoch_watermark_model =
             risingwave_meta_model::Epoch::try_from(epoch_watermark).unwrap();
+        let has_expired_epoch = hummock_epoch_to_version::Entity::find()
+            .filter(hummock_epoch_to_version::Column::Epoch.lt(epoch_watermark_model))
+            .select_only()
+            .column(hummock_epoch_to_version::Column::VersionId)
+            .into_tuple::<HummockVersionId>()
+            .one(&txn)
+            .await?
+            .is_some();
+        if !has_expired_epoch {
+            txn.commit().await?;
+            return Ok(());
+        }
+
         let mut pinned_epoch_rows = HashSet::new();
         let mut pinned_snapshot_version_ids = HashSet::new();
         for (table_id, pinned_epochs) in pinned_snapshot_epochs {
@@ -126,24 +142,27 @@ impl HummockManager {
             pinned_snapshot_object_ids.extend(resolved.replay_version.get_object_ids());
             for delta in resolved.deltas {
                 pinned_delta_ids.insert(delta.id);
-                pinned_snapshot_sst_ids.extend(delta.newly_added_sst_ids(true));
-                pinned_snapshot_object_ids.extend(delta.newly_added_object_ids(true));
+                pinned_snapshot_sst_ids.extend(delta.newly_added_sst_ids());
+                pinned_snapshot_object_ids.extend(delta.newly_added_object_ids());
             }
         }
 
+        // Version ids follow global commit order, while epochs are only monotonic per table.
+        // Use the earliest version needed by any retained mapping as the watermark so its replay
+        // metadata cannot be truncated. If no mapping is retained, only version pins and vacuum
+        // throttling need to constrain the watermark.
         let version_watermark = hummock_epoch_to_version::Entity::find()
-            .filter(hummock_epoch_to_version::Column::Epoch.lt(epoch_watermark_model))
-            .order_by_desc(hummock_epoch_to_version::Column::Epoch)
+            .filter(hummock_epoch_to_version::Column::Epoch.gte(epoch_watermark_model))
+            .select_only()
+            .column(hummock_epoch_to_version::Column::VersionId)
             .order_by_asc(hummock_epoch_to_version::Column::VersionId)
+            .into_tuple::<HummockVersionId>()
             .one(&txn)
             .await?;
-        let Some(version_watermark) = version_watermark else {
-            txn.commit().await?;
-            return Ok(());
-        };
         // metadata BELOW watermark_version_id will be truncated.
-        let mut watermark_version_id =
-            std::cmp::min(version_watermark.version_id, min_pinned_version_id);
+        let mut watermark_version_id = version_watermark.map_or(min_pinned_version_id, |id| {
+            std::cmp::min(id, min_pinned_version_id)
+        });
         if let Some(max_version_count) = self.env.opts.time_travel_vacuum_max_version_count {
             let mut query = hummock_time_travel_version::Entity::find()
                 .select_only()
@@ -296,7 +315,7 @@ impl HummockManager {
                 let delta_to_delete = IncompleteHummockVersionDelta::from_persisted_protobuf_owned(
                     delta_to_delete.version_delta.to_protobuf(),
                 );
-                let new_sst_ids = delta_to_delete.newly_added_sst_ids(true);
+                let new_sst_ids = delta_to_delete.newly_added_sst_ids();
                 // The SST ids added and then deleted by compaction between the 2 versions.
                 sst_ids_to_delete.extend(&new_sst_ids - &retained_snapshot_sst_ids);
                 if sst_ids_to_delete.len() >= delete_sst_batch_size {
@@ -307,7 +326,7 @@ impl HummockManager {
                     )
                     .await?;
                 }
-                let new_object_ids = delta_to_delete.newly_added_object_ids(true);
+                let new_object_ids = delta_to_delete.newly_added_object_ids();
                 object_ids_to_delete.extend(&new_object_ids - &retained_snapshot_object_ids);
             }
         }
@@ -485,8 +504,7 @@ impl HummockManager {
                     let version_delta = HummockVersionDelta::from_persisted_protobuf_owned(
                         model.version_delta.to_protobuf(),
                     );
-                    // set exclude_table_change_log to true because in time travel delta we ignore the table change log
-                    for object_id in version_delta.newly_added_object_ids(true) {
+                    for object_id in version_delta.newly_added_object_ids() {
                         result.remove(&object_id);
                     }
                     next_prev_version_id = Some(model.version_id);
@@ -669,6 +687,9 @@ impl HummockManager {
 
         let mut batch = vec![];
         for (table_id, _cg_id, committed_epoch) in tables_to_commit {
+            if !time_travel_table_ids.contains(table_id) {
+                continue;
+            }
             let m = hummock_epoch_to_version::ActiveModel {
                 epoch: Set(committed_epoch.try_into().unwrap()),
                 table_id: Set(i64::from(table_id.as_raw_id())),
@@ -740,7 +761,7 @@ impl HummockManager {
             return Ok(version_sst_ids);
         }
         let written = write_sstable_infos(
-            delta.newly_added_sst_infos(true).filter(|s| {
+            delta.newly_added_sst_infos().filter(|s| {
                 !skip_sst_ids.contains(&s.sst_id)
                     && s.table_ids
                         .iter()

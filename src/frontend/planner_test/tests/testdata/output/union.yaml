@@ -84,34 +84,30 @@
     StreamMaterialize { columns: [a, b, c], stream_key: [a, b, c], pk_columns: [a, b, c], pk_conflict: NoCheck }
     └─StreamProject { exprs: [t1.a, t1.b, t1.c], noop_update_hint: true }
       └─StreamHashAgg { group_key: [t1.a, t1.b, t1.c], aggs: [count] }
-        └─StreamExchange { dist: HashShard(t1.a, t1.b, t1.c) }
-          └─StreamUnion { all: true }
-            ├─StreamExchange { dist: HashShard(t1._row_id, 0:Int32) }
-            │ └─StreamProject { exprs: [t1.a, t1.b, t1.c, t1._row_id, 0:Int32] }
-            │   └─StreamTableScan { table: t1, columns: [t1.a, t1.b, t1.c, t1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t1._row_id], pk: [_row_id], dist: UpstreamHashShard(t1._row_id) }
-            └─StreamExchange { dist: HashShard(t2._row_id, 1:Int32) }
-              └─StreamProject { exprs: [t2.a, t2.b, t2.c, t2._row_id, 1:Int32] }
-                └─StreamTableScan { table: t2, columns: [t2.a, t2.b, t2.c, t2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t2._row_id], pk: [_row_id], dist: UpstreamHashShard(t2._row_id) }
+        └─StreamUnion { all: true }
+          ├─StreamExchange { dist: HashShard(t1.a, t1.b, t1.c) }
+          │ └─StreamProject { exprs: [t1.a, t1.b, t1.c, t1._row_id, 0:Int32] }
+          │   └─StreamTableScan { table: t1, columns: [t1.a, t1.b, t1.c, t1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t1._row_id], pk: [_row_id], dist: UpstreamHashShard(t1._row_id) }
+          └─StreamExchange { dist: HashShard(t2.a, t2.b, t2.c) }
+            └─StreamProject { exprs: [t2.a, t2.b, t2.c, t2._row_id, 1:Int32] }
+              └─StreamTableScan { table: t2, columns: [t2.a, t2.b, t2.c, t2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t2._row_id], pk: [_row_id], dist: UpstreamHashShard(t2._row_id) }
   stream_dist_plan: |+
     Fragment 0
     StreamMaterialize { columns: [a, b, c], stream_key: [a, b, c], pk_columns: [a, b, c], pk_conflict: NoCheck }
     └── StreamProject { exprs: [t1.a, t1.b, t1.c], noop_update_hint: true }
         └── StreamHashAgg { group_key: [t1.a, t1.b, t1.c], aggs: [count] } { tables: [ HashAggState: 0 ] }
-            └── StreamExchange Hash([0, 1, 2]) from 1
+            └── StreamUnion { all: true }
+                ├── StreamExchange Hash([0, 1, 2]) from 1
+                └── StreamExchange Hash([0, 1, 2]) from 2
 
     Fragment 1
-    StreamUnion { all: true }
-    ├── StreamExchange Hash([3, 4]) from 2
-    └── StreamExchange Hash([3, 4]) from 3
-
-    Fragment 2
     StreamProject { exprs: [t1.a, t1.b, t1.c, t1._row_id, 0:Int32] }
     └── StreamTableScan { table: t1, columns: [t1.a, t1.b, t1.c, t1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t1._row_id], pk: [_row_id], dist: UpstreamHashShard(t1._row_id) }
         ├── tables: [ StreamScan: 1 ]
         ├── Upstream
         └── BatchPlanNode
 
-    Fragment 3
+    Fragment 2
     StreamProject { exprs: [t2.a, t2.b, t2.c, t2._row_id, 1:Int32] }
     └── StreamTableScan { table: t2, columns: [t2.a, t2.b, t2.c, t2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t2._row_id], pk: [_row_id], dist: UpstreamHashShard(t2._row_id) }
         ├── tables: [ StreamScan: 2 ]
@@ -160,34 +156,30 @@
     StreamMaterialize { columns: [a, b, c], stream_key: [a, b, c], pk_columns: [a, b, c], pk_conflict: NoCheck }
     └─StreamProject { exprs: [t1.a, t1.b, t1.c], noop_update_hint: true }
       └─StreamHashAgg { group_key: [t1.a, t1.b, t1.c], aggs: [count] }
-        └─StreamExchange { dist: HashShard(t1.a, t1.b, t1.c) }
-          └─StreamUnion { all: true }
-            ├─StreamExchange { dist: HashShard(t1.a, 0:Int32) }
-            │ └─StreamProject { exprs: [t1.a, t1.b, t1.c, 0:Int32] }
-            │   └─StreamTableScan { table: t1, columns: [t1.a, t1.b, t1.c], stream_scan_type: SnapshotBackfill, stream_key: [t1.a], pk: [a], dist: UpstreamHashShard(t1.a) }
-            └─StreamExchange { dist: HashShard(t2.a, 1:Int32) }
-              └─StreamProject { exprs: [t2.a, t2.b, t2.c, 1:Int32] }
-                └─StreamTableScan { table: t2, columns: [t2.a, t2.b, t2.c], stream_scan_type: SnapshotBackfill, stream_key: [t2.a], pk: [a], dist: UpstreamHashShard(t2.a) }
+        └─StreamUnion { all: true }
+          ├─StreamExchange { dist: HashShard(t1.a, t1.b, t1.c) }
+          │ └─StreamProject { exprs: [t1.a, t1.b, t1.c, 0:Int32] }
+          │   └─StreamTableScan { table: t1, columns: [t1.a, t1.b, t1.c], stream_scan_type: SnapshotBackfill, stream_key: [t1.a], pk: [a], dist: UpstreamHashShard(t1.a) }
+          └─StreamExchange { dist: HashShard(t2.a, t2.b, t2.c) }
+            └─StreamProject { exprs: [t2.a, t2.b, t2.c, 1:Int32] }
+              └─StreamTableScan { table: t2, columns: [t2.a, t2.b, t2.c], stream_scan_type: SnapshotBackfill, stream_key: [t2.a], pk: [a], dist: UpstreamHashShard(t2.a) }
   stream_dist_plan: |+
     Fragment 0
     StreamMaterialize { columns: [a, b, c], stream_key: [a, b, c], pk_columns: [a, b, c], pk_conflict: NoCheck }
     └── StreamProject { exprs: [t1.a, t1.b, t1.c], noop_update_hint: true }
         └── StreamHashAgg { group_key: [t1.a, t1.b, t1.c], aggs: [count] } { tables: [ HashAggState: 0 ] }
-            └── StreamExchange Hash([0, 1, 2]) from 1
+            └── StreamUnion { all: true }
+                ├── StreamExchange Hash([0, 1, 2]) from 1
+                └── StreamExchange Hash([0, 1, 2]) from 2
 
     Fragment 1
-    StreamUnion { all: true }
-    ├── StreamExchange Hash([0, 3]) from 2
-    └── StreamExchange Hash([0, 3]) from 3
-
-    Fragment 2
     StreamProject { exprs: [t1.a, t1.b, t1.c, 0:Int32] }
     └── StreamTableScan { table: t1, columns: [t1.a, t1.b, t1.c], stream_scan_type: SnapshotBackfill, stream_key: [t1.a], pk: [a], dist: UpstreamHashShard(t1.a) }
         ├── tables: [ StreamScan: 1 ]
         ├── Upstream
         └── BatchPlanNode
 
-    Fragment 3
+    Fragment 2
     StreamProject { exprs: [t2.a, t2.b, t2.c, 1:Int32] }
     └── StreamTableScan { table: t2, columns: [t2.a, t2.b, t2.c], stream_scan_type: SnapshotBackfill, stream_key: [t2.a], pk: [a], dist: UpstreamHashShard(t2.a) }
         ├── tables: [ StreamScan: 2 ]
@@ -672,14 +664,13 @@
       ├─StreamExchange { dist: HashShard(t1.a, t1.b, null:Serial, 0:Int32) }
       │ └─StreamProject { exprs: [t1.b, t1.b, t1.a, null:Serial, 0:Int32], noop_update_hint: true }
       │   └─StreamHashAgg { group_key: [t1.a, t1.b], aggs: [count] }
-      │     └─StreamExchange { dist: HashShard(t1.a, t1.b) }
-      │       └─StreamUnion { all: true }
-      │         ├─StreamExchange { dist: HashShard(t1._row_id, 0:Int32) }
-      │         │ └─StreamProject { exprs: [t1.a, t1.b, t1._row_id, 0:Int32] }
-      │         │   └─StreamTableScan { table: t1, columns: [t1.a, t1.b, t1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t1._row_id], pk: [_row_id], dist: UpstreamHashShard(t1._row_id) }
-      │         └─StreamExchange { dist: HashShard(t2._row_id, 1:Int32) }
-      │           └─StreamProject { exprs: [t2.a, t2.b, t2._row_id, 1:Int32] }
-      │             └─StreamTableScan { table: t2, columns: [t2.a, t2.b, t2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t2._row_id], pk: [_row_id], dist: UpstreamHashShard(t2._row_id) }
+      │     └─StreamUnion { all: true }
+      │       ├─StreamExchange { dist: HashShard(t1.a, t1.b) }
+      │       │ └─StreamProject { exprs: [t1.a, t1.b, t1._row_id, 0:Int32] }
+      │       │   └─StreamTableScan { table: t1, columns: [t1.a, t1.b, t1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t1._row_id], pk: [_row_id], dist: UpstreamHashShard(t1._row_id) }
+      │       └─StreamExchange { dist: HashShard(t2.a, t2.b) }
+      │         └─StreamProject { exprs: [t2.a, t2.b, t2._row_id, 1:Int32] }
+      │           └─StreamTableScan { table: t2, columns: [t2.a, t2.b, t2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t2._row_id], pk: [_row_id], dist: UpstreamHashShard(t2._row_id) }
       └─StreamExchange { dist: HashShard(null:Int32, null:Decimal, t3._row_id, 1:Int32) }
         └─StreamProject { exprs: [t3.b, null:Decimal, null:Int32, t3._row_id, 1:Int32] }
           └─StreamTableScan { table: t3, columns: [t3.b, t3._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t3._row_id], pk: [_row_id], dist: UpstreamHashShard(t3._row_id) }
@@ -688,33 +679,30 @@
     StreamMaterialize { columns: [b, t1.b(hidden), t1.a(hidden), null:Serial(hidden), $src(hidden)], stream_key: [t1.a, t1.b, null:Serial, $src], pk_columns: [t1.a, t1.b, null:Serial, $src], pk_conflict: NoCheck }
     └── StreamUnion { all: true }
         ├── StreamExchange Hash([2, 1, 3, 4]) from 1
-        └── StreamExchange Hash([2, 1, 3, 4]) from 5
+        └── StreamExchange Hash([2, 1, 3, 4]) from 4
 
     Fragment 1
     StreamProject { exprs: [t1.b, t1.b, t1.a, null:Serial, 0:Int32], noop_update_hint: true }
     └── StreamHashAgg { group_key: [t1.a, t1.b], aggs: [count] } { tables: [ HashAggState: 0 ] }
-        └── StreamExchange Hash([0, 1]) from 2
+        └── StreamUnion { all: true }
+            ├── StreamExchange Hash([0, 1]) from 2
+            └── StreamExchange Hash([0, 1]) from 3
 
     Fragment 2
-    StreamUnion { all: true }
-    ├── StreamExchange Hash([2, 3]) from 3
-    └── StreamExchange Hash([2, 3]) from 4
-
-    Fragment 3
     StreamProject { exprs: [t1.a, t1.b, t1._row_id, 0:Int32] }
     └── StreamTableScan { table: t1, columns: [t1.a, t1.b, t1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t1._row_id], pk: [_row_id], dist: UpstreamHashShard(t1._row_id) }
         ├── tables: [ StreamScan: 1 ]
         ├── Upstream
         └── BatchPlanNode
 
-    Fragment 4
+    Fragment 3
     StreamProject { exprs: [t2.a, t2.b, t2._row_id, 1:Int32] }
     └── StreamTableScan { table: t2, columns: [t2.a, t2.b, t2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t2._row_id], pk: [_row_id], dist: UpstreamHashShard(t2._row_id) }
         ├── tables: [ StreamScan: 2 ]
         ├── Upstream
         └── BatchPlanNode
 
-    Fragment 5
+    Fragment 4
     StreamProject { exprs: [t3.b, null:Decimal, null:Int32, t3._row_id, 1:Int32] }
     └── StreamTableScan { table: t3, columns: [t3.b, t3._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t3._row_id], pk: [_row_id], dist: UpstreamHashShard(t3._row_id) } { tables: [ StreamScan: 3 ] }
         ├── Upstream
@@ -884,3 +872,19 @@
             └─StreamProject { exprs: [Unnest(ARRAY[2, 3, 4]:List(Int32)), _row_id, _rw_projected_row_id] }
               └─StreamProjectSet { select_list: [Unnest(ARRAY[2, 3, 4]:List(Int32)), $0] }
                 └─StreamValues { rows: [[0:Int64]] }
+- name: union with a filtered scan of a materialized view ordered by a non-stream-key column
+  sql: |
+    create table t (id int primary key, k int, v int);
+    create table u (id int primary key, k int);
+    create materialized view mv as select id, k, v from t order by v;
+    select id from u union all select k from mv where v = 1;
+  stream_plan: |-
+    StreamMaterialize { columns: [id, u.id(hidden), null:Int32(hidden), $src(hidden)], stream_key: [u.id, null:Int32, $src], pk_columns: [u.id, null:Int32, $src], pk_conflict: NoCheck }
+    └─StreamUnion { all: true }
+      ├─StreamExchange { dist: HashShard(u.id, null:Int32, 0:Int32) }
+      │ └─StreamProject { exprs: [u.id, u.id, null:Int32, 0:Int32] }
+      │   └─StreamTableScan { table: u, columns: [u.id], stream_scan_type: SnapshotBackfill, stream_key: [u.id], pk: [id], dist: UpstreamHashShard(u.id) }
+      └─StreamExchange { dist: HashShard(mv.id, mv.v, 1:Int32) }
+        └─StreamProject { exprs: [mv.k, mv.id, mv.v, 1:Int32] }
+          └─StreamFilter { predicate: (mv.v = 1:Int32) }
+            └─StreamTableScan { table: mv, columns: [mv.k, mv.v, mv.id], pk_scan_range: v = Some(Int32(1)), stream_scan_type: SnapshotBackfill, stream_key: [mv.id, mv.v], pk: [v, id], dist: UpstreamHashShard(mv.id) }

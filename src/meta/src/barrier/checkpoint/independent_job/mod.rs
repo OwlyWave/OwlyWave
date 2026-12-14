@@ -28,9 +28,10 @@ pub(crate) use batch_refresh_job::{
     BatchRefreshRenderResult,
 };
 pub(crate) use creating_job::CreatingStreamingJobControl;
+pub use creating_job::snapshot_backfill_max_pending_barrier_num;
 
 use crate::barrier::info::BarrierInfo;
-use crate::barrier::notifier::Notifier;
+use crate::barrier::notifier::NotifierStarter;
 use crate::barrier::partial_graph::{CollectedBarrier, PartialGraphManager};
 use crate::barrier::{BackfillProgress, BarrierKind, FragmentBackfillProgress, TracedEpoch};
 use crate::controller::fragment::InflightFragmentInfo;
@@ -132,14 +133,23 @@ impl IndependentCheckpointJobControl {
         }
     }
 
+    /// Whether the job can be dropped by the current command. A snapshot backfill job whose
+    /// delayed upstream edge is being activated cannot.
+    pub(crate) fn can_drop(&self) -> bool {
+        match self {
+            Self::CreatingStreamingJob(j) => j.can_drop(),
+            Self::BatchRefresh(_) => true,
+        }
+    }
+
     pub(crate) fn drop(
         &mut self,
-        notifiers: &mut Vec<Notifier>,
+        notifier: Option<&mut NotifierStarter>,
         partial_graph_manager: &mut PartialGraphManager,
     ) -> bool {
         match self {
-            Self::CreatingStreamingJob(j) => j.drop(notifiers, partial_graph_manager),
-            Self::BatchRefresh(j) => j.drop(notifiers, partial_graph_manager),
+            Self::CreatingStreamingJob(j) => j.drop(notifier, partial_graph_manager),
+            Self::BatchRefresh(j) => j.drop(notifier, partial_graph_manager),
         }
     }
 

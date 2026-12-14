@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #![allow(clippy::derive_partial_eq_without_eq)]
+#![feature(used_with_arg)]
 
 //! Data-driven tests.
 
@@ -26,15 +27,19 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 pub use resolve_id::*;
+use risingwave_expr::sig::{CreateFunctionOutput, UDF_IMPLS, UdfImplDescriptor};
 use risingwave_frontend::handler::util::SourceSchemaCompatExt;
 use risingwave_frontend::handler::{
-    HandlerArgs, create_index, create_mv, create_schema, create_source, create_table, create_view,
-    drop_table, explain, variable,
+    HandlerArgs, create_function, create_index, create_mv, create_schema, create_source,
+    create_sql_function, create_table, create_view, drop_table, explain, variable,
 };
 use risingwave_frontend::optimizer::backfill_order_strategy::explain_backfill_order_in_dot_format;
 use risingwave_frontend::optimizer::plan_node::ConventionMarker;
 use risingwave_frontend::session::SessionImpl;
-use risingwave_frontend::test_utils::{LocalFrontend, create_proto_file, get_explain_output};
+use risingwave_frontend::test_utils::{
+    LocalFrontend, clear_cardinality_learning_for_test, create_proto_file, get_explain_output,
+    record_cardinality_observation_for_test, set_table_stats_for_test,
+};
 use risingwave_frontend::{
     Binder, Explain, FrontendOpts, OptimizerContext, OptimizerContextRef, PlanRef, Planner,
     WithOptionsSecResolved, build_graph, explain_stream_graph,
@@ -46,6 +51,23 @@ use risingwave_sqlparser::ast::{
 use risingwave_sqlparser::parser::Parser;
 use serde::{Deserialize, Serialize};
 use thiserror_ext::AsReport;
+
+/// Planner tests are built without the `udf` feature of `risingwave_expr_impl`, so
+/// `language javascript` UDFs are created with this implementation, which only records the
+/// function body. UDFs are never executed during planning.
+#[linkme::distributed_slice(UDF_IMPLS)]
+static PLANNER_TEST_JAVASCRIPT_UDF: UdfImplDescriptor = UdfImplDescriptor {
+    match_fn: |language, _runtime, _link| language == "javascript",
+    create_fn: |opts| {
+        Ok(CreateFunctionOutput {
+            name_in_runtime: opts.name.to_owned(),
+            body: opts.as_.map(str::to_owned),
+            compressed_binary: None,
+        })
+    },
+    build_fn: |_| bail!("UDFs are not executed in planner tests"),
+    supports_always_retry_on_network_error: |_| false,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Hash, Eq)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -132,6 +154,15 @@ pub struct TestCase {
     pub create_table_with_connector: Option<CreateConnector>,
     /// Provide config map to frontend
     pub with_config_map: Option<BTreeMap<String, String>>,
+    /// Test only: row counts given to the frontend as the storage statistics of the tables, by
+    /// table name, before the query is planned (for `batch_cost_based_join_ordering`).
+    pub table_row_counts: Option<BTreeMap<String, u64>>,
+    /// Test only: with `table_row_counts`, the total size in bytes of some of these tables.
+    pub table_sizes: Option<BTreeMap<String, u64>>,
+    /// Test only: executions given to the cardinality feedback learning
+    /// (`batch_cardinality_feedback_learning`) before the query is planned. The learned ratios
+    /// are forgotten, then each query is planned and recorded as if it had run.
+    pub cardinality_observations: Option<Vec<CardinalityObservation>>,
 
     /// Specify what output fields to check
     pub expected_outputs: HashSet<TestType>,
@@ -265,6 +296,24 @@ pub struct TestCaseResult {
     pub create_table_with_connector: Option<CreateConnector>,
     /// Provide config map to frontend
     pub with_config_map: Option<BTreeMap<String, String>>,
+    /// Test only: row counts given as the storage statistics of the tables
+    pub table_row_counts: Option<BTreeMap<String, u64>>,
+    /// Test only: total sizes in bytes given as the storage statistics of the tables
+    pub table_sizes: Option<BTreeMap<String, u64>>,
+    /// Test only: executions given to the cardinality feedback learning
+    pub cardinality_observations: Option<Vec<CardinalityObservation>>,
+}
+
+/// An execution given to the cardinality feedback learning by a planner test.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CardinalityObservation {
+    /// The batch query, planned in the session of the test case.
+    pub sql: String,
+    /// The rows returned by its counted operators: by kind of operator, one number per operator
+    /// of that kind, inputs before the operator, left to right (see
+    /// `record_cardinality_observation_for_test`).
+    pub rows: BTreeMap<String, Vec<u64>>,
 }
 
 impl TestCase {
@@ -311,6 +360,11 @@ impl TestCase {
             .create_table_with_connector
             .clone_from(self.create_table_with_connector());
         result.with_config_map.clone_from(self.with_config_map());
+        result.table_row_counts.clone_from(&self.table_row_counts);
+        result.table_sizes.clone_from(&self.table_sizes);
+        result
+            .cardinality_observations
+            .clone_from(&self.cardinality_observations);
 
         Ok(result)
     }
@@ -413,6 +467,20 @@ impl TestCase {
                 | Statement::Update { .. } => {
                     if result.is_some() {
                         panic!("two queries in one test case");
+                    }
+                    if let Some(row_counts) = &self.table_row_counts {
+                        let sizes = self.table_sizes.clone().unwrap_or_default();
+                        set_table_stats_for_test(&session, row_counts, &sizes)?;
+                    }
+                    if let Some(observations) = &self.cardinality_observations {
+                        clear_cardinality_learning_for_test();
+                        for observation in observations {
+                            record_cardinality_observation_for_test(
+                                &session,
+                                &observation.sql,
+                                &observation.rows,
+                            )?;
+                        }
                     }
                     let explain_options = ExplainOptions {
                         verbose: true,
@@ -601,6 +669,48 @@ impl TestCase {
                         owner,
                     )
                     .await?;
+                }
+                Statement::CreateFunction {
+                    or_replace,
+                    temporary,
+                    if_not_exists,
+                    name,
+                    args,
+                    returns,
+                    params,
+                    with_options,
+                } => {
+                    if params
+                        .language
+                        .as_ref()
+                        .is_some_and(|language| language.real_value().eq_ignore_ascii_case("sql"))
+                    {
+                        create_sql_function::handle_create_sql_function(
+                            handler_args,
+                            or_replace,
+                            temporary,
+                            if_not_exists,
+                            name,
+                            args,
+                            returns,
+                            params,
+                            with_options,
+                        )
+                        .await?;
+                    } else {
+                        create_function::handle_create_function(
+                            handler_args,
+                            or_replace,
+                            temporary,
+                            if_not_exists,
+                            name,
+                            args,
+                            returns,
+                            params,
+                            with_options,
+                        )
+                        .await?;
+                    }
                 }
                 _ => return Err(anyhow!("Unsupported statement type")),
             }

@@ -129,6 +129,11 @@ impl LogicalPlanVisitor for DataFusionPlanConverter {
         &mut self,
         plan: &crate::optimizer::plan_node::LogicalExpand,
     ) -> Self::Result {
+        if plan.has_conditions() {
+            bail_not_implemented!(
+                "DataFusionPlanConverter: LogicalExpand with conditional copies is not supported"
+            );
+        }
         let df_input = self.visit(plan.input())?;
         let df_schema = Arc::new(convert_schema(plan.schema())?);
         let expand = DfExpand::new(df_input, plan.column_subsets().clone(), df_schema);

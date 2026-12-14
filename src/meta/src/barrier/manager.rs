@@ -42,6 +42,7 @@ use crate::manager::iceberg_compaction::IcebergCompactionManagerRef;
 use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
 use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{MetaSrvEnv, MetadataManager};
+use crate::serving::ServingVnodeMappingRef;
 use crate::stream::{GlobalRefreshManagerRef, ScaleControllerRef, SourceManagerRef};
 
 pub struct GlobalBarrierManager {
@@ -68,7 +69,7 @@ impl GlobalBarrierManager {
         let job_info = self
             .metadata_manager
             .catalog_controller
-            .list_creating_jobs(true, true, None)
+            .list_creating_jobs(true, None)
             .await?;
         Ok(job_info
             .into_iter()
@@ -79,7 +80,7 @@ impl GlobalBarrierManager {
                         backfill_type,
                     } = match &mut backfill_progress {
                         Ok(progress) => progress.remove(&job_id).unwrap_or_else(|| {
-                            warn!(%job_id, "background job has no ddl progress");
+                            warn!(%job_id, "creating job has no ddl progress");
                             BackfillProgress {
                                 progress: "0.0%".into(),
                                 backfill_type: PbBackfillType::NormalBackfill,
@@ -189,6 +190,7 @@ impl GlobalBarrierManager {
         env: MetaSrvEnv,
         metadata_manager: MetadataManager,
         hummock_manager: HummockManagerRef,
+        serving_vnode_mapping: ServingVnodeMappingRef,
         source_manager: SourceManagerRef,
         sink_manager: SinkCoordinatorManager,
         iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
@@ -205,6 +207,7 @@ impl GlobalBarrierManager {
             env,
             metadata_manager,
             hummock_manager,
+            serving_vnode_mapping,
             source_manager,
             sink_manager,
             iceberg_pk_index_sink_manager,

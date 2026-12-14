@@ -21,46 +21,80 @@ use assert_matches::assert_matches;
 use await_tree::InstrumentAwait;
 use itertools::Itertools;
 use parking_lot::Mutex;
-use prometheus::HistogramTimer;
 use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::id::JobId;
-use risingwave_common::metrics::LabelGuardedHistogram;
 use risingwave_hummock_sdk::HummockVersionId;
 use risingwave_pb::catalog::Database;
 use rw_futures_util::pending_on_none;
 use tokio::select;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::{StreamExt, StreamMap};
 use tracing::{info, warn};
 
-use super::notifier::Notifier;
+use super::notifier::{Notifier, wait_collection};
 use super::{Command, Scheduled};
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::hummock::HummockManagerRef;
-use crate::rpc::metrics::{GLOBAL_META_METRICS, MetaMetrics};
+use crate::rpc::metrics::GLOBAL_META_METRICS;
 use crate::{MetaError, MetaResult};
 
-pub(super) struct NewBarrier {
+pub(super) struct NewBarrier<'a> {
     pub database_id: DatabaseId,
-    pub command: Option<(Command, Vec<Notifier>)>,
+    pub command: Option<(Command, Notifier)>,
     pub span: tracing::Span,
     pub checkpoint: bool,
+    /// An intermediate barrier, see [`PeriodicBarriers::request_intermediate_barrier`].
+    pub intermediate: bool,
+    pub periodic_barriers: &'a mut PeriodicBarriers,
+    periodic: bool,
+}
+
+impl NewBarrier<'_> {
+    /// Reset the periodic timer of the database, unless the barrier is the periodic one, and
+    /// update its checkpoint counter. Call this only after the barrier is injected; a barrier
+    /// discarded before injection, e.g. a no-op or rejected reschedule intent, is dropped
+    /// instead and leaves both untouched.
+    pub(super) fn injected(self) {
+        // An intermediate barrier does not move the periodic barriers and does not count for
+        // the checkpoint frequency.
+        if self.intermediate {
+            return;
+        }
+        if !self.periodic {
+            self.periodic_barriers
+                .reset_database_timer(self.database_id);
+        }
+        self.periodic_barriers
+            .update_num_uncheckpointed_barrier(self.database_id, self.checkpoint);
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        database_id: DatabaseId,
+        command: Option<(Command, Notifier)>,
+        checkpoint: bool,
+        periodic_barriers: &mut PeriodicBarriers,
+    ) -> NewBarrier<'_> {
+        NewBarrier {
+            database_id,
+            command,
+            span: tracing::Span::none(),
+            checkpoint,
+            intermediate: false,
+            periodic_barriers,
+            periodic: false,
+        }
+    }
 }
 
 /// A queue for scheduling barriers.
-///
-/// We manually implement one here instead of using channels since we may need to update the front
-/// of the queue to add some notifiers for instant flushes.
 struct Inner {
     queue: Mutex<ScheduledQueue>,
 
     /// When `queue` is not empty anymore, all subscribers of this watcher will be notified.
     changed_tx: watch::Sender<()>,
-
-    /// Used for recording send latency of each barrier.
-    metrics: Arc<MetaMetrics>,
 }
 
 #[derive(Debug)]
@@ -79,8 +113,7 @@ impl QueueStatus {
 
 struct ScheduledQueueItem {
     command: Command,
-    notifiers: Vec<Notifier>,
-    send_latency_timer: HistogramTimer,
+    notifier: Notifier,
     span: tracing::Span,
 }
 
@@ -89,23 +122,13 @@ struct StatusQueue<T> {
     status: QueueStatus,
 }
 
-struct DatabaseQueue {
-    inner: VecDeque<ScheduledQueueItem>,
-    send_latency: LabelGuardedHistogram,
-}
-
-type DatabaseScheduledQueue = StatusQueue<DatabaseQueue>;
+type DatabaseScheduledQueue = StatusQueue<VecDeque<ScheduledQueueItem>>;
 type ScheduledQueue = StatusQueue<HashMap<DatabaseId, DatabaseScheduledQueue>>;
 
 impl DatabaseScheduledQueue {
-    fn new(database_id: DatabaseId, metrics: &MetaMetrics, status: QueueStatus) -> Self {
+    fn new(status: QueueStatus) -> Self {
         Self {
-            queue: DatabaseQueue {
-                inner: Default::default(),
-                send_latency: metrics
-                    .barrier_send_latency
-                    .with_guarded_label_values(&[database_id.to_string().as_str()]),
-            },
+            queue: Default::default(),
             status,
         }
     }
@@ -165,17 +188,13 @@ pub struct BarrierScheduler {
 impl BarrierScheduler {
     /// Create a pair of [`BarrierScheduler`] and [`ScheduledBarriers`], for scheduling barriers
     /// from different managers, and executing them in the barrier manager, respectively.
-    pub fn new_pair(
-        hummock_manager: HummockManagerRef,
-        metrics: Arc<MetaMetrics>,
-    ) -> (Self, ScheduledBarriers) {
+    pub fn new_pair(hummock_manager: HummockManagerRef) -> (Self, ScheduledBarriers) {
         let inner = Arc::new(Inner {
             queue: Mutex::new(ScheduledQueue {
                 queue: Default::default(),
                 status: QueueStatus::Ready,
             }),
             changed_tx: watch::channel(()).0,
-            metrics,
         });
 
         (
@@ -198,20 +217,20 @@ impl BarrierScheduler {
         scheduleds
             .iter()
             .try_for_each(|(command, _)| queue.validate_item(command))?;
-        let queue = queue.queue.entry(database_id).or_insert_with(|| {
-            DatabaseScheduledQueue::new(database_id, &self.inner.metrics, QueueStatus::Ready)
-        });
+        let queue = queue
+            .queue
+            .entry(database_id)
+            .or_insert_with(|| DatabaseScheduledQueue::new(QueueStatus::Ready));
         scheduleds
             .iter()
             .try_for_each(|(command, _)| queue.validate_item(command))?;
         for (command, notifier) in scheduleds {
-            queue.queue.inner.push_back(ScheduledQueueItem {
+            queue.queue.push_back(ScheduledQueueItem {
                 command,
-                notifiers: vec![notifier],
-                send_latency_timer: queue.queue.send_latency.start_timer(),
+                notifier,
                 span: tracing_span(),
             });
-            if queue.queue.inner.len() == 1 {
+            if queue.queue.len() == 1 {
                 self.inner.changed_tx.send(()).ok();
             }
         }
@@ -225,7 +244,7 @@ impl BarrierScheduler {
             return false;
         };
 
-        if let Some(idx) = queue.queue.inner.iter().position(|scheduled| {
+        if let Some(idx) = queue.queue.iter().position(|scheduled| {
             if let Command::CreateStreamingJob { info, .. } = &scheduled.command
                 && info.stream_job_fragments.stream_job_id() == job_id
             {
@@ -234,7 +253,7 @@ impl BarrierScheduler {
                 false
             }
         }) {
-            queue.queue.inner.remove(idx).unwrap();
+            queue.queue.remove(idx).unwrap();
             true
         } else {
             false
@@ -257,37 +276,30 @@ impl BarrierScheduler {
         let mut scheduleds = Vec::with_capacity(commands.len());
 
         for command in commands {
-            let (started_tx, started_rx) = oneshot::channel();
-            let (collect_tx, collect_rx) = oneshot::channel();
-
-            contexts.push((started_rx, collect_rx));
-            scheduleds.push((
-                command,
-                Notifier {
-                    started: Some(started_tx),
-                    collected: Some(collect_tx),
-                },
-            ));
+            let (notifier, started_rx) = Notifier::new();
+            contexts.push(started_rx);
+            scheduleds.push((command, notifier));
         }
 
         self.push(database_id, scheduleds)?;
 
-        for (injected_rx, collect_rx) in contexts {
+        for injected_rx in contexts {
             // Wait for this command to be injected, and record the result.
             tracing::trace!("waiting for injected_rx");
-            injected_rx
+            let collect_rxs = injected_rx
                 .instrument_await("wait_injected")
                 .await
                 .ok()
                 .context("failed to inject barrier")??;
 
-            tracing::trace!("waiting for collect_rx");
-            // Throw the error if it occurs when collecting this barrier.
-            collect_rx
+            tracing::trace!(
+                collection_count = collect_rxs.len(),
+                "waiting for collect_rx"
+            );
+            // Wait for every part before returning the first collection error.
+            wait_collection(collect_rxs)
                 .instrument_await("wait_collected")
-                .await
-                .ok()
-                .context("failed to collect barrier")??;
+                .await?;
         }
 
         Ok(())
@@ -306,7 +318,8 @@ impl BarrierScheduler {
     /// Schedule a command without waiting for it to be executed.
     pub fn run_command_no_wait(&self, database_id: DatabaseId, command: Command) -> MetaResult<()> {
         tracing::trace!("run_command_no_wait: {:?}", command);
-        self.push(database_id, vec![(command, Notifier::default())])
+        let (notifier, _started_rx) = Notifier::new();
+        self.push(database_id, vec![(command, notifier)])
     }
 
     /// Flush means waiting for the next barrier to collect.
@@ -314,8 +327,14 @@ impl BarrierScheduler {
         let start = Instant::now();
 
         tracing::debug!("start barrier flush");
-        self.run_multiple_commands(database_id, vec![Command::Flush])
-            .await?;
+        // With selective barriers, data held by a fragment that wakes up at the flush barrier is
+        // released after it, in the next epoch, so a second barrier is needed to commit it.
+        let commands = if self.hummock_manager.env.opts.enable_selective_barrier {
+            vec![Command::Flush, Command::Flush]
+        } else {
+            vec![Command::Flush]
+        };
+        self.run_multiple_commands(database_id, commands).await?;
 
         let elapsed = Instant::now().duration_since(start);
         tracing::debug!("barrier flushed in {:?}", elapsed);
@@ -330,6 +349,30 @@ pub struct ScheduledBarriers {
     inner: Arc<Inner>,
 }
 
+/// An intermediate barrier is injected at this share of the barrier interval.
+const INTERMEDIATE_BARRIER_RATIO: f64 = 0.5;
+
+/// No intermediate barrier is injected when more than this number of barriers of the database
+/// are not completed yet: a database that is late does not need more barriers.
+const MAX_PENDING_BARRIERS_FOR_INTERMEDIATE: usize = 3;
+
+/// Whether an intermediate barrier may be injected into a database that has this number of
+/// barriers not completed yet.
+pub(super) fn allows_intermediate_barrier(pending_barrier_num: usize) -> bool {
+    pending_barrier_num <= MAX_PENDING_BARRIERS_FOR_INTERMEDIATE
+}
+
+/// The intermediate barrier of the current barrier interval of a database, see
+/// [`PeriodicBarriers::request_intermediate_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntermediateBarrier {
+    NotRequested,
+    /// To inject at this instant.
+    Scheduled(Instant),
+    /// Requested in the second half of this interval: to schedule in the next one.
+    NextInterval,
+}
+
 /// State specific to each database for barrier generation.
 #[derive(Debug)]
 pub struct DatabaseBarrierState {
@@ -337,6 +380,10 @@ pub struct DatabaseBarrierState {
     checkpoint_frequency: Option<u64>,
     // The numbers of barrier (checkpoint = false) since the last barrier (checkpoint = true)
     num_uncheckpointed_barrier: u64,
+    /// When the current barrier interval started: the last periodic barrier, or the last reset
+    /// of the timer.
+    interval_start: Instant,
+    intermediate_barrier: IntermediateBarrier,
 }
 
 impl DatabaseBarrierState {
@@ -345,7 +392,24 @@ impl DatabaseBarrierState {
             barrier_interval: barrier_interval_ms.map(|ms| Duration::from_millis(ms as u64)),
             checkpoint_frequency,
             num_uncheckpointed_barrier: 0,
+            interval_start: Instant::now(),
+            intermediate_barrier: IntermediateBarrier::NotRequested,
         }
+    }
+
+    fn start_interval(&mut self, sys_barrier_interval: Duration) {
+        self.interval_start = Instant::now();
+        self.intermediate_barrier = match self.intermediate_barrier {
+            // The barrier that starts this interval releases the fragment that asked: the
+            // intermediate barrier of this interval ends the epoch of its data.
+            IntermediateBarrier::NextInterval => {
+                let interval = self.barrier_interval.unwrap_or(sys_barrier_interval);
+                IntermediateBarrier::Scheduled(
+                    self.interval_start + interval.mul_f64(INTERMEDIATE_BARRIER_RATIO),
+                )
+            }
+            _ => IntermediateBarrier::NotRequested,
+        };
     }
 }
 
@@ -420,6 +484,7 @@ impl PeriodicBarriers {
             if db_state.barrier_interval.is_none() {
                 let interval_stream = Self::new_interval_stream(duration, db_id);
                 self.timer_streams.insert(*db_id, interval_stream);
+                db_state.start_interval(duration);
             }
         }
     }
@@ -452,6 +517,7 @@ impl PeriodicBarriers {
                 db_state.checkpoint_frequency = checkpoint_frequency;
                 // Reset the `num_uncheckpointed_barrier` since the barrier interval or checkpoint frequency is changed.
                 db_state.num_uncheckpointed_barrier = 0;
+                db_state.start_interval(self.sys_barrier_interval);
             }
             Entry::Vacant(entry) => {
                 entry.insert(DatabaseBarrierState::new(
@@ -502,52 +568,131 @@ impl PeriodicBarriers {
                 timer_stream.as_mut().reset();
             }
         }
+        self.databases
+            .get_mut(&database_id)
+            .unwrap()
+            .start_interval(self.sys_barrier_interval);
+    }
+
+    /// Selective barriers: a fragment of the database holds data until a barrier releases it.
+    /// Its data needs two barriers: one that releases the fragment, one that ends the epoch of the
+    /// data. Instead of waiting for two periodic barriers, inject one intermediate barrier, at
+    /// most once per barrier interval, at [`INTERMEDIATE_BARRIER_RATIO`] of the interval.
+    /// - Requested in the first half of the interval: the intermediate barrier of this interval
+    ///   releases the fragment, along with the others that ask before it, and the next periodic
+    ///   barrier ends the epoch.
+    /// - Requested in the second half: the next periodic barrier releases the fragment, and the
+    ///   intermediate barrier of the next interval ends the epoch.
+    ///
+    /// It is dropped when the database is late by more than
+    /// [`MAX_PENDING_BARRIERS_FOR_INTERMEDIATE`] barriers, see [`allows_intermediate_barrier`].
+    /// This barrier is never a checkpoint, does not count for the checkpoint frequency and does
+    /// not move the periodic barriers.
+    pub(super) fn request_intermediate_barrier(&mut self, database_id: DatabaseId) {
+        let sys_barrier_interval = self.sys_barrier_interval;
+        let Some(db_state) = self.databases.get_mut(&database_id) else {
+            return;
+        };
+        if db_state.intermediate_barrier != IntermediateBarrier::NotRequested {
+            return;
+        }
+        let interval = db_state.barrier_interval.unwrap_or(sys_barrier_interval);
+        let middle = db_state.interval_start + interval.mul_f64(INTERMEDIATE_BARRIER_RATIO);
+        db_state.intermediate_barrier = if Instant::now() < middle {
+            IntermediateBarrier::Scheduled(middle)
+        } else {
+            IntermediateBarrier::NextInterval
+        };
+    }
+
+    /// Waits for the next intermediate barrier to inject, forever if there is none.
+    async fn next_intermediate_barrier(
+        databases: &mut HashMap<DatabaseId, DatabaseBarrierState>,
+    ) -> DatabaseId {
+        let next = databases
+            .iter()
+            .filter_map(
+                |(database_id, db_state)| match db_state.intermediate_barrier {
+                    IntermediateBarrier::Scheduled(at) => Some((at, *database_id)),
+                    _ => None,
+                },
+            )
+            .min();
+        let Some((at, database_id)) = next else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(at).await;
+        // A request that comes after it, in the second half, is for the next interval.
+        databases
+            .get_mut(&database_id)
+            .unwrap()
+            .intermediate_barrier = IntermediateBarrier::NotRequested;
+        database_id
     }
 
     #[await_tree::instrument]
     pub(super) async fn next_barrier(
         &mut self,
         context: &impl GlobalBarrierWorkerContext,
-    ) -> NewBarrier {
+    ) -> NewBarrier<'_> {
         let force_checkpoint_database = self.force_checkpoint_databases.extract_if(|_| true).next();
-        let new_barrier = if let Some(database_id) = force_checkpoint_database {
-            self.reset_database_timer(database_id);
+        if let Some(database_id) = force_checkpoint_database {
             NewBarrier {
                 database_id,
                 command: None,
                 span: tracing_span(),
                 checkpoint: true,
+                intermediate: false,
+                periodic_barriers: self,
+                periodic: false,
             }
         } else {
             select! {
                 biased;
                 scheduled = context.next_scheduled() => {
                     let database_id = scheduled.database_id;
-                    self.reset_database_timer(database_id);
                     let checkpoint = scheduled.command.need_checkpoint() || self.try_get_checkpoint(database_id);
                     NewBarrier {
                         database_id: scheduled.database_id,
-                        command: Some((scheduled.command, scheduled.notifiers)),
+                        command: Some((scheduled.command, scheduled.notifier)),
                         span: scheduled.span,
                         checkpoint,
+                        intermediate: false,
+                        periodic_barriers: self,
+                        periodic: false,
                     }
                 },
                 // If there is no database, we won't wait for `Interval`, but only wait for command.
                 // Normally it will not return None, because there is always at least one database.
                 (database_id, _instant) = pending_on_none(self.timer_streams.next()) => {
+                    if let Some(db_state) = self.databases.get_mut(&database_id) {
+                        db_state.start_interval(self.sys_barrier_interval);
+                    }
                     let checkpoint = self.try_get_checkpoint(database_id);
                     NewBarrier {
                         database_id,
                         command: None,
                         span: tracing_span(),
                         checkpoint,
+                        intermediate: false,
+                        periodic_barriers: self,
+                        periodic: true,
+                    }
+                }
+                database_id = Self::next_intermediate_barrier(&mut self.databases) => {
+                    // Not counted for the checkpoint frequency, see `NewBarrier::injected`.
+                    NewBarrier {
+                        database_id,
+                        command: None,
+                        span: tracing_span(),
+                        checkpoint: false,
+                        intermediate: true,
+                        periodic_barriers: self,
+                        periodic: false,
                     }
                 }
             }
-        };
-        self.update_num_uncheckpointed_barrier(new_barrier.database_id, new_barrier.checkpoint);
-
-        new_barrier
+        }
     }
 
     /// Whether the barrier(checkpoint = true) should be injected.
@@ -583,12 +728,11 @@ impl ScheduledBarriers {
                     if queue.status.is_blocked() {
                         continue;
                     }
-                    if let Some(item) = queue.queue.inner.pop_front() {
-                        item.send_latency_timer.observe_duration();
+                    if let Some(item) = queue.queue.pop_front() {
                         break 'outer Scheduled {
                             database_id: *database_id,
                             command: item.command,
-                            notifiers: item.notifiers,
+                            notifier: item.notifier,
                             span: item.span,
                         };
                     }
@@ -639,10 +783,8 @@ impl ScheduledBarriers {
             let reason = database_blocked_reason(database_id, reason);
             let err: MetaError = anyhow!("{}", reason).into();
             queue.mark_blocked(reason);
-            while let Some(ScheduledQueueItem { notifiers, .. }) = queue.queue.inner.pop_front() {
-                notifiers
-                    .into_iter()
-                    .for_each(|notify| notify.notify_collection_failed(err.clone()))
+            while let Some(ScheduledQueueItem { notifier, .. }) = queue.queue.pop_front() {
+                notifier.notify_start_failed(err.clone());
             }
         }
         if let Some(database_id) = database_id {
@@ -661,11 +803,9 @@ impl ScheduledBarriers {
                     mark_blocked_and_notify_failed(database_id, queue, &reason);
                 }
                 Entry::Vacant(entry) => {
-                    entry.insert(DatabaseScheduledQueue::new(
-                        database_id,
-                        &self.inner.metrics,
-                        QueueStatus::Blocked(database_blocked_reason(database_id, &reason)),
-                    ));
+                    entry.insert(DatabaseScheduledQueue::new(QueueStatus::Blocked(
+                        database_blocked_reason(database_id, &reason),
+                    )));
                 }
             }
         } else {
@@ -692,13 +832,10 @@ impl ScheduledBarriers {
         match options {
             MarkReadyOptions::Database(database_id) => {
                 info!(?database_id, "database marked as ready");
-                let database_queue = queue.queue.entry(database_id).or_insert_with(|| {
-                    DatabaseScheduledQueue::new(
-                        database_id,
-                        &self.inner.metrics,
-                        QueueStatus::Ready,
-                    )
-                });
+                let database_queue = queue
+                    .queue
+                    .entry(database_id)
+                    .or_insert_with(|| DatabaseScheduledQueue::new(QueueStatus::Ready));
                 if !database_queue.status.is_blocked() {
                     if cfg!(debug_assertions) {
                         panic!("database {} marked as ready twice", database_id);
@@ -708,7 +845,7 @@ impl ScheduledBarriers {
                 }
                 if database_queue.mark_ready()
                     && !queue.status.is_blocked()
-                    && !database_queue.queue.inner.is_empty()
+                    && !database_queue.queue.is_empty()
                 {
                     self.inner.changed_tx.send(()).ok();
                 }
@@ -725,14 +862,10 @@ impl ScheduledBarriers {
                 let prev_blocked = queue.mark_ready();
                 for database_id in &blocked_databases {
                     queue.queue.entry(*database_id).or_insert_with(|| {
-                        DatabaseScheduledQueue::new(
-                            *database_id,
-                            &self.inner.metrics,
-                            QueueStatus::Blocked(format!(
-                                "database {} failed to recover in global recovery",
-                                database_id
-                            )),
-                        )
+                        DatabaseScheduledQueue::new(QueueStatus::Blocked(format!(
+                            "database {} failed to recover in global recovery",
+                            database_id
+                        )))
                     });
                 }
                 for (database_id, queue) in &mut queue.queue {
@@ -744,7 +877,7 @@ impl ScheduledBarriers {
                     && queue
                         .queue
                         .values()
-                        .any(|database_queue| !database_queue.queue.inner.is_empty())
+                        .any(|database_queue| !database_queue.queue.is_empty())
                 {
                     self.inner.changed_tx.send(()).ok();
                 }
@@ -766,8 +899,8 @@ impl ScheduledBarriers {
 
         let mut pre_apply_drop_cancel = |queue: &mut DatabaseScheduledQueue| {
             while let Some(ScheduledQueueItem {
-                notifiers, command, ..
-            }) = queue.queue.inner.pop_front()
+                notifier, command, ..
+            }) = queue.queue.pop_front()
             {
                 match command {
                     Command::DropStreamingJobs {
@@ -785,13 +918,8 @@ impl ScheduledBarriers {
                         unreachable!("only drop and cancel streaming jobs should be buffered");
                     }
                 }
-                // `run_command` waits for both the started and collected notifications. These
-                // buffered commands are pre-applied during recovery without injecting a real
-                // barrier, so complete both waiters here.
-                notifiers.into_iter().for_each(|mut notify| {
-                    notify.notify_started();
-                    notify.notify_collected();
-                });
+                // These buffered commands are pre-applied without injecting a real barrier.
+                notifier.start().started();
             }
         };
 
@@ -815,8 +943,10 @@ impl ScheduledBarriers {
 #[cfg(test)]
 mod tests {
     use futures::FutureExt;
+    use risingwave_meta_model::PartialGraphId;
 
     use super::*;
+    use crate::barrier::RescheduleContext;
 
     fn create_test_database(
         id: u32,
@@ -829,6 +959,19 @@ mod tests {
             barrier_interval_ms,
             checkpoint_frequency,
             ..Default::default()
+        }
+    }
+
+    fn noop_reschedule_intent(database_id: DatabaseId) -> Scheduled {
+        let (notifier, _) = Notifier::new();
+        Scheduled {
+            database_id,
+            command: Command::RescheduleIntent {
+                context: RescheduleContext::empty(),
+                reschedule_plan: None,
+            },
+            notifier,
+            span: tracing::Span::none(),
         }
     }
 
@@ -974,6 +1117,13 @@ mod tests {
         ) -> MetaResult<()> {
             unimplemented!()
         }
+
+        fn advance_iceberg_pk_index_sink_committed_epochs(
+            &self,
+            _epochs: impl IntoIterator<Item = (PartialGraphId, u64)>,
+        ) {
+            unimplemented!()
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -998,6 +1148,7 @@ mod tests {
             let barrier = periodic.next_barrier(&context).await;
             assert!(barrier.command.is_none()); // Should be a periodic barrier, not a scheduled command
             assert!(!barrier.checkpoint); // First barrier shouldn't be a checkpoint
+            barrier.injected();
         }
 
         // Since we have 3 databases with intervals 50ms, 100ms, and 200ms,
@@ -1010,6 +1161,7 @@ mod tests {
         assert_eq!(barrier.database_id, DatabaseId::from(1));
         assert!(barrier.command.is_none()); // Should be a periodic barrier, not a scheduled command
         assert!(barrier.checkpoint); // Second barrier should be checkpoint for database 1
+        barrier.injected();
         // Use tokio's time pause mechanism, so it will be exactly 50ms here.
         assert_eq!(
             elapsed,
@@ -1028,6 +1180,7 @@ mod tests {
             let barrier = periodic.next_barrier(&context).await;
             assert!(barrier.command.is_none()); // Should be a periodic barrier, not a scheduled command
             assert!(!barrier.checkpoint); // Next two barriers shouldn't be checkpoints
+            barrier.injected();
         }
 
         elapsed = start_time.elapsed();
@@ -1040,7 +1193,78 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// No intermediate barrier when more than 3 barriers are late.
+    #[test]
+    fn test_no_intermediate_barrier_when_late() {
+        for pending in 0..=3 {
+            assert!(allows_intermediate_barrier(pending));
+        }
+        assert!(!allows_intermediate_barrier(4));
+        assert!(!allows_intermediate_barrier(10));
+    }
+
+    /// An intermediate barrier is injected at the middle of the interval, once, and changes
+    /// neither the periodic barriers nor the checkpoints.
+    #[tokio::test(start_paused = true)]
+    async fn test_intermediate_barrier() {
+        let db = DatabaseId::from(1);
+        let interval = Duration::from_millis(1000);
+        let mut periodic =
+            PeriodicBarriers::new(interval, 10, vec![create_test_database(1, None, Some(3))]);
+        let (context, _tx) = MockGlobalBarrierWorkerContext::new();
+        // The first tick is immediate.
+        periodic.next_barrier(&context).await.injected();
+        let start = Instant::now();
+
+        // Requested in the first half, twice: one barrier at the middle of the interval.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        periodic.request_intermediate_barrier(db);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        periodic.request_intermediate_barrier(db);
+        let barrier = periodic.next_barrier(&context).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        assert!(barrier.intermediate && !barrier.checkpoint && barrier.command.is_none());
+        barrier.injected();
+        // The next barrier is the periodic one, on time.
+        let barrier = periodic.next_barrier(&context).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(1000));
+        assert!(!barrier.intermediate && !barrier.checkpoint);
+        barrier.injected();
+
+        // Requested in the second half, twice: the periodic barrier comes first, and one
+        // intermediate barrier is injected at the middle of the next interval.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        periodic.request_intermediate_barrier(db);
+        periodic.request_intermediate_barrier(db);
+        let barrier = periodic.next_barrier(&context).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(2000));
+        // The checkpoint frequency (3) only counts the periodic barriers: this is the third.
+        assert!(!barrier.intermediate && barrier.checkpoint);
+        barrier.injected();
+        let barrier = periodic.next_barrier(&context).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(2500));
+        assert!(barrier.intermediate && !barrier.checkpoint);
+        barrier.injected();
+        // Requested after the intermediate barrier of the same interval: for the next interval.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        periodic.request_intermediate_barrier(db);
+        let barrier = periodic.next_barrier(&context).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(3000));
+        assert!(!barrier.intermediate && !barrier.checkpoint);
+        barrier.injected();
+        let barrier = periodic.next_barrier(&context).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(3500));
+        assert!(barrier.intermediate);
+        barrier.injected();
+
+        // Not requested: periodic barriers only.
+        periodic.next_barrier(&context).await.injected();
+        assert_eq!(start.elapsed(), Duration::from_millis(4000));
+        periodic.next_barrier(&context).await.injected();
+        assert_eq!(start.elapsed(), Duration::from_millis(5000));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_next_barrier_with_scheduled_command() {
         let databases = vec![
             create_test_database(1, Some(1000), Some(2)), // Long interval to avoid interference
@@ -1051,13 +1275,14 @@ mod tests {
         let (context, tx) = MockGlobalBarrierWorkerContext::new();
 
         // Skip the first barrier to let the timers start
-        periodic.next_barrier(&context).await;
+        periodic.next_barrier(&context).await.injected();
 
         // Schedule a command
+        let (notifier, _started_rx) = Notifier::new();
         let scheduled_command = Scheduled {
             database_id: DatabaseId::from(1),
             command: Command::Flush,
-            notifiers: vec![],
+            notifier,
             span: tracing::Span::none(),
         };
 
@@ -1073,10 +1298,19 @@ mod tests {
         // Should return the scheduled command
         assert!(barrier.command.is_some());
         assert_eq!(barrier.database_id, DatabaseId::from(1));
+        assert!(!barrier.periodic);
 
-        if let Some((command, _)) = barrier.command {
+        if let Some((command, _)) = &barrier.command {
             assert!(matches!(command, Command::Flush));
         }
+
+        barrier.injected();
+        let injected_at = Instant::now();
+
+        // Without the reset the tick would come at the original deadline, 10ms earlier.
+        let barrier = periodic.next_barrier(&context).await;
+        assert!(barrier.periodic);
+        assert!(injected_at.elapsed() >= Duration::from_millis(1000));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1101,12 +1335,12 @@ mod tests {
         let mut barriers = Vec::new();
         for _ in 0..5 {
             let barrier = periodic.next_barrier(&context).await;
-            barriers.push(barrier);
+            barriers.push(barrier.database_id);
         }
 
         // Count barriers per database
-        for barrier in barriers {
-            *barrier_counts.entry(barrier.database_id).or_insert(0) += 1;
+        for database_id in barriers {
+            *barrier_counts.entry(database_id).or_insert(0) += 1;
         }
 
         // Database 1 (30ms interval) should have more barriers than database 2 (100ms interval)
@@ -1118,7 +1352,7 @@ mod tests {
         assert_eq!(*db2_count, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_next_barrier_force_checkpoint() {
         let databases = vec![create_test_database(1, Some(100), Some(10))];
 
@@ -1135,9 +1369,19 @@ mod tests {
         assert!(barrier.checkpoint);
         assert_eq!(barrier.database_id, DatabaseId::from(1));
         assert!(barrier.command.is_none());
+        assert!(!barrier.periodic);
+
+        // The forced barrier is not injected, so the timer is not reset and the periodic
+        // barrier arrives without waiting, as the first tick of the timer is due at creation.
+        let start_time = Instant::now();
+        // A reset would have pushed the tick a full 100ms interval out.
+        let barrier = periodic.next_barrier(&context).await;
+        assert!(barrier.periodic);
+        assert_eq!(barrier.database_id, DatabaseId::from(1));
+        assert!(start_time.elapsed() < Duration::from_millis(100));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_next_barrier_multiple_force_checkpoints() {
         let databases = vec![
             create_test_database(1, Some(100), Some(10)),
@@ -1152,38 +1396,72 @@ mod tests {
         periodic.force_checkpoint_in_next_barrier(DatabaseId::from(2));
 
         let barrier1 = periodic.next_barrier(&context).now_or_never().unwrap();
-        let barrier2 = periodic.next_barrier(&context).now_or_never().unwrap();
-
         assert!(barrier1.checkpoint);
         assert!(barrier1.command.is_none());
+        let database_id1 = barrier1.database_id;
+
+        let barrier2 = periodic.next_barrier(&context).now_or_never().unwrap();
         assert!(barrier2.checkpoint);
         assert!(barrier2.command.is_none());
         assert_eq!(
-            HashSet::from([barrier1.database_id, barrier2.database_id]),
+            HashSet::from([database_id1, barrier2.database_id]),
             HashSet::from([DatabaseId::from(1), DatabaseId::from(2)])
         );
         assert!(periodic.force_checkpoint_databases.is_empty());
+
+        // Neither forced barrier is injected, so neither timer is reset and both periodic
+        // barriers arrive without waiting, as the first tick of a timer is due at creation.
+        let start_time = Instant::now();
+        let barrier3 = periodic.next_barrier(&context).await;
+        assert!(barrier3.periodic);
+        let database_id3 = barrier3.database_id;
+
+        let barrier4 = periodic.next_barrier(&context).await;
+        assert!(barrier4.periodic);
+        assert_eq!(
+            HashSet::from([database_id3, barrier4.database_id]),
+            HashSet::from([DatabaseId::from(1), DatabaseId::from(2)])
+        );
+        // A reset would have pushed either tick a full 100ms interval out.
+        assert!(start_time.elapsed() < Duration::from_millis(100));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_next_barrier_checkpoint_frequency() {
         let databases = vec![create_test_database(1, Some(50), Some(2))]; // Checkpoint every 2 barriers
 
         let mut periodic = PeriodicBarriers::new(Duration::from_millis(50), 10, databases);
 
-        let (context, _tx) = MockGlobalBarrierWorkerContext::new();
+        let (context, tx) = MockGlobalBarrierWorkerContext::new();
 
         // First barrier - should not be checkpoint
         let barrier1 = periodic.next_barrier(&context).await;
         assert!(!barrier1.checkpoint);
+        barrier1.injected();
+
+        // A no-op reschedule intent arrives exactly when the next tick is due. The biased
+        // select takes the intent, which is then discarded without injection, so neither the
+        // due tick nor the checkpoint counter must be touched.
+        let start_time = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(noop_reschedule_intent(DatabaseId::from(1)))
+            .unwrap();
+        let discarded = periodic.next_barrier(&context).now_or_never().unwrap();
+        assert!(discarded.command.is_some());
+        assert!(!discarded.periodic);
 
         // Second barrier - should be checkpoint (frequency = 2)
-        let barrier2 = periodic.next_barrier(&context).await;
+        let barrier2 = periodic.next_barrier(&context).now_or_never().unwrap();
+        assert!(barrier2.periodic);
         assert!(barrier2.checkpoint);
+        // A reset at the tie would have moved the tick from 50ms to 100ms.
+        assert!(start_time.elapsed() < Duration::from_millis(100));
+        barrier2.injected();
 
         // Third barrier - should not be checkpoint (counter reset)
         let barrier3 = periodic.next_barrier(&context).await;
         assert!(!barrier3.checkpoint);
+        barrier3.injected();
     }
 
     #[tokio::test]

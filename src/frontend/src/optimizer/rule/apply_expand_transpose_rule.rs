@@ -52,6 +52,10 @@ impl Rule<Logical> for ApplyExpandTransposeRule {
             apply.clone().decompose();
         assert_eq!(join_type, JoinType::Inner);
         let logical_expand: &LogicalExpand = right.as_logical_expand()?;
+        // Fork: the conditions of the copies are not shifted here.
+        if logical_expand.has_conditions() {
+            return None;
+        }
         let (expand_input, mut column_subsets) = logical_expand.clone().decompose();
 
         let apply_left_len = left.schema().len();

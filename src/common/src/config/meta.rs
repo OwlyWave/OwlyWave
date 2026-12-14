@@ -180,6 +180,13 @@ pub struct MetaConfig {
     #[serde(default = "default::meta::iceberg_compaction_config_refresh_interval_sec")]
     pub iceberg_compaction_config_refresh_interval_sec: u64,
 
+    /// Whether to schedule one compaction for every Iceberg sink with automatic compaction when
+    /// meta starts. Compaction schedules are kept only in meta memory and are otherwise created by
+    /// sink commits, so without it, a sink that receives no commit after a restart is not
+    /// compacted, and a copy-on-write sink leaves its latest commits unpublished on `main`.
+    #[serde(default)]
+    pub iceberg_compaction_schedule_on_startup: bool,
+
     /// Interval of hummock version checkpoint.
     #[serde(default = "default::meta::hummock_version_checkpoint_interval_sec")]
     pub hummock_version_checkpoint_interval_sec: u64,
@@ -227,6 +234,13 @@ pub struct MetaConfig {
     /// Whether to enable fail-on-recovery. Should only be used in e2e tests.
     #[serde(default)]
     pub disable_recovery: bool,
+
+    /// Whether to clean up all foreground creating streaming jobs during recovery.
+    ///
+    /// This preserves the legacy recovery behavior. When disabled, only creating jobs whose
+    /// creation progress cannot be recovered are cleaned up.
+    #[serde(default)]
+    pub clean_all_foreground_jobs_on_recovery: bool,
 
     /// Whether meta should request pausing all data sources on the next bootstrap.
     /// This allows us to pause the cluster on next bootstrap in an offline way.
@@ -516,6 +530,12 @@ pub struct MetaDeveloperConfig {
     /// Compaction picker config
     #[serde(default = "default::developer::enable_trivial_move")]
     pub enable_trivial_move: bool,
+
+    /// Deliver periodic barriers only to the fragments whose inputs may have changed: tables fed
+    /// by DML or by a shared CDC source, and descendants of a rounded `now()`. Experimental, see
+    /// `docs/dev/src/design/selective-barriers.md`.
+    #[serde(default = "default::developer::enable_selective_barrier")]
+    pub enable_selective_barrier: bool,
     #[serde(default = "default::developer::enable_check_task_level_overlap")]
     pub enable_check_task_level_overlap: bool,
     #[serde(default = "default::developer::max_trivial_move_task_count_per_loop")]
@@ -589,6 +609,19 @@ pub struct MetaDeveloperConfig {
 
     #[serde(default = "default::developer::table_change_log_delete_batch_size")]
     pub table_change_log_delete_batch_size: u64,
+
+    /// The meta node writes a warning when the lag of a job being created with snapshot backfill
+    /// (the upstream barriers it has not processed yet, while it replays the change log of its
+    /// upstream) has not decreased for this many seconds, then at intervals that double up to
+    /// `snapshot_backfill_lag_warn_max_interval_secs`, one line when the lag decreases again and one
+    /// when the job leaves that phase. Ids and numbers only. 0 disables the warning.
+    #[serde(default = "default::developer::snapshot_backfill_lag_warn_threshold_secs")]
+    pub snapshot_backfill_lag_warn_threshold_secs: u64,
+
+    /// The longest interval between two warnings about the lag of the same job being created with
+    /// snapshot backfill, see `snapshot_backfill_lag_warn_threshold_secs`.
+    #[serde(default = "default::developer::snapshot_backfill_lag_warn_max_interval_secs")]
+    pub snapshot_backfill_lag_warn_max_interval_secs: u64,
 }
 
 #[serde_with::apply(Option => #[serde(with = "none_as_empty_string")])]

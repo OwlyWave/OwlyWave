@@ -31,19 +31,19 @@ sink-bigquery = [
 sink-deltalake = ["dep:deltalake"]
 # TODO: pubsub source is not feature-gated, thus `google-cloud-pubsub` cannot be optional.
 sink-google_pubsub = ["dep:google-cloud-googleapis"]
-sink-clickhouse = ["dep:clickhouse"]
+sink-clickhouse = ["dep:clickhouse", "dep:clickhouse-types"]
 sink-doris = []
 sink-starrocks = []
 
 [dependencies]
-# Rust ADBC crates (e.g., adbc_core 0.21) are built against the ADBC C/C++ core driver library version 0.19
+# Rust ADBC crates (e.g., adbc_core 0.23) are built against the ADBC C/C++ core driver library version 0.19
 adbc_core = { workspace = true, optional = true }
 adbc_snowflake = { workspace = true, optional = true, default-features = false }
 anyhow = "1"
 apache-avro = { workspace = true }
 assert_matches = "1"
 async-compression = { version = "0.4.5", features = ["gzip", "tokio"] }
-async-nats = { version = "0.47", features = ["websockets"] }
+async-nats = { version = "0.49", features = ["websockets"] }
 async-trait = "0.1"
 auto_enums = { workspace = true }
 auto_impl = "1"
@@ -58,17 +58,18 @@ aws-sdk-s3 = { workspace = true }
 aws-smithy-types = { workspace = true }
 aws-smithy-types-convert = { version = "0.60.1", features = ["convert-chrono"] }
 aws-types = { workspace = true }
-base64 = "0.22"
+base64 = "0.23"
 byteorder = "1"
 bytes = { version = "1", features = ["serde"] }
 cfg-if = "1"
 cfg-or-panic = "0.2"
 chrono = { workspace = true, features = ["clock", "std"] }
 chrono-tz = { version = "0.10", features = ["case-insensitive"] }
-clickhouse = { git = "https://github.com/risingwavelabs/clickhouse.rs", rev = "f05029d2cb65164d61fa8699dd955f808375a618", features = [
+clickhouse = { git = "https://github.com/risingwavelabs/clickhouse.rs", rev = "dad4c6dd8a40aaeaa7534abf38155219f6fd73b5", features = [
     "time",
     "rustls-tls",
 ], optional = true }
+clickhouse-types = { git = "https://github.com/risingwavelabs/clickhouse.rs", rev = "dad4c6dd8a40aaeaa7534abf38155219f6fd73b5", optional = true }
 csv = "1.4"
 deltalake = { workspace = true, optional = true }
 duration-str = "0.18.0"
@@ -121,6 +122,7 @@ paste = "1"
 pg_bigdecimal = { git = "https://github.com/risingwavelabs/rust-pg_bigdecimal", rev = "0b7893d88894ca082b4525f94f812da034486f7c" }
 phf = { version = "0.13", features = ["macros"] }
 postgres-openssl = "0.5.0"
+postgres-protocol = "0.6"
 prometheus = { version = "0.14", features = ["process"] }
 prost = { workspace = true, features = ["no-recursion-limit"] }
 prost-013 = { package = "prost", version = "0.13.4" }
@@ -193,6 +195,7 @@ tiberius = { git = "https://github.com/risingwavelabs/tiberius.git", rev = "cd69
 ] }
 time = "0.3.47"
 tokio = { workspace = true, features = ["fs"] }
+tokio-openssl = "0.6.3"
 tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
 tokio-retry = "0.3"
 tokio-stream = { workspace = true }

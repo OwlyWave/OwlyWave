@@ -19,10 +19,12 @@ use risingwave_common_proc_macro::serde_prefix_all;
 use super::*;
 
 mod async_stack_trace;
+mod cache_refill;
 mod join_encoding_type;
 mod over_window;
 
 pub use async_stack_trace::*;
+pub use cache_refill::*;
 pub use join_encoding_type::*;
 pub use over_window::*;
 
@@ -30,7 +32,8 @@ pub use over_window::*;
 #[serde_with::apply(Option => #[serde(with = "none_as_empty_string")])]
 #[derive(Clone, Debug, Serialize, Deserialize, DefaultFromSerde, ConfigDoc)]
 pub struct StreamingConfig {
-    /// The maximum number of barriers in-flight in the compute nodes.
+    /// The maximum number of pending barriers in each partial graph. Pending barriers include
+    /// in-flight, collected but not committed, and currently completing barriers.
     #[serde(default = "default::streaming::in_flight_barrier_nums")]
     pub in_flight_barrier_nums: usize,
 
@@ -38,6 +41,12 @@ pub struct StreamingConfig {
     /// the database graph.
     #[serde(default = "default::streaming::snapshot_backfill_finish_max_lagged_barriers")]
     pub snapshot_backfill_finish_max_lagged_barriers: usize,
+
+    /// The multiplier applied to `in_flight_barrier_nums` when limiting pending barriers in a
+    /// snapshot backfill partial graph. A value of 0 is treated as 1. The resulting limit must
+    /// be at least 2, so that queued catch-up barriers can still drain.
+    #[serde(default = "default::streaming::snapshot_backfill_barrier_amplification_factor")]
+    pub snapshot_backfill_barrier_amplification_factor: usize,
 
     /// The thread number of the streaming actor runtime in the compute node. The default value is
     /// decided by `tokio`.
@@ -116,20 +125,27 @@ pub struct StreamingDeveloperConfig {
     #[serde(default = "default::developer::stream_exchange_concurrent_dispatchers")]
     pub exchange_concurrent_dispatchers: usize,
 
-    /// The maximum number of chunks that `ProjectExecutor` evaluates concurrently.
+    /// The maximum number of chunks awaiting ordered output in an asynchronous `ProjectExecutor`.
+    /// Synchronous projections ignore this setting. Finished chunks waiting for earlier results
+    /// still occupy the window. This limit is per executor, not shared across a job's actors.
     ///
     /// - `1` means no chunk-level concurrency.
     /// - `0` means unlimited concurrency.
     #[serde(default = "default::developer::stream_project_expr_concurrency")]
     pub project_expr_concurrency: usize,
 
-    /// The maximum number of in-flight projection evaluation requests in `ProjectExecutor`.
+    /// The visible-row budget for in-flight evaluation in an asynchronous `ProjectExecutor`.
     ///
-    /// An in-flight request has started projection evaluation but has not finished yet. A finished
-    /// request no longer counts against this limit even if its result is still waiting to be emitted
-    /// in order.
+    /// A chunk charges its cardinality when evaluation starts and releases it when evaluation
+    /// finishes, even if its result is still waiting for ordered output. A whole chunk may enter
+    /// while usage is below the budget, exceeding it once; no further nonempty chunk enters until
+    /// usage falls below the budget. This lets chunks larger than the budget make progress.
+    /// Synchronous projections ignore this setting. This is a per-executor row budget, not an
+    /// exact HTTP-request limit: expressions may batch rows or issue multiple requests per row.
     ///
-    /// - `0` means unlimited in-flight requests.
+    /// - `0` means unlimited in-flight rows.
+    /// Both projection limits support job overrides with `ALTER ... SET CONFIG`; overrides take
+    /// precedence over the compute-node config and require job recovery to take effect.
     #[serde(default = "default::developer::stream_project_expr_inflight_request_concurrency")]
     pub project_expr_inflight_request_concurrency: usize,
 
@@ -168,6 +184,15 @@ pub struct StreamingDeveloperConfig {
 
     #[serde(default = "default::developer::memory_controller_sequence_tls_lag")]
     pub memory_controller_sequence_tls_lag: u64,
+
+    /// A compute node writes a warning when its memory manager has stayed at its aggressive
+    /// policy for this many seconds: the memory is above the aggressive threshold although the
+    /// LRU watermark already evicts every cache entry but the latest ones, so it is held outside
+    /// the streaming caches. The warning gives the memory counters, the thresholds and the
+    /// memory of the streaming caches; it is repeated at growing intervals while the state lasts,
+    /// and a last line says how long it lasted. 0 disables the warning.
+    #[serde(default = "default::developer::memory_manager_exhausted_warn_threshold_secs")]
+    pub memory_manager_exhausted_warn_threshold_secs: u64,
 
     #[serde(default = "default::developer::stream_enable_arrangement_backfill")]
     /// Deprecated and ignored for new streaming jobs. Arrangement backfill is always used as the
@@ -247,6 +272,17 @@ pub struct StreamingDeveloperConfig {
     #[serde(default = "default::developer::stream_snapshot_iter_rebuild_interval_secs")]
     pub snapshot_iter_rebuild_interval_secs: u64,
 
+    /// The size in bytes of the upstream chunks buffered by a locality provider during its
+    /// backfill above which they are applied without waiting for the next barrier.
+    #[serde(default = "default::developer::stream_locality_provider_upstream_buffer_max_bytes")]
+    pub locality_provider_upstream_buffer_max_bytes: usize,
+
+    /// The number of barrier intervals during which a locality provider may emit the rows of its
+    /// backfill without having received a barrier. It then waits for the next barrier. `0`, the
+    /// default, means no bound.
+    #[serde(default = "default::developer::stream_locality_provider_wait_barrier_multiple_times")]
+    pub locality_provider_wait_barrier_multiple_times: u32,
+
     /// `IcebergListExecutor`: The interval in seconds for Iceberg source to list new files.
     #[serde(default = "default::developer::iceberg_list_interval_sec")]
     pub iceberg_list_interval_sec: u64,
@@ -323,6 +359,11 @@ pub struct StreamingDeveloperConfig {
     #[serde(default = "default::developer::enable_state_table_vnode_stats_pruning")]
     pub enable_state_table_vnode_stats_pruning: bool,
 
+    /// Cache refill policy for streaming cache refill feature.
+    /// Can be `enabled`, `disabled`, `streaming`, `serving` or `both`.
+    #[serde(default = "default::developer::cache_refill_policy")]
+    pub cache_refill_policy: CacheRefillPolicy,
+
     /// Whether `MaterializeExecutor` enables vnode key stats for its state table.
     #[serde(default = "default::developer::enable_vnode_key_stats_for_materialize")]
     pub enable_vnode_key_stats_for_materialize: bool,
@@ -333,6 +374,13 @@ pub struct StreamingDeveloperConfig {
     /// Set to 0 to disable the limit (unlimited concurrency).
     #[serde(default = "default::developer::max_concurrent_kv_log_store_historical_read")]
     pub max_concurrent_kv_log_store_historical_read: usize,
+
+    /// A compute node writes a warning when a barrier has not been collected by all its actors on
+    /// this node for this many seconds: the epoch, the actors that hold it and where they wait
+    /// (await tree). The warning is repeated at growing intervals while the barrier stays
+    /// uncollected, and a last line says how long the stall lasted. 0 disables the warning.
+    #[serde(default = "default::developer::barrier_stall_warn_threshold_secs")]
+    pub barrier_stall_warn_threshold_secs: u64,
 
     #[serde(default, flatten)]
     #[serde_prefix_all(skip)]
@@ -389,6 +437,10 @@ pub mod default {
 
         pub fn snapshot_backfill_finish_max_lagged_barriers() -> usize {
             100
+        }
+
+        pub fn snapshot_backfill_barrier_amplification_factor() -> usize {
+            1
         }
 
         pub fn async_stack_trace() -> AsyncStackTraceOption {

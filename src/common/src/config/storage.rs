@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use foyer::{
-    Compression, LfuConfig, LruConfig, RecoverMode, RuntimeOptions, S3FifoConfig, Throttle,
-};
+use foyer::{Compression, LfuConfig, LruConfig, RecoverMode, S3FifoConfig, Throttle};
 use serde::de::Error as _;
 
 use super::*;
@@ -213,10 +211,22 @@ pub struct StorageConfig {
     #[serde(default = "default::storage::time_travel_version_cache_capacity")]
     pub time_travel_version_cache_capacity: u64,
 
+    /// Whether a batch query may read a snapshot that the compute node no longer keeps among its
+    /// recent versions (see `max_cached_recent_versions_number`) by fetching an old version from
+    /// the meta node. Such reads are extremely slow for the operators that read key by key, so by
+    /// default the query fails instead, with an error telling that it took too long.
+    #[serde(default = "default::storage::batch_read_stale_snapshot_from_meta")]
+    pub batch_read_stale_snapshot_from_meta: bool,
+
     #[serde(default = "default::storage::table_change_log_cache_capacity")]
     pub table_change_log_cache_capacity: u64,
 
     // iceberg compaction
+    /// Estimated heap memory budget used to schedule tasks in the dedicated Iceberg compactor, in
+    /// megabytes. This controls admission only; it is not a hard `DataFusion` allocation limit.
+    /// When unset, the budget is derived from the compactor's available memory.
+    #[serde(default)]
+    pub iceberg_compaction_memory_limit_mb: Option<usize>,
     #[serde(default = "default::storage::iceberg_compaction_enable_validate")]
     pub iceberg_compaction_enable_validate: bool,
     #[serde(default = "default::storage::iceberg_compaction_max_record_batch_rows")]
@@ -255,6 +265,9 @@ pub struct StorageConfig {
         default = "default::storage::iceberg_compaction_pending_parallelism_budget_multiplier"
     )]
     pub iceberg_compaction_pending_parallelism_budget_multiplier: f32,
+    /// Maximum number of Iceberg compaction tasks requested in one pull.
+    #[serde(default = "default::storage::iceberg_compaction_max_pull_task_count")]
+    pub iceberg_compaction_max_pull_task_count: u32,
     /// Pull interval for iceberg compaction task requests in milliseconds.
     #[serde(
         default = "default::storage::iceberg_compaction_pull_interval_ms",
@@ -406,15 +419,48 @@ pub struct CacheRefillConfig {
     #[serde(default = "default::cache_refill::recent_filter_rotate_interval_ms")]
     pub recent_filter_rotate_interval_ms: usize,
 
-    /// Skip check recent filter on data refill.
+    /// Skip checking recent filter on data refill.
     ///
     /// This option is suitable for a single compute node or debugging.
     #[serde(default = "default::cache_refill::skip_recent_filter")]
     pub skip_recent_filter: bool,
 
+    /// Skip checking inheritance filter on data refill.
+    ///
+    /// The inheritance filter only runs after recent-filter admission, so this
+    /// option has no effect when `skip_recent_filter` is enabled.
+    ///
+    /// This option is suitable for a single compute node or debugging.
+    #[serde(default = "default::cache_refill::skip_inheritance_filter")]
+    pub skip_inheritance_filter: bool,
+
     #[serde(default, flatten)]
     #[config_doc(omitted)]
     pub unrecognized: Unrecognized<Self>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FileCacheTokioRuntimeConfig {
+    /// Dedicated runtime worker threads. `0` uses the Tokio default.
+    pub worker_threads: usize,
+
+    /// Maximum number of blocking threads. `0` uses the Tokio default.
+    pub max_blocking_threads: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum FileCacheRuntimeConfig {
+    /// Use the runtime that creates the file cache.
+    Disabled,
+    /// Use one dedicated runtime for all file cache tasks.
+    Unified(FileCacheTokioRuntimeConfig),
+    /// Legacy configuration for separate read and write runtimes.
+    ///
+    /// Foyer 0.22 uses one spawner, so this configuration is no longer supported.
+    Separated {
+        read_runtime_options: FileCacheTokioRuntimeConfig,
+        write_runtime_options: FileCacheTokioRuntimeConfig,
+    },
 }
 
 /// The subsection `[storage.data_file_cache]` and `[storage.meta_file_cache]` in `risingwave.toml`.
@@ -454,6 +500,11 @@ pub struct FileCacheConfig {
     #[serde(default = "default::file_cache::flush_buffer_threshold_mb")]
     pub flush_buffer_threshold_mb: Option<usize>,
 
+    /// Maximum estimated size of cache entries waiting in the flusher submit queues. New cache
+    /// entries are ignored when the pending size exceeds this threshold.
+    #[serde(default = "default::file_cache::submit_queue_size_threshold_mb")]
+    pub submit_queue_size_threshold_mb: usize,
+
     #[serde(default = "default::file_cache::throttle")]
     pub throttle: Throttle,
 
@@ -487,7 +538,7 @@ pub struct FileCacheConfig {
     pub recover_mode: RecoverMode,
 
     #[serde(default = "default::file_cache::runtime_config")]
-    pub runtime_config: RuntimeOptions,
+    pub runtime_config: FileCacheRuntimeConfig,
 
     #[serde(default, flatten)]
     #[config_doc(omitted)]
@@ -881,7 +932,7 @@ pub fn extract_storage_memory_config(s: &RwConfig) -> StorageMemoryConfig {
         .storage
         .meta_file_cache
         .flush_buffer_threshold_mb
-        .unwrap_or(default::storage::block_file_cache_flush_buffer_threshold_mb());
+        .unwrap_or(default::storage::meta_file_cache_flush_buffer_threshold_mb());
 
     StorageMemoryConfig {
         block_cache_capacity_mb,
@@ -1120,11 +1171,15 @@ pub mod default {
         }
 
         pub fn meta_file_cache_flush_buffer_threshold_mb() -> usize {
-            64
+            256
         }
 
         pub fn time_travel_version_cache_capacity() -> u64 {
             10
+        }
+
+        pub fn batch_read_stale_snapshot_from_meta() -> bool {
+            false
         }
 
         pub fn table_change_log_cache_capacity() -> u64 {
@@ -1179,6 +1234,10 @@ pub mod default {
             4.0
         }
 
+        pub fn iceberg_compaction_max_pull_task_count() -> u32 {
+            1
+        }
+
         pub fn iceberg_compaction_pull_interval_ms() -> u64 {
             5000
         }
@@ -1203,7 +1262,9 @@ pub mod default {
     pub mod file_cache {
         use std::num::NonZeroUsize;
 
-        use foyer::{Compression, RecoverMode, RuntimeOptions, Throttle, TokioRuntimeOptions};
+        use foyer::{Compression, RecoverMode, Throttle};
+
+        use super::super::{FileCacheRuntimeConfig, FileCacheTokioRuntimeConfig};
 
         pub fn dir() -> String {
             "".to_owned()
@@ -1245,6 +1306,10 @@ pub mod default {
             None
         }
 
+        pub fn submit_queue_size_threshold_mb() -> usize {
+            16
+        }
+
         pub fn fifo_probation_ratio() -> f64 {
             0.1
         }
@@ -1257,8 +1322,8 @@ pub mod default {
             RecoverMode::Quiet
         }
 
-        pub fn runtime_config() -> RuntimeOptions {
-            RuntimeOptions::Unified(TokioRuntimeOptions::default())
+        pub fn runtime_config() -> FileCacheRuntimeConfig {
+            FileCacheRuntimeConfig::Unified(FileCacheTokioRuntimeConfig::default())
         }
 
         pub fn throttle() -> Throttle {
@@ -1311,6 +1376,10 @@ pub mod default {
         }
 
         pub fn skip_recent_filter() -> bool {
+            false
+        }
+
+        pub fn skip_inheritance_filter() -> bool {
             false
         }
     }

@@ -15,19 +15,26 @@
 use std::assert_matches;
 use std::sync::Arc;
 
+use fixedbitset::FixedBitSet;
 use iceberg::spec::Transform;
 use itertools::Itertools;
 use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::catalog::{
-    ColumnCatalog, ConflictBehavior, CreateType, FieldLike, RISINGWAVE_ICEBERG_ROW_ID,
-    ROW_ID_COLUMN_NAME,
+    ColumnCatalog, ColumnDesc, ColumnId, ConflictBehavior, CreateType, FieldLike,
+    RISINGWAVE_ICEBERG_ROW_ID, ROW_ID_COLUMN_NAME, TableId, USER_COLUMN_ID_OFFSET,
 };
 use risingwave_common::types::{DataType, StructType};
 use risingwave_common::util::iter_util::ZipEqDebug;
+use risingwave_common::util::recursive::{self, Recurse};
 use risingwave_connector::sink::catalog::desc::SinkDesc;
 use risingwave_connector::sink::catalog::{SinkFormat, SinkFormatDesc, SinkId, SinkType};
 use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::iceberg::{ENABLE_PK_INDEX, ICEBERG_SINK};
+use risingwave_connector::sink::postgres::POSTGRES_SINK;
+use risingwave_connector::sink::postgres_wal_retention::{
+    MAX_BYTES_OPTION as WAL_RETENTION_MAX_BYTES_OPTION, is_explicit_budget,
+};
+use risingwave_connector::sink::sink_group::{SINK_GROUP_KEY, SINK_ORDER_KEY, SINK_ORDER_LAST};
 use risingwave_connector::sink::trivial::TABLE_SINK;
 use risingwave_connector::sink::{
     CONNECTOR_TYPE_KEY, SINK_TYPE_APPEND_ONLY, SINK_TYPE_DEBEZIUM, SINK_TYPE_OPTION,
@@ -36,6 +43,7 @@ use risingwave_connector::sink::{
 };
 use risingwave_connector::{AUTO_SCHEMA_CHANGE_KEY, WithPropertiesExt, match_sink_name_str};
 use risingwave_pb::expr::expr_node::Type;
+use risingwave_pb::plan_common::JoinType;
 use risingwave_pb::stream_plan::SinkLogStoreType;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 
@@ -50,14 +58,14 @@ use super::{
 };
 use crate::TableCatalog;
 use crate::error::{ErrorCode, Result, RwError, bail_bind_error, bail_invalid_input_syntax};
-use crate::expr::{ExprImpl, FunctionCall, InputRef};
+use crate::expr::{Expr, ExprImpl, ExprRewriter, FunctionCall, InputRef};
 use crate::optimizer::StreamOptimizedLogicalPlanRoot;
 use crate::optimizer::plan_node::PlanTreeNodeUnary;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::utils::plan_can_use_background_ddl;
 use crate::optimizer::property::{Distribution, RequiredDist};
 use crate::stream_fragmenter::BuildFragmentGraphState;
-use crate::utils::WithOptionsSecResolved;
+use crate::utils::{Substitute, WithOptionsSecResolved};
 
 const DOWNSTREAM_PK_KEY: &str = "primary_key";
 const CREATE_TABLE_IF_NOT_EXISTS: &str = "create_table_if_not_exists";
@@ -161,6 +169,17 @@ impl IcebergPartitionInfo {
             .into(),
         ))
     }
+}
+
+/// A name for a hidden column of the sink that no other column has.
+fn unique_hidden_name(columns: &[ColumnCatalog], base: &str) -> String {
+    let mut name = base.to_owned();
+    let mut count = 0;
+    while columns.iter().any(|column| column.column_desc.name == name) {
+        count += 1;
+        name = format!("{base}#{count}");
+    }
+    name
 }
 
 #[inline]
@@ -535,7 +554,88 @@ impl StreamSink {
                 }
             }
         };
+        // Fork (`streaming_sink_derived_key_shard`): the actor of each row of the input is decided
+        // by a hash of expressions that the key of the requirement determines row by row: all the
+        // changes of a key are already in one actor, in order, as after a shuffle by the key. When
+        // these expressions are not columns of the input (the hash key of a shuffle below that an
+        // operator does not output), they are computed again by a projection, whose distribution
+        // tells the sink, and its log store, the actor of each row.
+        let required_dist = match &required_dist {
+            RequiredDist::ShardByKey(key)
+                if input
+                    .ctx()
+                    .session_ctx()
+                    .config()
+                    .streaming_sink_derived_key_shard()
+                    && target_table.is_none()
+                    && auto_refresh_schema_from_table.is_none()
+                    && properties.get(SINK_GROUP_KEY).is_none()
+                    && !input.distribution().satisfies(&required_dist) =>
+            {
+                match routing_exprs(&input) {
+                    Some((exprs, table))
+                        if exprs
+                            .iter()
+                            .all(|expr| determined_by_key(expr, &input, key)) =>
+                    {
+                        if !matches!(input.distribution(), Distribution::SomeShard) {
+                            // Hashed by its own columns already.
+                            RequiredDist::Any
+                        } else {
+                            let len = input.schema().len();
+                            let mut all: Vec<ExprImpl> = (0..len)
+                                .map(|column| {
+                                    InputRef::new(column, input.schema()[column].data_type()).into()
+                                })
+                                .collect();
+                            let shard_columns = (len..len + exprs.len()).collect_vec();
+                            for expr in exprs {
+                                let name = unique_hidden_name(&columns, "_rw_sink_shard");
+                                let id =
+                                    ColumnId::new(columns.len() as i32 + USER_COLUMN_ID_OFFSET);
+                                columns.push(ColumnCatalog {
+                                    column_desc: ColumnDesc::named(name, id, expr.return_type()),
+                                    is_hidden: true,
+                                });
+                                all.push(expr);
+                            }
+                            let dist = match table {
+                                Some(table) => {
+                                    Distribution::UpstreamHashShard(shard_columns, table)
+                                }
+                                None => Distribution::HashShard(shard_columns),
+                            };
+                            input = StreamProject::new(generic::Project::new(all, input))
+                                .with_distribution(dist)
+                                .into();
+                            RequiredDist::Any
+                        }
+                    }
+                    _ => required_dist,
+                }
+            }
+            _ => required_dist,
+        };
         let input = required_dist.streaming_enforce_if_not_satisfies(input)?;
+        // The sinks of a group must run on the same compute node (see `sink_group`). Give the
+        // sink its own fragment with a shuffle, so that it is not placed with the actors of its
+        // upstream: the meta node then places this fragment on a single worker.
+        let input = if properties.get(SINK_GROUP_KEY).is_some()
+            && input
+                .as_stream_exchange()
+                .is_none_or(|exchange| exchange.no_shuffle())
+        {
+            let dist = match input.distribution() {
+                Distribution::Single => Distribution::Single,
+                _ => Distribution::HashShard(match &downstream_pk {
+                    Some(downstream_pk) => downstream_pk.clone(),
+                    None => input.expect_stream_key().to_vec(),
+                }),
+            };
+            StreamExchange::new(input, dist).into()
+        } else {
+            input
+        };
         let input = if input.ctx().session_ctx().config().streaming_separate_sink()
             && input.as_stream_exchange().is_none()
         {
@@ -634,6 +734,10 @@ impl StreamSink {
                 .into());
             }
         };
+        let is_postgres_sink = sink_desc
+            .properties
+            .get(CONNECTOR_TYPE_KEY)
+            .is_some_and(|connector| connector.eq_ignore_ascii_case(POSTGRES_SINK));
         let hint_string =
             |expected: bool| format!("Please run `set sink_decouple = {}` first.", expected);
         if !sink_decouple {
@@ -644,6 +748,48 @@ impl StreamSink {
                     hint_string(true),
                 )
                 .into());
+            }
+
+            // A `last` sink of a group waits for the other sinks of the group before writing.
+            // Without a log store, this wait would hold the barriers of the whole graph.
+            if sink_desc.properties.get(SINK_ORDER_KEY).map(String::as_str) == Some(SINK_ORDER_LAST)
+            {
+                return Err(ErrorCode::NotSupported(
+                    format!(
+                        "`{SINK_ORDER_KEY} = '{SINK_ORDER_LAST}'` requires sink_decouple to be enabled."
+                    ),
+                    hint_string(true),
+                )
+                .into());
+            }
+
+            // A Postgres sink with a budget of retained WAL stops reading its input while the
+            // budget is exceeded. Without a log store, this would hold the barriers of the whole
+            // graph: a budget set explicitly is refused, the default one does not apply.
+            if is_postgres_sink {
+                if is_explicit_budget(
+                    sink_desc
+                        .properties
+                        .get(WAL_RETENTION_MAX_BYTES_OPTION)
+                        .map(String::as_str),
+                ) {
+                    return Err(ErrorCode::NotSupported(
+                        format!(
+                            "`{WAL_RETENTION_MAX_BYTES_OPTION}` requires sink_decouple to be enabled."
+                        ),
+                        hint_string(true),
+                    )
+                    .into());
+                }
+                tracing::info!(
+                    sink = %sink_desc.name,
+                    "postgres sink without sink_decouple: the default budget of retained WAL does not apply"
+                );
+                input.ctx().session_ctx().notice_to_user(format!(
+                    "sink `{}` is not decoupled: the default budget of retained WAL \
+                     (`{WAL_RETENTION_MAX_BYTES_OPTION}`) does not apply to it",
+                    sink_desc.name
+                ));
             }
 
             if sink_desc.is_exactly_once.is_none()
@@ -1001,9 +1147,228 @@ impl ExprRewritable<Stream> for StreamSink {}
 
 impl ExprVisitable for StreamSink {}
 
+/// Fork (`streaming_sink_derived_key_shard`): the expressions, over the output columns of `plan`,
+/// whose values decide the actor of each row of `plan` (the hash key of the last shuffle below it,
+/// or of the table that it scans), and the table when the actors follow the distribution of a
+/// table (`UpstreamHashShard`). `None` when no such expressions are known.
+///
+/// Followed down from a plan whose distribution is not a hash of its own columns (`SomeShard`, the
+/// hash key not being in its output) through the operators that emit each row in the actor of the
+/// input row it comes from: filters, dynamic filters (whose right side is copied to every actor),
+/// projections, hash joins (by their left side, or their right side for the right joins, as
+/// `StreamJoinCommon::derive_dist`) and exchanges without shuffle. A hash key column that an
+/// operator does not output is replaced by its definition when it is a pure expression of columns
+/// that it does output (see `definition`): the salt of `streaming_broadcast_small_join_side`,
+/// `rw_vnode(n, <stream key>)::bigint`, is such a column.
+fn routing_exprs(plan: &PlanRef) -> Option<(Vec<ExprImpl>, Option<TableId>)> {
+    // A deep plan is walked on a stack that grows as needed.
+    recursive::tracker!().recurse(|_| routing_exprs_inner(plan))
+}
+
+fn routing_exprs_inner(plan: &PlanRef) -> Option<(Vec<ExprImpl>, Option<TableId>)> {
+    let refs = |columns: &[usize]| -> Vec<ExprImpl> {
+        columns
+            .iter()
+            .map(|&column| InputRef::new(column, plan.schema()[column].data_type()).into())
+            .collect()
+    };
+    match plan.distribution() {
+        Distribution::HashShard(columns) => return Some((refs(columns), None)),
+        Distribution::UpstreamHashShard(columns, table) => {
+            return Some((refs(columns), Some(*table)));
+        }
+        Distribution::Single | Distribution::Broadcast => return None,
+        Distribution::SomeShard => {}
+    }
+    if let Some(exchange) = plan.as_stream_exchange() {
+        if !exchange.no_shuffle() {
+            return None;
+        }
+        return routing_exprs(&plan.inputs()[0]);
+    }
+    if plan.as_stream_filter().is_some() || plan.as_stream_dynamic_filter().is_some() {
+        return routing_exprs(&plan.inputs()[0]);
+    }
+    let (child, to_parent) = local_child(plan)?;
+    let (exprs, table) = routing_exprs(&child)?;
+    let exprs = exprs
+        .iter()
+        .map(|expr| lift(expr, &child, &to_parent))
+        .collect::<Option<Vec<_>>>()?;
+    Some((exprs, table))
+}
+
+/// The input of a projection or of a hash join whose rows give the rows of `plan`, column by
+/// column (`to_parent`: the output column of `plan` of each column of that input, if any): the
+/// input of a projection, the side of a hash join whose distribution it keeps (left, or right for
+/// the right joins, as `StreamJoinCommon::derive_dist`), whose rows are never padded with `NULL`s.
+fn local_child(plan: &PlanRef) -> Option<(PlanRef, Vec<Option<usize>>)> {
+    if let Some(project) = plan.as_stream_project() {
+        let input = project.input();
+        let exprs = project.exprs();
+        let to_parent = (0..input.schema().len())
+            .map(|column| {
+                exprs.iter().position(|expr| {
+                    expr.as_input_ref()
+                        .is_some_and(|input_ref| input_ref.index() == column)
+                })
+            })
+            .collect();
+        return Some((input, to_parent));
+    }
+    if let Some(join) = plan.as_stream_hash_join() {
+        let core = join.core();
+        let left = match core.join_type {
+            JoinType::Inner | JoinType::LeftOuter | JoinType::LeftSemi | JoinType::LeftAnti => true,
+            JoinType::RightOuter | JoinType::RightSemi | JoinType::RightAnti => false,
+            _ => return None,
+        };
+        let (side, mapping) = if left {
+            (
+                core.left.clone(),
+                core.l2i_col_mapping().composite(&core.i2o_col_mapping()),
+            )
+        } else {
+            (
+                core.right.clone(),
+                core.r2i_col_mapping().composite(&core.i2o_col_mapping()),
+            )
+        };
+        let to_parent = (0..side.schema().len())
+            .map(|column| mapping.try_map(column))
+            .collect();
+        return Some((side, to_parent));
+    }
+    None
+}
+
+/// Fork (`streaming_sink_derived_key_shard`): `expr`, over the output columns of `child`, as an
+/// expression over the output columns of its parent, equal in every row of the parent to `expr`
+/// on the row of `child` it comes from. A column of `child` that the parent does not output is
+/// replaced by its definition (see `definition`), whose columns the parent must output.
+fn lift(expr: &ExprImpl, child: &PlanRef, to_parent: &[Option<usize>]) -> Option<ExprImpl> {
+    let child_schema = child.schema();
+    let child_len = child_schema.len();
+    let as_parent = |column: usize| -> Option<ExprImpl> {
+        to_parent[column]
+            .map(|parent| InputRef::new(parent, child_schema[column].data_type()).into())
+    };
+    let used = expr.collect_input_refs(child_len);
+    let mut mapping = Vec::with_capacity(child_len);
+    for column in 0..child_len {
+        let data_type = child_schema[column].data_type();
+        let replacement = if !used.contains(column) {
+            ExprImpl::literal_null(data_type)
+        } else if let Some(parent) = as_parent(column) {
+            parent
+        } else {
+            let definition = definition(child, column)?;
+            let definition_used = definition.collect_input_refs(child_len);
+            let inner = (0..child_len)
+                .map(|inner_column| {
+                    if definition_used.contains(inner_column) {
+                        as_parent(inner_column)
+                    } else {
+                        Some(ExprImpl::literal_null(
+                            child_schema[inner_column].data_type(),
+                        ))
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Substitute { mapping: inner }.rewrite_expr(definition)
+        };
+        mapping.push(replacement);
+    }
+    Some(Substitute { mapping }.rewrite_expr(expr.clone()))
+}
+
+/// Fork (`streaming_sink_derived_key_shard`): a pure expression over the other output columns of
+/// `plan` equal, in every row, to its column `column`: the expression of a projection that
+/// computes it from columns that it also outputs, followed through filters, dynamic filters,
+/// exchanges (which do not change the rows) and the sides of hash joins whose rows are never
+/// padded with `NULL`s. Only row-wise facts: never a functional dependency that holds across rows
+/// (a unique key determines every column in a snapshot, but an update may change the other columns
+/// of a key, whose two halves would then go to different actors).
+fn definition(plan: &PlanRef, column: usize) -> Option<ExprImpl> {
+    // A deep plan is walked on a stack that grows as needed.
+    recursive::tracker!().recurse(|_| definition_inner(plan, column))
+}
+
+fn definition_inner(plan: &PlanRef, column: usize) -> Option<ExprImpl> {
+    if plan.as_stream_exchange().is_some()
+        || plan.as_stream_filter().is_some()
+        || plan.as_stream_dynamic_filter().is_some()
+    {
+        return definition(&plan.inputs()[0], column);
+    }
+    if let Some(project) = plan.as_stream_project() {
+        let expr = &project.exprs()[column];
+        if expr.as_input_ref().is_some() || !expr.is_pure() {
+            return None;
+        }
+        let (input, to_parent) = local_child(plan)?;
+        let lifted = lift(expr, &input, &to_parent)?;
+        return lifted
+            .collect_input_refs(plan.schema().len())
+            .ones()
+            .all(|used| used != column)
+            .then_some(lifted);
+    }
+    if let Some(join) = plan.as_stream_hash_join() {
+        let core = join.core();
+        let internal = core.output_indices[column];
+        let left_len = core.left.schema().len();
+        let (side, side_column, padded, side_to_output) = if internal < left_len {
+            (
+                &core.left,
+                internal,
+                matches!(core.join_type, JoinType::RightOuter | JoinType::FullOuter),
+                core.l2i_col_mapping().composite(&core.i2o_col_mapping()),
+            )
+        } else {
+            (
+                &core.right,
+                internal - left_len,
+                matches!(core.join_type, JoinType::LeftOuter | JoinType::FullOuter),
+                core.r2i_col_mapping().composite(&core.i2o_col_mapping()),
+            )
+        };
+        if padded {
+            return None;
+        }
+        let below = definition(side, side_column)?;
+        let to_parent: Vec<Option<usize>> = (0..side.schema().len())
+            .map(|side_column| side_to_output.try_map(side_column))
+            .collect();
+        let lifted = lift(&below, side, &to_parent)?;
+        return lifted
+            .collect_input_refs(plan.schema().len())
+            .ones()
+            .all(|used| used != column)
+            .then_some(lifted);
+    }
+    None
+}
+
+/// Fork (`streaming_sink_derived_key_shard`): whether `expr`, over the output columns of `plan`,
+/// is a deterministic function, row by row, of the columns `key`: two rows with the same values in
+/// `key` give it the same value.
+fn determined_by_key(expr: &ExprImpl, plan: &PlanRef, key: &FixedBitSet) -> bool {
+    let len = plan.schema().len();
+    expr.is_pure()
+        && expr.collect_input_refs(len).ones().all(|column| {
+            key.contains(column)
+                || definition(plan, column).is_some_and(|definition| {
+                    definition
+                        .collect_input_refs(len)
+                        .ones()
+                        .all(|used| key.contains(used))
+                })
+        })
+}
+
 #[cfg(test)]
 mod test {
-    use fixedbitset::FixedBitSet;
     use risingwave_common::catalog::{
         ColumnCatalog, ColumnDesc, ColumnId, ConflictBehavior, Field,
     };

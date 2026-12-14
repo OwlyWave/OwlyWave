@@ -55,7 +55,7 @@ impl WrapperExecutor {
         // Schema check
         let stream = schema_check::schema_check(info.clone(), stream);
         // Epoch check
-        let stream = epoch_check::epoch_check(info.clone(), stream);
+        let stream = epoch_check::epoch_check(info.clone(), actor_ctx.fragment_id, stream);
 
         // Epoch provide
         let stream = epoch_provide::epoch_provide(stream);
@@ -84,10 +84,5 @@ impl Execute for WrapperExecutor {
     fn execute(self: Box<Self>) -> BoxedMessageStream {
         let info = Arc::new(self.input.info().clone());
         Self::wrap(info, self.actor_ctx, self.input.execute()).boxed()
-    }
-
-    fn execute_with_epoch(self: Box<Self>, epoch: u64) -> BoxedMessageStream {
-        let info = Arc::new(self.input.info().clone());
-        Self::wrap(info, self.actor_ctx, self.input.execute_with_epoch(epoch)).boxed()
     }
 }

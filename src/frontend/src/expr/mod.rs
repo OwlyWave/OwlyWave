@@ -17,7 +17,9 @@ use fixedbitset::FixedBitSet;
 use futures::FutureExt;
 use paste::paste;
 use risingwave_common::array::ListValue;
-use risingwave_common::types::{DataType, Datum, JsonbVal, MapType, Scalar, ScalarImpl};
+use risingwave_common::types::{
+    DataType, Datum, JsonbVal, MapType, Scalar, ScalarImpl, ToOwnedDatum,
+};
 use risingwave_expr::aggregate::PbAggKind;
 use risingwave_expr::expr::build_from_prost;
 use risingwave_pb::expr::expr_node::RexNode;
@@ -28,9 +30,11 @@ use crate::error::{ErrorCode, Result as RwResult};
 use crate::session::current;
 
 mod agg_call;
+mod asynchronous;
 mod correlated_input_ref;
 mod function_call;
 mod function_call_with_lambda;
+mod injective;
 mod input_ref;
 mod literal;
 mod now;
@@ -60,6 +64,7 @@ pub use expr_rewriter::{ExprRewriter, default_rewrite_expr};
 pub use expr_visitor::{ExprVisitor, default_visit_expr};
 pub use function_call::{FunctionCall, FunctionCallDisplay, is_row_function};
 pub use function_call_with_lambda::FunctionCallWithLambda;
+pub use injective::*;
 pub use input_ref::{InputRef, InputRefDisplay, input_ref_to_column_indices};
 pub use literal::Literal;
 pub use now::{InlineNowProcTime, Now, NowProcTimeFinder};
@@ -69,6 +74,7 @@ pub use risingwave_pb::expr::expr_node::Type as ExprType;
 pub use secret_ref::SecretRef;
 pub use session_timezone::{SessionTimezone, TimestamptzExprFinder};
 pub use subquery::{Subquery, SubqueryKind};
+pub(crate) use table_function::expr_impl_to_string_fn;
 pub use table_function::{TableFunction, TableFunctionType};
 pub use type_inference::*;
 pub use user_defined_function::UserDefinedFunction;
@@ -288,6 +294,15 @@ impl ExprImpl {
 
     pub fn is_impure(&self) -> bool {
         is_impure(self)
+    }
+
+    /// Whether `NOW()` is the only source of impurity of the expression, if any.
+    pub fn is_pure_or_now(&self) -> bool {
+        is_pure_or_now(self)
+    }
+
+    pub fn needs_materialization(&self) -> bool {
+        needs_materialization(self)
     }
 
     /// Count `Now`s in the expression.
@@ -937,6 +952,52 @@ impl ExprImpl {
             }
 
             Some((input_ref, list.to_vec()))
+        } else {
+            None
+        }
+    }
+
+    pub fn as_some_eq_const_list(&self) -> Option<(InputRef, Vec<ExprImpl>)> {
+        if let ExprImpl::FunctionCall(function_call) = self
+            && function_call.func_type() == ExprType::Some
+        {
+            let (_, inner) = function_call.clone().decompose_as_unary();
+            let ExprImpl::FunctionCall(inner_call) = inner else {
+                return None;
+            };
+            if inner_call.func_type() != ExprType::Equal {
+                return None;
+            }
+
+            let (_, left, right) = inner_call.decompose_as_binary();
+            let (input_ref, list_expr) = match (left, right) {
+                (ExprImpl::InputRef(input_ref), list_expr) if list_expr.is_const() => {
+                    (input_ref.as_ref().clone(), list_expr)
+                }
+                (list_expr, ExprImpl::InputRef(input_ref)) if list_expr.is_const() => {
+                    (input_ref.as_ref().clone(), list_expr)
+                }
+                _ => return None,
+            };
+
+            let literal = list_expr.as_literal()?;
+            let DataType::List(list_type) = literal.return_type() else {
+                return None;
+            };
+            let list = literal
+                .get_data()
+                .as_ref()?
+                .as_list()
+                .iter()
+                .map(|datum| {
+                    ExprImpl::Literal(Box::new(Literal::new(
+                        datum.to_owned_datum(),
+                        list_type.elem().clone(),
+                    )))
+                })
+                .collect();
+
+            Some((input_ref, list))
         } else {
             None
         }

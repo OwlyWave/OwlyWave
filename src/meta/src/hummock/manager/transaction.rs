@@ -36,6 +36,7 @@ use risingwave_pb::meta::subscribe_response::{Info, Operation};
 use sea_orm::{ConnectionTrait, EntityTrait};
 
 use super::TableCommittedEpochNotifiers;
+use super::gc::change_log_retention::RetainedChangeLogBatch;
 use crate::hummock::model::CompactionGroup;
 use crate::hummock::model::ext::to_table_change_log_meta_store_model;
 use crate::manager::{MetaOpts, NotificationManager};
@@ -46,6 +47,12 @@ use crate::rpc::metrics::MetaMetrics;
 
 fn trigger_delta_log_stats(metrics: &MetaMetrics, total_number: usize) {
     metrics.delta_log_count.set(total_number as _);
+}
+
+#[derive(Default)]
+struct TableChangeLogTransactionDelta {
+    updates: Vec<HashMap<TableId, ChangeLogDelta>>,
+    delete_all: HashSet<TableId>,
 }
 
 pub(super) fn trigger_version_stat(metrics: &MetaMetrics, current_version: &HummockVersion) {
@@ -61,12 +68,17 @@ pub(super) struct HummockVersionTransaction<'a> {
     orig_version: &'a mut Arc<HummockVersion>,
     orig_deltas: &'a mut BTreeMap<HummockVersionId, HummockVersionDelta>,
     orig_table_change_log: &'a mut HashMap<TableId, TableChangeLog>,
+    change_log_retention: &'a super::gc::change_log_retention::ChangeLogObjectRetention,
     notification_manager: &'a NotificationManager,
     table_committed_epoch_notifiers: Option<&'a Mutex<TableCommittedEpochNotifiers>>,
     meta_metrics: &'a MetaMetrics,
     version_stat_tx: &'a tokio::sync::mpsc::UnboundedSender<Arc<HummockVersion>>,
 
-    pre_applied_version: Option<(HummockVersion, Vec<HummockVersionDelta>, HashSet<TableId>)>,
+    pre_applied_version: Option<(
+        HummockVersion,
+        Vec<HummockVersionDelta>,
+        TableChangeLogTransactionDelta,
+    )>,
     disable_apply_to_txn: bool,
     opts: &'a MetaOpts,
 }
@@ -76,6 +88,7 @@ impl<'a> HummockVersionTransaction<'a> {
         version: &'a mut Arc<HummockVersion>,
         deltas: &'a mut BTreeMap<HummockVersionId, HummockVersionDelta>,
         table_change_log: &'a mut HashMap<TableId, TableChangeLog>,
+        change_log_retention: &'a super::gc::change_log_retention::ChangeLogObjectRetention,
         notification_manager: &'a NotificationManager,
         table_committed_epoch_notifiers: Option<&'a Mutex<TableCommittedEpochNotifiers>>,
         meta_metrics: &'a MetaMetrics,
@@ -86,6 +99,7 @@ impl<'a> HummockVersionTransaction<'a> {
             orig_version: version,
             orig_deltas: deltas,
             orig_table_change_log: table_change_log,
+            change_log_retention,
             pre_applied_version: None,
             disable_apply_to_txn: false,
             notification_manager,
@@ -116,32 +130,38 @@ impl<'a> HummockVersionTransaction<'a> {
         let delta = self.latest_version().version_delta_after();
         SingleDeltaTransaction {
             version_txn: self,
-            delta: Some(delta),
+            delta: Some((delta, HashMap::new())),
         }
     }
 
-    fn pre_apply(&mut self, delta: HummockVersionDelta) {
-        let (version, deltas, gc_change_log_deltas) =
+    fn pre_apply(
+        &mut self,
+        delta: HummockVersionDelta,
+        change_log_updates: HashMap<TableId, ChangeLogDelta>,
+    ) {
+        let (version, deltas, table_change_log_delta) =
             self.pre_applied_version.get_or_insert_with(|| {
                 (
                     self.orig_version.as_ref().clone(),
                     Vec::with_capacity(1),
-                    HashSet::new(),
+                    TableChangeLogTransactionDelta::default(),
                 )
             });
         let changed_table_info = version.apply_version_delta(&delta);
-        // Ideally, the first parameter should be the cumulative state (orig_table_change_log + all applied deltas).
-        // However, currently, we use orig_table_change_log directly because deltas are only applied after a successful metastore write in the end of the transaction.
-        // Consequently, some table eligible for GC are not returned by collect_gc_change_log_delta and are deferred to the next transaction.
-        // This delay is acceptable and does not impact system correctness.
-        let gc_change_log_delta = HummockVersion::collect_gc_change_log_delta(
+        // The in-memory change logs are only updated after the metastore transaction succeeds, so
+        // complete deletion is derived from the original state. A deletion that becomes eligible
+        // after multiple deltas in one transaction may be deferred to the next transaction.
+        let delete_all = HummockVersion::collect_gc_change_log_delta(
             self.orig_table_change_log.keys(),
-            &delta.change_log_delta,
+            &change_log_updates,
             &delta.removed_table_ids,
             &delta.state_table_info_delta,
             &changed_table_info,
         );
-        gc_change_log_deltas.extend(gc_change_log_delta);
+        table_change_log_delta.delete_all.extend(delete_all);
+        if !change_log_updates.is_empty() {
+            table_change_log_delta.updates.push(change_log_updates);
+        }
         deltas.push(delta);
     }
 
@@ -159,7 +179,7 @@ impl<'a> HummockVersionTransaction<'a> {
     ) -> HummockVersionDelta {
         let mut new_version_delta = self.new_delta();
         new_version_delta.new_table_watermarks = new_table_watermarks;
-        new_version_delta.change_log_delta = change_log_delta;
+        new_version_delta.set_change_log_delta(change_log_delta);
         new_version_delta.vector_index_delta = vector_index_delta;
 
         for compaction_group in &new_compaction_groups {
@@ -252,16 +272,22 @@ impl<'a> HummockVersionTransaction<'a> {
 
 impl InMemValTransaction for HummockVersionTransaction<'_> {
     fn commit(self) {
-        if let Some((version, deltas, gc_change_log_deltas)) = self.pre_applied_version {
+        if let Some((version, deltas, table_change_log_delta)) = self.pre_applied_version {
             *self.orig_version = Arc::new(version);
-            for delta in &deltas {
+            for change_log_delta in table_change_log_delta.updates {
                 HummockVersion::apply_change_log_delta(
                     self.orig_table_change_log,
-                    &delta.change_log_delta,
+                    &change_log_delta,
                 );
             }
-            self.orig_table_change_log
-                .retain(|table_id, _| !gc_change_log_deltas.contains(table_id));
+            for table_id in table_change_log_delta.delete_all {
+                if let Some(change_log) = self.orig_table_change_log.remove(&table_id) {
+                    // Move the whole changelog into retention. GC enumerates its object
+                    // IDs later, outside the tracker mutex and this versioning write lock.
+                    self.change_log_retention
+                        .retain_batch(RetainedChangeLogBatch::ChangeLog(Arc::new(change_log)));
+                }
+            }
 
             if !self.disable_apply_to_txn {
                 let pb_deltas = deltas.iter().map(|delta| delta.to_protobuf()).collect();
@@ -310,7 +336,7 @@ where
         if self.disable_apply_to_txn {
             return Ok(());
         }
-        if let Some((_, deltas, gc_change_log_deltas)) = &self.pre_applied_version {
+        if let Some((_, deltas, table_change_log_delta)) = &self.pre_applied_version {
             // These upsert_in_transaction can be batched. However, we know len(deltas) is always 1 currently.
             for delta in deltas {
                 delta.upsert_in_transaction(txn).await?;
@@ -319,9 +345,10 @@ where
             let insert_batch_size = self.opts.table_change_log_insert_batch_size as usize;
             use futures::stream::{self, StreamExt};
             use sea_orm::{ColumnTrait, Condition, QueryFilter};
-            let insert_iter = deltas
+            let insert_iter = table_change_log_delta
+                .updates
                 .iter()
-                .flat_map(|i| i.change_log_delta.iter())
+                .flat_map(|updates| updates.iter())
                 .map(|(table_id, change_log_delta)| (*table_id, &change_log_delta.new_log));
             let mut stream = stream::iter(insert_iter).chunks(insert_batch_size);
             while let Some(change_log_batch) = stream.next().await {
@@ -338,25 +365,38 @@ where
             }
 
             let delete_batch_size = self.opts.table_change_log_delete_batch_size as usize;
-            let delete_iter = deltas
+            // `None` means deleting the whole table change log. Do not encode this as
+            // `u64::MAX`: the meta store epoch type is signed, so casting the sentinel would
+            // overflow and make the SQL predicate match nothing.
+            let delete_iter = table_change_log_delta
+                .updates
                 .iter()
-                .flat_map(|i| i.change_log_delta.iter())
-                .map(|(table_id, change_log_delta)| (*table_id, change_log_delta.truncate_epoch))
+                .flat_map(|updates| updates.iter())
+                .map(|(table_id, change_log_delta)| {
+                    (*table_id, Some(change_log_delta.truncate_epoch))
+                })
                 .chain(
-                    gc_change_log_deltas
+                    table_change_log_delta
+                        .delete_all
                         .iter()
-                        .map(|table_id| (*table_id, u64::MAX)),
+                        .map(|table_id| (*table_id, None)),
                 );
 
             let mut stream = stream::iter(delete_iter).chunks(delete_batch_size);
             while let Some(change_log_batch) = stream.next().await {
                 let mut condition = Condition::any();
                 for (table_id, truncate_epoch) in change_log_batch {
-                    condition = condition.add(
-                        Condition::all()
-                            .add(risingwave_meta_model::hummock_table_change_log::Column::TableId.eq(table_id))
-                            .add(risingwave_meta_model::hummock_table_change_log::Column::CheckpointEpoch.lt(truncate_epoch as Epoch))
+                    let mut table_condition = Condition::all().add(
+                        risingwave_meta_model::hummock_table_change_log::Column::TableId
+                            .eq(table_id),
                     );
+                    if let Some(truncate_epoch) = truncate_epoch {
+                        table_condition = table_condition.add(
+                            risingwave_meta_model::hummock_table_change_log::Column::CheckpointEpoch
+                                .lt(truncate_epoch as Epoch),
+                        );
+                    }
+                    condition = condition.add(table_condition);
                 }
                 risingwave_meta_model::hummock_table_change_log::Entity::delete_many()
                     .filter(condition)
@@ -370,7 +410,7 @@ where
 
 pub(super) struct SingleDeltaTransaction<'a, 'b> {
     version_txn: &'b mut HummockVersionTransaction<'a>,
-    delta: Option<HummockVersionDelta>,
+    delta: Option<(HummockVersionDelta, HashMap<TableId, ChangeLogDelta>)>,
 }
 
 impl SingleDeltaTransaction<'_, '_> {
@@ -378,8 +418,13 @@ impl SingleDeltaTransaction<'_, '_> {
         self.version_txn.latest_version()
     }
 
+    fn set_change_log_delta(&mut self, change_log_delta: HashMap<TableId, ChangeLogDelta>) {
+        self.delta.as_mut().expect("should exist").1 = change_log_delta;
+    }
+
     pub(super) fn pre_apply(mut self) {
-        self.version_txn.pre_apply(self.delta.take().unwrap());
+        let (delta, change_log_delta) = self.delta.take().unwrap();
+        self.version_txn.pre_apply(delta, change_log_delta);
     }
 
     pub(super) fn with_latest_version(
@@ -388,7 +433,7 @@ impl SingleDeltaTransaction<'_, '_> {
     ) {
         f(
             self.version_txn.latest_version(),
-            self.delta.as_mut().expect("should exist"),
+            &mut self.delta.as_mut().expect("should exist").0,
         )
     }
 }
@@ -397,20 +442,20 @@ impl Deref for SingleDeltaTransaction<'_, '_> {
     type Target = HummockVersionDelta;
 
     fn deref(&self) -> &Self::Target {
-        self.delta.as_ref().expect("should exist")
+        &self.delta.as_ref().expect("should exist").0
     }
 }
 
 impl DerefMut for SingleDeltaTransaction<'_, '_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.delta.as_mut().expect("should exist")
+        &mut self.delta.as_mut().expect("should exist").0
     }
 }
 
 impl Drop for SingleDeltaTransaction<'_, '_> {
     fn drop(&mut self) {
-        if let Some(delta) = self.delta.take() {
-            self.version_txn.pre_apply(delta);
+        if let Some((delta, change_log_delta)) = self.delta.take() {
+            self.version_txn.pre_apply(delta, change_log_delta);
         }
     }
 }
@@ -464,5 +509,89 @@ impl Deref for HummockVersionStatsTransaction<'_> {
 impl DerefMut for HummockVersionStatsTransaction<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.stats.deref_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use itertools::Itertools;
+    use risingwave_hummock_sdk::change_log::EpochNewChangeLog;
+    use risingwave_pb::hummock::StateTableInfo;
+
+    use super::*;
+
+    fn change_log_delta(checkpoint_epoch: u64, truncate_epoch: u64) -> ChangeLogDelta {
+        ChangeLogDelta {
+            truncate_epoch,
+            new_log: EpochNewChangeLog {
+                new_value: vec![],
+                old_value: vec![],
+                non_checkpoint_epochs: vec![],
+                checkpoint_epoch,
+            },
+        }
+    }
+
+    #[test]
+    fn test_apply_change_log_delta() {
+        let table_id = TableId::new(1);
+        let mut table_change_logs = HashMap::from([(
+            table_id,
+            TableChangeLog::new([
+                change_log_delta(1, 0).new_log,
+                change_log_delta(2, 0).new_log,
+            ]),
+        )]);
+        HummockVersion::apply_change_log_delta(
+            &mut table_change_logs,
+            &HashMap::from([(table_id, change_log_delta(3, 2))]),
+        );
+
+        assert_eq!(
+            table_change_logs[&table_id].epochs().collect_vec(),
+            vec![2, 3]
+        );
+    }
+
+    #[test]
+    fn test_collect_gc_change_log_delta() {
+        let table_id = TableId::new(1);
+        let removed_table_id = TableId::new(2);
+        let current_table_ids = HashSet::from([table_id, removed_table_id]);
+        let state_table_info_delta = HashMap::from([(
+            table_id,
+            StateTableInfoDelta {
+                committed_epoch: 2,
+                compaction_group_id: 1.into(),
+            },
+        )]);
+        let changed_table_info = HashMap::from([(
+            table_id,
+            Some(StateTableInfo {
+                committed_epoch: 1,
+                compaction_group_id: 1.into(),
+            }),
+        )]);
+
+        assert_eq!(
+            HummockVersion::collect_gc_change_log_delta(
+                current_table_ids.iter(),
+                &HashMap::<TableId, ChangeLogDelta>::new(),
+                &HashSet::from([removed_table_id]),
+                &state_table_info_delta,
+                &changed_table_info,
+            ),
+            HashSet::from([table_id, removed_table_id])
+        );
+        assert_eq!(
+            HummockVersion::collect_gc_change_log_delta(
+                current_table_ids.iter(),
+                &HashMap::from([(table_id, change_log_delta(2, 0))]),
+                &HashSet::new(),
+                &state_table_info_delta,
+                &changed_table_info,
+            ),
+            HashSet::new()
+        );
     }
 }

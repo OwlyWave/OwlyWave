@@ -17,7 +17,7 @@ use risingwave_common::catalog::{Field, PROJECTED_ROW_ID_COLUMN_NAME, Schema};
 use risingwave_common::types::DataType;
 
 use super::{DistillUnit, GenericPlanNode, GenericPlanRef};
-use crate::expr::{Expr, ExprDisplay, ExprImpl, ExprRewriter, ExprVisitor};
+use crate::expr::{Expr, ExprDisplay, ExprImpl, ExprRewriter, ExprVisitor, TableFunctionType};
 use crate::optimizer::optimizer_context::OptimizerContextRef;
 use crate::optimizer::plan_node::BatchPlanRef;
 use crate::optimizer::plan_node::batch::BatchPlanNodeMetadata;
@@ -97,13 +97,23 @@ impl<PlanRef: GenericPlanRef> GenericPlanNode for ProjectSet<PlanRef> {
 
     fn stream_key(&self) -> Option<Vec<usize>> {
         let i2o = self.i2o_col_mapping();
-        let mut pk = self
+        let mapped = self
             .input
             .stream_key()?
             .iter()
             .map(|pk_col| i2o.try_map(*pk_col))
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
+            .collect::<Option<Vec<_>>>();
+        // Fork (`streaming_project_set_element_key`): the values that the set-returning function
+        // yields for one input row are distinct, they tell its rows apart as `projected_row_id`
+        // does. Every change of an input row is emitted as deletes and inserts of its rows, never
+        // as an update: the key of a row never changes within a message.
+        if let Some(mut pk) = mapped.clone()
+            && let Some(element) = self.distinct_element_column()
+        {
+            pk.push(element);
+            return Some(pk);
+        }
+        let mut pk = mapped.unwrap_or_default();
         // add `projected_row_id` to pk
         pk.push(0);
         Some(pk)
@@ -120,6 +130,46 @@ impl<PlanRef: GenericPlanRef> GenericPlanNode for ProjectSet<PlanRef> {
 }
 
 impl<PlanRef: GenericPlanRef> ProjectSet<PlanRef> {
+    /// Fork (`streaming_project_set_element_key`): the output column of the only set-returning
+    /// function of the select list when it yields distinct values for one input row:
+    /// `generate_series` and `range` of integers (a step of zero is an error), `generate_subscripts`
+    /// (the indexes of an array), `jsonb_object_keys` (the keys of an object). `None` when the
+    /// variable is off, or when the select list has another set-returning function (shorter
+    /// results are padded with `NULL`).
+    pub fn distinct_element_column(&self) -> Option<usize> {
+        let ctx = self.ctx();
+        if !ctx
+            .session_ctx()
+            .config()
+            .streaming_project_set_element_key()
+            || ctx.is_stream_prune_baseline()
+        {
+            return None;
+        }
+        let mut with_table_function = self
+            .select_list
+            .iter()
+            .enumerate()
+            .filter(|(_, expr)| expr.has_table_function());
+        let (index, expr) = with_table_function.next()?;
+        if with_table_function.next().is_some() {
+            return None;
+        }
+        let ExprImpl::TableFunction(table_function) = expr else {
+            return None;
+        };
+        let distinct = match table_function.function_type {
+            TableFunctionType::GenerateSeries | TableFunctionType::Range => matches!(
+                table_function.return_type,
+                DataType::Int16 | DataType::Int32 | DataType::Int64
+            ),
+            TableFunctionType::GenerateSubscripts | TableFunctionType::JsonbObjectKeys => true,
+            _ => false,
+        };
+        // The column after `projected_row_id`.
+        distinct.then_some(index + 1)
+    }
+
     /// Gets the Mapping of columnIndex from output column index to input column index
     pub fn o2i_col_mapping(&self) -> ColIndexMapping {
         let input_len = self.input.schema().len();

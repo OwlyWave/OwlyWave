@@ -45,7 +45,7 @@ impl StreamExchange {
         assert_matches!(
             dist,
             Distribution::HashShard(_) | Distribution::Single | Distribution::Broadcast,
-            "exchange can not be used to enforce such distribution"
+            "exchange cannot be used to enforce this distribution"
         );
 
         // For non-append-only distributed stream, check that distribution key is a subset of stream key
@@ -58,7 +58,16 @@ impl StreamExchange {
         // An exception is two-phase aggregation or top-n, where we used the `rw_vnode(dist_key)` as the
         // group key (thus stream key). In this case, changes on the same stream key (then vnode value)
         // must be on the same parallelism based on our scheduling algorithm, thus it's safe to shuffle.
+        //
+        // Fork (`streaming_reduce_stream_key`): a projection whose stream key was reduced holds
+        // columns that determine, message by message, the stream key that it replaces, which
+        // holds the distribution key: the changes of one value of the reduced key are all on the
+        // same parallelism too.
+        let reduced_stream_key = input
+            .as_stream_project()
+            .is_some_and(|project| project.core().reduced_stream_key.is_some());
         if !input.append_only()
+            && !reduced_stream_key
             && input.distribution() != &Distribution::Single
             && let Some(input_dist_key) = input.distribution().dist_column_indices_opt()
             && let Some(input_stream_key) = input.stream_key()

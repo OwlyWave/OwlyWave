@@ -152,11 +152,26 @@ impl FunctionAttr {
         .collect_vec();
         let ret = sig_data_type(&self.ret);
 
+        let is_async = self.async_ || user_fn.async_;
         let pb_type = format_ident!("{}", utils::to_camel_case(&name));
         let ctor_name = format_ident!("{}", self.ident_name());
         let build_fn = if build_fn {
             let name = format_ident!("{}", user_fn.name);
-            quote! { #name }
+            if self.async_ {
+                quote! {
+                    |return_type, children| {
+                        let expr = #name(return_type, children)?;
+                        risingwave_expr::ensure!(
+                            matches!(&expr, risingwave_expr::expr::BoxedExpression::Async(_)),
+                            "async expression builder `{}` returned a synchronous expression",
+                            stringify!(#name)
+                        );
+                        Ok(expr)
+                    }
+                }
+            } else {
+                quote! { #name }
+            }
         } else if self.rewritten {
             quote! { |_, _| Err(ExprError::UnsupportedFunction(#name.into())) }
         } else {
@@ -186,6 +201,7 @@ impl FunctionAttr {
                     build: FuncBuilder::Scalar(#build_fn),
                     type_infer: #type_infer_fn,
                     deprecated: #deprecated,
+                    is_async: #is_async,
                 }
             }
         })
@@ -850,6 +866,7 @@ impl FunctionAttr {
                     },
                     type_infer: #type_infer_fn,
                     deprecated: #deprecated,
+                    is_async: false,
                 }
             }
         })
@@ -904,9 +921,31 @@ impl FunctionAttr {
             quote! { *state0.as_datum_mut() = state.map(|s| s.into()); }
         };
         let create_state = if custom_state.is_some() {
+            // A custom state is encoded with its `AggStateEncoding` implementation.
             quote! {
                 fn create_state(&self) -> Result<AggregateState> {
                     Ok(AggregateState::Any(Box::<#state_type>::default()))
+                }
+
+                fn encode_state(&self, state: &AggregateState) -> Result<Datum> {
+                    risingwave_expr::aggregate::AggStateEncoding::encode(
+                        state.downcast_ref::<#state_type>(),
+                        &self.context,
+                    )
+                }
+
+                fn decode_state(&self, datum: Datum) -> Result<AggregateState> {
+                    let state = <#state_type as risingwave_expr::aggregate::AggStateEncoding>::decode(
+                        datum,
+                        &self.context,
+                    )?;
+                    Ok(AggregateState::Any(Box::new(state)))
+                }
+
+                fn encoded_state_type(&self) -> DataType {
+                    <#state_type as risingwave_expr::aggregate::AggStateEncoding>::encoded_type(
+                        &self.context,
+                    )
                 }
             }
         } else if let Some(state) = &self.init_state {
@@ -1183,6 +1222,7 @@ impl FunctionAttr {
                     build: FuncBuilder::Table(#build_fn),
                     type_infer: #type_infer_fn,
                     deprecated: #deprecated,
+                    is_async: false,
                 }
             }
         })

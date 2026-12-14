@@ -183,7 +183,7 @@ impl SinkCoordinatorManager {
             }
         );
         if rx.await.is_err() {
-            error!("fail to wait for resetting sink manager worker");
+            error!("failed to wait for the sink manager worker to reset");
         }
         info!("successfully stop coordinator: {:?}", sink_ids);
     }
@@ -273,7 +273,7 @@ impl ManagerWorker {
                                 for res in notify_res {
                                     if let Err(e) = res {
                                         error!(
-                                            "fail to wait for resetting sink manager worker: {}",
+                                            "failed to wait for the sink manager worker to reset: {}",
                                             e.as_report()
                                         );
                                     }
@@ -1530,7 +1530,7 @@ mod tests {
                 sink_id i32 NOT NULL,
                 epoch i64 NOT NULL,
                 sink_state STRING NOT NULL,
-                metadata BLOB NOT NULL,
+                metadata BLOB,
                 schema_change BLOB,
                 PRIMARY KEY (sink_id, epoch)
             )
@@ -1546,7 +1546,13 @@ mod tests {
 
     async fn list_rows(
         db: &DatabaseConnection,
-    ) -> Vec<(i32, i64, String, Vec<u8>, Option<PbSinkSchemaChange>)> {
+    ) -> Vec<(
+        i32,
+        i64,
+        String,
+        Option<Vec<u8>>,
+        Option<PbSinkSchemaChange>,
+    )> {
         let sql =
             "SELECT sink_id, epoch, sink_state, metadata, schema_change FROM pending_sink_state";
         let rows = db
@@ -1585,7 +1591,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_init_response_skips_recovered_pending_epoch() {
+    async fn test_init_response_skips_recovered_empty_pending_epoch() {
         let db = prepare_db_backend().await;
 
         let param = SinkParam {
@@ -1602,10 +1608,9 @@ mod tests {
         };
 
         let epoch1 = 233;
-        let metadata = vec![1u8, 2u8];
 
         let sql = format!(
-            "INSERT INTO pending_sink_state (sink_id, epoch, sink_state, metadata) VALUES ({}, {}, 'PENDING', x'0102')",
+            "INSERT INTO pending_sink_state (sink_id, epoch, sink_state) VALUES ({}, {}, 'PENDING')",
             param.sink_id, epoch1
         );
         db.execute(sea_orm::Statement::from_string(
@@ -1646,13 +1651,11 @@ mod tests {
             SinkCoordinatorManager::start_worker_with_spawn_worker({
                 let expected_param = param.clone();
                 let db = db.clone();
-                let metadata = metadata.clone();
                 let pre_commit_attempt = pre_commit_attempt.clone();
                 let commit_attempt = commit_attempt.clone();
                 move |param, new_writer_rx| {
                     let expected_param = expected_param.clone();
                     let db = db.clone();
-                    let metadata = metadata.clone();
                     let pre_commit_attempt = pre_commit_attempt.clone();
                     let commit_attempt = commit_attempt.clone();
                     tokio::spawn({
@@ -1673,9 +1676,7 @@ mod tests {
                                             "pre_commit should not be called for a known pending epoch"
                                         )))
                                     },
-                                    move |epoch, commit_metadata| {
-                                        assert_eq!(epoch, epoch1);
-                                        assert_eq!(commit_metadata, metadata);
+                                    move |_epoch, _commit_metadata| {
                                         commit_attempt
                                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                         Ok(())
@@ -1716,7 +1717,156 @@ mod tests {
             pre_commit_attempt.load(std::sync::atomic::Ordering::SeqCst),
             0
         );
-        assert_eq!(commit_attempt.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(commit_attempt.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let rows = list_rows(&db).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, epoch1 as i64);
+        assert_eq!(rows[0].2, "COMMITTED");
+        assert_eq!(rows[0].3, None);
+    }
+
+    /// After a replace job finishes, recovery builds the coordinator from writers that already have
+    /// the new schema, while the schema change can still be pending in the meta store. The pending
+    /// change must be committed before any writer receives its start response, because writers
+    /// validate the sink table against their new schema once they start.
+    #[tokio::test]
+    async fn test_recovered_schema_change_committed_before_writer_start() {
+        let db = prepare_db_backend().await;
+
+        let param = SinkParam {
+            sink_id: SinkId::from(1),
+            sink_name: "test".into(),
+            properties: Default::default(),
+            columns: vec![],
+            downstream_pk: None,
+            sink_type: SinkType::AppendOnly,
+            ignore_delete: false,
+            format_desc: None,
+            db_name: "test".into(),
+            sink_from_name: "test".into(),
+        };
+
+        let epoch1 = 233;
+        let metadata = vec![1u8, 2u8];
+        let schema_change = PbSinkSchemaChange {
+            original_schema: vec![PbField {
+                data_type: Some(PbDataType {
+                    type_name: PbTypeName::Int32 as i32,
+                    ..Default::default()
+                }),
+                name: "col_v1".into(),
+            }],
+            op: Some(SinkSchemachangeOp::AddColumns(PbSinkAddColumnsOp {
+                fields: vec![PbField {
+                    data_type: Some(PbDataType {
+                        type_name: PbTypeName::Varchar as i32,
+                        ..Default::default()
+                    }),
+                    name: "new_col".into(),
+                }],
+            })),
+        };
+        crate::manager::exactly_once_util::persist_pre_commit_metadata(
+            &db,
+            param.sink_id,
+            epoch1,
+            Some(metadata.clone()),
+            Some(&schema_change),
+        )
+        .await
+        .unwrap();
+
+        let all_vnode = (0..VirtualNode::COUNT_FOR_TEST).collect_vec();
+        let mut builder = BitmapBuilder::zeroed(VirtualNode::COUNT_FOR_TEST);
+        for i in all_vnode {
+            builder.set(i, true);
+        }
+        let vnode = builder.finish();
+
+        // Keep the sender alive so that the coordinator keeps waiting for new committed epochs.
+        let epoch_sender = Arc::new(tokio::sync::Mutex::new(None));
+        let mock_subscriber: SinkCommittedEpochSubscriber = Arc::new(move |_sink_id: SinkId| {
+            let (sender, receiver) = unbounded_channel();
+            let epoch_sender = epoch_sender.clone();
+            async move {
+                *epoch_sender.lock().await = Some(sender);
+                Ok((epoch1, receiver))
+            }
+            .boxed()
+        });
+
+        let commits = Arc::new(std::sync::Mutex::new(vec![]));
+        let (manager, (_join_handle, _stop_tx)) =
+            SinkCoordinatorManager::start_worker_with_spawn_worker({
+                let db = db.clone();
+                let commits = commits.clone();
+                move |param, new_writer_rx| {
+                    let db = db.clone();
+                    let metadata = metadata.clone();
+                    let schema_change = schema_change.clone();
+                    let data_commits = commits.clone();
+                    let schema_change_commits = commits.clone();
+                    tokio::spawn({
+                        let subscriber = mock_subscriber.clone();
+                        async move {
+                            CoordinatorWorker::execute_coordinator(
+                                db,
+                                param,
+                                new_writer_rx,
+                                MockTwoPhaseCoordinator::new_coordinator(
+                                    move |_epoch, _metadata_list, _schema_change| {
+                                        Err(SinkError::Coordinator(anyhow!(
+                                            "pre_commit should not be called for a recovered pending epoch"
+                                        )))
+                                    },
+                                    move |epoch, commit_metadata| {
+                                        assert_eq!(epoch, epoch1);
+                                        assert_eq!(commit_metadata, metadata);
+                                        data_commits.lock().unwrap().push("data");
+                                        Ok(())
+                                    },
+                                    move |epoch, committed_schema_change| {
+                                        assert_eq!(epoch, epoch1);
+                                        assert_eq!(committed_schema_change, schema_change);
+                                        let mut commits = schema_change_commits.lock().unwrap();
+                                        // Fail the first attempt so that a writer started before
+                                        // the retry would observe an uncommitted schema change.
+                                        if !commits.contains(&"schema_change_failed") {
+                                            commits.push("schema_change_failed");
+                                            return Err(SinkError::Coordinator(anyhow!(
+                                                "injected schema change commit failure"
+                                            )));
+                                        }
+                                        commits.push("schema_change");
+                                        Ok(())
+                                    },
+                                ),
+                                subscriber.clone(),
+                            )
+                            .await;
+                        }
+                    })
+                }
+            });
+
+        let (_client, log_store_rewind_start_epoch) =
+            CoordinatorStreamHandle::new_with_init_stream(param.to_proto(), vnode, |rx| async {
+                Ok(tonic::Response::new(
+                    manager
+                        .handle_new_request(ReceiverStream::new(rx).map(Ok).boxed())
+                        .await
+                        .unwrap()
+                        .boxed(),
+                ))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(log_store_rewind_start_epoch, Some(epoch1));
+        assert_eq!(
+            *commits.lock().unwrap(),
+            vec!["data", "schema_change_failed", "data", "schema_change"]
+        );
         let rows = list_rows(&db).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, epoch1 as i64);
@@ -1837,7 +1987,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_waiting_on_checkpoint() {
+    async fn test_empty_pre_commit_waiting_on_checkpoint() {
         let db = prepare_db_backend().await;
 
         let param = SinkParam {
@@ -1886,10 +2036,8 @@ mod tests {
         let (manager, (_join_handle, _stop_tx)) =
             SinkCoordinatorManager::start_worker_with_spawn_worker({
                 let expected_param = param.clone();
-                let metadata = metadata.clone();
                 let db = db.clone();
                 move |param, new_writer_rx| {
-                    let metadata = metadata.clone();
                     let expected_param = expected_param.clone();
                     let db = db.clone();
                     tokio::spawn({
@@ -1903,20 +2051,10 @@ mod tests {
                                 new_writer_rx,
                                 MockTwoPhaseCoordinator::new_coordinator(
                                     move |_epoch, metadata_list, _schema_change| {
-                                        let metadata =
-                                            Itertools::exactly_one(metadata_list.into_iter())
-                                                .unwrap();
-                                        Ok(match metadata.metadata {
-                                            Some(Metadata::Serialized(SerializedMetadata {
-                                                metadata,
-                                            })) => Some(metadata),
-                                            _ => unreachable!(),
-                                        })
+                                        assert_eq!(metadata_list.len(), 1);
+                                        Ok(None)
                                     },
-                                    move |_epoch, commit_metadata| {
-                                        assert_eq!(commit_metadata, metadata);
-                                        Ok(())
-                                    },
+                                    move |_epoch, _commit_metadata| unreachable!(),
                                     move |_epoch, _schema_change| unreachable!(),
                                 ),
                                 subscriber.clone(),
@@ -1965,10 +2103,11 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].1, epoch1 as i64);
             assert_eq!(rows[0].2, "PENDING");
+            assert_eq!(rows[0].3, None);
 
             let guard = sender.lock().await;
             let sender = guard.as_ref().unwrap().clone();
-            sender.send(233).unwrap();
+            sender.send(epoch1).unwrap();
         }
 
         // wait max 5 seconds for the commit to be processed
@@ -1985,6 +2124,7 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].1, epoch1 as i64);
             assert_eq!(rows[0].2, "COMMITTED");
+            assert_eq!(rows[0].3, None);
         }
     }
 

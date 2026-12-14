@@ -24,11 +24,13 @@ use mysql_async::prelude::*;
 use mysql_common::params::Params;
 use mysql_common::value::Value;
 use risingwave_common::bail;
-use risingwave_common::catalog::{CDC_OFFSET_COLUMN_NAME, ColumnDesc, ColumnId, Field, Schema};
+use risingwave_common::catalog::{
+    CDC_OFFSET_COLUMN_NAME, CdcKeyComparison, ColumnDesc, ColumnId, Field, Schema,
+};
 use risingwave_common::row::OwnedRow;
 use risingwave_common::types::{DataType, Datum, Decimal, F32, ScalarImpl};
 use risingwave_common::util::iter_util::ZipEqFast;
-use sea_schema::mysql::def::{ColumnDefault, ColumnKey, ColumnType, NumericAttr};
+use sea_schema::mysql::def::{ColumnDefault, ColumnType, IndexInfo, NumericAttr};
 use sea_schema::mysql::discovery::SchemaDiscovery;
 use sea_schema::mysql::query::SchemaQueryBuilder;
 use sea_schema::sea_query::{Alias, IntoIden};
@@ -41,10 +43,11 @@ use crate::connector_common::SslMode;
 // Re-export SslMode for convenience
 pub use crate::connector_common::SslMode as MySqlSslMode;
 use crate::error::{ConnectorError, ConnectorResult};
+use crate::parser::mysql_row_to_owned_row_with_strict_pk;
 use crate::source::CdcTableSnapshotSplit;
 use crate::source::cdc::external::{
     CdcOffset, CdcOffsetParseFunc, CdcTableSnapshotSplitOption, DebeziumOffset,
-    ExternalTableConfig, ExternalTableReader, SchemaTableName, mysql_row_to_owned_row,
+    ExternalTableConfig, ExternalTableReader, SchemaTableName,
 };
 
 /// Build MySQL connection pool with proper SSL configuration.
@@ -125,6 +128,7 @@ impl MySqlOffset {
 pub struct MySqlExternalTable {
     column_descs: Vec<ColumnDesc>,
     pk_names: Vec<String>,
+    pk_comparisons: Vec<CdcKeyComparison>,
 }
 
 impl MySqlExternalTable {
@@ -154,10 +158,28 @@ impl MySqlExternalTable {
         let schema = Alias::new(config.database.as_str()).into_iden();
         let table = Alias::new(config.table.as_str()).into_iden();
         let columns = schema_discovery
-            .discover_columns(schema, table, &system_info)
+            .discover_columns(schema.clone(), table.clone(), &system_info)
             .await?;
+        let indexes = schema_discovery.discover_indexes(schema, table).await?;
+        let pk_names = primary_key_names(&indexes)
+            .ok_or_else(|| anyhow!("MySQL table doesn't define the primary key"))?;
+        let pk_comparisons = pk_names
+            .iter()
+            .map(|pk_name| {
+                let column = columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(pk_name))
+                    .ok_or_else(|| {
+                        anyhow!("primary key column `{pk_name}` not found in upstream MySQL schema")
+                    })?;
+                Ok(if mysql_type_is_unsigned_bigint(&column.col_type) {
+                    CdcKeyComparison::UnsignedInt64
+                } else {
+                    CdcKeyComparison::Native
+                })
+            })
+            .collect::<ConnectorResult<Vec<_>>>()?;
         let mut column_descs = vec![];
-        let mut pk_names = vec![];
         for col in columns {
             let data_type = mysql_type_to_rw_type(&col.col_type)?;
             // column name in mysql is case-insensitive, convert to lowercase
@@ -186,17 +208,12 @@ impl MySqlExternalTable {
             };
 
             column_descs.push(column_desc);
-            if matches!(col.key, ColumnKey::Primary) {
-                pk_names.push(col_name);
-            }
         }
 
-        if pk_names.is_empty() {
-            return Err(anyhow!("MySQL table doesn't define the primary key").into());
-        }
         Ok(Self {
             column_descs,
             pk_names,
+            pk_comparisons,
         })
     }
 
@@ -207,6 +224,62 @@ impl MySqlExternalTable {
     pub fn pk_names(&self) -> &Vec<String> {
         &self.pk_names
     }
+
+    pub fn pk_column_comparisons(
+        &self,
+        pk_names: &[String],
+    ) -> ConnectorResult<Vec<CdcKeyComparison>> {
+        pk_names
+            .iter()
+            .map(|pk_name| {
+                self.pk_names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(pk_name))
+                    .map(|idx| self.pk_comparisons[idx])
+                    .ok_or_else(|| {
+                        anyhow!("primary key column `{pk_name}` not found in upstream MySQL schema")
+                            .into()
+                    })
+            })
+            .collect()
+    }
+
+    pub async fn discover_pk_column_comparisons(
+        config: &ExternalTableConfig,
+        pk_names: &[String],
+    ) -> ConnectorResult<Vec<CdcKeyComparison>> {
+        let pool = build_mysql_connection_pool(
+            &config.host,
+            config.port.parse::<u16>().unwrap(),
+            &config.username,
+            &config.password,
+            &config.database,
+            config.ssl_mode.clone(),
+        );
+        let pk_infos = MySqlExternalTableReader::query_upstream_pk_infos(
+            &pool,
+            &config.database,
+            &config.table,
+        )
+        .await?;
+        pool.disconnect().await?;
+
+        pk_column_comparisons_from_infos(&pk_infos, pk_names)
+    }
+}
+
+fn primary_key_names(indexes: &[IndexInfo]) -> Option<Vec<String>> {
+    indexes
+        .iter()
+        .find(|index| index.name.eq_ignore_ascii_case("PRIMARY"))
+        .map(|index| {
+            index
+                .parts
+                .iter()
+                .map(|part| part.column.to_lowercase())
+                .collect()
+        })
+        .filter(|names: &Vec<_>| !names.is_empty())
 }
 
 fn derive_default_value(default: ColumnDefault, data_type: &DataType) -> ConnectorResult<Datum> {
@@ -262,15 +335,14 @@ pub fn type_name_to_mysql_type(ty_name: &str) -> Option<ColumnType> {
     // Debezium schema change message may include extra qualifiers, e.g. `BIGINT UNSIGNED`,
     // `BIGINT(20) UNSIGNED`, `INT UNSIGNED ZEROFILL`, etc.
     let ty = ty_name.trim().to_lowercase();
-    let base = ty
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .split('(')
-        .next()
-        .unwrap_or_default();
-    let is_unsigned = ty.contains("unsigned");
-    let is_zero_fill = ty.contains("zerofill");
+    let tokens = ty
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ','))
+        .filter(|token| !token.is_empty())
+        .collect_vec();
+    let base = tokens.first().copied().unwrap_or_default();
+    let second = tokens.get(1).copied();
+    let is_unsigned = tokens.contains(&"unsigned");
+    let is_zero_fill = tokens.contains(&"zerofill");
 
     let make_numeric_attr = || {
         let mut attr = NumericAttr::default();
@@ -283,20 +355,31 @@ pub fn type_name_to_mysql_type(ty_name: &str) -> Option<ColumnType> {
         attr
     };
 
+    match (base, second) {
+        ("character", Some("varying")) => return Some(ColumnType::Varchar(Default::default())),
+        ("double", Some("precision")) => return Some(ColumnType::Double(make_numeric_attr())),
+        ("long", Some("varchar")) => return Some(ColumnType::MediumText(Default::default())),
+        ("long", Some("varbinary")) => return Some(ColumnType::MediumBlob),
+        _ => {}
+    }
+
     match base {
+        "serial" => Some(ColumnType::Serial),
         "bit" => Some(ColumnType::Bit(make_numeric_attr())),
-        "tinyint" => Some(ColumnType::TinyInt(make_numeric_attr())),
-        "smallint" => Some(ColumnType::SmallInt(make_numeric_attr())),
-        "mediumint" => Some(ColumnType::MediumInt(make_numeric_attr())),
-        "int" => Some(ColumnType::Int(make_numeric_attr())),
-        "bigint" => Some(ColumnType::BigInt(make_numeric_attr())),
-        "decimal" => Some(ColumnType::Decimal(make_numeric_attr())),
-        "float" => Some(ColumnType::Float(make_numeric_attr())),
-        "double" => Some(ColumnType::Double(make_numeric_attr())),
+        "tinyint" | "int1" => Some(ColumnType::TinyInt(make_numeric_attr())),
+        "bool" | "boolean" => Some(ColumnType::Bool),
+        "smallint" | "int2" => Some(ColumnType::SmallInt(make_numeric_attr())),
+        "mediumint" | "middleint" | "int3" => Some(ColumnType::MediumInt(make_numeric_attr())),
+        "int" | "integer" | "int4" => Some(ColumnType::Int(make_numeric_attr())),
+        "bigint" | "int8" => Some(ColumnType::BigInt(make_numeric_attr())),
+        "decimal" | "dec" | "fixed" | "numeric" => Some(ColumnType::Decimal(make_numeric_attr())),
+        "float" | "float4" => Some(ColumnType::Float(make_numeric_attr())),
+        "double" | "float8" | "real" => Some(ColumnType::Double(make_numeric_attr())),
         "time" => Some(ColumnType::Time(Default::default())),
         "datetime" => Some(ColumnType::DateTime(Default::default())),
         "timestamp" => Some(ColumnType::Timestamp(Default::default())),
-        "char" => Some(ColumnType::Char(Default::default())),
+        "year" => Some(ColumnType::Year),
+        "char" | "character" => Some(ColumnType::Char(Default::default())),
         "nchar" => Some(ColumnType::NChar(Default::default())),
         "varchar" => Some(ColumnType::Varchar(Default::default())),
         "nvarchar" => Some(ColumnType::NVarchar(Default::default())),
@@ -314,7 +397,6 @@ pub fn type_name_to_mysql_type(ty_name: &str) -> Option<ColumnType> {
         "set" => Some(ColumnType::Set(Default::default())),
         "json" => Some(ColumnType::Json),
         "date" => Some(ColumnType::Date),
-        "bool" => Some(ColumnType::Bool),
         "geometry" => Some(ColumnType::Geometry(Default::default())),
         "point" => Some(ColumnType::Point(Default::default())),
         "linestring" => Some(ColumnType::LineString(Default::default())),
@@ -327,9 +409,45 @@ pub fn type_name_to_mysql_type(ty_name: &str) -> Option<ColumnType> {
     }
 }
 
+fn mysql_type_is_unsigned_bigint(col_type: &ColumnType) -> bool {
+    match col_type {
+        // MySQL SERIAL is an alias for BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE.
+        ColumnType::Serial => true,
+        ColumnType::BigInt(attr) => attr.unsigned == Some(true),
+        _ => false,
+    }
+}
+
+fn pk_column_comparisons_from_infos(
+    pk_infos: &[(String, ColumnType)],
+    pk_names: &[String],
+) -> ConnectorResult<Vec<CdcKeyComparison>> {
+    pk_names
+        .iter()
+        .map(|pk_name| {
+            pk_infos
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(pk_name))
+                .map(|(_, col_type)| {
+                    if mysql_type_is_unsigned_bigint(col_type) {
+                        CdcKeyComparison::UnsignedInt64
+                    } else {
+                        CdcKeyComparison::Native
+                    }
+                })
+                .ok_or_else(|| {
+                    anyhow!(
+                        "primary key column `{pk_name}` not found in upstream MySQL primary key info"
+                    )
+                    .into()
+                })
+        })
+        .collect()
+}
+
 pub fn mysql_type_to_rw_type(col_type: &ColumnType) -> ConnectorResult<DataType> {
     let dtype = match col_type {
-        ColumnType::Serial => DataType::Int32,
+        ColumnType::Serial => DataType::Decimal,
         ColumnType::Bit(attr) => {
             if let Some(1) = attr.maximum {
                 DataType::Boolean
@@ -424,9 +542,10 @@ pub fn mysql_type_to_rw_type(col_type: &ColumnType) -> ConnectorResult<DataType>
 
 pub struct MySqlExternalTableReader {
     rw_schema: Schema,
+    pk_indices: Vec<usize>,
     field_names: String,
     pool: mysql_async::Pool,
-    upstream_mysql_pk_infos: Vec<(String, String)>, // (column_name, column_type)
+    upstream_mysql_pk_infos: Vec<(String, ColumnType)>, // (column_name, column_type)
     mysql_version: (u8, u8),
     is_mariadb: bool,
 }
@@ -521,7 +640,11 @@ impl MySqlExternalTableReader {
         major > 8 || (major == 8 && minor >= 4)
     }
 
-    pub async fn new(config: ExternalTableConfig, rw_schema: Schema) -> ConnectorResult<Self> {
+    pub async fn new(
+        config: ExternalTableConfig,
+        rw_schema: Schema,
+        pk_indices: Vec<usize>,
+    ) -> ConnectorResult<Self> {
         let database = config.database.clone();
         let table = config.table.clone();
         let pool = build_mysql_connection_pool(
@@ -555,6 +678,7 @@ impl MySqlExternalTableReader {
 
         Ok(Self {
             rw_schema,
+            pk_indices,
             field_names,
             pool,
             upstream_mysql_pk_infos,
@@ -565,7 +689,11 @@ impl MySqlExternalTableReader {
 
     pub fn get_normalized_table_name(table_name: &SchemaTableName) -> String {
         // schema name is the database name in mysql
-        format!("`{}`.`{}`", table_name.schema_name, table_name.table_name)
+        format!(
+            "`{}`.`{}`",
+            table_name.schema_name.replace('`', "``"),
+            table_name.table_name.replace('`', "``")
+        )
     }
 
     pub fn get_cdc_offset_parser() -> CdcOffsetParseFunc {
@@ -581,26 +709,25 @@ impl MySqlExternalTableReader {
         pool: &mysql_async::Pool,
         database: &str,
         table: &str,
-    ) -> ConnectorResult<Vec<(String, String)>> {
+    ) -> ConnectorResult<Vec<(String, ColumnType)>> {
         let mut conn = pool.get_conn().await?;
 
-        // Query primary key columns and their data types
-        let sql = format!(
-            "SELECT COLUMN_NAME, COLUMN_TYPE
+        // Query primary key columns and their data types.
+        let sql = "SELECT COLUMN_NAME, COLUMN_TYPE
             FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE TABLE_SCHEMA = '{}'
-            AND TABLE_NAME = '{}'
+            WHERE TABLE_SCHEMA = ?
+            AND TABLE_NAME = ?
             AND COLUMN_KEY = 'PRI'
-            ORDER BY ORDINAL_POSITION",
-            database, table
-        );
+            ORDER BY ORDINAL_POSITION";
 
-        let rs = conn.query::<mysql_async::Row, _>(sql).await?;
+        let rs: Vec<mysql_async::Row> = conn.exec(sql, (database, table)).await?;
 
         let mut column_infos = Vec::new();
         for row in &rs {
             let column_name: String = row.get(0).unwrap();
             let column_type: String = row.get(1).unwrap();
+            let column_type =
+                type_name_to_mysql_type(&column_type).unwrap_or(ColumnType::Unknown(column_type));
             column_infos.push((column_name, column_type));
         }
 
@@ -609,13 +736,30 @@ impl MySqlExternalTableReader {
         Ok(column_infos)
     }
 
-    /// Check if a column is unsigned type
-    fn is_unsigned_type(&self, column_name: &str) -> bool {
+    /// Check whether a column is `BIGINT UNSIGNED`.
+    ///
+    /// Frontend up-casts narrower unsigned integer types, and non-integer unsigned types
+    /// (`FLOAT`/`DOUBLE`/`DECIMAL UNSIGNED`) keep their own comparison semantics. Only
+    /// `BIGINT UNSIGNED` can be represented as a negative `i64` in RisingWave and needs
+    /// unsigned `u64` comparison/conversion.
+    fn needs_unsigned_i64_compare(&self, column_name: &str) -> ConnectorResult<bool> {
         self.upstream_mysql_pk_infos
             .iter()
-            .find(|(col_name, _)| col_name == column_name)
-            .map(|(_, col_type)| col_type.to_lowercase().contains("unsigned"))
-            .unwrap_or(false)
+            .find(|(col_name, _)| col_name.eq_ignore_ascii_case(column_name))
+            .map(|(_, col_type)| mysql_type_is_unsigned_bigint(col_type))
+            .ok_or_else(|| {
+                anyhow!(
+                    "primary key column `{column_name}` not found in upstream MySQL primary key info"
+                )
+                .into()
+            })
+    }
+
+    pub(crate) fn pk_column_comparisons(
+        &self,
+        pk_names: &[String],
+    ) -> ConnectorResult<Vec<CdcKeyComparison>> {
+        pk_column_comparisons_from_infos(&self.upstream_mysql_pk_infos, pk_names)
     }
 
     /// Convert negative i64 to unsigned u64 based on column type
@@ -667,8 +811,9 @@ impl MySqlExternalTableReader {
             // fill in start primary key params
             let params: Vec<_> = primary_keys
                 .iter()
+                .enumerate()
                 .zip_eq_fast(start_pk_row.into_iter())
-                .map(|(pk, datum)| {
+                .map(|((idx, pk), datum)| {
                     if let Some(value) = datum {
                         let ty = field_map.get(pk.as_str()).unwrap();
                         let val = match ty {
@@ -677,7 +822,7 @@ impl MySqlExternalTableReader {
                             DataType::Int32 => Value::from(value.into_int32()),
                             DataType::Int64 => {
                                 let int64_val = value.into_int64();
-                                if int64_val < 0 && self.is_unsigned_type(pk.as_str()) {
+                                if int64_val < 0 && self.needs_unsigned_i64_compare(pk.as_str())? {
                                     Value::from(self.convert_negative_to_unsigned(int64_val))
                                 } else {
                                     Value::from(int64_val)
@@ -700,7 +845,7 @@ impl MySqlExternalTableReader {
                             }
                             _ => bail!("unsupported primary key data type: {}", ty),
                         };
-                        ConnectorResult::Ok((pk.to_lowercase(), val))
+                        ConnectorResult::Ok((format!("p{}", idx), val))
                     } else {
                         bail!("primary key {} cannot be null", pk);
                     }
@@ -716,7 +861,8 @@ impl MySqlExternalTableReader {
             let row_stream = rs_stream.map(|row| {
                 // convert mysql row into OwnedRow
                 let mut row = row?;
-                Ok::<_, ConnectorError>(mysql_row_to_owned_row(&mut row, &self.rw_schema))
+                mysql_row_to_owned_row_with_strict_pk(&mut row, &self.rw_schema, &self.pk_indices)
+                    .map_err(ConnectorError::from)
             });
             pin_mut!(row_stream);
             #[for_await]
@@ -729,7 +875,8 @@ impl MySqlExternalTableReader {
             let row_stream = rs_stream.map(|row| {
                 // convert mysql row into OwnedRow
                 let mut row = row?;
-                Ok::<_, ConnectorError>(mysql_row_to_owned_row(&mut row, &self.rw_schema))
+                mysql_row_to_owned_row_with_strict_pk(&mut row, &self.rw_schema, &self.pk_indices)
+                    .map_err(ConnectorError::from)
             });
             pin_mut!(row_stream);
             #[for_await]
@@ -747,34 +894,22 @@ impl MySqlExternalTableReader {
     fn filter_expression(columns: &[String]) -> String {
         let mut conditions = vec![];
         // push the first condition
-        conditions.push(format!(
-            "({} > :{})",
-            Self::quote_column(&columns[0]),
-            columns[0].to_lowercase()
-        ));
+        conditions.push(format!("({} > :p0)", Self::quote_column(&columns[0])));
         for i in 2..=columns.len() {
             // '=' condition
             let mut condition = String::new();
             for (j, col) in columns.iter().enumerate().take(i - 1) {
                 if j == 0 {
-                    condition.push_str(&format!(
-                        "({} = :{})",
-                        Self::quote_column(col),
-                        col.to_lowercase()
-                    ));
+                    condition.push_str(&format!("({} = :p{})", Self::quote_column(col), j));
                 } else {
-                    condition.push_str(&format!(
-                        " AND ({} = :{})",
-                        Self::quote_column(col),
-                        col.to_lowercase()
-                    ));
+                    condition.push_str(&format!(" AND ({} = :p{})", Self::quote_column(col), j));
                 }
             }
             // '>' condition
             condition.push_str(&format!(
-                " AND ({} > :{})",
+                " AND ({} > :p{})",
                 Self::quote_column(&columns[i - 1]),
-                columns[i - 1].to_lowercase()
+                i - 1
             ));
             conditions.push(format!("({})", condition));
         }
@@ -786,7 +921,7 @@ impl MySqlExternalTableReader {
     }
 
     fn quote_column(column: &str) -> String {
-        format!("`{}`", column)
+        format!("`{}`", column.replace('`', "``"))
     }
 }
 
@@ -797,14 +932,186 @@ mod tests {
     use futures::pin_mut;
     use futures_async_stream::for_await;
     use maplit::{convert_args, hashmap};
-    use risingwave_common::catalog::{ColumnDesc, ColumnId, Field, Schema};
+    use risingwave_common::catalog::{CdcKeyComparison, ColumnDesc, ColumnId, Field, Schema};
     use risingwave_common::types::DataType;
+    use sea_schema::mysql::def::{ColumnType, IndexInfo, IndexOrder, IndexPart, IndexType};
 
+    use super::{
+        mysql_type_is_unsigned_bigint, mysql_type_to_rw_type, pk_column_comparisons_from_infos,
+        primary_key_names, type_name_to_mysql_type,
+    };
     use crate::source::cdc::external::mysql::MySqlExternalTable;
     use crate::source::cdc::external::{
         CdcOffset, ExternalTableConfig, ExternalTableReader, MySqlExternalTableReader, MySqlOffset,
         SchemaTableName,
     };
+
+    fn parse_mysql_type_name(ty_name: &str) -> ColumnType {
+        type_name_to_mysql_type(ty_name).unwrap()
+    }
+
+    #[test]
+    fn test_primary_key_names_preserve_index_order() {
+        let indexes = vec![IndexInfo {
+            unique: true,
+            name: "PRIMARY".to_owned(),
+            parts: ["RelatedID", "TypeID", "ClientID"]
+                .into_iter()
+                .map(|column| IndexPart {
+                    column: column.to_owned(),
+                    order: IndexOrder::Ascending,
+                    sub_part: None,
+                })
+                .collect(),
+            nullable: false,
+            idx_type: IndexType::BTree,
+            comment: String::new(),
+            functional: false,
+        }];
+
+        assert_eq!(
+            primary_key_names(&indexes),
+            Some(vec![
+                "relatedid".to_owned(),
+                "typeid".to_owned(),
+                "clientid".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_pk_column_comparisons_follow_requested_order() {
+        let table = MySqlExternalTable {
+            column_descs: vec![],
+            pk_names: vec!["signed_id".to_owned(), "unsigned_id".to_owned()],
+            pk_comparisons: vec![CdcKeyComparison::Native, CdcKeyComparison::UnsignedInt64],
+        };
+
+        assert_eq!(
+            table
+                .pk_column_comparisons(&["UNSIGNED_ID".to_owned(), "SIGNED_ID".to_owned(),])
+                .unwrap(),
+            vec![CdcKeyComparison::UnsignedInt64, CdcKeyComparison::Native,]
+        );
+    }
+
+    #[test]
+    fn test_reader_pk_column_comparisons_follow_requested_order() {
+        let pk_infos = vec![
+            ("Signed_ID".to_owned(), parse_mysql_type_name("BIGINT")),
+            (
+                "Unsigned_ID".to_owned(),
+                parse_mysql_type_name("BIGINT UNSIGNED"),
+            ),
+            (
+                "Narrow_Unsigned".to_owned(),
+                parse_mysql_type_name("INTEGER UNSIGNED"),
+            ),
+        ];
+
+        assert_eq!(
+            pk_column_comparisons_from_infos(
+                &pk_infos,
+                &[
+                    "UNSIGNED_id".to_owned(),
+                    "signed_id".to_owned(),
+                    "narrow_unsigned".to_owned(),
+                ],
+            )
+            .unwrap(),
+            vec![
+                CdcKeyComparison::UnsignedInt64,
+                CdcKeyComparison::Native,
+                CdcKeyComparison::Native,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_mysql_unsigned_bigint_type_detection() {
+        for ty_name in [
+            "SERIAL",
+            "BIGINT UNSIGNED",
+            "BIGINT(20) UNSIGNED",
+            "BIGINT UNSIGNED ZEROFILL",
+            "INT8 UNSIGNED",
+        ] {
+            assert!(
+                mysql_type_is_unsigned_bigint(&parse_mysql_type_name(ty_name)),
+                "{ty_name}"
+            );
+        }
+
+        for ty_name in [
+            "BIGINT",
+            "INTEGER UNSIGNED",
+            "INT4 UNSIGNED",
+            "MEDIUMINT UNSIGNED",
+            "DECIMAL UNSIGNED",
+            "FLOAT8 UNSIGNED",
+        ] {
+            assert!(
+                !mysql_type_is_unsigned_bigint(&parse_mysql_type_name(ty_name)),
+                "{ty_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mysql_type_aliases() {
+        assert!(matches!(
+            parse_mysql_type_name("INTEGER UNSIGNED"),
+            ColumnType::Int(attr) if attr.unsigned == Some(true)
+        ));
+        assert!(matches!(
+            parse_mysql_type_name("INT1 UNSIGNED"),
+            ColumnType::TinyInt(attr) if attr.unsigned == Some(true)
+        ));
+        assert!(matches!(
+            parse_mysql_type_name("INT2 UNSIGNED"),
+            ColumnType::SmallInt(attr) if attr.unsigned == Some(true)
+        ));
+        assert!(matches!(
+            parse_mysql_type_name("INT3 UNSIGNED"),
+            ColumnType::MediumInt(attr) if attr.unsigned == Some(true)
+        ));
+        assert!(matches!(
+            parse_mysql_type_name("INT4 UNSIGNED"),
+            ColumnType::Int(attr) if attr.unsigned == Some(true)
+        ));
+        assert!(matches!(
+            parse_mysql_type_name("INT8 UNSIGNED"),
+            ColumnType::BigInt(attr) if attr.unsigned == Some(true)
+        ));
+        assert!(matches!(
+            parse_mysql_type_name("MIDDLEINT"),
+            ColumnType::MediumInt(_)
+        ));
+        assert!(matches!(
+            parse_mysql_type_name("NUMERIC"),
+            ColumnType::Decimal(_)
+        ));
+        assert!(matches!(
+            parse_mysql_type_name("CHARACTER VARYING(64)"),
+            ColumnType::Varchar(_)
+        ));
+        assert!(matches!(
+            parse_mysql_type_name("LONG VARBINARY"),
+            ColumnType::MediumBlob
+        ));
+    }
+
+    #[test]
+    fn test_mysql_serial_maps_as_unsigned_bigint() {
+        let col_type = parse_mysql_type_name("SERIAL");
+        assert!(mysql_type_is_unsigned_bigint(&col_type));
+
+        let serial_type = mysql_type_to_rw_type(&col_type).unwrap();
+        let unsigned_bigint_type =
+            mysql_type_to_rw_type(&parse_mysql_type_name("BIGINT UNSIGNED")).unwrap();
+        assert_eq!(serial_type, DataType::Decimal);
+        assert_eq!(serial_type, unsigned_bigint_type);
+    }
 
     #[ignore]
     #[tokio::test]
@@ -821,6 +1128,7 @@ mod tests {
             ssl_mode: Default::default(),
             ssl_root_cert: None,
             encrypt: "false".to_owned(),
+            bypass_pk_order_validation: false,
         };
 
         let table = MySqlExternalTable::connect(config).await.unwrap();
@@ -832,13 +1140,13 @@ mod tests {
     fn test_mysql_filter_expr() {
         let cols = vec!["id".to_owned()];
         let expr = MySqlExternalTableReader::filter_expression(&cols);
-        assert_eq!(expr, "(`id` > :id)");
+        assert_eq!(expr, "(`id` > :p0)");
 
         let cols = vec!["aa".to_owned(), "bb".to_owned(), "cc".to_owned()];
         let expr = MySqlExternalTableReader::filter_expression(&cols);
         assert_eq!(
             expr,
-            "(`aa` > :aa) OR ((`aa` = :aa) AND (`bb` > :bb)) OR ((`aa` = :aa) AND (`bb` = :bb) AND (`cc` > :cc))"
+            "(`aa` > :p0) OR ((`aa` = :p0) AND (`bb` > :p1)) OR ((`aa` = :p0) AND (`bb` = :p1) AND (`cc` > :p2))"
         );
     }
 
@@ -886,7 +1194,7 @@ mod tests {
         let config =
             serde_json::from_value::<ExternalTableConfig>(serde_json::to_value(props).unwrap())
                 .unwrap();
-        let reader = MySqlExternalTableReader::new(config, rw_schema)
+        let reader = MySqlExternalTableReader::new(config, rw_schema, vec![0])
             .await
             .unwrap();
         let offset = reader.current_cdc_offset().await.unwrap();

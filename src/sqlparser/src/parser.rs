@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use ddl::WebhookSourceInfo;
+use ddl::{AlterRateLimit, AlterRateLimitType, WebhookSourceInfo};
 use itertools::Itertools;
 use tracing::{debug, instrument};
 use winnow::combinator::{
@@ -1383,11 +1383,11 @@ impl Parser<'_> {
                     } else if self.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
                         Ok(Expr::IsNotNull(Box::new(expr)))
                     } else if self.parse_keywords(&[Keyword::DISTINCT, Keyword::FROM]) {
-                        let expr2 = self.parse_expr()?;
+                        let expr2 = self.parse_is_distinct_from_rhs()?;
                         Ok(Expr::IsDistinctFrom(Box::new(expr), Box::new(expr2)))
                     } else if self.parse_keywords(&[Keyword::NOT, Keyword::DISTINCT, Keyword::FROM])
                     {
-                        let expr2 = self.parse_expr()?;
+                        let expr2 = self.parse_is_distinct_from_rhs()?;
                         Ok(Expr::IsNotDistinctFrom(Box::new(expr), Box::new(expr2)))
                     } else {
                         let negated = self.parse_keyword(Keyword::NOT);
@@ -1567,6 +1567,20 @@ impl Parser<'_> {
         } else {
             Ok(new_expr)
         }
+    }
+
+    /// Parses the right operand of `IS [NOT] DISTINCT FROM`.
+    ///
+    /// Like PostgreSQL, where `IS` is non-associative, rejects another `IS`, `ISNULL`, or
+    /// `NOTNULL` right after the operand.
+    fn parse_is_distinct_from_rhs(&mut self) -> ModalResult<Expr> {
+        let expr = self.parse_subexpr(Precedence::Is)?;
+
+        if self.get_next_precedence()? == Precedence::Is {
+            parser_err!("syntax error at or near {}", self.peek_token().token);
+        }
+
+        Ok(expr)
     }
 
     /// Parses the optional constraints following the `IS [NOT] JSON` predicate
@@ -2147,9 +2161,28 @@ impl Parser<'_> {
             parser_err!("CDC source cannot define columns and constraints");
         }
 
-        // row format for nexmark source must be native
-        // default row format for datagen source is native
-        let format_encode = self.parse_format_encode_with_connector(&connector, cdc_source_job)?;
+        let cdc_table_info = if self.parse_keyword(Keyword::FROM) {
+            let source_name = self.parse_object_name()?;
+            self.expect_keyword(Keyword::TABLE)?;
+            let external_table_name = self.parse_literal_string()?;
+            Some(CdcTableInfo {
+                source_name,
+                external_table_name,
+            })
+        } else {
+            None
+        };
+
+        // A CDC table source reuses the schema of an upstream shared CDC source and therefore has
+        // no FORMAT/ENCODE clause. Keep a native placeholder to avoid making the existing AST field
+        // optional; the frontend ignores it for this source kind.
+        let format_encode = if cdc_table_info.is_some() {
+            FormatEncodeOptions::native().into()
+        } else {
+            // row format for nexmark source must be native
+            // default row format for datagen source is native
+            self.parse_format_encode_with_connector(&connector, cdc_source_job)?
+        };
 
         let stmt = CreateSourceStatement {
             temporary,
@@ -2162,6 +2195,7 @@ impl Parser<'_> {
             format_encode,
             source_watermarks,
             include_column_options: include_options,
+            cdc_table_info,
         };
 
         Ok(Statement::CreateSource { stmt })
@@ -3374,12 +3408,8 @@ impl Parser<'_> {
                     parallelism: value,
                     deferred,
                 }
-            } else if let Some(rate_limit) = self.parse_alter_source_rate_limit(true)? {
-                AlterTableOperation::SetSourceRateLimit { rate_limit }
-            } else if let Some(rate_limit) = self.parse_alter_backfill_rate_limit()? {
-                AlterTableOperation::SetBackfillRateLimit { rate_limit }
-            } else if let Some(rate_limit) = self.parse_alter_dml_rate_limit()? {
-                AlterTableOperation::SetDmlRateLimit { rate_limit }
+            } else if let Some(rate_limit) = self.parse_alter_rate_limit()? {
+                AlterTableOperation::AlterRateLimit(rate_limit)
             } else if self.parse_keyword(Keyword::CONFIG) {
                 let entries = self.parse_options()?;
                 AlterTableOperation::SetConfig { entries }
@@ -3471,71 +3501,37 @@ impl Parser<'_> {
         })
     }
 
-    /// BACKFILL_RATE_LIMIT = default | NUMBER
-    /// BACKFILL_RATE_LIMIT TO default | NUMBER
-    pub fn parse_alter_backfill_rate_limit(&mut self) -> ModalResult<Option<i32>> {
-        if !self.parse_word("BACKFILL_RATE_LIMIT") {
-            return Ok(None);
-        }
+    fn parse_rate_limit_value(&mut self) -> ModalResult<i32> {
         if self.expect_keyword(Keyword::TO).is_err() && self.expect_token(&Token::Eq).is_err() {
-            return self.expected("TO or = after ALTER TABLE SET BACKFILL_RATE_LIMIT");
+            return self.expected("TO or = after rate limit");
         }
-        let rate_limit = if self.parse_keyword(Keyword::DEFAULT) {
-            -1
+        if self.parse_keyword(Keyword::DEFAULT) {
+            return Ok(-1);
+        }
+        let s = self.parse_number_value()?;
+        if let Ok(n) = s.parse::<i32>() {
+            Ok(n)
         } else {
-            let s = self.parse_number_value()?;
-            if let Ok(n) = s.parse::<i32>() {
-                n
-            } else {
-                return self.expected("number or DEFAULT");
-            }
-        };
-        Ok(Some(rate_limit))
+            self.expected("number or DEFAULT")
+        }
     }
 
-    /// DML_RATE_LIMIT = default | NUMBER
-    /// DML_RATE_LIMIT TO default | NUMBER
-    pub fn parse_alter_dml_rate_limit(&mut self) -> ModalResult<Option<i32>> {
-        if !self.parse_word("DML_RATE_LIMIT") {
-            return Ok(None);
-        }
-        if self.expect_keyword(Keyword::TO).is_err() && self.expect_token(&Token::Eq).is_err() {
-            return self.expected("TO or = after ALTER TABLE SET DML_RATE_LIMIT");
-        }
-        let rate_limit = if self.parse_keyword(Keyword::DEFAULT) {
-            -1
-        } else {
-            let s = self.parse_number_value()?;
-            if let Ok(n) = s.parse::<i32>() {
-                n
-            } else {
-                return self.expected("number or DEFAULT");
+    pub fn parse_alter_rate_limit(&mut self) -> ModalResult<Option<AlterRateLimit>> {
+        for rate_limit_type in [
+            AlterRateLimitType::Source,
+            AlterRateLimitType::Backfill,
+            AlterRateLimitType::Dml,
+            AlterRateLimitType::Sink,
+        ] {
+            if self.parse_word(rate_limit_type.as_str()) {
+                let rate_limit = self.parse_rate_limit_value()?;
+                return Ok(Some(AlterRateLimit {
+                    rate_limit_type,
+                    rate_limit,
+                }));
             }
-        };
-        Ok(Some(rate_limit))
-    }
-
-    /// SOURCE_RATE_LIMIT = default | NUMBER
-    /// SOURCE_RATE_LIMIT TO default | NUMBER
-    pub fn parse_alter_source_rate_limit(&mut self, is_table: bool) -> ModalResult<Option<i32>> {
-        if !self.parse_word("SOURCE_RATE_LIMIT") {
-            return Ok(None);
         }
-        if self.expect_keyword(Keyword::TO).is_err() && self.expect_token(&Token::Eq).is_err() {
-            let ddl = if is_table { "TABLE" } else { "SOURCE" };
-            return self.expected(&format!("TO or = after ALTER {ddl} SET SOURCE_RATE_LIMIT"));
-        }
-        let rate_limit = if self.parse_keyword(Keyword::DEFAULT) {
-            -1
-        } else {
-            let s = self.parse_number_value()?;
-            if let Ok(n) = s.parse::<i32>() {
-                n
-            } else {
-                return self.expected("number or DEFAULT");
-            }
-        };
-        Ok(Some(rate_limit))
+        Ok(None)
     }
 
     pub fn parse_alter_index(&mut self) -> ModalResult<Statement> {
@@ -3704,10 +3700,8 @@ impl Parser<'_> {
                     resource_group: Some(value),
                     deferred,
                 }
-            } else if materialized
-                && let Some(rate_limit) = self.parse_alter_backfill_rate_limit()?
-            {
-                AlterViewOperation::SetBackfillRateLimit { rate_limit }
+            } else if let Some(rate_limit) = self.parse_alter_rate_limit()? {
+                AlterViewOperation::AlterRateLimit(rate_limit)
             } else if self.parse_keyword(Keyword::CONFIG) && materialized {
                 let entries = self.parse_options()?;
                 AlterViewOperation::SetConfig { entries }
@@ -3742,28 +3736,6 @@ impl Parser<'_> {
             name: view_name,
             operation,
         })
-    }
-
-    /// SINK_RATE_LIMIT = default | NUMBER
-    /// SINK_RATE_LIMIT TO default | NUMBER
-    pub fn parse_alter_sink_rate_limit(&mut self) -> ModalResult<Option<i32>> {
-        if !self.parse_word("SINK_RATE_LIMIT") {
-            return Ok(None);
-        }
-        if self.expect_keyword(Keyword::TO).is_err() && self.expect_token(&Token::Eq).is_err() {
-            return self.expected("TO or = after ALTER SINK SET SINK_RATE_LIMIT");
-        }
-        let rate_limit = if self.parse_keyword(Keyword::DEFAULT) {
-            -1
-        } else {
-            let s = self.parse_number_value()?;
-            if let Ok(n) = s.parse::<i32>() {
-                n
-            } else {
-                return self.expected("number or DEFAULT");
-            }
-        };
-        Ok(Some(rate_limit))
     }
 
     pub fn parse_alter_sink(&mut self) -> ModalResult<Statement> {
@@ -3831,10 +3803,8 @@ impl Parser<'_> {
                     resource_group: Some(value),
                     deferred,
                 }
-            } else if let Some(rate_limit) = self.parse_alter_sink_rate_limit()? {
-                AlterSinkOperation::SetSinkRateLimit { rate_limit }
-            } else if let Some(rate_limit) = self.parse_alter_backfill_rate_limit()? {
-                AlterSinkOperation::SetBackfillRateLimit { rate_limit }
+            } else if let Some(rate_limit) = self.parse_alter_rate_limit()? {
+                AlterSinkOperation::AlterRateLimit(rate_limit)
             } else if self.parse_keyword(Keyword::CONFIG) {
                 let entries = self.parse_options()?;
                 AlterSinkOperation::SetConfig { entries }
@@ -3947,8 +3917,8 @@ impl Parser<'_> {
                 AlterSourceOperation::SetSchema {
                     new_schema_name: schema_name,
                 }
-            } else if let Some(rate_limit) = self.parse_alter_source_rate_limit(false)? {
-                AlterSourceOperation::SetSourceRateLimit { rate_limit }
+            } else if let Some(rate_limit) = self.parse_alter_rate_limit()? {
+                AlterSourceOperation::AlterRateLimit(rate_limit)
             } else if self.parse_keyword(Keyword::PARALLELISM) {
                 if self.expect_keyword(Keyword::TO).is_err()
                     && self.expect_token(&Token::Eq).is_err()
@@ -4139,7 +4109,7 @@ impl Parser<'_> {
             AlterFragmentOperation::SetParallelism { parallelism }
         } else {
             let rate_limit = self.parse_alter_fragment_rate_limit()?;
-            AlterFragmentOperation::AlterBackfillRateLimit { rate_limit }
+            AlterFragmentOperation::AlterRateLimit(rate_limit)
         };
         Ok(Statement::AlterFragment {
             fragment_ids,
@@ -4169,24 +4139,19 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_alter_fragment_rate_limit(&mut self) -> ModalResult<i32> {
-        if !self.parse_word("RATE_LIMIT") {
-            return self.expected("expected RATE_LIMIT after SET");
+    fn parse_alter_fragment_rate_limit(&mut self) -> ModalResult<AlterRateLimit> {
+        if self.parse_word("RATE_LIMIT") {
+            let rate_limit = self.parse_rate_limit_value()?;
+            return Ok(AlterRateLimit {
+                rate_limit_type: AlterRateLimitType::Backfill,
+                rate_limit,
+            });
         }
-        if self.expect_keyword(Keyword::TO).is_err() && self.expect_token(&Token::Eq).is_err() {
-            return self.expected("TO or = after RATE_LIMIT");
-        }
-        let rate_limit = if self.parse_keyword(Keyword::DEFAULT) {
-            -1
+        if let Some(rate_limit) = self.parse_alter_rate_limit()? {
+            Ok(rate_limit)
         } else {
-            let s = self.parse_number_value()?;
-            if let Ok(n) = s.parse::<i32>() {
-                n
-            } else {
-                return self.expected("number or DEFAULT");
-            }
-        };
-        Ok(rate_limit)
+            self.expected("expected rate limit after SET")
+        }
     }
 
     /// Parse a copy statement
@@ -4464,6 +4429,9 @@ impl Parser<'_> {
         &mut self,
         reserved_kwds: &[Keyword],
     ) -> ModalResult<Option<TableAlias>> {
+        if self.peek_broadcast_join() {
+            return Ok(None);
+        }
         match self.parse_optional_alias(reserved_kwds)? {
             Some(name) => {
                 let columns = self.parse_parenthesized_column_list(Optional)?;
@@ -4995,7 +4963,13 @@ impl Parser<'_> {
                     parser_err!("Expected 'changelog' but found '{}'", changelog);
                 }
                 self.expect_keyword(Keyword::FROM)?;
-                Ok(CteInner::ChangeLog(self.parse_object_name()?))
+                let from = self.parse_object_name()?;
+                let key = self
+                    .parse_keyword(Keyword::KEY)
+                    .then(|| self.parse_parenthesized_column_list(Mandatory))
+                    .transpose()?;
+
+                Ok(CteInner::ChangeLog { from, key })
             }
         }
     }
@@ -5492,6 +5466,7 @@ impl Parser<'_> {
         // a table alias.
         let mut joins = vec![];
         loop {
+            let join_checkpoint = *self;
             let join = if self.parse_keyword(Keyword::CROSS) {
                 let join_operator = if self.parse_keyword(Keyword::JOIN) {
                     JoinOperator::CrossJoin
@@ -5503,6 +5478,10 @@ impl Parser<'_> {
                     join_operator,
                 }
             } else {
+                let broadcast = self.peek_broadcast_join();
+                if broadcast {
+                    let _ = self.next_token();
+                }
                 let (natural, asof) =
                     match self.parse_one_of_keywords(&[Keyword::NATURAL, Keyword::ASOF]) {
                         Some(Keyword::NATURAL) => (true, false),
@@ -5558,11 +5537,38 @@ impl Parser<'_> {
                     _ if asof => {
                         return self.expected("a join type after ASOF");
                     }
+                    _ if broadcast => {
+                        return self.expected_at(join_checkpoint, "a join type after BROADCAST");
+                    }
                     _ => break,
                 };
-                let relation = self.parse_table_factor()?;
+                let mut relation = self.parse_table_factor()?;
                 let join_constraint = self.parse_join_constraint(natural)?;
                 let join_operator = join_operator_type(join_constraint);
+                if broadcast {
+                    if !matches!(
+                        join_operator,
+                        JoinOperator::Inner(_) | JoinOperator::LeftOuter(_)
+                    ) {
+                        return self.expected_at(
+                            join_checkpoint,
+                            "INNER or LEFT temporal join after BROADCAST",
+                        );
+                    }
+                    match &mut relation {
+                        TableFactor::Table {
+                            as_of: Some(as_of), ..
+                        } if matches!(as_of, AsOf::ProcessTime) => {
+                            *as_of = AsOf::ProcessTimeBroadcast;
+                        }
+                        _ => {
+                            return self.expected_at(
+                                join_checkpoint,
+                                "a table with FOR SYSTEM_TIME AS OF PROCTIME() after BROADCAST JOIN",
+                            );
+                        }
+                    }
+                }
                 let need_constraint = match join_operator {
                     JoinOperator::Inner(JoinConstraint::None) => Some("INNER JOIN"),
                     JoinOperator::AsOfInner(JoinConstraint::None) => Some("ASOF INNER JOIN"),
@@ -5581,6 +5587,22 @@ impl Parser<'_> {
             joins.push(join);
         }
         Ok(TableWithJoins { relation, joins })
+    }
+
+    /// Whether the next tokens start a supported broadcast join.
+    ///
+    /// `BROADCAST` remains a regular identifier outside this exact position so that existing
+    /// table aliases and identifier formatting remain compatible.
+    fn peek_broadcast_join(&self) -> bool {
+        matches!(
+            self.peek_nth_token(0).token,
+            Token::Word(word)
+                if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("BROADCAST")
+        ) && matches!(
+            self.peek_nth_token(1).token,
+            Token::Word(word)
+                if matches!(word.keyword, Keyword::INNER | Keyword::JOIN | Keyword::LEFT)
+        )
     }
 
     /// A table name or a parenthesized subquery, followed by optional `[AS] alias`

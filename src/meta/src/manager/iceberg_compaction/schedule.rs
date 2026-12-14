@@ -16,23 +16,28 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use itertools::Itertools;
 use parking_lot::RwLock;
+use risingwave_common::license::Feature;
 use risingwave_connector::connector_common::{
     IcebergCommittedSnapshot, IcebergSinkCompactionUpdate,
 };
 use risingwave_connector::sink::SinkParam;
 use risingwave_connector::sink::catalog::{SinkCatalog, SinkId};
 use risingwave_connector::sink::iceberg::{
-    CompactionType, IcebergConfig, should_enable_iceberg_cow,
+    CompactionType, IcebergConfig, IcebergWriteMode, commit_branch,
 };
 use risingwave_hummock_sdk::HummockContextId;
+use risingwave_pb::catalog::PbStreamJobStatus;
 use risingwave_pb::iceberg_compaction::IcebergCompactionTask;
 use risingwave_pb::iceberg_compaction::iceberg_compaction_task::TaskType;
 use risingwave_pb::iceberg_compaction::subscribe_iceberg_compaction_event_request::ReportTask as IcebergReportTask;
 use risingwave_pb::iceberg_compaction::subscribe_iceberg_compaction_event_request::report_task::Status as IcebergReportTaskStatus;
+use risingwave_pb::id::IcebergCompactionTaskId;
 use thiserror_ext::AsReport;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use super::*;
 
@@ -58,7 +63,7 @@ enum CompactionTrackState {
     /// Compaction task is in-flight. `report_deadline` acts as a lease; if it
     /// expires before a report arrives, the task becomes retryable.
     InFlight {
-        task_id: u64,
+        task_id: IcebergCompactionTaskId,
         compactor_context_id: HummockContextId,
         task_type: TaskType,
         pending_commit_count_at_dispatch: usize,
@@ -69,7 +74,7 @@ enum CompactionTrackState {
 
 #[derive(Debug, Clone, Copy)]
 struct ScheduledCompactionTask {
-    task_id: u64,
+    task_id: IcebergCompactionTaskId,
     compactor_context_id: HummockContextId,
 }
 
@@ -218,7 +223,7 @@ impl CompactionTrack {
 
     fn mark_dispatched(
         &mut self,
-        task_id: u64,
+        task_id: IcebergCompactionTaskId,
         compactor_context_id: HummockContextId,
         now: Instant,
     ) {
@@ -277,7 +282,7 @@ impl CompactionTrack {
         self.finish_action == CompactionTrackFinishAction::RemoveTrack
     }
 
-    pub(super) fn is_processing_task(&self, task_id: u64) -> bool {
+    pub(super) fn is_processing_task(&self, task_id: IcebergCompactionTaskId) -> bool {
         matches!(
             &self.state,
             CompactionTrackState::InFlight {
@@ -427,7 +432,7 @@ impl IcebergCompactionHandle {
     pub async fn send_compact_task(
         mut self,
         compactor: Arc<crate::hummock::IcebergCompactor>,
-        task_id: u64,
+        task_id: IcebergCompactionTaskId,
     ) -> MetaResult<()> {
         use risingwave_pb::iceberg_compaction::subscribe_iceberg_compaction_event_response::Event as IcebergResponseEvent;
 
@@ -441,7 +446,7 @@ impl IcebergCompactionHandle {
                 iceberg_component = "compaction_scheduler",
                 iceberg_operation = "dispatch_task",
                 sink_id = %self.sink_id,
-                task_id,
+                task_id = %task_id,
                 "iceberg_compaction_dispatch_sink_not_found",
             );
             return Ok(());
@@ -455,6 +460,7 @@ impl IcebergCompactionHandle {
                 sink_id: self.sink_id.as_raw_id(),
                 props: param.properties,
                 task_type: self.task_type as i32,
+                pk_index_coordinated: false,
             }));
 
         if result.is_ok() {
@@ -474,7 +480,7 @@ impl IcebergCompactionHandle {
                     iceberg_component = "compaction_scheduler",
                     iceberg_operation = "dispatch_task",
                     sink_id = %self.sink_id,
-                    task_id,
+                    task_id = %task_id,
                     "iceberg_compaction_dispatch_track_not_pending",
                 );
             }
@@ -488,14 +494,18 @@ impl IcebergCompactionHandle {
         result
     }
 
-    fn cancel_sent_task(&self, compactor: &crate::hummock::IcebergCompactor, task_id: u64) {
+    fn cancel_sent_task(
+        &self,
+        compactor: &crate::hummock::IcebergCompactor,
+        task_id: IcebergCompactionTaskId,
+    ) {
         if let Err(e) = compactor.cancel_task(task_id) {
             tracing::warn!(
                 iceberg_component = "compaction_scheduler",
                 iceberg_operation = "cancel_task",
                 error = %e.as_report(),
                 sink_id = %self.sink_id,
-                task_id,
+                task_id = %task_id,
                 "iceberg_compaction_cancel_after_schedule_removal_failed",
             );
         }
@@ -630,6 +640,85 @@ impl IcebergCompactionManager {
         track.mark_config_refreshed(now);
     }
 
+    /// Schedules existing Iceberg sinks once after meta starts. See
+    /// `iceberg_compaction_schedule_on_startup`.
+    pub fn schedule_on_startup_task(manager: Arc<Self>) -> (JoinHandle<()>, oneshot::Sender<()>) {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let join_handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = manager.schedule_existing_sinks() => {}
+                _ = shutdown_rx => {}
+            }
+        });
+        (join_handle, shutdown_tx)
+    }
+
+    async fn schedule_existing_sinks(&self) {
+        let sinks = match self.metadata_manager.catalog_controller.list_sinks().await {
+            Ok(sinks) => sinks,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e.as_report(),
+                    "failed to list sinks to schedule iceberg compaction on startup"
+                );
+                return;
+            }
+        };
+        let sink_ids = sinks
+            .into_iter()
+            .filter(|sink| {
+                sink.stream_job_status() == PbStreamJobStatus::Created
+                    && is_iceberg_sink(&sink.properties)
+            })
+            .map(|sink| sink.id);
+        futures::stream::iter(sink_ids)
+            .for_each_concurrent(16, |sink_id| async move {
+                if let Err(e) = self.schedule_sink_on_startup(sink_id).await {
+                    tracing::warn!(
+                        %sink_id,
+                        error = %e.as_report(),
+                        "failed to schedule iceberg compaction on startup"
+                    );
+                }
+            })
+            .await;
+    }
+
+    /// Records the head of the commit branch as one sink commit, so the sink is compacted after
+    /// the compaction interval. The compaction commits nothing if the table is already clean.
+    async fn schedule_sink_on_startup(&self, sink_id: SinkId) -> MetaResult<()> {
+        // A commit after the restart has already scheduled the sink.
+        if self.inner.read().sink_schedules.contains_key(&sink_id) {
+            return Ok(());
+        }
+        let config = self.load_iceberg_config(sink_id).await?;
+        if !config.enable_compaction {
+            return Ok(());
+        }
+        let table = config.load_table().await?;
+        let branch = commit_branch(config.r#type.as_str(), config.write_mode);
+        // A branch without a snapshot has nothing to compact.
+        let Some(observed_snapshot) =
+            IcebergCommittedSnapshot::from_branch_head(table.metadata(), &branch)
+        else {
+            return Ok(());
+        };
+        let prepared_update = PreparedSinkUpdate {
+            sink_id,
+            kind: SinkUpdateKind::Commit { observed_snapshot },
+            now: Instant::now(),
+            allow_track_initialization: true,
+            loaded_config: Some(config),
+        };
+        let mut guard = self.inner.write();
+        // A commit during the loads above may have recorded a newer snapshot. Do not overwrite
+        // it with the head read here.
+        if !guard.sink_schedules.contains_key(&sink_id) {
+            self.apply_sink_update(&mut guard, prepared_update);
+        }
+        Ok(())
+    }
+
     pub async fn update_iceberg_commit_info(&self, msg: IcebergSinkCompactionUpdate) {
         let IcebergSinkCompactionUpdate {
             sink_id,
@@ -708,6 +797,11 @@ impl IcebergCompactionManager {
                 guard.snapshot_expiration_sink_ids.insert(sink_id);
             } else {
                 guard.snapshot_expiration_sink_ids.remove(&sink_id);
+            }
+            if config.enable_manifest_rewrite {
+                guard.manifest_rewrite_sink_ids.insert(sink_id);
+            } else {
+                guard.manifest_rewrite_sink_ids.remove(&sink_id);
             }
 
             if !config.enable_compaction && !kind.allows_disabled_compaction() {
@@ -804,16 +898,24 @@ impl IcebergCompactionManager {
     }
 
     fn resolve_schedule_values(&self, iceberg_config: &IcebergConfig) -> (TaskType, u64, usize) {
+        // COW compaction type is an internal policy. Ignore the legacy persisted value so that
+        // both existing and new COW sinks follow the license-based default.
+        let configured_type = match iceberg_config.write_mode {
+            IcebergWriteMode::CopyOnWrite => None,
+            IcebergWriteMode::MergeOnRead => iceberg_config.compaction_type,
+        };
+        let compaction_type = match configured_type {
+            Some(compaction_type) => compaction_type,
+            None if Feature::IcebergCompaction.check_available().is_ok() => CompactionType::Auto,
+            None => CompactionType::Full,
+        };
+
         (
-            if should_enable_iceberg_cow(iceberg_config.r#type.as_str(), iceberg_config.write_mode)
-            {
-                TaskType::Full
-            } else {
-                match iceberg_config.compaction_type() {
-                    CompactionType::Full => TaskType::Full,
-                    CompactionType::SmallFiles => TaskType::SmallFiles,
-                    CompactionType::FilesWithDelete => TaskType::FilesWithDelete,
-                }
+            match compaction_type {
+                CompactionType::Auto => TaskType::Auto,
+                CompactionType::Full => TaskType::Full,
+                CompactionType::SmallFiles => TaskType::SmallFiles,
+                CompactionType::FilesWithDelete => TaskType::FilesWithDelete,
             },
             iceberg_config.compaction_interval_sec(),
             iceberg_config.trigger_snapshot_count(),
@@ -823,7 +925,7 @@ impl IcebergCompactionManager {
     pub(super) async fn start_manual_compaction(
         &self,
         sink_id: SinkId,
-    ) -> MetaResult<oneshot::Receiver<MetaResult<u64>>> {
+    ) -> MetaResult<oneshot::Receiver<MetaResult<IcebergCompactionTaskId>>> {
         let prepared_update = self
             .prepare_sink_update(
                 sink_id,
@@ -986,6 +1088,7 @@ impl IcebergCompactionManager {
             let mut guard = self.inner.write();
             let task_to_cancel = Self::remove_sink_schedule(&mut guard, sink_id);
             guard.snapshot_expiration_sink_ids.remove(&sink_id);
+            guard.manifest_rewrite_sink_ids.remove(&sink_id);
             let waiter = guard.manual_compaction_waiters.remove(&sink_id);
             (task_to_cancel, waiter)
         };
@@ -1025,7 +1128,7 @@ impl IcebergCompactionManager {
         else {
             tracing::warn!(
                 sink_id = %sink_id,
-                task_id,
+                task_id = %task_id,
                 compactor_context_id = %compactor_context_id,
                 "Unable to cancel iceberg compaction task because compactor is no longer registered",
             );
@@ -1034,7 +1137,7 @@ impl IcebergCompactionManager {
 
         tracing::info!(
             sink_id = %sink_id,
-            task_id,
+            task_id = %task_id,
             compactor_context_id = %compactor_context_id,
             "Cancelling iceberg compaction task for removed schedule",
         );
@@ -1043,7 +1146,7 @@ impl IcebergCompactionManager {
             tracing::warn!(
                 error = %e.as_report(),
                 sink_id = %sink_id,
-                task_id,
+                task_id = %task_id,
                 compactor_context_id = %compactor_context_id,
                 "Failed to cancel iceberg compaction task for removed schedule",
             );
@@ -1119,7 +1222,7 @@ impl IcebergCompactionManager {
                                 iceberg_component = "compaction_scheduler",
                                 iceberg_operation = "handle_report",
                                 sink_id = %sink_id,
-                                task_id,
+                                task_id = %task_id,
                                 status = ?status,
                                 error_message = report.error_message.as_deref().unwrap_or_default(),
                                 "iceberg_compaction_task_reported_failure",
@@ -1136,7 +1239,7 @@ impl IcebergCompactionManager {
                         iceberg_component = "compaction_scheduler",
                         iceberg_operation = "handle_report",
                         sink_id = %sink_id,
-                        task_id,
+                        task_id = %task_id,
                         status = ?status,
                         "iceberg_compaction_report_ignored_stale",
                     );
@@ -1146,7 +1249,7 @@ impl IcebergCompactionManager {
                         iceberg_component = "compaction_scheduler",
                         iceberg_operation = "handle_report",
                         sink_id = %sink_id,
-                        task_id,
+                        task_id = %task_id,
                         status = ?status,
                         "iceberg_compaction_report_unknown_sink",
                     );

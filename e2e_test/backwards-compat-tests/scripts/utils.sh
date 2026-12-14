@@ -6,16 +6,20 @@
 #
 # 1. Setup old cluster binaries.
 # 2. Seed old cluster.
-# 3. Setup new cluster binaries.
-# 4. Run validation on new cluster.
+# 3. Start the latest stable patch of each intermediate release line and wait
+#    for successful recovery.
+# 4. Setup new cluster binaries and wait for successful recovery.
+# 5. Run validation on new cluster.
 #
-# Steps 1,3 are specific to the execution environment, CI / Local.
-# This script only provides utilities for 2, 4.
+# Steps 1,3,4 are specific to the execution environment, CI / Local.
+# This script provides the shared version, recovery, seeding, and validation utilities.
 
 ################################### ENVIRONMENT CONFIG
 
-# Duration to wait for recovery (seconds)
-RECOVERY_DURATION=20
+# Maximum duration to wait for recovery (seconds)
+RECOVERY_TIMEOUT=300
+# The `RECOVER` command was introduced in this version.
+RECOVER_COMMAND_MIN_VERSION=1.9.0
 
 # Setup test directory
 TEST_DIR=.risingwave/e2e_test/backwards-compat-tests/
@@ -90,6 +94,27 @@ run_sql_scalar_db() {
   local db="$1"
   shift
   psql -h localhost -p 4566 -d "$db" -U root -At -c "$@" | tr -d '[:space:]'
+}
+
+wait_for_recovery() {
+  local version="$1"
+  local deadline=$((SECONDS + RECOVERY_TIMEOUT))
+  local recover_output=""
+
+  echo "--- Wait for a successful RECOVER command on version ${version}"
+  while (( SECONDS < deadline )); do
+    if recover_output=$(run_sql "RECOVER;" 2>&1); then
+      echo "$recover_output"
+      echo "--- RECOVER succeeded on version ${version}"
+      return
+    fi
+    echo "RECOVER is not ready on version ${version}; retry in 1 second"
+    sleep 1
+  done
+
+  echo "$recover_output"
+  echo "Timed out after ${RECOVERY_TIMEOUT}s waiting for RECOVER on version ${version}"
+  return 1
 }
 
 run_risectl() (
@@ -178,41 +203,45 @@ seed_hummock_stale_table_ids() {
 
   # Target the exact L0 SSTs that contain either table id. This avoids depending
   # on the default manual selector deciding that there is enough data to compact.
+  #
+  # The group is looked up again at each attempt, right before the trigger: the merge
+  # above keeps the group with the lower table ids (not necessarily the live one), and
+  # the periodic merge of the meta node may remove a group at any time. A trigger on a
+  # removed group does nothing, and `risectl` does not expose a reliable shell exit
+  # status for "no task picked", so the test verifies success by observing the
+  # resulting SST metadata, and triggers again until it does.
+  local target_compaction_group_id
   local target_sst_ids
-  target_sst_ids=$(run_sql_scalar "
-    SELECT string_agg(sstable_id::varchar, ',' ORDER BY sub_level_id, sstable_id)
-    FROM rw_catalog.rw_hummock_sstables
-    WHERE compaction_group_id = ${live_compaction_group_id}
-      AND level_id = 0
-      AND (
-        table_ids @> '[${live_table_id}]'::jsonb
-        OR table_ids @> '[${dropped_table_id}]'::jsonb
-      );
-  ")
-  if [[ -z "$target_sst_ids" ]]; then
-    echo "Failed to find L0 SSTs for hummock stale table ids test: live_table_id=${live_table_id}, dropped_table_id=${dropped_table_id}, compaction_group_id=${live_compaction_group_id}"
-    exit 1
-  fi
+  local mixed_sst_count=0
+  for _ in $(seq 1 30); do
+    target_compaction_group_id=$(run_sql_scalar "SELECT compaction_group_id FROM rw_catalog.rw_hummock_sstables WHERE table_ids @> '[${live_table_id}]'::jsonb LIMIT 1;")
+    target_sst_ids=$(run_sql_scalar "
+      SELECT string_agg(sstable_id::varchar, ',' ORDER BY sub_level_id, sstable_id)
+      FROM rw_catalog.rw_hummock_sstables
+      WHERE compaction_group_id = ${target_compaction_group_id:-0}
+        AND level_id = 0
+        AND (
+          table_ids @> '[${live_table_id}]'::jsonb
+          OR table_ids @> '[${dropped_table_id}]'::jsonb
+        );
+    ")
+    if [[ -n "$target_sst_ids" ]]; then
+      run_risectl hummock trigger-manual-compaction \
+        --compaction-group-id "$target_compaction_group_id" \
+        --level 0 \
+        --sst-ids "$target_sst_ids"
+    fi
 
-  # `risectl` does not expose a reliable shell exit status for "no task picked",
-  # so the test verifies success by observing the resulting SST metadata below.
-  run_risectl hummock trigger-manual-compaction \
-    --compaction-group-id "$live_compaction_group_id" \
-    --level 0 \
-    --sst-ids "$target_sst_ids"
-
-  # Fail closed unless the current Hummock version really contains an SST whose
-  # metadata references both the live table and the table that will be dropped.
-  local mixed_sst_count
-  for _ in $(seq 1 60); do
+    # Fail closed unless the current Hummock version really contains an SST whose
+    # metadata references both the live table and the table that will be dropped.
     mixed_sst_count=$(run_sql_scalar "SELECT count(*) FROM rw_catalog.rw_hummock_sstables WHERE table_ids @> '[${live_table_id}]'::jsonb AND table_ids @> '[${dropped_table_id}]'::jsonb;")
     if [[ "$mixed_sst_count" != "0" ]]; then
       break
     fi
-    sleep 1
+    sleep 2
   done
   if [[ "$mixed_sst_count" == "0" ]]; then
-    echo "Failed to build mixed-table SST for hummock stale table ids test"
+    echo "Failed to build mixed-table SST for hummock stale table ids test: live_table_id=${live_table_id}, dropped_table_id=${dropped_table_id}, compaction_group_id=${target_compaction_group_id}, l0_ssts=${target_sst_ids}"
     exit 1
   fi
 
@@ -436,8 +465,7 @@ restart_meta_node() {
 
   echo "--- Restart meta node"
   $tmux_cmd respawn-window -k -t "risedev:${meta_window_index}"
-  echo "--- Wait ${RECOVERY_DURATION}s for recovery after meta restart"
-  sleep "$RECOVERY_DURATION"
+  wait_for_recovery "$NEW_VERSION after meta restart"
 }
 
 validate_cross_db_subscription_after_upgrade() {
@@ -552,6 +580,31 @@ get_rw_versions() {
   fi
 }
 
+get_intermediate_versions() {
+  local version
+  local series
+  local latest_series=""
+  local latest_version=""
+
+  while read -r version; do
+    if version_lt "$OLD_VERSION" "$version" && version_lt "$version" "$NEW_VERSION"; then
+      series="${version%.*}"
+      if [[ -n "$latest_series" && "$series" != "$latest_series" ]]; then
+        echo "$latest_version"
+      fi
+      latest_series="$series"
+      latest_version="$version"
+    fi
+  done < <(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' \
+    | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+    | sed 's/^v//' \
+    | sort -V)
+
+  if [[ -n "$latest_version" ]]; then
+    echo "$latest_version"
+  fi
+}
+
 # Setup table and materialized view.
 # Run updates and deletes on the table.
 # Get the results.
@@ -571,6 +624,9 @@ seed_old_cluster() {
   # `ENABLE_PYTHON_UDF` and `ENABLE_JS_UDF` are set for backwards-compartibility
   ENABLE_PYTHON_UDF=1 ENABLE_JS_UDF=1 ENABLE_UDF=1 ./risedev d full-without-monitoring && rm .risingwave/log/*
 
+  if version_le "$RECOVER_COMMAND_MIN_VERSION" "$OLD_VERSION"; then
+    wait_for_recovery "$OLD_VERSION"
+  fi
   check_version "$OLD_VERSION"
 
   echo "--- BASIC TEST: Seeding old cluster with data"
@@ -692,8 +748,7 @@ validate_new_cluster() {
   echo "--- Start cluster on latest"
   ENABLE_UDF=1 ./risedev d full-without-monitoring
 
-  echo "--- Wait ${RECOVERY_DURATION}s for Recovery on Old Cluster Data"
-  sleep $RECOVERY_DURATION
+  wait_for_recovery "$NEW_VERSION"
 
   check_version "$NEW_VERSION"
 

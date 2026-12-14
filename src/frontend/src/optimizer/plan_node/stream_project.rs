@@ -25,7 +25,7 @@ use crate::expr::{Expr, ExprImpl, ExprRewriter, ExprVisitor};
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::generic::GenericPlanNode;
 use crate::optimizer::property::{
-    MonotonicityMap, WatermarkColumns, analyze_monotonicity, monotonicity_variants,
+    Distribution, MonotonicityMap, WatermarkColumns, analyze_monotonicity, monotonicity_variants,
 };
 use crate::scheduler::SchedulerResult;
 use crate::stream_fragmenter::BuildFragmentGraphState;
@@ -45,6 +45,13 @@ pub struct StreamProject {
     /// Whether there are likely no-op updates in the output chunks, so that eliminating them with
     /// `StreamChunk::eliminate_adjacent_noop_update` could be beneficial.
     noop_update_hint: bool,
+    /// Fork (`streaming_sink_derived_key_shard`): the distribution declared by
+    /// `with_distribution`, with the distribution of the input it was declared on. Kept when the
+    /// node is rebuilt (`clone_with_input`, `rewrite_exprs`, as `reorganize_elements_id` does
+    /// before the fragment graph is built) as long as the input keeps that distribution:
+    /// otherwise the distribution derived from the input would replace it, and the sink above,
+    /// which needs a hash distribution for its log store, would see `SomeShard`.
+    declared_distribution: Option<(Distribution, Distribution)>,
 }
 
 impl Distill for StreamProject {
@@ -69,6 +76,34 @@ impl StreamProject {
     pub fn new(core: generic::Project<PlanRef>) -> Self {
         let noop_update_hint = core.likely_produces_noop_updates();
         Self::new_inner(core, noop_update_hint)
+    }
+
+    /// Fork (`streaming_sink_derived_key_shard`): this projection with the given distribution, which
+    /// must describe the actor of each of its rows: a hash of output columns that the projection
+    /// computes again from the hash key of a shuffle below, which an operator in between does not
+    /// output (see `StreamSink::create`).
+    pub fn with_distribution(self, distribution: Distribution) -> Self {
+        let input_distribution = self.core.input.distribution().clone();
+        Self {
+            base: self.base.clone_with_new_distribution(distribution.clone()),
+            declared_distribution: Some((distribution, input_distribution)),
+            ..self
+        }
+    }
+
+    /// The node rebuilt from `core`, with the distribution declared on this one, if any, when the
+    /// input of `core` still has the distribution it was declared on.
+    fn rebuild(&self, core: generic::Project<PlanRef>, noop_update_hint: bool) -> Self {
+        let node = Self::new_inner(core, noop_update_hint);
+        match &self.declared_distribution {
+            Some((distribution, input_distribution))
+                if node.core.input.distribution() == input_distribution
+                    && node.core.exprs.len() == self.core.exprs.len() =>
+            {
+                node.with_distribution(distribution.clone())
+            }
+            _ => node,
+        }
     }
 
     /// Set the `noop_update_hint` flag to the given value.
@@ -133,6 +168,7 @@ impl StreamProject {
             watermark_derivations,
             nondecreasing_exprs,
             noop_update_hint,
+            declared_distribution: None,
         }
     }
 
@@ -157,7 +193,7 @@ impl PlanTreeNodeUnary<Stream> for StreamProject {
     fn clone_with_input(&self, input: PlanRef) -> Self {
         let mut core = self.core.clone();
         core.input = input;
-        Self::new_inner(core, self.noop_update_hint)
+        self.rebuild(core, self.noop_update_hint)
     }
 }
 impl_plan_tree_node_for_unary! { Stream, StreamProject}
@@ -202,7 +238,7 @@ impl ExprRewritable<Stream> for StreamProject {
         let mut core = self.core.clone();
         core.rewrite_exprs(r);
         let noop_update_hint = self.noop_update_hint || core.likely_produces_noop_updates();
-        Self::new_inner(core, noop_update_hint).into()
+        self.rebuild(core, noop_update_hint).into()
     }
 }
 

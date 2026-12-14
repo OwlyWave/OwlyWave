@@ -52,6 +52,7 @@
   before:
   - create_tables
   sql: |
+    set streaming_allow_cross_join = false;
     with max_v2 as (select v2 max from t2 order by v2 desc limit 2) select v1 from t1, max_v2 where v1 > max;
   expected_outputs:
   - stream_error
@@ -60,6 +61,7 @@
   before:
   - create_tables
   sql: |
+    set streaming_allow_cross_join = false;
     with max_v2 as (select max(v2) max from t2) select v1, max from t1, max_v2 where v1 > max;
   expected_outputs:
   - optimized_logical_plan_for_stream

@@ -30,11 +30,10 @@ use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
 use risingwave_pb::source::{ConnectorSplit, ConnectorSplits};
 use risingwave_pb::stream_plan::barrier_mutation::{Mutation, PbMutation};
-use risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig;
 use risingwave_pb::stream_plan::update_mutation::PbDispatcherUpdate;
 use risingwave_pb::stream_plan::{
     AddMutation, PbStartFragmentBackfillMutation, PbSubscriptionUpstreamInfo, PbUpdateMutation,
-    PbUpstreamSinkInfo, ThrottleMutation,
+    PbUpstreamSinkInfo,
 };
 use tracing::warn;
 
@@ -43,21 +42,24 @@ use crate::barrier::checkpoint::{
     BatchRefreshJobCheckpointControl, BatchRefreshLogicalFragments, CreatingStreamingJobControl,
     DatabaseCheckpointControl, IndependentCheckpointJobControl,
 };
-use crate::barrier::command::{CreateStreamingJobCommandInfo, PostCollectCommand, ReschedulePlan};
+use crate::barrier::command::{
+    CreateStreamingJobCommandInfo, PostCollectCommand, ReschedulePlan, ThrottleConfigMap,
+};
 use crate::barrier::context::CreateSnapshotBackfillJobCommandInfo;
 use crate::barrier::edge_builder::{EdgeBuilderFragmentInfo, FragmentEdgeBuilder};
 use crate::barrier::info::{
     BarrierInfo, CreateStreamingJobStatus, InflightDatabaseInfo, InflightStreamingJobInfo,
     SubscriberType,
 };
-use crate::barrier::notifier::Notifier;
+use crate::barrier::notifier::NotifierStarter;
 use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager};
 use crate::barrier::rpc::to_partial_graph_id;
+use crate::barrier::schedule::PeriodicBarriers;
 use crate::barrier::{BarrierKind, Command, CreateStreamingJobType, TracedEpoch};
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::scale::{
     ComponentFragmentAligner, EnsembleActorTemplate, LoadedFragment, NoShuffleEnsemble,
-    build_no_shuffle_fragment_graph_edges, find_no_shuffle_graphs,
+    build_no_shuffle_fragment_graph_edges, find_no_shuffle_graphs, fragment_sink_group,
 };
 use crate::model::{
     ActorId, ActorNewNoShuffle, FragmentDownstreamRelation, FragmentId, StreamActor, StreamContext,
@@ -333,6 +335,16 @@ pub(super) fn render_actors(
                 database_resource_group.to_owned(),
                 distribution_type,
                 vnode_count,
+                ensemble
+                    .entry_fragments()
+                    .find_map(|fragment_id| {
+                        fragments
+                            .inner
+                            .fragments
+                            .get(&fragment_id)
+                            .and_then(|fragment| fragment_sink_group(&fragment.nodes))
+                    })
+                    .as_deref(),
             )?
         };
 
@@ -407,9 +419,10 @@ impl DatabaseCheckpointControl {
     pub(super) fn apply_command(
         &mut self,
         command: Option<Command>,
-        notifiers: &mut Vec<Notifier>,
+        notifier: &mut Option<NotifierStarter>,
         barrier_info: BarrierInfo,
         partial_graph_manager: &mut PartialGraphManager,
+        periodic_barriers: &mut PeriodicBarriers,
         hummock_version_stats: &HummockVersionStats,
         worker_nodes: &HashMap<WorkerId, WorkerNode>,
     ) -> MetaResult<ApplyCommandInfo> {
@@ -472,11 +485,22 @@ impl DatabaseCheckpointControl {
             Ok(resolved)
         }
 
-        // Throttle data for creating jobs (set only in the Throttle arm)
-        let mut throttle_for_creating_jobs: Option<(
-            HashSet<JobId>,
-            HashMap<FragmentId, ThrottleConfig>,
-        )> = None;
+        let mut notify_database_graph = command.is_some();
+        let is_periodic_barrier = command.is_none();
+        let enable_selective_barrier = partial_graph_manager
+            .control_stream_manager()
+            .env
+            .opts
+            .enable_selective_barrier;
+        // A command barrier wakes every fragment. Compute which ones wake up before the command
+        // updates the graph: fragments dropped by the command still receive this barrier.
+        let command_selective = (enable_selective_barrier && !is_periodic_barrier).then(|| {
+            self.selective.plan_command(
+                self.database_info.fragment_infos(),
+                barrier_info.kind.is_checkpoint(),
+            )
+        });
+        let mut throttle_config: Option<ThrottleConfigMap> = None;
 
         // Each variant handles its own pre-apply, edge building, mutation generation,
         // collect base info, and post-apply. The match produces values consumed by the
@@ -498,6 +522,7 @@ impl DatabaseCheckpointControl {
                     },
                 cross_db_snapshot_backfill_info,
             }) => {
+                notify_database_graph = false;
                 let ensembles = resolve_no_shuffle_ensembles(
                     &info.stream_job_fragments,
                     &info.upstream_fragment_downstreams,
@@ -561,15 +586,29 @@ impl DatabaseCheckpointControl {
                         .keys()
                         .cloned()
                         .collect();
-                    // Build edges first (needed for no-shuffle mapping used in split resolution)
-                    let mut edges = self.database_info.build_edge(
-                        Some((&info, true)),
-                        None,
-                        None,
-                        partial_graph_manager.control_stream_manager(),
-                        &actors.stream_actors,
-                        &actors.actor_location,
-                    );
+                    // Build the independent graph's internal edges first. The no-shuffle mapping
+                    // is needed for split resolution, while cross-graph edges are deferred until
+                    // the job starts consuming upstream, so that the job cannot back-pressure
+                    // the actors of the database graph while it consumes the snapshot and the
+                    // log store.
+                    let job_partial_graph_id = to_partial_graph_id(self.database_id, Some(job_id));
+                    let mut edge_builder =
+                        FragmentEdgeBuilder::new(info.stream_job_fragments.fragments.values().map(
+                            |fragment| {
+                                (
+                                    fragment.fragment_id,
+                                    EdgeBuilderFragmentInfo::from_fragment(
+                                        fragment,
+                                        &actors.stream_actors,
+                                        &actors.actor_location,
+                                        job_partial_graph_id,
+                                        partial_graph_manager.control_stream_manager(),
+                                    ),
+                                )
+                            },
+                        ));
+                    edge_builder.add_relations(&info.stream_job_fragments.downstreams);
+                    let mut edges = edge_builder.build();
                     // Phase 2: Resolve source-level DiscoveredSplits to actor-level SplitAssignment
                     let resolved_split_assignment = resolve_source_splits(
                         &info,
@@ -593,7 +632,7 @@ impl DatabaseCheckpointControl {
                             resolved_split_assignment: resolved_split_assignment.clone(),
                             refresh_interval_sec: None,
                         },
-                        take(notifiers),
+                        notifier.as_mut(),
                         snapshot_backfill_upstream_tables,
                         snapshot_epoch,
                         since_timestamp_upstream_log_epochs,
@@ -653,6 +692,7 @@ impl DatabaseCheckpointControl {
                 job_type: CreateStreamingJobType::BatchRefresh(mut batch_refresh_info),
                 cross_db_snapshot_backfill_info,
             }) => {
+                notify_database_graph = false;
                 {
                     if self.state.is_paused() {
                         bail!("cannot create batch refresh job while database barrier is paused");
@@ -766,7 +806,7 @@ impl DatabaseCheckpointControl {
                             resolved_split_assignment: Default::default(),
                             refresh_interval_sec: Some(refresh_interval_sec),
                         },
-                        take(notifiers),
+                        notifier.as_mut(),
                         snapshot_backfill_upstream_tables,
                         snapshot_epoch,
                         hummock_version_stats,
@@ -1003,13 +1043,10 @@ impl DatabaseCheckpointControl {
                 )
             }
 
-            Some(Command::Throttle { jobs, config }) => {
-                let mutation = Some(Command::throttle_to_mutation(&config));
-                for (fragment_id, throttle_config) in &config {
-                    self.database_info
-                        .pre_apply_throttle(*fragment_id, throttle_config);
-                }
-                throttle_for_creating_jobs = Some((jobs, config));
+            Some(Command::Throttle { mut config }) => {
+                let mutation = self.database_info.pre_apply_throttle(&mut config);
+                notify_database_graph = mutation.is_some();
+                throttle_config = Some(config);
                 self.apply_simple_command(mutation, "Throttle")
             }
 
@@ -1482,31 +1519,107 @@ impl DatabaseCheckpointControl {
             }
         };
 
+        // Apply throttle to the independent jobs first. A barrier carries only one mutation, so a
+        // job that receives a throttle mutation on this barrier retries its lifecycle transition
+        // at the next eligible checkpoint.
+        let mut independent_job_throttle_mutations = HashMap::new();
+        if let Some(config) = throttle_config.as_mut() {
+            for (&job_id, job) in &mut self.independent_checkpoint_job_controls {
+                let mutation = match job {
+                    IndependentCheckpointJobControl::CreatingStreamingJob(creating_job) => {
+                        creating_job.pre_apply_throttle(config)
+                    }
+                    IndependentCheckpointJobControl::BatchRefresh(batch_refresh_job) => {
+                        batch_refresh_job.pre_apply_throttle(config)
+                    }
+                };
+                if let Some(mutation) = mutation {
+                    independent_job_throttle_mutations
+                        .try_insert(job_id, mutation)
+                        .expect("one throttle mutation per independent job");
+                }
+            }
+        }
+
         let mut finished_snapshot_backfill_jobs = HashSet::new();
+        let mut started_consuming_upstream_jobs = HashSet::new();
         let mutation = match mutation {
             Some(mutation) => Some(mutation),
             None => {
                 let mut finished_snapshot_backfill_job_info = HashMap::new();
+                let mut update_mutation: Option<PbUpdateMutation> = None;
                 if barrier_info.kind.is_checkpoint() {
                     for (&job_id, job) in &mut self.independent_checkpoint_job_controls {
-                        if let IndependentCheckpointJobControl::CreatingStreamingJob(creating_job) =
+                        let IndependentCheckpointJobControl::CreatingStreamingJob(creating_job) =
                             job
-                            && creating_job.should_merge_to_upstream(partial_graph_manager)
-                        {
+                        else {
+                            continue;
+                        };
+                        if independent_job_throttle_mutations.contains_key(&job_id) {
+                            continue;
+                        }
+                        if creating_job.is_consuming_upstream() {
+                            // The job has consumed the live upstream for at least one checkpoint
+                            // epoch: stop its actors and recreate them in the database graph.
                             let info = creating_job
-                                .start_consume_upstream(partial_graph_manager, &barrier_info)?;
+                                .start_finishing(partial_graph_manager, &barrier_info)?;
                             finished_snapshot_backfill_job_info
                                 .try_insert(job_id, info)
                                 .expect("non-duplicated");
+                        } else if creating_job.should_start_consume_upstream(partial_graph_manager)
+                        {
+                            // Install the delayed edges from the upstream actors of the database
+                            // graph to the actors of the job, which stay in their partial graph.
+                            let info = creating_job.start_consume_upstream(&barrier_info);
+                            let database_partial_graph_id =
+                                to_partial_graph_id(self.database_id, None);
+                            let job_partial_graph_id =
+                                to_partial_graph_id(self.database_id, Some(job_id));
+                            let control_stream_manager =
+                                partial_graph_manager.control_stream_manager();
+                            let mut edge_builder = FragmentEdgeBuilder::new(
+                                info.upstream_fragment_downstreams
+                                    .keys()
+                                    .map(|upstream_fragment_id| {
+                                        (
+                                            *upstream_fragment_id,
+                                            EdgeBuilderFragmentInfo::from_inflight(
+                                                self.database_info.fragment(*upstream_fragment_id),
+                                                database_partial_graph_id,
+                                                control_stream_manager,
+                                            ),
+                                        )
+                                    })
+                                    .chain(info.fragment_infos.values().map(|fragment| {
+                                        (
+                                            fragment.fragment_id,
+                                            EdgeBuilderFragmentInfo::from_inflight(
+                                                fragment,
+                                                job_partial_graph_id,
+                                                control_stream_manager,
+                                            ),
+                                        )
+                                    })),
+                            );
+                            edge_builder.add_relations(&info.upstream_fragment_downstreams);
+                            edge_builder
+                                .build()
+                                .apply_new_edges_between_existing_actors(
+                                    update_mutation.get_or_insert_default(),
+                                );
+                            started_consuming_upstream_jobs.insert(job_id);
                         }
                     }
                 }
 
                 if !finished_snapshot_backfill_job_info.is_empty() {
                     let actors_to_create = actors_to_create.get_or_insert_default();
-                    let mut subscriptions_to_drop = vec![];
-                    let mut dispatcher_update = vec![];
-                    let mut actor_splits = HashMap::new();
+                    let PbUpdateMutation {
+                        subscriptions_to_drop,
+                        dispatcher_update,
+                        actor_splits,
+                        ..
+                    } = update_mutation.get_or_insert_default();
                     for (job_id, info) in finished_snapshot_backfill_job_info {
                         finished_snapshot_backfill_jobs.insert(job_id);
                         subscriptions_to_drop.extend(
@@ -1694,18 +1807,13 @@ impl DatabaseCheckpointControl {
                             cdc_table_backfill_tracker: None, // no cdc table backfill for snapshot backfill
                         });
                     }
+                }
 
-                    Some(PbMutation::Update(PbUpdateMutation {
-                        dispatcher_update,
-                        merge_update: vec![], // no upstream update on existing actors
-                        actor_vnode_bitmap_update: Default::default(), /* no in place update vnode bitmap happened */
-                        dropped_actors: vec![], /* no actors to drop in the partial graph of database */
-                        actor_splits,
-                        actor_new_dispatchers: Default::default(), // no new dispatcher
-                        actor_cdc_table_snapshot_splits: None, /* no cdc table backfill in snapshot backfill */
-                        sink_schema_change: Default::default(), /* no sink auto schema change happened here */
-                        subscriptions_to_drop,
-                    }))
+                if let Some(update_mutation) = update_mutation {
+                    // `merge_update` and `actor_new_dispatchers` are only set for the jobs that
+                    // start consuming upstream. No vnode bitmap update, no actor to drop in the
+                    // database graph, no cdc table backfill and no sink schema change here.
+                    Some(PbMutation::Update(update_mutation))
                 } else {
                     let fragment_ids = self.database_info.take_pending_backfill_nodes();
                     if fragment_ids.is_empty() {
@@ -1723,59 +1831,119 @@ impl DatabaseCheckpointControl {
         for (job_id, job) in &mut self.independent_checkpoint_job_controls {
             match job {
                 IndependentCheckpointJobControl::CreatingStreamingJob(creating_job) => {
-                    if !finished_snapshot_backfill_jobs.contains(job_id) {
-                        let throttle_mutation = if let Some((ref jobs, ref config)) =
-                            throttle_for_creating_jobs
-                            && jobs.contains(job_id)
-                        {
-                            assert_eq!(
-                                jobs.len(),
-                                1,
-                                "should not alter rate limit of snapshot backfill job with other jobs"
-                            );
-                            Some((
-                                Mutation::Throttle(ThrottleMutation {
-                                    fragment_throttle: config
-                                        .iter()
-                                        .map(|(fragment_id, config)| (*fragment_id, *config))
-                                        .collect(),
-                                }),
-                                take(notifiers),
-                            ))
-                        } else {
-                            None
-                        };
-                        creating_job.on_new_upstream_barrier(
-                            partial_graph_manager,
-                            &barrier_info,
-                            throttle_mutation,
-                        )?;
+                    if finished_snapshot_backfill_jobs.contains(job_id) {
+                        debug_assert!(!independent_job_throttle_mutations.contains_key(job_id));
+                        continue;
                     }
+                    let job_mutation = if started_consuming_upstream_jobs.contains(job_id) {
+                        debug_assert!(!independent_job_throttle_mutations.contains_key(job_id));
+                        // The actors of the job apply the merge updates of the delayed edges
+                        // from the same mutation as the upstream actors.
+                        Some((
+                            mutation
+                                .clone()
+                                .expect("transition should have an update mutation"),
+                            None,
+                        ))
+                    } else {
+                        independent_job_throttle_mutations
+                            .remove(job_id)
+                            .map(|mutation| (mutation, notifier.as_mut()))
+                    };
+                    creating_job.on_new_upstream_barrier(
+                        partial_graph_manager,
+                        &barrier_info,
+                        job_mutation,
+                    )?;
                 }
                 IndependentCheckpointJobControl::BatchRefresh(batch_refresh_job) => {
+                    let throttle_mutation = independent_job_throttle_mutations
+                        .remove(job_id)
+                        .map(|mutation| (mutation, notifier.as_mut()));
                     batch_refresh_job.on_new_upstream_barrier(
                         partial_graph_manager,
                         &barrier_info,
-                        None, // no throttle mutation for batch refresh jobs
+                        throttle_mutation,
                     )?;
                 }
             }
         }
+        debug_assert!(independent_job_throttle_mutations.is_empty());
+
+        let database_notifier = if notify_database_graph {
+            notifier.as_mut()
+        } else {
+            None
+        };
+
+        // Selective barriers (see `docs/dev/src/design/selective-barriers.md`): a periodic
+        // barrier may be delivered only to the fragments whose inputs may have changed. Once the
+        // mode is on, every barrier carries selective information so that fragments that slept
+        // know that they wake up. Tables keep being committed all together (`table_ids_to_commit`
+        // is unchanged), which publishes sleeping tables at the new epoch without data. A
+        // fragment wakes up at any barrier but falls asleep only right after a checkpoint, so a
+        // sleeping table never holds unsynced data.
+        let mut table_ids_to_sync: HashSet<TableId> =
+            InflightFragmentInfo::existing_table_ids(self.database_info.fragment_infos()).collect();
+        let mut nodes_to_sync_table: HashSet<WorkerId> =
+            InflightFragmentInfo::workers(self.database_info.fragment_infos()).collect();
+        let selective = if enable_selective_barrier {
+            if is_periodic_barrier {
+                let may_sleep = mutation.is_none()
+                    && actors_to_create.is_none()
+                    && !self.state.is_paused()
+                    && self.independent_checkpoint_job_controls.is_empty()
+                    && self.database_info.all_jobs_created();
+                let fragments: Vec<_> = self.database_info.fragment_infos().collect();
+                let barrier_time_ms =
+                    risingwave_common::util::epoch::Epoch(barrier_info.curr_epoch())
+                        .physical_time();
+                let plan = self.selective.plan(
+                    &fragments,
+                    may_sleep,
+                    barrier_info.kind.is_checkpoint(),
+                    barrier_time_ms,
+                );
+                if !plan.full {
+                    node_actors = plan.node_actors;
+                    table_ids_to_sync = plan.table_ids_to_sync;
+                    nodes_to_sync_table = node_actors.keys().copied().collect();
+                }
+                Some(plan.info)
+            } else {
+                command_selective
+            }
+        } else {
+            None
+        };
 
         partial_graph_manager.inject_barrier(
             to_partial_graph_id(self.database_id, None),
             mutation,
+            None,
             &node_actors,
-            InflightFragmentInfo::existing_table_ids(self.database_info.fragment_infos()),
-            InflightFragmentInfo::workers(self.database_info.fragment_infos()),
+            table_ids_to_sync.into_iter(),
+            nodes_to_sync_table.into_iter(),
             actors_to_create,
             PartialGraphBarrierInfo::new(
                 post_collect_command,
                 barrier_info,
-                take(notifiers),
+                database_notifier,
                 table_ids_to_commit,
-            ),
+            )
+            .with_selective(selective),
         )?;
+
+        // Publish the collection receivers only after all parts of a scheduled command have been
+        // dispatched successfully. Periodic barriers do not have a notifier.
+        if let Some(notifier) = notifier.take() {
+            notifier.started();
+        }
+
+        if !started_consuming_upstream_jobs.is_empty() {
+            // Finish the jobs that started consuming upstream at the next barrier.
+            periodic_barriers.force_checkpoint_in_next_barrier(self.database_id);
+        }
 
         Ok(ApplyCommandInfo {
             jobs_to_wait: finished_snapshot_backfill_jobs,

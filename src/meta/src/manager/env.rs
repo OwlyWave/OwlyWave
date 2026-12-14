@@ -96,6 +96,8 @@ pub struct MetaOpts {
     /// Whether to enable the recovery of the cluster. If disabled, the meta service will exit on
     /// abnormal cases.
     pub enable_recovery: bool,
+    /// Whether to clean up all foreground creating streaming jobs during recovery.
+    pub clean_all_foreground_jobs_on_recovery: bool,
     /// Whether to disable the auto-scaling feature.
     pub disable_automatic_parallelism_control: bool,
     /// The number of streaming jobs per scaling operation.
@@ -104,10 +106,16 @@ pub struct MetaOpts {
     pub parallelism_control_trigger_period_sec: u64,
     /// The first delay of parallelism control.
     pub parallelism_control_trigger_first_delay_sec: u64,
-    /// The maximum number of barriers in-flight in the compute nodes.
+    /// The maximum number of pending barriers in each partial graph.
     pub in_flight_barrier_nums: usize,
     /// The maximum number of lagged barriers when finishing snapshot backfill.
     pub snapshot_backfill_finish_max_lagged_barriers: usize,
+    /// Warn when the lag of a snapshot backfill job has not decreased for this long. 0 disables.
+    pub snapshot_backfill_lag_warn_threshold_secs: u64,
+    /// The longest interval between two such warnings about the same job.
+    pub snapshot_backfill_lag_warn_max_interval_secs: u64,
+    /// The multiplier applied to the pending-barrier limit for snapshot backfill partial graphs.
+    pub snapshot_backfill_barrier_amplification_factor: usize,
     /// After specified seconds of idle (no mview or flush), the process will be exited.
     /// 0 for infinite, process will never be exited due to long idle time.
     pub max_idle_ms: u64,
@@ -128,6 +136,8 @@ pub struct MetaOpts {
     pub iceberg_compaction_report_timeout_sec: u64,
     /// Maximum time to reuse cached iceberg compaction schedule config before refreshing it.
     pub iceberg_compaction_config_refresh_interval_sec: u64,
+    /// Whether to schedule one compaction for every Iceberg sink when meta starts.
+    pub iceberg_compaction_schedule_on_startup: bool,
     pub time_travel_vacuum_interval_sec: u64,
     pub time_travel_vacuum_max_version_count: Option<u32>,
     /// Interval of hummock version checkpoint.
@@ -249,6 +259,9 @@ pub struct MetaOpts {
     /// l0 picker whether to select trivial move task
     pub enable_trivial_move: bool,
 
+    /// Deliver periodic barriers only to the fragments whose inputs may have changed.
+    pub enable_selective_barrier: bool,
+
     /// l0 multi level picker whether to check the overlap accuracy between sub levels
     pub enable_check_task_level_overlap: bool,
     pub enable_dropped_column_reclaim: bool,
@@ -287,7 +300,11 @@ pub struct MetaOpts {
 
     pub compaction_group_merge_dimension_threshold: f64,
 
-    // The private key for the secret store, used when the secret is stored in the meta.
+    /// The private key for the secret store, used when the secret is stored in the meta.
+    ///
+    /// Never serialize this: `MetaOpts` is dumped as JSON into the `META_NODE_START` event log
+    /// on every meta startup
+    #[serde(skip)]
     pub secret_store_private_key: Option<Vec<u8>>,
     /// The path of the temp secret file directory.
     pub temp_secret_file_dir: String,
@@ -320,12 +337,16 @@ impl MetaOpts {
     pub fn test(enable_recovery: bool) -> Self {
         Self {
             enable_recovery,
+            clean_all_foreground_jobs_on_recovery: false,
             disable_automatic_parallelism_control: false,
             parallelism_control_batch_size: 1,
             parallelism_control_trigger_period_sec: 10,
             parallelism_control_trigger_first_delay_sec: 30,
             in_flight_barrier_nums: 40,
             snapshot_backfill_finish_max_lagged_barriers: 100,
+            snapshot_backfill_barrier_amplification_factor: 1,
+            snapshot_backfill_lag_warn_threshold_secs: 300,
+            snapshot_backfill_lag_warn_max_interval_secs: 1800,
             max_idle_ms: 0,
             compaction_deterministic_test: false,
             default_parallelism: DefaultParallelism::Full,
@@ -336,6 +357,7 @@ impl MetaOpts {
             iceberg_gc_interval_sec: 3600,
             iceberg_compaction_report_timeout_sec: 30 * 60,
             iceberg_compaction_config_refresh_interval_sec: 60,
+            iceberg_compaction_schedule_on_startup: false,
             hummock_version_checkpoint_interval_sec: 30,
             enable_hummock_data_archive: false,
             checkpoint_compression_algorithm:
@@ -391,6 +413,7 @@ impl MetaOpts {
             cached_traces_num: 1,
             cached_traces_memory_limit_bytes: usize::MAX,
             enable_trivial_move: true,
+            enable_selective_barrier: false,
             enable_check_task_level_overlap: true,
             enable_dropped_column_reclaim: false,
             object_store_config: ObjectStoreConfig::default(),
@@ -612,5 +635,22 @@ impl MetaSrvEnv {
         )
         .await
         .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_secret_store_private_key_is_not_serialized() {
+        let opts = MetaOpts::test(false);
+        assert!(opts.secret_store_private_key.is_some());
+
+        let json = serde_json::to_string(&opts).unwrap();
+        assert!(
+            !json.contains("secret_store_private_key"),
+            "secret_store_private_key must not be serialized into MetaOpts JSON"
+        );
     }
 }

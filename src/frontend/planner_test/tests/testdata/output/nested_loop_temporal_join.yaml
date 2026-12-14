@@ -71,9 +71,8 @@
     create table version(id2 int, a2 int, b2 int, primary key (id2));
     select id1, a1, id2, a2 from stream right join version FOR SYSTEM_TIME AS OF PROCTIME() on a1 < a2;
   stream_error: |-
-    Not supported: streaming nested-loop join
-    HINT: The non-equal join in the query requires a nested-loop join executor, which could be very expensive to run. Consider rewriting the query to use dynamic filter as a substitute if possible.
-    See also: https://docs.risingwave.com/processing/sql/dynamic-filters
+    Not supported: exist dangling temporal scan
+    HINT: please check your temporal join syntax e.g. consider removing the right outer join if it is being used.
 - name: Temporal join append only test
   sql: |
     create table stream(id1 int, a1 int, b1 int);

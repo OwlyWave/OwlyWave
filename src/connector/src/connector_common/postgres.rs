@@ -21,7 +21,7 @@ use postgres_openssl::MakeTlsConnector;
 use risingwave_common::bail;
 use risingwave_common::catalog::{ColumnDesc, ColumnId};
 use risingwave_common::types::{DataType, ScalarImpl, StructType};
-use sea_schema::postgres::def::{ColumnType as SeaType, TableDef, TableInfo};
+use sea_schema::postgres::def::ColumnType as SeaType;
 use sea_schema::postgres::discovery::SchemaDiscovery;
 use sea_schema::sea_query::{Alias, IntoIden};
 use serde::Deserialize;
@@ -29,7 +29,6 @@ use serde_with::{DisplayFromStr, serde_as};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{PgPool, Row};
 use thiserror_ext::AsReport;
-use tokio_postgres::types::Kind as PgKind;
 use tokio_postgres::{Client as PgClient, NoTls};
 
 #[cfg(not(madsim))]
@@ -41,16 +40,20 @@ use crate::error::ConnectorResult;
 /// Match `pg_class` and `pg_namespace` by exact catalog names instead of casting a
 /// constructed string to `regclass`, as unquoted `regclass` input folds mixed-case
 /// table names to lower case.
+/// `pg_constraint.conkey` contains only the constrained columns, excluding non-key
+/// attributes from an `INCLUDE` clause, and is available on PostgreSQL 10.
 const DISCOVER_PRIMARY_KEY_QUERY: &str = r#"
     SELECT a.attname as column_name
-    FROM pg_index i
-    JOIN pg_class c ON c.oid = i.indrelid
+    FROM pg_constraint con
+    JOIN pg_class c ON c.oid = con.conrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+    JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS key(attnum, ordinality)
+      ON true
+    JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = key.attnum
     WHERE n.nspname = $1
       AND c.relname = $2
-      AND i.indisprimary = true
-    ORDER BY array_position(i.indkey, a.attnum)
+      AND con.contype = 'p'
+    ORDER BY key.ordinality
 "#;
 
 /// Discover pgvector columns with both `atttypmod` (dimension) and `format_type` text.
@@ -71,6 +74,22 @@ const DISCOVER_PGVECTOR_COLUMNS_QUERY: &str = r#"
       AND a.attnum > 0
       AND NOT a.attisdropped
     ORDER BY a.attnum
+"#;
+
+const CHECK_TABLE_PRIVILEGE_QUERY: &str = r#"
+    SELECT
+      current_user::text AS user_name,
+      n.oid IS NOT NULL AS schema_exists,
+      c.oid IS NOT NULL AS table_exists,
+      COALESCE(has_schema_privilege(current_user, n.oid, 'USAGE'), false) AS has_schema_usage,
+      COALESCE(has_table_privilege(current_user, c.oid, $3), false) AS has_table_privilege,
+      COALESCE(has_any_column_privilege(current_user, c.oid, $3), false) AS has_any_column_privilege
+    FROM (SELECT 1) AS one
+    LEFT JOIN pg_namespace n ON n.nspname = $1
+    LEFT JOIN pg_class c ON c.relnamespace = n.oid
+      AND c.relname = $2
+      AND c.relkind IN ('r', 'p')
+    LIMIT 1
 "#;
 
 /// Canonical Postgres connection parameters shared across sink, source CDC, batch
@@ -230,6 +249,15 @@ pub struct PostgresExternalTable {
     pk_names: Vec<String>,
 }
 
+struct PostgresTablePrivilege {
+    user_name: String,
+    schema_exists: bool,
+    table_exists: bool,
+    has_schema_usage: bool,
+    has_table_privilege: bool,
+    has_any_column_privilege: bool,
+}
+
 impl PostgresExternalTable {
     /// Discover primary key columns directly from PostgreSQL system tables.
     /// This bypasses querying `information_schema.table_constraints` to avoid requiring table owner permissions.
@@ -260,11 +288,12 @@ impl PostgresExternalTable {
         config: &PgConnectionConfig,
         schema: &str,
         table: &str,
+        required_table_privilege: Option<&str>,
     ) -> ConnectorResult<(Vec<sea_schema::postgres::def::ColumnInfo>, Vec<String>)> {
         let options = config.to_sqlx_connect_options();
         let connection = PgPool::connect_with(options).await?;
 
-        // Use sea-schema only for column discovery (no permission issues)
+        // Keep using sea-schema for column discovery, then run targeted access diagnostics below.
         let schema_discovery = SchemaDiscovery::new(connection.clone(), schema);
         let empty_map: HashMap<String, Vec<String>> = HashMap::new();
         let columns = schema_discovery
@@ -294,6 +323,10 @@ impl PostgresExternalTable {
         // sea-schema reports pgvector as `Unknown("vector")` and drops the dimension.
         // Patch it with PostgreSQL's formatted type text so we can derive vector(n).
         let mut columns = columns;
+        if let Some(privilege) = required_table_privilege {
+            Self::ensure_table_privilege(&connection, schema, table, privilege).await?;
+        }
+
         for col in &mut columns {
             if let SeaType::Unknown(name) = &col.col_type
                 && name.eq_ignore_ascii_case("vector")
@@ -309,26 +342,71 @@ impl PostgresExternalTable {
         Ok((columns, pk_columns))
     }
 
-    async fn discover_schema(
-        config: &PgConnectionConfig,
+    async fn ensure_table_privilege(
+        connection: &PgPool,
         schema: &str,
         table: &str,
-    ) -> ConnectorResult<TableDef> {
-        let options = config.to_sqlx_connect_options();
-        let connection = PgPool::connect_with(options).await?;
-        let schema_discovery = SchemaDiscovery::new(connection, schema);
-        // fetch column schema and primary key
-        let empty_map = HashMap::new();
-        let table_schema = schema_discovery
-            .discover_table(
-                TableInfo {
-                    name: table.to_owned(),
-                    of_type: None,
-                },
-                &empty_map,
+        required_privilege: &str,
+    ) -> ConnectorResult<()> {
+        let row = sqlx::query(CHECK_TABLE_PRIVILEGE_QUERY)
+            .bind(schema)
+            .bind(table)
+            .bind(required_privilege)
+            .fetch_one(connection)
+            .await
+            .context("Failed to check PostgreSQL table privileges")?;
+
+        let privilege_status = PostgresTablePrivilege {
+            user_name: row.get("user_name"),
+            schema_exists: row.get("schema_exists"),
+            table_exists: row.get("table_exists"),
+            has_schema_usage: row.get("has_schema_usage"),
+            has_table_privilege: row.get("has_table_privilege"),
+            has_any_column_privilege: row.get("has_any_column_privilege"),
+        };
+
+        if !privilege_status.schema_exists {
+            return Err(anyhow!("PostgreSQL schema `{schema}` does not exist").into());
+        }
+
+        if !privilege_status.table_exists {
+            return Err(anyhow!("PostgreSQL table `{schema}`.`{table}` does not exist").into());
+        }
+
+        if !privilege_status.has_schema_usage {
+            return Err(anyhow!(
+                "PostgreSQL table {} exists, but the connection user `{}` does not have USAGE privilege on schema `{}`. Grant privileges on the upstream PostgreSQL database: {}",
+                format_pg_table_name(schema, table),
+                privilege_status.user_name,
+                schema,
+                format_grant_usage(schema, &privilege_status.user_name),
             )
-            .await?;
-        Ok(table_schema)
+            .into());
+        }
+
+        if !privilege_status.has_table_privilege {
+            let column_privilege_msg = if privilege_status.has_any_column_privilege {
+                " The user has column-level privilege on at least one column, but RisingWave requires table-level privilege for CDC schema discovery and snapshot reads."
+            } else {
+                ""
+            };
+            return Err(anyhow!(
+                "PostgreSQL table {} exists, but the connection user `{}` does not have {} privilege on it.{} Grant privileges on the upstream PostgreSQL database: {}",
+                format_pg_table_name(schema, table),
+                privilege_status.user_name,
+                required_privilege,
+                column_privilege_msg,
+                format_required_table_grants(
+                    schema,
+                    table,
+                    &privilege_status.user_name,
+                    required_privilege
+                ),
+            )
+            .into());
+        }
+
+        Ok(())
     }
 
     pub async fn connect(
@@ -336,10 +414,13 @@ impl PostgresExternalTable {
         schema: &str,
         table: &str,
         is_append_only: bool,
+        required_table_privilege: Option<&str>,
     ) -> ConnectorResult<Self> {
         tracing::debug!("connect to postgres external table");
 
-        let (columns, pk_names) = Self::discover_pk_and_full_columns(config, schema, table).await?;
+        let (columns, pk_names) =
+            Self::discover_pk_and_full_columns(config, schema, table, required_table_privilege)
+                .await?;
 
         let mut column_descs = vec![];
         for col in &columns {
@@ -362,7 +443,10 @@ impl PostgresExternalTable {
                         Some(scalar),
                     ),
                     Err(err) => {
-                        tracing::warn!(error=%err.as_report(), "failed to parse postgres default value expression, only constant is supported");
+                        tracing::warn!(
+                            error=%err.as_report(),
+                            "failed to parse the PostgreSQL default value expression; only constants are supported",
+                        );
                         ColumnDesc::named(col.name.clone(), ColumnId::placeholder(), rw_data_type)
                     }
                 }
@@ -386,29 +470,6 @@ impl PostgresExternalTable {
         })
     }
 
-    // return the mapping from column name to pg type, the pg type is used for writing data to postgres
-    pub async fn type_mapping(
-        config: &PgConnectionConfig,
-        schema: &str,
-        table: &str,
-        is_append_only: bool,
-    ) -> ConnectorResult<HashMap<String, tokio_postgres::types::Type>> {
-        tracing::debug!("connect to postgres external table to get type mapping");
-        let table_schema = Self::discover_schema(config, schema, table).await?;
-        let mut column_name_to_pg_type = HashMap::new();
-        for col in &table_schema.columns {
-            let pg_type = sea_type_to_pg_type(&col.col_type)?;
-            column_name_to_pg_type.insert(col.name.clone(), pg_type);
-        }
-        if !is_append_only && table_schema.primary_key_constraints.is_empty() {
-            return Err(anyhow!(
-                "Postgres table should define the primary key for non-append-only tables"
-            )
-            .into());
-        }
-        Ok(column_name_to_pg_type)
-    }
-
     pub fn column_descs(&self) -> &Vec<ColumnDesc> {
         &self.column_descs
     }
@@ -416,6 +477,53 @@ impl PostgresExternalTable {
     pub fn pk_names(&self) -> &Vec<String> {
         &self.pk_names
     }
+}
+
+fn format_pg_table_name(schema: &str, table: &str) -> String {
+    format!(
+        "{}.{}",
+        quote_pg_identifier(schema),
+        quote_pg_identifier(table)
+    )
+}
+
+fn format_grant_usage(schema: &str, user_name: &str) -> String {
+    format!(
+        "GRANT USAGE ON SCHEMA {} TO {};",
+        quote_pg_identifier(schema),
+        quote_pg_identifier(user_name)
+    )
+}
+
+fn format_grant_table_privilege(
+    schema: &str,
+    table: &str,
+    user_name: &str,
+    privilege: &str,
+) -> String {
+    format!(
+        "GRANT {} ON TABLE {} TO {};",
+        privilege,
+        format_pg_table_name(schema, table),
+        quote_pg_identifier(user_name)
+    )
+}
+
+fn format_required_table_grants(
+    schema: &str,
+    table: &str,
+    user_name: &str,
+    privilege: &str,
+) -> String {
+    format!(
+        "{} {}",
+        format_grant_usage(schema, user_name),
+        format_grant_table_privilege(schema, table, user_name, privilege)
+    )
+}
+
+fn quote_pg_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
 impl fmt::Display for SslMode {
@@ -590,14 +698,14 @@ pub fn sea_type_to_rw_type(col_type: &SeaType) -> ConnectorResult<DataType> {
         | SeaType::VarBit(_)
         | SeaType::TsVector
         | SeaType::TsQuery => {
-            bail!("{:?} type not supported", col_type);
+            bail!("{:?} data type is not supported", col_type);
         }
         SeaType::Unknown(name) => {
             if let Some(dim) = parse_pgvector_dimension(name)? {
                 DataType::Vector(dim)
             } else {
                 // NOTES: user-defined enum type is classified as `Unknown`
-                tracing::warn!("Unknown Postgres data type: {name}, map to varchar");
+                tracing::warn!("unknown PostgreSQL data type `{name}`; mapping it to varchar");
                 DataType::Varchar
             }
         }
@@ -634,97 +742,12 @@ fn parse_pgvector_dimension(type_name: &str) -> ConnectorResult<Option<usize>> {
     Ok(Some(dim))
 }
 
-// Used for sink connector
-// We use `sea-schema` for table schema discovery.
-// So we have to map `sea-schema` pg types
-// to `tokio-postgres` pg types (which we use for query binding).
-fn sea_type_to_pg_type(sea_type: &SeaType) -> ConnectorResult<tokio_postgres::types::Type> {
-    use tokio_postgres::types::Type as PgType;
-    match sea_type {
-        SeaType::SmallInt => Ok(PgType::INT2),
-        SeaType::Integer => Ok(PgType::INT4),
-        SeaType::BigInt => Ok(PgType::INT8),
-        SeaType::Decimal(_) => Ok(PgType::NUMERIC),
-        SeaType::Numeric(_) => Ok(PgType::NUMERIC),
-        SeaType::Real => Ok(PgType::FLOAT4),
-        SeaType::DoublePrecision => Ok(PgType::FLOAT8),
-        SeaType::Varchar(_) => Ok(PgType::VARCHAR),
-        SeaType::Char(_) => Ok(PgType::CHAR),
-        SeaType::Text => Ok(PgType::TEXT),
-        SeaType::Bytea => Ok(PgType::BYTEA),
-        SeaType::Timestamp(_) => Ok(PgType::TIMESTAMP),
-        SeaType::TimestampWithTimeZone(_) => Ok(PgType::TIMESTAMPTZ),
-        SeaType::Date => Ok(PgType::DATE),
-        SeaType::Time(_) => Ok(PgType::TIME),
-        SeaType::TimeWithTimeZone(_) => Ok(PgType::TIMETZ),
-        SeaType::Interval(_) => Ok(PgType::INTERVAL),
-        SeaType::Boolean => Ok(PgType::BOOL),
-        SeaType::Point => Ok(PgType::POINT),
-        SeaType::Uuid => Ok(PgType::UUID),
-        SeaType::Json => Ok(PgType::JSON),
-        SeaType::JsonBinary => Ok(PgType::JSONB),
-        SeaType::Array(t) => {
-            let Some(t) = t.col_type.as_ref() else {
-                bail!("missing array type")
-            };
-            match t.as_ref() {
-                // RW only supports 1 level of nesting.
-                SeaType::SmallInt => Ok(PgType::INT2_ARRAY),
-                SeaType::Integer => Ok(PgType::INT4_ARRAY),
-                SeaType::BigInt => Ok(PgType::INT8_ARRAY),
-                SeaType::Decimal(_) => Ok(PgType::NUMERIC_ARRAY),
-                SeaType::Numeric(_) => Ok(PgType::NUMERIC_ARRAY),
-                SeaType::Real => Ok(PgType::FLOAT4_ARRAY),
-                SeaType::DoublePrecision => Ok(PgType::FLOAT8_ARRAY),
-                SeaType::Varchar(_) => Ok(PgType::VARCHAR_ARRAY),
-                SeaType::Char(_) => Ok(PgType::CHAR_ARRAY),
-                SeaType::Text => Ok(PgType::TEXT_ARRAY),
-                SeaType::Bytea => Ok(PgType::BYTEA_ARRAY),
-                SeaType::Timestamp(_) => Ok(PgType::TIMESTAMP_ARRAY),
-                SeaType::TimestampWithTimeZone(_) => Ok(PgType::TIMESTAMPTZ_ARRAY),
-                SeaType::Date => Ok(PgType::DATE_ARRAY),
-                SeaType::Time(_) => Ok(PgType::TIME_ARRAY),
-                SeaType::TimeWithTimeZone(_) => Ok(PgType::TIMETZ_ARRAY),
-                SeaType::Interval(_) => Ok(PgType::INTERVAL_ARRAY),
-                SeaType::Boolean => Ok(PgType::BOOL_ARRAY),
-                SeaType::Point => Ok(PgType::POINT_ARRAY),
-                SeaType::Uuid => Ok(PgType::UUID_ARRAY),
-                SeaType::Json => Ok(PgType::JSON_ARRAY),
-                SeaType::JsonBinary => Ok(PgType::JSONB_ARRAY),
-                SeaType::Array(_) => bail!("nested array type is not supported"),
-                SeaType::Unknown(name) => {
-                    // Treat as enum type
-                    Ok(PgType::new(
-                        name.clone(),
-                        0,
-                        PgKind::Array(PgType::new(
-                            name.clone(),
-                            0,
-                            PgKind::Enum(vec![]),
-                            "".into(),
-                        )),
-                        "".into(),
-                    ))
-                }
-                _ => bail!("unsupported array type: {:?}", t),
-            }
-        }
-        SeaType::Unknown(name) => {
-            // Treat as enum type
-            Ok(PgType::new(
-                name.clone(),
-                0,
-                PgKind::Enum(vec![]),
-                "".into(),
-            ))
-        }
-        _ => bail!("unsupported type: {:?}", sea_type),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::parse_pgvector_dimension;
+    use super::{
+        format_grant_table_privilege, format_grant_usage, format_pg_table_name,
+        format_required_table_grants, parse_pgvector_dimension,
+    };
 
     #[test]
     fn test_parse_pgvector_dimension() {
@@ -737,5 +760,25 @@ mod tests {
     fn test_parse_pgvector_dimension_requires_size() {
         let err = parse_pgvector_dimension("vector").unwrap_err();
         assert!(err.to_string().contains("missing dimension"));
+    }
+
+    #[test]
+    fn test_format_postgres_privilege_grants_quote_identifiers() {
+        assert_eq!(
+            format_pg_table_name("public", "GlobalBrandContentAnalysis"),
+            r#""public"."GlobalBrandContentAnalysis""#
+        );
+        assert_eq!(
+            format_grant_usage("tenant schema", r#"cdc"user"#),
+            r#"GRANT USAGE ON SCHEMA "tenant schema" TO "cdc""user";"#
+        );
+        assert_eq!(
+            format_grant_table_privilege("tenant schema", "Orders", r#"cdc"user"#, "SELECT"),
+            r#"GRANT SELECT ON TABLE "tenant schema"."Orders" TO "cdc""user";"#
+        );
+        assert_eq!(
+            format_required_table_grants("tenant schema", "Orders", r#"cdc"user"#, "SELECT"),
+            r#"GRANT USAGE ON SCHEMA "tenant schema" TO "cdc""user"; GRANT SELECT ON TABLE "tenant schema"."Orders" TO "cdc""user";"#
+        );
     }
 }

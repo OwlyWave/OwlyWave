@@ -42,6 +42,7 @@ use risingwave_pb::hummock::{PbVnodeWatermark, PbWatermarkSerdeType};
 
 use crate::error::{StorageError, StorageResult};
 use crate::hummock::CachePolicy;
+use crate::hummock::scan_memory::ScanReadMemory;
 use crate::monitor::{MonitoredStateStore, MonitoredStorageMetrics};
 pub(crate) use crate::vector::{OnNearestItem, Vector};
 
@@ -453,13 +454,13 @@ pub trait StateStoreReadVector: StaticSendSync {
     ) -> impl StorageFuture<'a, Vec<O>>;
 }
 
-/// If `prefetch` is true, prefetch will be enabled. Prefetching may increase the memory
-/// footprint of the CN process because the prefetched blocks cannot be evicted.
-/// Since the streaming-read of object-storage may hung in some case, we still use sync short read
-/// for both batch-query and streaming process. So this configure is unused.
+/// Controls block-stream prefetch for range scans. Prefetching may increase the memory footprint
+/// of the CN process because the prefetched blocks cannot be evicted.
 #[derive(Default, Clone, Copy)]
 pub struct PrefetchOptions {
+    /// Enables prefetch for range-scan iterators. Point gets do not inherit this setting.
     pub prefetch: bool,
+    /// Caller and tracing classification for large queries. Leaf SST iterators do not consume it.
     pub for_large_query: bool,
 }
 
@@ -512,6 +513,9 @@ pub struct ReadOptions {
     pub prefix_hint: Option<Bytes>,
     pub prefetch_options: PrefetchOptions,
     pub cache_policy: CachePolicy,
+    /// The memory of the batch scan that reads, if any: the blocks that its iterators hold are
+    /// charged to it, and it decides whether they may prefetch.
+    pub scan_memory: Option<ScanReadMemory>,
 }
 
 impl From<TracedReadOptions> for ReadOptions {
@@ -520,6 +524,7 @@ impl From<TracedReadOptions> for ReadOptions {
             prefix_hint: value.prefix_hint.map(|b| b.into()),
             prefetch_options: value.prefetch_options.into(),
             cache_policy: value.cache_policy.into(),
+            scan_memory: None,
         }
     }
 }

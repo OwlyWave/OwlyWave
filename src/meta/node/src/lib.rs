@@ -31,6 +31,7 @@ use risingwave_common::util::resource_util;
 use risingwave_common::util::tokio_util::sync::CancellationToken;
 use risingwave_common::{GIT_SHA, RW_VERSION};
 use risingwave_common_heap_profiling::HeapProfiler;
+use risingwave_meta::barrier::snapshot_backfill_max_pending_barrier_num;
 use risingwave_meta::*;
 use risingwave_meta_service::*;
 pub use rpc::{ElectionClient, ElectionMember};
@@ -325,6 +326,9 @@ pub fn start(
         let snapshot_backfill_finish_max_lagged_barriers = config
             .streaming
             .snapshot_backfill_finish_max_lagged_barriers;
+        let snapshot_backfill_barrier_amplification_factor = config
+            .streaming
+            .snapshot_backfill_barrier_amplification_factor;
         let privatelink_endpoint_default_tags =
             opts.privatelink_endpoint_default_tags.map(|tags| {
                 tags.split(',')
@@ -374,6 +378,9 @@ pub fn start(
             config.server.clone(),
             MetaOpts {
                 enable_recovery: !config.meta.disable_recovery,
+                clean_all_foreground_jobs_on_recovery: config
+                    .meta
+                    .clean_all_foreground_jobs_on_recovery,
                 disable_automatic_parallelism_control: config
                     .meta
                     .disable_automatic_parallelism_control,
@@ -386,6 +393,15 @@ pub fn start(
                     .parallelism_control_trigger_first_delay_sec,
                 in_flight_barrier_nums,
                 snapshot_backfill_finish_max_lagged_barriers,
+                snapshot_backfill_lag_warn_threshold_secs: config
+                    .meta
+                    .developer
+                    .snapshot_backfill_lag_warn_threshold_secs,
+                snapshot_backfill_lag_warn_max_interval_secs: config
+                    .meta
+                    .developer
+                    .snapshot_backfill_lag_warn_max_interval_secs,
+                snapshot_backfill_barrier_amplification_factor,
                 max_idle_ms,
                 compaction_deterministic_test: config.meta.enable_compaction_deterministic,
                 default_parallelism: config.meta.default_parallelism,
@@ -406,6 +422,9 @@ pub fn start(
                 iceberg_compaction_config_refresh_interval_sec: config
                     .meta
                     .iceberg_compaction_config_refresh_interval_sec,
+                iceberg_compaction_schedule_on_startup: config
+                    .meta
+                    .iceberg_compaction_schedule_on_startup,
                 hummock_version_checkpoint_interval_sec: config
                     .meta
                     .hummock_version_checkpoint_interval_sec,
@@ -526,6 +545,7 @@ pub fn start(
                     .developer
                     .cached_traces_memory_limit_bytes,
                 enable_trivial_move: config.meta.developer.enable_trivial_move,
+                enable_selective_barrier: config.meta.developer.enable_selective_barrier,
                 enable_check_task_level_overlap: config
                     .meta
                     .developer
@@ -608,43 +628,58 @@ pub fn start(
 
 fn validate_config(config: &RwConfig) {
     if config.meta.meta_leader_lease_secs <= 2 {
-        let error_msg = "meta leader lease secs should be larger than 2";
+        let error_msg = "`meta_leader_lease_secs` must be greater than 2";
         tracing::error!(error_msg);
         panic!("{}", error_msg);
     }
 
     if config.meta.parallelism_control_batch_size == 0 {
-        let error_msg = "parallelism control batch size should be larger than 0";
+        let error_msg = "`parallelism_control_batch_size` must be greater than 0";
         tracing::error!(error_msg);
         panic!("{}", error_msg);
     }
 
     if config.meta.checkpoint_read_chunk_size == 0 {
-        let error_msg = "checkpoint read chunk size should be larger than 0";
+        let error_msg = "`checkpoint_read_chunk_size` must be greater than 0";
         tracing::error!(error_msg);
         panic!("{}", error_msg);
     }
 
     if config.meta.checkpoint_read_max_in_flight_chunks == 0 {
-        let error_msg = "checkpoint read max in flight chunks should be larger than 0";
+        let error_msg = "`checkpoint_read_max_in_flight_chunks` must be greater than 0";
         tracing::error!(error_msg);
         panic!("{}", error_msg);
     }
 
     if config.meta.compaction_task_id_refill_capacity == 0 {
-        let error_msg = "compaction task id refill capacity should be larger than 0";
+        let error_msg = "`compaction_task_id_refill_capacity` must be greater than 0";
         tracing::error!(error_msg);
         panic!("{}", error_msg);
     }
 
     if config.meta.iceberg_compaction_report_timeout_sec == 0 {
-        let error_msg = "iceberg compaction report timeout sec should be larger than 0";
+        let error_msg = "`iceberg_compaction_report_timeout_sec` must be greater than 0";
         tracing::error!(error_msg);
         panic!("{}", error_msg);
     }
 
     if config.meta.iceberg_compaction_config_refresh_interval_sec == 0 {
-        let error_msg = "iceberg compaction config refresh interval sec should be larger than 0";
+        let error_msg = "`iceberg_compaction_config_refresh_interval_sec` must be greater than 0";
+        tracing::error!(error_msg);
+        panic!("{}", error_msg);
+    }
+
+    // A snapshot backfill partial graph drains its queued catch-up barriers only when a new
+    // upstream barrier arrives, and that barrier is queued first, so the queue shrinks by at
+    // most `limit - 1` per upstream barrier. A limit of 1 could never empty the queue.
+    if snapshot_backfill_max_pending_barrier_num(
+        config.streaming.in_flight_barrier_nums,
+        config
+            .streaming
+            .snapshot_backfill_barrier_amplification_factor,
+    ) < 2
+    {
+        let error_msg = "`in_flight_barrier_nums` times `snapshot_backfill_barrier_amplification_factor` must be at least 2";
         tracing::error!(error_msg);
         panic!("{}", error_msg);
     }

@@ -1,0 +1,212 @@
+# Tests for `streaming_reduce_covered_outer_joins` and `batch_reduce_covered_outer_joins` (rule
+# `CoveredOuterJoinRule`): an outer join below a filter on its optional side, whose preserved rows
+# are all proven to match, becomes an inner join, and the filter is pushed below it. The proof
+# uses the inclusions recorded in the catalog of the materialized views.
+- id: setup_off
+  sql: |
+    create table t (id int not null primary key, kind varchar, amount int, ref int);
+    create table a (id int not null primary key, approved boolean);
+    create table b (id int not null primary key, state varchar);
+    create table u (id int, v int);
+    create materialized view st as select t.id as tid, a.approved, coalesce(b.state, 'new') as status, case when a.approved then b.state end as progress from t left join a on t.id = a.id left join b on t.id = b.id;
+  expected_outputs: []
+- id: setup
+  sql: |
+    set streaming_reduce_covered_outer_joins = true;
+    set batch_reduce_covered_outer_joins = true;
+    create table t (id int not null primary key, kind varchar, amount int, ref int);
+    create table a (id int not null primary key, approved boolean);
+    create table b (id int not null primary key, state varchar);
+    create table u (id int, v int);
+    create materialized view st as select t.id as tid, a.approved, coalesce(b.state, 'new') as status, case when a.approved then b.state end as progress from t left join a on t.id = a.id left join b on t.id = b.id;
+    create materialized view st2 as select tid, status, progress from st;
+    create materialized view st_f as select t.id as tid, b.state from t left join b on t.id = b.id where t.kind <> 'x';
+    create materialized view st_g as select kind, count(*) as n from t group by kind;
+    create materialized view st_u as select id as tid, 'a' as src from a union all select id, 'b' from b;
+    create materialized view st_i as select t.id as tid, st.status from t join st on t.id = st.tid;
+    create materialized view st_ps as select t.id as tid, x from t, unnest(array[t.amount, t.ref]) as x;
+    create materialized view t_big as select id, amount from t where amount > 100;
+    create table tn (id int primary key, v int);
+    create materialized view st_n as select tn.id as tid, a.approved from tn left join a on tn.id = a.id;
+  expected_outputs: []
+
+# The view `st` holds a row for every row of `t`: the filter on its columns, which keeps the
+# padded rows of a left join and so stays above it, is pushed into the scan of `st`.
+- name: left join to a view that covers the table
+  before: [setup]
+  sql: |
+    select t.id, t.amount, st.status from t left join st on t.id = st.tid
+    where st.progress is null and coalesce(st.status, '') not in ('done', 'failed');
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+- name: off - left join to a view that covers the table
+  before: [setup_off]
+  sql: |
+    select t.id, t.amount, st.status from t left join st on t.id = st.tid
+    where st.progress is null and coalesce(st.status, '') not in ('done', 'failed');
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+# The preserved side is a filtered join over `t`: its `t.id` are still values of `t`.
+- name: preserved side is a filtered join of the table
+  before: [setup]
+  sql: |
+    select t.id, a.approved, st.status from t join a on t.id = a.id left join st on t.id = st.tid
+    where t.kind = 'k' and st.progress is null;
+  expected_outputs:
+  - stream_plan
+# `st2` reads `st`, which covers `t`: the chain is followed in the catalog.
+- name: chain of views
+  before: [setup]
+  sql: |
+    select t.id, st2.status from t left join st2 on t.id = st2.tid where st2.progress is null;
+  expected_outputs:
+  - stream_plan
+# The rows of `t_big` are rows of `t`, by its recorded inclusion.
+- name: preserved side is a view within the table
+  before: [setup]
+  sql: |
+    select t_big.id, st.status from t_big left join st on t_big.id = st.tid where st.progress is null;
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+# A view built with an inner join that loses no row still covers.
+- name: view over an inner join with a covering view
+  before: [setup]
+  sql: |
+    select t.id, st_i.status from t left join st_i on t.id = st_i.tid where st_i.status is distinct from 'done';
+  expected_outputs:
+  - stream_plan
+- name: right join
+  before: [setup]
+  sql: |
+    select t.id, st.status from st right join t on t.id = st.tid where st.progress is null;
+  expected_outputs:
+  - stream_plan
+# Every row of `t` matches: the full join does not pad the `st` side, and the filter on `st` is
+# pushed below the one-sided outer join that is left (it keeps the rows of `st`).
+- name: full join filtered on one side
+  before: [setup]
+  sql: |
+    select t.id, st.tid, st.status from t full join st on t.id = st.tid where st.status is distinct from 'done';
+  expected_outputs:
+  - stream_plan
+# Every row of `st` matches too (its `tid` are values of `t.id`, never `NULL`): with a filter on
+# each side, an inner join.
+- name: full join filtered on both sides
+  before: [setup]
+  sql: |
+    select t.id, st.tid, st.status from t full join st on t.id = st.tid
+    where st.status is distinct from 'done' and t.kind is distinct from 'x';
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+# A table joined with itself on its key.
+- name: self join on the key
+  before: [setup]
+  sql: |
+    select t1.id, t2.amount from t t1 left join t t2 on t1.id = t2.id where t2.kind is distinct from 'x';
+  expected_outputs:
+  - batch_plan
+  - stream_plan
+# A group exists for every row: the view covers `t` on its group key. `kind` may be `NULL`.
+- name: aggregation view - nullable key is not reduced
+  before: [setup]
+  sql: |
+    select t.id, st_g.n from t left join st_g on t.kind = st_g.kind where st_g.n is distinct from 1;
+  expected_outputs:
+  - stream_plan
+- name: aggregation view - nullable key filtered
+  before: [setup]
+  sql: |
+    select t.id, st_g.n from t left join st_g on t.kind = st_g.kind where t.kind is not null and st_g.n is distinct from 1;
+  expected_outputs:
+  - stream_plan
+- name: aggregation view - null-safe comparison
+  before: [setup]
+  sql: |
+    select t.id, st_g.n from t left join st_g on t.kind is not distinct from st_g.kind where st_g.n is distinct from 1;
+  expected_outputs:
+  - stream_plan
+# A union covers what each branch covers.
+- name: union view
+  before: [setup]
+  sql: |
+    select b.id, st_u.src from b left join st_u on b.id = st_u.tid where st_u.src is distinct from 'a';
+  expected_outputs:
+  - stream_plan
+# Not reduced: the view filters `t`.
+- name: no - filtered view
+  before: [setup]
+  sql: |
+    select t.id, st_f.state from t left join st_f on t.id = st_f.tid where st_f.state is null;
+  expected_outputs:
+  - stream_plan
+# Not reduced: a row of `t` may produce no row of the view.
+- name: no - view with a set-returning function
+  before: [setup]
+  sql: |
+    select t.id, st_ps.x from t left join st_ps on t.id = st_ps.tid where st_ps.x is distinct from 1;
+  expected_outputs:
+  - stream_plan
+# Not reduced: the condition holds more than the equality (pushed into the scan of `st`, which
+# then no longer outputs every row).
+- name: no - another condition on the optional side
+  before: [setup]
+  sql: |
+    select t.id, st.status from t left join st on t.id = st.tid and st.status = 'new' where st.progress is null;
+  expected_outputs:
+  - stream_plan
+# Not reduced: `t.ref` and `u.id` are not values of `t.id`.
+- name: no - compared column is not the covered one
+  before: [setup]
+  sql: |
+    select t.id, st.status from t left join st on t.ref = st.tid where st.progress is null;
+  expected_outputs:
+  - stream_plan
+- name: no - preserved side is another table
+  before: [setup]
+  sql: |
+    select u.id, st.status from u left join st on u.id = st.tid where st.progress is null;
+  expected_outputs:
+  - stream_plan
+# Not reduced: the optional side is filtered.
+- name: no - filtered optional side
+  before: [setup]
+  sql: |
+    select t.id, s.status from t left join (select * from st where approved) s on t.id = s.tid where s.progress is null;
+  expected_outputs:
+  - stream_plan
+# Not reduced: no filter above the join reads the optional side only, nothing would move.
+- name: no - no filter on the optional side
+  before: [setup]
+  sql: |
+    select t.id, st.status from t left join st on t.id = st.tid where t.kind = 'k';
+  expected_outputs:
+  - stream_plan
+# Not reduced: below the join, the filter would also be evaluated on the rows of the view that
+# match nothing, where the addition may overflow.
+- name: no - filter that may raise an error
+  before: [setup]
+  sql: |
+    select t.id, st_g.n from t left join st_g on t.kind is not distinct from st_g.kind
+    where (st_g.n + 1) is distinct from 3;
+  expected_outputs:
+  - stream_plan
+# Not reduced: a primary key column that is not declared `NOT NULL` may hold `NULL`, and a row
+# of `tn` with a `NULL` key matches nothing with `=`.
+- name: no - key that may be null
+  before: [setup]
+  sql: |
+    select tn.id, st_n.approved from tn left join st_n on tn.id = st_n.tid where st_n.approved is not true;
+  expected_outputs:
+  - stream_plan
+# The filter on the key is copied to the view by the transitive predicates: the view still covers
+# the rows without a `NULL` key.
+- name: key that may be null, filtered
+  before: [setup]
+  sql: |
+    select tn.id, st_n.approved from tn left join st_n on tn.id = st_n.tid where tn.id is not null and st_n.approved is not true;
+  expected_outputs:
+  - stream_plan

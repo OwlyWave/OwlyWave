@@ -58,6 +58,7 @@ use xxhash_rust::xxh64;
 
 use super::{HummockError, HummockResult};
 use crate::hummock::CachePolicy;
+use crate::hummock::scan_memory::ScanReadMemory;
 use crate::store::ReadOptions;
 
 const MAGIC: u32 = 0x5785ab73;
@@ -185,6 +186,21 @@ impl Sstable {
             filter_reader,
             skip_bloom_filter_in_serde,
         }
+    }
+
+    /// Restore an SST handle directly from native metadata bytes.
+    pub fn from_meta_bytes(
+        id: HummockSstableObjectId,
+        bytes: &[u8],
+        skip_bloom_filter_in_serde: bool,
+    ) -> HummockResult<Self> {
+        let (meta, filter_reader) = SstableMeta::decode_with_filter(bytes, XorFilterReader::new)?;
+        Ok(Self {
+            id,
+            meta,
+            filter_reader,
+            skip_bloom_filter_in_serde,
+        })
     }
 
     #[inline(always)]
@@ -399,6 +415,15 @@ impl SstableMeta {
     }
 
     pub fn decode(buf: &[u8]) -> HummockResult<Self> {
+        let (mut meta, bloom_filter) = Self::decode_with_filter(buf, |data, _| data.to_vec())?;
+        meta.bloom_filter = bloom_filter;
+        Ok(meta)
+    }
+
+    fn decode_with_filter<F>(
+        buf: &[u8],
+        restore_filter: impl FnOnce(&[u8], &[BlockMeta]) -> F,
+    ) -> HummockResult<(Self, F)> {
         let mut cursor = buf.len();
 
         cursor -= 4;
@@ -430,7 +455,9 @@ impl SstableMeta {
             }
         }
 
-        let bloom_filter = get_length_prefixed_slice(buf);
+        let filter_len = buf.get_u32_le() as usize;
+        let filter_data = &buf[..filter_len];
+        buf.advance(filter_len);
         let estimated_size = buf.get_u32_le();
         let key_count = buf.get_u32_le();
         let smallest_key = get_length_prefixed_slice(buf);
@@ -453,10 +480,11 @@ impl SstableMeta {
                 "read non-empty range tombstones");
         }
 
+        let filter = restore_filter(filter_data, &block_metas);
         #[expect(deprecated)]
-        Ok(Self {
+        let meta = Self {
             block_metas,
-            bloom_filter,
+            bloom_filter: Vec::new(),
             estimated_size,
             key_count,
             smallest_key,
@@ -464,7 +492,8 @@ impl SstableMeta {
             meta_offset,
             monotonic_tombstone_events,
             version,
-        })
+        };
+        Ok((meta, filter))
     }
 
     #[inline]
@@ -512,18 +541,31 @@ impl SstableMeta {
 #[derive(Default)]
 pub struct SstableIteratorReadOptions {
     pub cache_policy: CachePolicy,
-    pub must_iterated_end_user_key: Option<Bound<UserKey<KeyPayloadType>>>,
+    /// The table being read by the state-store request. When present in the SST's table IDs,
+    /// SST iterators can avoid blocks for other tables colocated in the same physical SST.
+    /// Otherwise, they use the SST's full table ID range.
+    pub read_table_id: Option<TableId>,
+    /// The only hard upper bound of this scan. It limits the iterator's block window.
+    pub scan_end_user_key: Option<Bound<UserKey<KeyPayloadType>>>,
+    /// Whether to prefetch blocks within the already-bounded scan window.
+    pub prefetch: bool,
     pub max_preload_retry_times: usize,
-    pub prefetch_for_large_query: bool,
+    /// The memory of the batch scan that reads: charged with the blocks that the iterators hold,
+    /// and deciding whether they may prefetch.
+    pub scan_memory: Option<ScanReadMemory>,
 }
 
 impl SstableIteratorReadOptions {
+    /// Builds options with prefetch disabled. Range scans enable it explicitly after setting the
+    /// scan bound, while point gets retain the default to avoid creating a prefetch stream.
     pub fn from_read_options(read_options: &ReadOptions) -> Self {
         Self {
             cache_policy: read_options.cache_policy,
-            must_iterated_end_user_key: None,
+            read_table_id: None,
+            scan_end_user_key: None,
+            prefetch: false,
             max_preload_retry_times: 0,
-            prefetch_for_large_query: read_options.prefetch_options.for_large_query,
+            scan_memory: read_options.scan_memory.clone(),
         }
     }
 }
@@ -536,6 +578,19 @@ mod tests {
         default_builder_opt_for_test, iterator_test_key_of,
     };
     use crate::hummock::test_utils::gen_test_sstable_data;
+    use crate::store::PrefetchOptions;
+
+    #[test]
+    fn test_iterator_read_options_do_not_enable_prefetch_for_point_get() {
+        let read_options = ReadOptions {
+            prefetch_options: PrefetchOptions::prefetch_for_large_range_scan(),
+            ..Default::default()
+        };
+
+        let iterator_options = SstableIteratorReadOptions::from_read_options(&read_options);
+        assert!(!iterator_options.prefetch);
+        assert!(iterator_options.scan_end_user_key.is_none());
+    }
 
     #[test]
     fn test_sstable_meta_enc_dec() {
@@ -611,5 +666,35 @@ mod tests {
             s.filter_reader.encode_to_bytes(),
             sstable.filter_reader.encode_to_bytes()
         );
+    }
+    #[tokio::test]
+    async fn test_sstable_from_meta_bytes() {
+        let (_, meta) = gen_test_sstable_data(
+            default_builder_opt_for_test(),
+            (0..100).map(|x| (iterator_test_key_of(x), HummockValue::put(vec![42]))),
+        )
+        .await;
+        let bytes = meta.encode_to_bytes();
+        for skip in [false, true] {
+            let expected = Sstable::new(42.into(), meta.clone(), skip);
+            let restored = {
+                let temporary = bytes.clone();
+                Sstable::from_meta_bytes(42.into(), &temporary, skip).unwrap()
+            };
+            assert_eq!(restored.id, expected.id);
+            assert_eq!(restored.meta, expected.meta);
+            assert_eq!(
+                restored.filter_reader.encode_to_bytes(),
+                expected.filter_reader.encode_to_bytes()
+            );
+            assert_eq!(
+                bincode::serialize(&restored).unwrap(),
+                bincode::serialize(&expected).unwrap()
+            );
+        }
+        let mut corrupt = bytes;
+        corrupt[0] ^= 1;
+        assert!(SstableMeta::decode(&corrupt).is_err());
+        assert!(Sstable::from_meta_bytes(42.into(), &corrupt, false).is_err());
     }
 }

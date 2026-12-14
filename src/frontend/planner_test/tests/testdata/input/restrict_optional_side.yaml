@@ -1,0 +1,107 @@
+# Tests for `streaming_restrict_optional_side`: the optional side of a left join whose columns are
+# read only under a condition on the preserved side is restricted, with a semi join pushed down to
+# its scan, to the keys of the rows that pass the condition, when the condition is estimated
+# selective enough and the state saved is estimated larger than the state added. The selectivity
+# is declared here (`..._assumed_selectivity_percent`): a planner test cannot count rows.
+- id: setup
+  sql: |
+    set streaming_restrict_optional_side = true;
+    set streaming_restrict_optional_side_assumed_selectivity_percent = 5;
+    create table p (id int primary key, status varchar, amount int, items jsonb);
+    create table s (pid int primary key, status varchar);
+  expected_outputs: []
+- id: setup_high
+  sql: |
+    set streaming_restrict_optional_side = true;
+    set streaming_restrict_optional_side_assumed_selectivity_percent = 50;
+    create table p (id int primary key, status varchar, amount int, items jsonb);
+    create table s (pid int primary key, status varchar);
+  expected_outputs: []
+- id: setup_no_estimate
+  sql: |
+    set streaming_restrict_optional_side = true;
+    create table p (id int primary key, status varchar, amount int, items jsonb);
+    create table s (pid int primary key, status varchar);
+  expected_outputs: []
+- id: setup_off
+  sql: |
+    create table p (id int primary key, status varchar, amount int, items jsonb);
+    create table s (pid int primary key, status varchar);
+  expected_outputs: []
+
+# The elements of `items` are exploded and aggregated again for every row, and read only for the
+# rows whose status is 'partial': the scan below the explosion is restricted to their keys.
+- name: guarded in a case branch and in the filter
+  before: [setup]
+  sql: |
+    select p.id, case when s.status = 'partial' then r.kept else p.items end as items
+    from p join s on p.id = s.pid
+    left join (select q.id, jsonb_agg(e) as kept from p q, jsonb_array_elements(q.items) as e group by q.id) r on p.id = r.id
+    where s.status <> 'partial' or r.id is not null;
+  expected_outputs:
+  - stream_plan
+- name: off - guarded in a case branch and in the filter
+  before: [setup_off]
+  sql: |
+    select p.id, case when s.status = 'partial' then r.kept else p.items end as items
+    from p join s on p.id = s.pid
+    left join (select q.id, jsonb_agg(e) as kept from p q, jsonb_array_elements(q.items) as e group by q.id) r on p.id = r.id
+    where s.status <> 'partial' or r.id is not null;
+  expected_outputs:
+  - stream_plan
+- name: guarded in a case branch only
+  before: [setup]
+  sql: |
+    select p.id, case when p.status = 'partial' then r.kept end as items
+    from p left join (select q.id, jsonb_agg(e) as kept from p q, jsonb_array_elements(q.items) as e group by q.id) r on p.id = r.id;
+  expected_outputs:
+  - stream_plan
+# Not restricted: half of the rows are declared to read the optional side.
+- name: no - condition not selective enough
+  before: [setup_high]
+  sql: |
+    select p.id, case when p.status = 'partial' then r.kept end as items
+    from p left join (select q.id, jsonb_agg(e) as kept from p q, jsonb_array_elements(q.items) as e group by q.id) r on p.id = r.id;
+  expected_outputs:
+  - stream_plan
+# Not restricted: nothing gives an estimate (no declared value, no statistics to bound a probe).
+- name: no - no estimate
+  before: [setup_no_estimate]
+  sql: |
+    select p.id, case when p.status = 'partial' then r.kept end as items
+    from p left join (select q.id, jsonb_agg(e) as kept from p q, jsonb_array_elements(q.items) as e group by q.id) r on p.id = r.id;
+  expected_outputs:
+  - stream_plan
+# Not restricted: the semi join would keep every wide row of the scan to save the narrow state of
+# a count.
+- name: no - the state saved is smaller than the state added
+  before: [setup]
+  sql: |
+    select p.id, case when p.status = 'partial' then r.n end as n
+    from p left join (select q.id, count(*) as n from p q, jsonb_array_elements(q.items) as e group by q.id) r on p.id = r.id;
+  expected_outputs:
+  - stream_plan
+# Not restricted: `r.kept` is read for every row.
+- name: no - read without a guard
+  before: [setup]
+  sql: |
+    select p.id, r.kept, case when p.status = 'partial' then r.kept end as items
+    from p left join (select q.id, jsonb_agg(e) as kept from p q, jsonb_array_elements(q.items) as e group by q.id) r on p.id = r.id;
+  expected_outputs:
+  - stream_plan
+# Not restricted: the else branch reads the optional side.
+- name: no - read in the else branch
+  before: [setup]
+  sql: |
+    select p.id, case when p.status = 'partial' then p.items else r.kept end as items
+    from p left join (select q.id, jsonb_agg(e) as kept from p q, jsonb_array_elements(q.items) as e group by q.id) r on p.id = r.id;
+  expected_outputs:
+  - stream_plan
+# Not restricted: the optional side is not unique on the join column, the join multiplies rows.
+- name: no - optional side not unique on the key
+  before: [setup]
+  sql: |
+    select p.id, case when p.status = 'partial' then r.e end as item
+    from p left join (select q.id, e from p q, jsonb_array_elements(q.items) as e) r on p.id = r.id;
+  expected_outputs:
+  - stream_plan

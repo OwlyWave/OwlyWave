@@ -27,6 +27,7 @@ use risingwave_common::types::{DataType, Datum};
 use risingwave_common::util::value_encoding::DatumToProtoExt;
 use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_common::{bail, hash};
+use risingwave_connector::WithOptionsSecResolved;
 use risingwave_meta_model::fragment::DistributionType;
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::*;
@@ -54,10 +55,14 @@ use risingwave_pb::meta::{
 };
 use risingwave_pb::plan_common::column_desc::GeneratedOrDefaultColumn;
 use risingwave_pb::plan_common::{ColumnCatalog, DefaultColumnDesc};
+use risingwave_pb::secret::PbSecretRef;
+use risingwave_pb::secret::secret_ref::PbRefAsType;
 use risingwave_pb::stream_plan::{PbDispatchOutputMapping, PbDispatcher, PbDispatcherType};
 use risingwave_pb::user::grant_privilege::{PbActionWithGrantOption, PbObject as PbGrantObject};
 use risingwave_pb::user::{PbAction, PbGrantPrivilege, PbUserInfo};
-use risingwave_sqlparser::ast::Statement as SqlStatement;
+use risingwave_sqlparser::ast::{
+    Ident, ObjectName, SecretRefAsType, SecretRefValue, SqlOption, Statement as SqlStatement,
+};
 use risingwave_sqlparser::parser::Parser;
 use sea_orm::sea_query::{
     Alias, CommonTableExpression, Expr, Query, QueryStatementBuilder, SelectStatement, UnionType,
@@ -399,6 +404,54 @@ pub struct PartialObject {
     pub database_id: Option<DatabaseId>,
 }
 
+impl From<object::Model> for PartialObject {
+    fn from(object: object::Model) -> Self {
+        Self {
+            oid: object.oid,
+            obj_type: object.obj_type,
+            schema_id: object.schema_id,
+            database_id: object.database_id,
+        }
+    }
+}
+
+pub async fn get_belong_objects<C>(db: &C, object_id: ObjectId) -> MetaResult<Vec<object::Model>>
+where
+    C: ConnectionTrait,
+{
+    get_belong_objects_by_ids(db, [object_id]).await
+}
+
+/// Returns all objects that transitively belong to `object_ids`, excluding `object_ids`.
+pub async fn get_belong_objects_by_ids<C>(
+    db: &C,
+    object_ids: impl IntoIterator<Item = ObjectId>,
+) -> MetaResult<Vec<object::Model>>
+where
+    C: ConnectionTrait,
+{
+    let mut parents = object_ids.into_iter().collect_vec();
+    let mut visited = parents.iter().copied().collect::<HashSet<_>>();
+    let mut objects = vec![];
+    loop {
+        let children = Object::find()
+            .filter(object::Column::BelongToOid.is_in(parents))
+            .all(db)
+            .await?
+            .into_iter()
+            .filter(|object| visited.insert(object.oid))
+            .collect_vec();
+        if children.is_empty() {
+            break;
+        }
+
+        parents = children.iter().map(|object| object.oid).collect();
+        objects.extend(children);
+    }
+
+    Ok(objects)
+}
+
 #[derive(Clone, DerivePartialModel, FromQueryResult)]
 #[sea_orm(entity = "Fragment")]
 pub struct PartialFragmentStateTables {
@@ -480,6 +533,71 @@ where
     let cnt: i64 = res.try_get_by(0)?;
 
     Ok(cnt != 0)
+}
+
+/// Formats SQL options with secret values properly resolved.
+///
+/// This function processes configuration options that may contain sensitive data:
+/// - Plaintext options are directly converted to `SqlOption`.
+/// - Secret options are retrieved from the database and formatted as `SECRET {name}` without
+///   exposing the actual secret value.
+pub async fn format_with_option_secret_resolved(
+    txn: &DatabaseTransaction,
+    options_with_secret: &WithOptionsSecResolved,
+) -> MetaResult<Vec<SqlOption>> {
+    let mut options = Vec::new();
+    for (k, v) in options_with_secret.as_plaintext() {
+        let sql_option = SqlOption::try_from((k, v))
+            .map_err(|e| MetaError::invalid_parameter(e.to_report_string()))?;
+        options.push(sql_option);
+    }
+    for (name, secret_ref) in options_with_secret.as_secret() {
+        let secret_ref_value = resolve_secret_ref_value(txn, secret_ref).await?;
+        options.push(SqlOption::from_secret_ref(name, secret_ref_value));
+    }
+    Ok(options)
+}
+
+async fn resolve_secret_ref_value(
+    txn: &DatabaseTransaction,
+    secret_ref: &PbSecretRef,
+) -> MetaResult<SecretRefValue> {
+    let (secret, object) = Secret::find_by_id(secret_ref.secret_id)
+        .find_also_related(Object)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found("secret", secret_ref.secret_id))?;
+    let object =
+        object.ok_or_else(|| MetaError::catalog_id_not_found("object", secret_ref.secret_id))?;
+    let schema_id = object.schema_id.ok_or_else(|| {
+        MetaError::invalid_parameter(format!(
+            "secret {} does not belong to a schema",
+            secret_ref.secret_id
+        ))
+    })?;
+    let schema = Schema::find_by_id(schema_id)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found("schema", schema_id))?;
+
+    let ref_as = match PbRefAsType::try_from(secret_ref.ref_as) {
+        Ok(PbRefAsType::File) => SecretRefAsType::File,
+        Ok(PbRefAsType::Text | PbRefAsType::Unspecified) => SecretRefAsType::Text,
+        Err(_) => {
+            return Err(MetaError::invalid_parameter(format!(
+                "invalid reference type {} for secret {}",
+                secret_ref.ref_as, secret_ref.secret_id
+            )));
+        }
+    };
+
+    Ok(SecretRefValue {
+        secret_name: ObjectName(vec![
+            Ident::from_real_value(&schema.name),
+            Ident::from_real_value(&secret.name),
+        ]),
+        ref_as,
+    })
 }
 
 /// `ensure_object_id` ensures the existence of target object in the cluster.
@@ -1915,7 +2033,7 @@ pub fn extract_external_table_name_from_definition(table_definition: &str) -> Op
                 error = %e.as_report(),
                 "failed to parse table definition")
         })
-        .unwrap()
+        .ok()?
         .try_into()
         .unwrap();
     if let SqlStatement::CreateTable { cdc_table_info, .. } = &mut definition {
@@ -1952,7 +2070,8 @@ pub async fn rename_relation(
             let old_name = relation.name.clone();
             relation.name = object_name.into();
             if obj.obj_type != ObjectType::View {
-                relation.definition = alter_relation_rename(&relation.definition, object_name);
+                relation.definition = alter_relation_rename(&relation.definition, object_name)
+                    .with_context(|| format!("failed to rename {old_name}"))?;
             }
             let active_model = $table::ActiveModel {
                 $identity: Set(relation.$identity),
@@ -2110,7 +2229,10 @@ pub async fn rename_relation_refer(
                 .await?
                 .unwrap();
             relation.definition =
-                alter_relation_rename_refs(&relation.definition, old_name, object_name);
+                alter_relation_rename_refs(&relation.definition, old_name, object_name)
+                    .with_context(|| {
+                        format!("failed to update the definition of {}", relation.name)
+                    })?;
             let active_model = $table::ActiveModel {
                 $identity: Set(relation.$identity),
                 definition: Set(relation.definition.clone()),
@@ -2153,6 +2275,10 @@ pub async fn rename_relation_refer(
             ObjectType::Sink => {
                 rename_relation_ref!(Sink, sink, sink_id, obj.oid.as_sink_id())
             }
+            // A CDC table source refers to the shared CDC source it reads from.
+            ObjectType::Source => {
+                rename_relation_ref!(Source, source, source_id, obj.oid.as_source_id())
+            }
             ObjectType::Subscription => {
                 rename_relation_ref!(
                     Subscription,
@@ -2173,7 +2299,7 @@ pub async fn rename_relation_refer(
             }
             _ => {
                 bail!(
-                    "only the table, sink, subscription, view and index will depend on other objects."
+                    "only the table, source, sink, subscription, view and index will depend on other objects."
                 )
             }
         }
@@ -2333,47 +2459,6 @@ where
     Ok(migrated)
 }
 
-pub async fn try_get_iceberg_table_by_downstream_sink<C>(
-    txn: &C,
-    sink_id: SinkId,
-) -> MetaResult<Option<TableId>>
-where
-    C: ConnectionTrait,
-{
-    let sink = Sink::find_by_id(sink_id).one(txn).await?;
-    let Some(sink) = sink else {
-        return Ok(None);
-    };
-
-    if sink.name.starts_with(ICEBERG_SINK_PREFIX) {
-        let object_ids: Vec<ObjectId> = ObjectDependency::find()
-            .select_only()
-            .column(object_dependency::Column::Oid)
-            .filter(object_dependency::Column::UsedBy.eq(sink_id))
-            .into_tuple()
-            .all(txn)
-            .await?;
-        let mut iceberg_table_ids = vec![];
-        for object_id in object_ids {
-            let table_id = object_id.as_table_id();
-            if let Some(table_engine) = Table::find_by_id(table_id)
-                .select_only()
-                .column(table::Column::Engine)
-                .into_tuple::<table::Engine>()
-                .one(txn)
-                .await?
-                && table_engine == table::Engine::Iceberg
-            {
-                iceberg_table_ids.push(table_id);
-            }
-        }
-        if iceberg_table_ids.len() == 1 {
-            return Ok(Some(iceberg_table_ids[0]));
-        }
-    }
-    Ok(None)
-}
-
 pub async fn check_if_belongs_to_iceberg_table<C>(txn: &C, job_id: JobId) -> MetaResult<bool>
 where
     C: ConnectionTrait,
@@ -2388,13 +2473,18 @@ where
     {
         return Ok(true);
     }
-    if let Some(sink_name) = Sink::find_by_id(job_id.as_sink_id())
+    if let Some(parent_oid) = Object::find_by_id(job_id)
         .select_only()
-        .column(sink::Column::Name)
-        .into_tuple::<String>()
+        .column(object::Column::BelongToOid)
+        .into_tuple::<Option<ObjectId>>()
         .one(txn)
         .await?
-        && sink_name.starts_with(ICEBERG_SINK_PREFIX)
+        .flatten()
+        && Table::find_by_id(parent_oid.as_table_id())
+            .filter(table::Column::Engine.eq(table::Engine::Iceberg))
+            .one(txn)
+            .await?
+            .is_some()
     {
         return Ok(true);
     }
