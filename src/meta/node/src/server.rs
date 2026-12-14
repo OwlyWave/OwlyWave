@@ -710,6 +710,12 @@ pub async fn start_service_as_election_leader(
     sub_tasks.push(SystemParamsController::start_params_notifier(
         env.system_params_manager_impl_ref(),
     ));
+    sub_tasks.push(
+        risingwave_meta::manager::cdc_slots::start_cdc_slots_notifier(
+            metadata_manager.clone(),
+            env.notification_manager_ref(),
+        ),
+    );
     sub_tasks.push(HummockManager::hummock_timer_task(
         hummock_manager.clone(),
         Some(backup_manager),

@@ -34,8 +34,10 @@
 //! on its own connection and shares the state with every sink writing into that database: the
 //! smallest values given by these sinks apply.
 //!
-//! The slots of the CDC sources are known from the CDC readers that run in the process (see
-//! [`register_cdc_slot`]). A slot counts for a target when its upstream is the same database of
+//! The slots of the CDC sources come from the catalog: the meta node sends the slots of all the
+//! Postgres CDC sources to every compute node, at its subscription and after each change of the
+//! sources (see [`set_cdc_slots`]). A sink therefore counts the slot of a source whose actors run
+//! on another compute node, or do not run at all (paused, failing). A slot counts for a target when its upstream is the same database of
 //! the same server as the target: the servers are compared by the `system_identifier` that they
 //! report, and the databases by name, so that two spellings of one host (an alias, an address)
 //! match and two servers behind one address do not. Without a CDC slot of RisingWave on the
@@ -60,13 +62,18 @@ use risingwave_common::metrics::{
     LabelGuardedIntGaugeVec,
 };
 use risingwave_common::monitor::GLOBAL_METRICS_REGISTRY;
+use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::{
     register_guarded_int_counter_vec_with_registry, register_guarded_int_gauge_vec_with_registry,
 };
+use risingwave_pb::meta::cdc_slots::PbCdcSlot;
+use risingwave_pb::secret::PbSecretRef;
 use thiserror_ext::AsReport;
 use tokio::sync::watch;
 
 use crate::connector_common::{PgConnectionConfig, TcpKeepaliveConfig, create_pg_client};
+use crate::source::UPSTREAM_SOURCE_KEY;
+use crate::source::cdc::POSTGRES_CDC_CONNECTOR;
 
 /// A threshold of retained WAL stricter than the one given by the server (none by default);
 /// `off` or `0` disables the hold of the sink.
@@ -505,72 +512,197 @@ struct CdcSlotKey {
     slot_name: String,
 }
 
+/// The properties of a Postgres CDC source that name its slot and connect to its upstream
+/// database: the meta node sends only these to the compute nodes (see [`cdc_slot_of_source`]).
+pub const CDC_SLOT_PROPERTIES: [&str; 8] = [
+    "hostname",
+    "port",
+    "database.name",
+    "slot.name",
+    "username",
+    "password",
+    "ssl.mode",
+    "ssl.root.cert",
+];
+
+/// The slot of a source as the meta node sends it to the compute nodes, from the properties of
+/// the source in the catalog: `None` when the source is not a Postgres CDC source. Only the
+/// properties of [`CDC_SLOT_PROPERTIES`] are kept, with their secrets as references: a compute
+/// node resolves them with its own copy of the secrets.
+pub fn cdc_slot_of_source(
+    source_id: u32,
+    properties: &BTreeMap<String, String>,
+    secret_refs: &BTreeMap<String, PbSecretRef>,
+) -> Option<PbCdcSlot> {
+    let connector = properties.get(UPSTREAM_SOURCE_KEY)?;
+    if !connector.eq_ignore_ascii_case(POSTGRES_CDC_CONNECTOR) {
+        return None;
+    }
+    let keep = |key: &String| CDC_SLOT_PROPERTIES.contains(&key.as_str());
+    Some(PbCdcSlot {
+        source_id,
+        properties: properties
+            .iter()
+            .filter(|(key, _)| keep(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        secret_refs: secret_refs
+            .iter()
+            .filter(|(key, _)| keep(key))
+            .map(|(key, value)| (key.clone(), *value))
+            .collect(),
+    })
+}
+
 struct CdcSlot {
-    connection: PgConnectionConfig,
+    /// The properties of the source that connect to its upstream, secrets not resolved: they
+    /// are resolved at each connection, so that a secret changed since applies.
+    properties: BTreeMap<String, String>,
+    secret_refs: BTreeMap<String, PbSecretRef>,
     /// The identity of the upstream database, once read.
     identity: Option<DatabaseIdentity>,
     /// The last failed attempt to read the identity.
     failed_at: Option<Instant>,
 }
 
-/// The slots of the Postgres CDC sources whose readers have run in this process. An entry stays
-/// when the reader stops (a paused or failing source is the one whose slot retains the most); a
-/// slot dropped with its source is no longer in `pg_replication_slots` and counts for nothing.
-static CDC_SLOTS: LazyLock<Mutex<HashMap<CdcSlotKey, CdcSlot>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+impl CdcSlot {
+    /// The connection to the upstream of the slot, with the secrets of the compute node.
+    fn connection(&self) -> anyhow::Result<PgConnectionConfig> {
+        let properties = resolve_secrets(&self.properties, &self.secret_refs)?;
+        let get = |key: &str| properties.get(key).cloned();
+        Ok(PgConnectionConfig {
+            host: get("hostname").unwrap_or_default(),
+            port: get("port")
+                .and_then(|port| port.parse::<u16>().ok())
+                .unwrap_or_default(),
+            user: get("username").unwrap_or_default(),
+            password: get("password").unwrap_or_default(),
+            database: get("database.name").unwrap_or_default(),
+            ssl_mode: get("ssl.mode")
+                .and_then(|mode| mode.parse().ok())
+                .unwrap_or_default(),
+            ssl_root_cert: get("ssl.root.cert"),
+        })
+    }
+}
 
-/// Records the replication slot of a Postgres CDC source, from the properties of its reader
-/// (`hostname`, `port`, `database.name`, `slot.name`, and the credentials used to read the
-/// identity of the upstream). Called by the CDC reader of Postgres when it starts.
-pub fn register_cdc_slot(properties: &BTreeMap<String, String>) {
-    let get = |key: &str| properties.get(key).cloned();
-    let (Some(host), Some(port), Some(database), Some(slot_name)) = (
-        get("hostname"),
-        get("port").and_then(|port| port.parse::<u16>().ok()),
-        get("database.name"),
-        get("slot.name"),
-    ) else {
-        return;
-    };
-    let connection = PgConnectionConfig {
-        host: host.clone(),
-        port,
-        user: get("username").unwrap_or_default(),
-        password: get("password").unwrap_or_default(),
-        database: database.clone(),
-        ssl_mode: get("ssl.mode")
-            .and_then(|mode| mode.parse().ok())
-            .unwrap_or_default(),
-        ssl_root_cert: get("ssl.root.cert"),
-    };
-    let key = CdcSlotKey {
-        host,
-        port,
-        database,
-        slot_name,
-    };
-    let mut slots = CDC_SLOTS.lock();
-    match slots.get_mut(&key) {
-        // New credentials are taken; the identity of the upstream stays.
-        Some(slot) => slot.connection = connection,
-        None => {
-            tracing::info!(slot = %key.slot_name, database = %key.database, "postgres CDC slot registered for the WAL budget of sinks");
-            slots.insert(
+fn resolve_secrets(
+    properties: &BTreeMap<String, String>,
+    secret_refs: &BTreeMap<String, PbSecretRef>,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    if secret_refs.is_empty() {
+        return Ok(properties.clone());
+    }
+    Ok(LocalSecretManager::global().fill_secrets(properties.clone(), secret_refs.clone())?)
+}
+
+/// The slots of the Postgres CDC sources of the cluster, by slot, with the identity of their
+/// upstream once read.
+#[derive(Default)]
+struct CdcSlotRegistry {
+    slots: HashMap<CdcSlotKey, CdcSlot>,
+}
+
+impl CdcSlotRegistry {
+    /// Replaces the slots with those of `slots`, the whole list of the catalog. The identity of
+    /// the upstream of a slot that stays is kept; its properties are those of the new list.
+    fn replace(&mut self, slots: &[PbCdcSlot]) {
+        let mut next = HashMap::with_capacity(slots.len());
+        for slot in slots {
+            let properties: BTreeMap<String, String> =
+                slot.properties.clone().into_iter().collect();
+            let secret_refs: BTreeMap<String, PbSecretRef> =
+                slot.secret_refs.clone().into_iter().collect();
+            let key = match resolve_secrets(&properties, &secret_refs)
+                .map(|properties| cdc_slot_key(&properties))
+            {
+                Ok(Some(key)) => key,
+                Ok(None) => {
+                    tracing::warn!(
+                        source_id = slot.source_id,
+                        "a postgres CDC source without host, port, database or slot name: it does \
+                         not count for the WAL budget of the sinks"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        source_id = slot.source_id,
+                        error = %e.as_report(),
+                        "can not resolve the secrets of a postgres CDC source: it does not count \
+                         for the WAL budget of the sinks"
+                    );
+                    continue;
+                }
+            };
+            let (identity, failed_at) = match self.slots.remove(&key) {
+                Some(previous) => (previous.identity, previous.failed_at),
+                None => {
+                    tracing::info!(
+                        source_id = slot.source_id,
+                        slot = %key.slot_name,
+                        database = %key.database,
+                        "postgres CDC slot registered for the WAL budget of sinks"
+                    );
+                    (None, None)
+                }
+            };
+            next.insert(
                 key,
                 CdcSlot {
-                    connection,
-                    identity: None,
-                    failed_at: None,
+                    properties,
+                    secret_refs,
+                    identity,
+                    failed_at,
                 },
             );
         }
+        for key in self.slots.keys() {
+            if !next.contains_key(key) {
+                tracing::info!(
+                    slot = %key.slot_name,
+                    database = %key.database,
+                    "postgres CDC slot removed from the WAL budget of sinks"
+                );
+            }
+        }
+        self.slots = next;
     }
+
+    fn has_slot_in_database(&self, database: &str) -> bool {
+        self.slots.keys().any(|key| key.database == database)
+    }
+}
+
+/// The slot named by the properties of a Postgres CDC source (`hostname`, `port`,
+/// `database.name`, `slot.name`).
+fn cdc_slot_key(properties: &BTreeMap<String, String>) -> Option<CdcSlotKey> {
+    let get = |key: &str| properties.get(key).cloned();
+    Some(CdcSlotKey {
+        host: get("hostname")?,
+        port: get("port")?.parse::<u16>().ok()?,
+        database: get("database.name")?,
+        slot_name: get("slot.name")?,
+    })
+}
+
+/// The slots of the Postgres CDC sources of the catalog, as the meta node sends them (see
+/// [`set_cdc_slots`]). A source counts whether its actors run or not, and wherever they run: a
+/// paused or failing source is the one whose slot retains the most. A slot dropped with its
+/// source is no longer in `pg_replication_slots` and would count for nothing anyway.
+static CDC_SLOTS: LazyLock<Mutex<CdcSlotRegistry>> =
+    LazyLock::new(|| Mutex::new(CdcSlotRegistry::default()));
+
+/// Sets the slots of the Postgres CDC sources of the cluster: the whole list, which the meta node
+/// sends to every compute node at its subscription and after each change of the sources.
+pub fn set_cdc_slots(slots: &[PbCdcSlot]) {
+    CDC_SLOTS.lock().replace(slots);
 }
 
 /// Whether a CDC slot of RisingWave has an upstream database of this name, on any server: the
 /// condition for a slot to count for a target with this database.
 fn has_cdc_slot_in_database(database: &str) -> bool {
-    CDC_SLOTS.lock().keys().any(|key| key.database == database)
+    CDC_SLOTS.lock().has_slot_in_database(database)
 }
 
 /// Which of the CDC slots count for a target: those whose upstream is the database of the target.
@@ -605,8 +737,9 @@ async fn cdc_slots_on_target(
     target: &DatabaseIdentity,
     connection: &PgConnectionConfig,
 ) -> Vec<String> {
-    let to_identify: Vec<(CdcSlotKey, PgConnectionConfig)> = CDC_SLOTS
+    let to_identify: Vec<(CdcSlotKey, anyhow::Result<PgConnectionConfig>)> = CDC_SLOTS
         .lock()
+        .slots
         .iter()
         .filter(|(key, slot)| {
             key.database == target.database
@@ -615,18 +748,18 @@ async fn cdc_slots_on_target(
                     .failed_at
                     .is_none_or(|failed_at| failed_at.elapsed() >= IDENTITY_RETRY)
         })
-        .map(|(key, slot)| (key.clone(), slot.connection.clone()))
+        .map(|(key, slot)| (key.clone(), slot.connection()))
         .collect();
     for (key, upstream) in to_identify {
         let result = async {
-            let client = create_pg_client(&upstream, None).await?;
+            let client = create_pg_client(&upstream?, None).await?;
             read_identity(&client).await
         };
         let result = tokio::time::timeout(READ_TIMEOUT, result)
             .await
             .unwrap_or_else(|_| Err(anyhow!("timed out")));
         let mut slots = CDC_SLOTS.lock();
-        let Some(slot) = slots.get_mut(&key) else {
+        let Some(slot) = slots.slots.get_mut(&key) else {
             continue;
         };
         match result {
@@ -655,6 +788,7 @@ async fn cdc_slots_on_target(
         &connection.host,
         connection.port,
         slots
+            .slots
             .iter()
             .map(|(key, slot)| (key, slot.identity.as_ref())),
     )
@@ -1026,6 +1160,11 @@ fn report_failure(
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
+    use risingwave_pb::secret::secret::SecretBackend;
+    use risingwave_pb::secret::secret_ref::RefAsType;
+    use risingwave_pb::secret::{PbSecret, PbSecretMetaBackend};
+
     use super::*;
 
     fn settings(max: u64, resume: u64) -> WalRetentionSettings {
@@ -1283,50 +1422,166 @@ mod tests {
         assert!(select_slots(&target, "pg", 5432, []).is_empty());
     }
 
+    fn pb_slot(source_id: u32, properties: BTreeMap<String, String>) -> PbCdcSlot {
+        PbCdcSlot {
+            source_id,
+            properties: properties.into_iter().collect(),
+            secret_refs: Default::default(),
+        }
+    }
+
     #[test]
-    fn test_register_cdc_slot() {
-        let properties = |slot: Option<&str>, password: &str| {
-            let mut properties: BTreeMap<String, String> = [
-                ("hostname", "register-test-host"),
-                ("port", "6543"),
-                ("username", "cdc"),
-                ("password", password),
-                ("database.name", "register_test_db"),
-                ("ssl.mode", "disabled"),
+    fn test_cdc_slot_of_source() {
+        let mut properties = cdc_properties("pg", "5432", "app", "slot_a");
+        properties.insert("connector".to_owned(), "postgres-cdc".to_owned());
+        properties.insert("schema.name".to_owned(), "public".to_owned());
+        properties.insert("publication.name".to_owned(), "pub".to_owned());
+        let secret_refs: BTreeMap<String, PbSecretRef> =
+            [("password", 7), ("debezium.some.option", 8)]
+                .into_iter()
+                .map(|(key, id)| {
+                    (
+                        key.to_owned(),
+                        PbSecretRef {
+                            secret_id: id.into(),
+                            ref_as: RefAsType::Text as i32,
+                        },
+                    )
+                })
+                .collect();
+        let slot = cdc_slot_of_source(42, &properties, &secret_refs).unwrap();
+        assert_eq!(slot.source_id, 42);
+        // Only what names the slot and connects to its upstream.
+        let mut keys: Vec<&str> = slot.properties.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "database.name",
+                "hostname",
+                "password",
+                "port",
+                "slot.name",
+                "username"
             ]
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
-            if let Some(slot) = slot {
-                properties.insert("slot.name".to_owned(), slot.to_owned());
-            }
-            properties
-        };
-        let key = slot_key(
-            "register-test-host",
-            6543,
-            "register_test_db",
-            "register_slot",
         );
-        register_cdc_slot(&properties(None, "a"));
-        assert!(
-            !CDC_SLOTS
-                .lock()
-                .keys()
-                .any(|k| k.host == "register-test-host")
-        );
-        register_cdc_slot(&properties(Some("register_slot"), "a"));
-        CDC_SLOTS.lock().get_mut(&key).unwrap().identity = Some(DatabaseIdentity {
+        let secret_keys: Vec<&str> = slot.secret_refs.keys().map(String::as_str).collect();
+        assert_eq!(secret_keys, ["password"]);
+
+        // Other connectors have no slot of a Postgres CDC source.
+        for connector in ["mysql-cdc", "kafka", "postgres"] {
+            properties.insert("connector".to_owned(), connector.to_owned());
+            assert!(cdc_slot_of_source(42, &properties, &secret_refs).is_none());
+        }
+        properties.remove("connector");
+        assert!(cdc_slot_of_source(42, &properties, &secret_refs).is_none());
+    }
+
+    // The registry follows the whole lists sent by the meta node: the first one (snapshot), then
+    // one with a new source, then one without a dropped source.
+    #[test]
+    fn test_registry_follows_the_catalog() {
+        let mut registry = CdcSlotRegistry::default();
+        let a = pb_slot(1, cdc_properties("pg", "5432", "app", "slot_a"));
+        let b = pb_slot(2, cdc_properties("pg", "5432", "other", "slot_b"));
+        let key_a = slot_key("pg", 5432, "app", "slot_a");
+        let key_b = slot_key("pg", 5432, "other", "slot_b");
+
+        registry.replace(std::slice::from_ref(&a));
+        assert!(registry.has_slot_in_database("app"));
+        assert!(!registry.has_slot_in_database("other"));
+        registry.slots.get_mut(&key_a).unwrap().identity = Some(DatabaseIdentity {
             system_identifier: 1,
-            database: "register_test_db".to_owned(),
+            database: "app".to_owned(),
         });
-        // A new start of the reader updates the credentials and keeps the identity.
-        register_cdc_slot(&properties(Some("register_slot"), "b"));
-        let slots = CDC_SLOTS.lock();
-        let slot = slots.get(&key).unwrap();
-        assert_eq!(slot.connection.user, "cdc");
-        assert_eq!(slot.connection.password, "b");
-        assert!(slot.identity.is_some());
+
+        // A new source; the first one keeps the identity of its upstream and takes its new
+        // credentials.
+        let mut a_altered = cdc_properties("pg", "5432", "app", "slot_a");
+        a_altered.insert("password".to_owned(), "new".to_owned());
+        registry.replace(&[pb_slot(1, a_altered), b.clone()]);
+        assert!(registry.has_slot_in_database("other"));
+        let slot_a = registry.slots.get(&key_a).unwrap();
+        assert!(slot_a.identity.is_some());
+        assert_eq!(slot_a.connection().unwrap().password, "new");
+        assert_eq!(slot_a.connection().unwrap().user, "cdc");
+
+        // A source without a slot name (never sent by the meta node, which fills it at CREATE)
+        // is skipped.
+        let mut no_slot = cdc_properties("pg", "5432", "app", "x");
+        no_slot.remove("slot.name");
+        registry.replace(&[b.clone(), pb_slot(3, no_slot)]);
+        assert!(!registry.has_slot_in_database("app"));
+        assert!(registry.slots.contains_key(&key_b));
+        assert_eq!(registry.slots.len(), 1);
+
+        // The source of a slot dropped then created again: its identity is read again.
+        registry.replace(&[a.clone(), b]);
+        assert!(registry.slots.get(&key_a).unwrap().identity.is_none());
+
+        // No CDC source left.
+        registry.replace(&[]);
+        assert!(registry.slots.is_empty());
+    }
+
+    // A secret among the properties is resolved by the compute node, when the connection is made.
+    #[test]
+    fn test_registry_resolves_secrets() {
+        let secret_id = 4_242_001;
+        let secret = |value: &[u8]| {
+            PbSecret {
+                secret_backend: Some(SecretBackend::Meta(PbSecretMetaBackend {
+                    value: value.to_vec(),
+                })),
+            }
+            .encode_to_vec()
+        };
+        let mut properties = cdc_properties("pg", "5432", "app", "slot_secret");
+        properties.remove("password");
+        let slot = PbCdcSlot {
+            source_id: 1,
+            properties: properties.into_iter().collect(),
+            secret_refs: [(
+                "password".to_owned(),
+                PbSecretRef {
+                    secret_id: secret_id.into(),
+                    ref_as: RefAsType::Text as i32,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let mut registry = CdcSlotRegistry::default();
+        // The secret is not known yet: the slot can not be resolved and is skipped.
+        registry.replace(std::slice::from_ref(&slot));
+        assert!(registry.slots.is_empty());
+
+        LocalSecretManager::global().add_secret(secret_id.into(), secret(b"first"));
+        registry.replace(std::slice::from_ref(&slot));
+        let key = slot_key("pg", 5432, "app", "slot_secret");
+        assert_eq!(
+            registry
+                .slots
+                .get(&key)
+                .unwrap()
+                .connection()
+                .unwrap()
+                .password,
+            "first"
+        );
+        // A secret changed later applies to the next connection.
+        LocalSecretManager::global().update_secret(secret_id.into(), secret(b"second"));
+        assert_eq!(
+            registry
+                .slots
+                .get(&key)
+                .unwrap()
+                .connection()
+                .unwrap()
+                .password,
+            "second"
+        );
+        LocalSecretManager::global().remove_secret(secret_id.into());
     }
 
     fn connection(host: &str, port: u16, database: &str, user: &str) -> PgConnectionConfig {
@@ -1408,13 +1663,12 @@ mod tests {
     // A monitor that can not read the retained WAL lets the sinks write and counts the failures.
     #[tokio::test]
     async fn test_fail_open() {
-        // A CDC slot on a database of this name: the monitor connects, and fails.
-        register_cdc_slot(&cdc_properties(
-            "127.0.0.1",
-            "1",
-            "fail_open_db",
-            "fail_open_slot",
-        ));
+        // A CDC slot on a database of this name: the monitor connects, and fails. The only test
+        // that sets the slots of the process.
+        set_cdc_slots(&[pb_slot(
+            1,
+            cdc_properties("127.0.0.1", "1", "fail_open_db", "fail_open_slot"),
+        )]);
         let member = WalRetentionMember::join(
             WalRetentionSettings {
                 max_bytes: Some(1),
