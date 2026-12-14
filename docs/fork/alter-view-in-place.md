@@ -930,7 +930,7 @@ Les décisions déjà prises sont en section 1.
 | Workflow « Fork Validation » (`validate/alter-view-in-place`, exécution 49305121625) | `integration/v3.1.2-planner` + la branche | vert : construction, tests unitaires, montée de version en place, connecteurs, sinks, UDF et reprise, 5 tranches SLT batch, 6 tranches SLT streaming, suite des barrières sélectives avec chaos |
 | Tests locaux | même arbre | 206 tests du planner, 12 tests de l'appariement, 16 tests de la réconciliation |
 
-**Non-régression vérifiée le 2026-12-15** (lots 0, 1, 2 et 4, variables désactivées) :
+**Non-régression vérifiée le 2026-12-14, deuxième passe** (lots 0, 1, 2 et 4, variables désactivées) :
 « Fork Branches Check » 49386708290 (branche seule sur le tag) vert, avec le même échec
 attendu du contrôle final de la reconstruction ; « Fork Validation » 49386680000
 (`integration/v3.1.2-planner` + la branche) entièrement vert. En local sur le même arbre :
