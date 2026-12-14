@@ -28,6 +28,9 @@
 #                         CDC_POSTGRES_SLT below)
 #   sink-chaos            crash/restart test of decoupled sinks
 #   sink-final-delete     SLT of the final delete of a Postgres upsert sink that lags or recovers
+#   sink-wal-cluster      SLT of the WAL limit of a Postgres sink held by the slot of a CDC source
+#                         that runs on another compute node, across a restart of the cluster
+#                         (profile selbar-on-2cn)
 #   suite                 SLT and chaos tests with the feature off, on, and on with
 #                         checkpoint_frequency = 30 (run_tests.sh)
 #
@@ -502,6 +505,46 @@ step_sink_final_delete() {
   return $rc
 }
 
+# A Postgres sink on one compute node, held by the slot of a CDC source on the other one: the
+# first file, a restart of the whole cluster on the same data (the compute nodes get the slots
+# from the meta node again), then the second file.
+step_sink_wal_cluster() {
+  local rc=0 log="$OUT/slt-sink-wal-cluster.log" status="" waited=0
+  [[ -n "${PGHOST:-}" ]] || { echo "skipped: no Postgres"; return 0; }
+  fresh selbar-on-2cn || return 1
+  run_slt sink-wal-cluster "$log" -p $PORT -d dev \
+    './e2e_test/sink/postgres_wal_retention_cluster.slt' || rc=1
+  if [[ $rc -eq 0 ]]; then
+    save_logs sink-wal-cluster-before-restart
+    ./risedev k >/dev/null 2>&1 || true
+    tmux -L risedev kill-server >/dev/null 2>&1 || true
+    sleep 5
+    if ! ./risedev d selbar-on-2cn >"$OUT/dev-sink-wal-cluster-restart.log" 2>&1; then
+      echo "FAILED to restart profile selbar-on-2cn"
+      tail -40 "$OUT/dev-sink-wal-cluster-restart.log"
+      return 1
+    fi
+    until [[ "$status" == "RUNNING" ]]; do
+      if ((waited >= 600)); then
+        echo "FAILED: the cluster is not running ${waited}s after the restart (status: ${status:-unreachable})"
+        return 1
+      fi
+      sleep 2
+      waited=$((waited + 2))
+      status=$(psql -h localhost -p $PORT -d dev -U root -X -q -At -c "select rw_recovery_status()" 2>/dev/null)
+    done
+    echo "the cluster is running ${waited}s after the restart"
+    run_slt sink-wal-cluster-restart "$log.restart" -p $PORT -d dev \
+      './e2e_test/sink/postgres_wal_retention_cluster_restart.slt' || rc=1
+    cat "$log.restart" >>"$log"
+  fi
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs sink-wal-cluster
+  no_panic || rc=1
+  return $rc
+}
+
 step_suite() {
   local rc=0
   drop_slots
@@ -529,6 +572,7 @@ case "$step" in
   cdc-postgres) step_cdc_postgres "$@" ;;
   sink-chaos) step_sink_chaos ;;
   sink-final-delete) step_sink_final_delete ;;
+  sink-wal-cluster) step_sink_wal_cluster ;;
   suite) step_suite ;;
   *) sed -n '2,41p' "$0"; exit 2 ;;
 esac
