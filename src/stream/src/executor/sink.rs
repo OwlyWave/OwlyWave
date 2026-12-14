@@ -53,6 +53,9 @@ use crate::common::compact_chunk::{
     InconsistencyBehavior, StreamChunkCompactor, compact_chunk_inline,
 };
 use crate::executor::prelude::*;
+
+mod compaction_spill;
+
 pub struct SinkExecutor<F: LogStoreFactory> {
     actor_context: ActorContextRef,
     info: ExecutorInfo,
@@ -344,6 +347,11 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
         let fragment_id = self.actor_context.fragment_id;
 
         let stream_key = self.info.stream_key.clone();
+        // Spills the epochs that are reordered when they grow too large, if enabled.
+        let compaction_spill = compaction_spill::SpillConfig::new(
+            (self.actor_context.config.developer).sink_compaction_spill_threshold_bytes,
+            self.input.stream_kind(),
+        );
         let metrics = self.actor_context.streaming_metrics.new_sink_exec_metrics(
             sink_id,
             actor_id,
@@ -384,6 +392,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                 .get(SINK_USER_PRESERVE_ROW_LEVEL_CHANGES)
                 .is_some_and(|v| v.eq_ignore_ascii_case("true")),
             self.sink.is_blackhole(), // skip compact for blackhole for better benchmark results
+            compaction_spill,
         );
 
         let processed_input = if self.sink_param.ignore_delete {
@@ -604,6 +613,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
         sink_chunk_buffer_size_metrics: LabelGuardedIntGauge,
         preserve_row_level_changes: bool,
         skip_compact: bool,
+        compaction_spill: Option<compaction_spill::SpillConfig>,
     ) {
         // To reorder records, we need to buffer chunks of the entire epoch.
         if let Some(b) = non_append_only_behavior
@@ -613,6 +623,17 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
 
             let mut chunk_buffer = EstimatedVec::new();
             let mut watermark: Option<super::Watermark> = None;
+            let mut spill = compaction_spill.map(|config| {
+                compaction_spill::EpochSpill::new(
+                    config,
+                    sink_type,
+                    &stream_key,
+                    downstream_pk.as_deref(),
+                    chunk_size,
+                    &input_data_types,
+                    preserve_row_level_changes,
+                )
+            });
             #[for_await]
             for msg in input {
                 match msg? {
@@ -620,8 +641,26 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                     Message::Chunk(c) => {
                         chunk_buffer.push(c);
                         sink_chunk_buffer_size_metrics.set(chunk_buffer.estimated_size() as i64);
+                        if let Some(spill) = &mut spill {
+                            spill.on_chunk(&mut chunk_buffer).await?;
+                        }
                     }
                     Message::Barrier(barrier) => {
+                        // An epoch that went past the spill threshold is compacted from disk,
+                        // with the same output.
+                        if let Some(spill) = &mut spill
+                            && spill.is_spilling()
+                        {
+                            #[for_await]
+                            for chunk in spill.finish_epoch(&mut chunk_buffer) {
+                                yield Message::Chunk(chunk?);
+                            }
+                            if let Some(w) = mem::take(&mut watermark) {
+                                yield Message::Watermark(w)
+                            }
+                            yield Message::Barrier(barrier);
+                            continue;
+                        }
                         let chunks = mem::take(&mut chunk_buffer).into_inner();
 
                         // 1. Compact the chunk based on the **stream key**, so that we have at most 2 rows for each
