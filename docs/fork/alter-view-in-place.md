@@ -886,6 +886,14 @@ Les décisions déjà prises sont en section 1.
 - **Indépendance** : la branche se construit et passe ses tests seule sur le tag, et se
   fusionne sans conflit avec les autres branches `fork/*`.
 
+- **Point de contact avec `fork/selective-barriers`** : cette branche classe chaque nœud de
+  streaming dans un `match` exhaustif (`is_input_driven`, `src/meta/src/barrier/checkpoint/selective.rs`).
+  Le nœud `Reconcile` n'existe pas sur cette branche, et `selective.rs` n'existe pas sur
+  celle-ci : aucune des deux ne peut porter seule la ligne `NodeBody::Reconcile(_) => false`.
+  Pour les validations, elle est ajoutée dans le commit de fusion. Avant d'entrer dans le
+  script de reconstruction (jalon 1), il faudra baser cette branche sur
+  `fork/selective-barriers` (colonne « Continues » de [branches.md](branches.md)).
+
 ### 14.2 Tests de non-régression
 
 | Niveau | Ce qui est vérifié | Où |
