@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicU32;
 
 use risingwave_common::bail;
 use risingwave_common::bitmap::Bitmap;
-use risingwave_common::catalog::TableId;
+use risingwave_common::catalog::{FragmentTypeMask, TableId};
 use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_common::util::epoch::Epoch;
@@ -32,8 +32,8 @@ use risingwave_pb::source::{ConnectorSplit, ConnectorSplits};
 use risingwave_pb::stream_plan::barrier_mutation::{Mutation, PbMutation};
 use risingwave_pb::stream_plan::update_mutation::PbDispatcherUpdate;
 use risingwave_pb::stream_plan::{
-    AddMutation, PbStartFragmentBackfillMutation, PbSubscriptionUpstreamInfo, PbUpdateMutation,
-    PbUpstreamSinkInfo,
+    AddMutation, PbDispatchers, PbStartFragmentBackfillMutation, PbSubscriptionUpstreamInfo,
+    PbUpdateMutation, PbUpstreamSinkInfo,
 };
 use tracing::warn;
 
@@ -43,10 +43,13 @@ use crate::barrier::checkpoint::{
     DatabaseCheckpointControl, IndependentCheckpointJobControl,
 };
 use crate::barrier::command::{
-    CreateStreamingJobCommandInfo, PostCollectCommand, ReschedulePlan, ThrottleConfigMap,
+    AlterInPlaceSwitchStep, CreateStreamingJobCommandInfo, PostCollectCommand, ReschedulePlan,
+    ThrottleConfigMap,
 };
 use crate::barrier::context::CreateSnapshotBackfillJobCommandInfo;
-use crate::barrier::edge_builder::{EdgeBuilderFragmentInfo, FragmentEdgeBuilder};
+use crate::barrier::edge_builder::{
+    EdgeBuilderFragmentInfo, FragmentEdgeBuildResult, FragmentEdgeBuilder,
+};
 use crate::barrier::info::{
     BarrierInfo, CreateStreamingJobStatus, InflightDatabaseInfo, InflightStreamingJobInfo,
     SubscriberType,
@@ -61,8 +64,8 @@ use crate::controller::scale::{
     build_no_shuffle_fragment_graph_edges, find_no_shuffle_graphs,
 };
 use crate::model::{
-    ActorId, ActorNewNoShuffle, FragmentDownstreamRelation, FragmentId, StreamActor, StreamContext,
-    StreamJobActorsToCreate, StreamJobFragmentsToCreate,
+    ActorId, ActorNewNoShuffle, DownstreamFragmentRelation, FragmentDownstreamRelation, FragmentId,
+    StreamActor, StreamContext, StreamJobActorsToCreate, StreamJobFragmentsToCreate,
 };
 use crate::stream::cdc::parallel_cdc_table_backfill_fragment;
 use crate::stream::{
@@ -1467,6 +1470,10 @@ impl DatabaseCheckpointControl {
                 )
             }
 
+            Some(Command::AlterInPlaceSwitch(step)) => {
+                self.apply_alter_in_place_switch(step, partial_graph_manager)?
+            }
+
             Some(Command::InjectSourceOffsets {
                 source_id,
                 split_offsets,
@@ -1790,4 +1797,328 @@ impl DatabaseCheckpointControl {
             jobs_to_wait: finished_snapshot_backfill_jobs,
         })
     }
+}
+
+/// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW` (lot 3 of
+/// `docs/fork/alter-view-in-place.md`).
+impl DatabaseCheckpointControl {
+    /// Checks, before the barrier is injected, that the fragments the step expects are in place.
+    /// A refused step changes nothing.
+    pub(super) fn check_alter_in_place_switch(
+        &self,
+        step: &AlterInPlaceSwitchStep,
+    ) -> Result<(), String> {
+        let info = &self.database_info;
+        let job_of = |fragment_id: FragmentId| info.fragment_job_status(fragment_id);
+        let expect_in = |fragment_id: FragmentId, job_id: JobId| -> Result<(), String> {
+            match job_of(fragment_id) {
+                Some((actual, true)) if actual == job_id => Ok(()),
+                Some((actual, created)) => Err(format!(
+                    "fragment {fragment_id} belongs to job {actual} (created: {created}), not to \
+                     job {job_id}"
+                )),
+                None => Err(format!("fragment {fragment_id} is not running")),
+            }
+        };
+        match step {
+            AlterInPlaceSwitchStep::Install(plan) => {
+                if self.state.is_paused() {
+                    return Err("the streaming graph is paused".to_owned());
+                }
+                for &fragment_id in plan
+                    .replaced_fragments
+                    .iter()
+                    .chain([&plan.consumer_fragment])
+                {
+                    expect_in(fragment_id, plan.view_job_id)?;
+                }
+                let mut shadow_fragments = HashSet::new();
+                for &fragment_id in plan
+                    .adopted_fragments
+                    .iter()
+                    .chain([&plan.staging_fragment])
+                {
+                    expect_in(fragment_id, plan.shadow_job_id)?;
+                    shadow_fragments.insert(fragment_id);
+                }
+                if info.job_fragment_ids(plan.shadow_job_id) != Some(shadow_fragments) {
+                    return Err(format!(
+                        "the shadow job {} does not have the expected fragments",
+                        plan.shadow_job_id
+                    ));
+                }
+                if !plan
+                    .replaced_fragments
+                    .contains(&plan.old_producer_fragment)
+                    || !plan.adopted_fragments.contains(&plan.producer_fragment)
+                    || plan.replaced_fragments.contains(&plan.consumer_fragment)
+                {
+                    return Err("inconsistent switch-over plan".to_owned());
+                }
+                if job_of(plan.reconcile_fragment).is_some() {
+                    return Err(format!(
+                        "fragment {} already exists",
+                        plan.reconcile_fragment
+                    ));
+                }
+                if info.job_subscribers(plan.shadow_job_id).next().is_some() {
+                    return Err(format!(
+                        "the shadow job {} has subscribers",
+                        plan.shadow_job_id
+                    ));
+                }
+                Ok(())
+            }
+            AlterInPlaceSwitchStep::Finish(plan) => {
+                for fragment_id in [
+                    plan.reconcile_fragment,
+                    plan.producer_fragment,
+                    plan.consumer_fragment,
+                ] {
+                    expect_in(fragment_id, plan.view_job_id)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_alter_in_place_switch(
+        &mut self,
+        step: AlterInPlaceSwitchStep,
+        partial_graph_manager: &PartialGraphManager,
+    ) -> MetaResult<ApplyCommandResult> {
+        let control_stream_manager = partial_graph_manager.control_stream_manager();
+        let partial_graph_id = to_partial_graph_id(self.database_info.database_id, None);
+        match step {
+            AlterInPlaceSwitchStep::Install(plan) => {
+                // The reconcile fragment runs where the staging fragment runs, with the same
+                // vnodes: it reads the staging table and the stored copy on these vnodes.
+                let staging = self.database_info.fragment(plan.staging_fragment);
+                let template = EnsembleActorTemplate::from_existing_inflight_fragment(staging);
+                let assignments = ComponentFragmentAligner::new_persistent(
+                    &template,
+                    control_stream_manager.env.actor_id_generator(),
+                )
+                .align_component_actor(staging.distribution_type);
+                let reconcile_info = InflightFragmentInfo {
+                    fragment_id: plan.reconcile_fragment,
+                    distribution_type: staging.distribution_type,
+                    fragment_type_mask: FragmentTypeMask::empty(),
+                    vnode_count: staging.vnode_count,
+                    nodes: plan.reconcile_node.clone(),
+                    actors: assignments
+                        .iter()
+                        .map(|(&actor_id, (worker_id, vnode_bitmap))| {
+                            (
+                                actor_id,
+                                InflightActorInfo {
+                                    worker_id: *worker_id,
+                                    vnode_bitmap: vnode_bitmap.clone(),
+                                    splits: vec![],
+                                },
+                            )
+                        })
+                        .collect(),
+                    state_table_ids: HashSet::new(),
+                };
+                let reconcile_actors: Vec<StreamActor> = assignments
+                    .iter()
+                    .map(|(&actor_id, (_, vnode_bitmap))| StreamActor {
+                        actor_id,
+                        fragment_id: plan.reconcile_fragment,
+                        vnode_bitmap: vnode_bitmap.clone(),
+                        mview_definition: String::new(),
+                        expr_context: Some(plan.ctx.to_expr_context()),
+                        config_override: plan.ctx.config_override.clone(),
+                    })
+                    .collect();
+
+                // Edges: producer -> reconcile -> consumer, the reconcile fragment replacing the
+                // old producer upstream of the consumer.
+                let edge_info = |info: &InflightFragmentInfo| {
+                    EdgeBuilderFragmentInfo::from_inflight(
+                        info,
+                        partial_graph_id,
+                        control_stream_manager,
+                    )
+                };
+                let mut builder = FragmentEdgeBuilder::new([
+                    (
+                        plan.producer_fragment,
+                        edge_info(self.database_info.fragment(plan.producer_fragment)),
+                    ),
+                    (plan.reconcile_fragment, edge_info(&reconcile_info)),
+                    (
+                        plan.consumer_fragment,
+                        edge_info(self.database_info.fragment(plan.consumer_fragment)),
+                    ),
+                ]);
+                builder.add_edge(
+                    plan.producer_fragment,
+                    &DownstreamFragmentRelation::from((
+                        plan.reconcile_fragment,
+                        plan.staging_strategy.clone(),
+                    )),
+                );
+                builder.add_edge(
+                    plan.reconcile_fragment,
+                    &DownstreamFragmentRelation::from((
+                        plan.consumer_fragment,
+                        plan.high_cut_strategy.clone(),
+                    )),
+                );
+                builder.replace_upstream(
+                    plan.consumer_fragment,
+                    plan.old_producer_fragment,
+                    plan.reconcile_fragment,
+                );
+                let mut edges = builder.build();
+
+                let dropped_fragments: Vec<FragmentId> = plan
+                    .replaced_fragments
+                    .iter()
+                    .copied()
+                    .chain([plan.staging_fragment])
+                    .collect();
+                let dropped_actors: Vec<ActorId> = dropped_fragments
+                    .iter()
+                    .flat_map(|&fragment_id| {
+                        self.database_info
+                            .fragment(fragment_id)
+                            .actors
+                            .keys()
+                            .copied()
+                    })
+                    .collect();
+
+                // Pre-apply: the view adopts the recomputed fragments and the reconcile
+                // fragment, and the consumer reads the reconcile fragment.
+                self.database_info.pre_apply_move_fragments_to_job(
+                    plan.adopted_fragments.iter().copied(),
+                    plan.view_job_id,
+                );
+                self.database_info.pre_apply_new_fragments([(
+                    plan.reconcile_fragment,
+                    plan.view_job_id,
+                    reconcile_info,
+                )]);
+                self.database_info.pre_apply_replace_node_upstream(
+                    plan.consumer_fragment,
+                    &HashMap::from([(plan.old_producer_fragment, plan.reconcile_fragment)]),
+                );
+
+                // The dropped fragments are still collected and their tables committed.
+                let (table_ids, node_actors) = self.collect_base_info();
+
+                let actors_to_create = edges.collect_actors_to_create(std::iter::once((
+                    plan.reconcile_fragment,
+                    &plan.reconcile_node,
+                    reconcile_actors.iter().map(|actor| {
+                        let worker_id = assignments[&actor.actor_id].0;
+                        (actor, worker_id)
+                    }),
+                    std::iter::empty(),
+                )));
+                let mutation = alter_in_place_update_mutation(
+                    &mut edges,
+                    plan.producer_fragment,
+                    plan.consumer_fragment,
+                    dropped_actors,
+                );
+
+                self.database_info
+                    .post_apply_remove_fragments(dropped_fragments);
+
+                Ok((
+                    Some(mutation),
+                    table_ids,
+                    Some(actors_to_create),
+                    node_actors,
+                    PostCollectCommand::Command("AlterInPlaceSwitchInstall".to_owned()),
+                ))
+            }
+            AlterInPlaceSwitchStep::Finish(plan) => {
+                let edge_info = |fragment_id: FragmentId| {
+                    EdgeBuilderFragmentInfo::from_inflight(
+                        self.database_info.fragment(fragment_id),
+                        partial_graph_id,
+                        control_stream_manager,
+                    )
+                };
+                let mut builder = FragmentEdgeBuilder::new([
+                    (plan.producer_fragment, edge_info(plan.producer_fragment)),
+                    (plan.consumer_fragment, edge_info(plan.consumer_fragment)),
+                ]);
+                builder.add_edge(
+                    plan.producer_fragment,
+                    &DownstreamFragmentRelation::from((
+                        plan.consumer_fragment,
+                        plan.high_cut_strategy.clone(),
+                    )),
+                );
+                builder.replace_upstream(
+                    plan.consumer_fragment,
+                    plan.reconcile_fragment,
+                    plan.producer_fragment,
+                );
+                let mut edges = builder.build();
+                let dropped_actors: Vec<ActorId> = self
+                    .database_info
+                    .fragment(plan.reconcile_fragment)
+                    .actors
+                    .keys()
+                    .copied()
+                    .collect();
+
+                self.database_info.pre_apply_replace_node_upstream(
+                    plan.consumer_fragment,
+                    &HashMap::from([(plan.reconcile_fragment, plan.producer_fragment)]),
+                );
+                let (table_ids, node_actors) = self.collect_base_info();
+                let mutation = alter_in_place_update_mutation(
+                    &mut edges,
+                    plan.producer_fragment,
+                    plan.consumer_fragment,
+                    dropped_actors,
+                );
+                self.database_info
+                    .post_apply_remove_fragments([plan.reconcile_fragment]);
+
+                Ok((
+                    Some(mutation),
+                    table_ids,
+                    None,
+                    node_actors,
+                    PostCollectCommand::Command("AlterInPlaceSwitchFinish".to_owned()),
+                ))
+            }
+        }
+    }
+}
+
+/// The update mutation of a switch-over step: new dispatchers on the producer, new upstream for
+/// the consumer, and the dropped actors.
+fn alter_in_place_update_mutation(
+    edges: &mut FragmentEdgeBuildResult,
+    producer_fragment: FragmentId,
+    consumer_fragment: FragmentId,
+    dropped_actors: Vec<ActorId>,
+) -> Mutation {
+    let actor_new_dispatchers = edges
+        .dispatchers
+        .remove(&producer_fragment)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(actor_id, dispatchers)| (actor_id, PbDispatchers { dispatchers }))
+        .collect();
+    let merge_update = edges
+        .merge_updates
+        .remove(&consumer_fragment)
+        .unwrap_or_default();
+    Mutation::Update(PbUpdateMutation {
+        actor_new_dispatchers,
+        merge_update,
+        dropped_actors,
+        ..Default::default()
+    })
 }

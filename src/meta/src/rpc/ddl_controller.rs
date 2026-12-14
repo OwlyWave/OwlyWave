@@ -198,6 +198,13 @@ pub enum DdlCommand {
     AlterDatabaseParam(DatabaseId, AlterDatabaseParam),
     AlterDatabaseResourceGroup(DatabaseId, Option<String>, bool),
     AlterStreamingJobConfig(JobId, HashMap<String, String>, Vec<String>),
+    /// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW` to its shadow job.
+    AlterMaterializedViewInPlace {
+        view: PbTable,
+        fragment_graph: StreamFragmentGraphProto,
+        shadow_job_id: JobId,
+        dependencies: HashSet<ObjectId>,
+    },
 }
 
 impl DdlCommand {
@@ -238,6 +245,7 @@ impl DdlCommand {
             DdlCommand::AlterDatabaseParam(id, _) => Right(id.as_object_id()),
             DdlCommand::AlterDatabaseResourceGroup(id, _, _) => Right(id.as_object_id()),
             DdlCommand::AlterStreamingJobConfig(job_id, _, _) => Right(job_id.as_object_id()),
+            DdlCommand::AlterMaterializedViewInPlace { view, .. } => Left(view.name.clone()),
         }
     }
 
@@ -271,6 +279,7 @@ impl DdlCommand {
             DdlCommand::CreateStreamingJob { .. }
             | DdlCommand::CreateNonSharedSource(_, _)
             | DdlCommand::ReplaceStreamJob(_)
+            | DdlCommand::AlterMaterializedViewInPlace { .. }
             | DdlCommand::AlterNonSharedSource(_)
             | DdlCommand::ResetSource(_)
             | DdlCommand::CreateSubscription(_) => false,
@@ -555,6 +564,20 @@ impl DdlController {
                 DdlCommand::AlterStreamingJobConfig(job_id, entries_to_add, keys_to_remove) => {
                     ctrl.alter_streaming_job_config(job_id, entries_to_add, keys_to_remove)
                         .await
+                }
+                DdlCommand::AlterMaterializedViewInPlace {
+                    view,
+                    fragment_graph,
+                    shadow_job_id,
+                    dependencies,
+                } => {
+                    ctrl.alter_materialized_view_in_place(
+                        view,
+                        fragment_graph,
+                        shadow_job_id,
+                        dependencies,
+                    )
+                    .await
                 }
             }
         })
@@ -2657,3 +2680,6 @@ mod tests {
         ));
     }
 }
+
+/// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW`.
+mod alter_in_place;

@@ -980,6 +980,54 @@ impl InflightDatabaseInfo {
         }
     }
 
+    /// Fork: moves running fragments, with their actors, to another job (switch-over of an
+    /// in-place `ALTER MATERIALIZED VIEW`). A job left without fragment stays registered until
+    /// `post_apply_remove_fragments` removes its last fragment.
+    pub(crate) fn pre_apply_move_fragments_to_job(
+        &mut self,
+        fragment_ids: impl IntoIterator<Item = FragmentId>,
+        to_job_id: JobId,
+    ) {
+        let shared_infos = self.shared_actor_infos.clone();
+        let mut shared_actor_writer = shared_infos.start_writer(self.database_id);
+        for fragment_id in fragment_ids {
+            let from_job_id = self.fragment_location[&fragment_id];
+            let info = self
+                .jobs
+                .get_mut(&from_job_id)
+                .expect("should exist")
+                .fragment_infos
+                .remove(&fragment_id)
+                .expect("should exist");
+            shared_actor_writer.upsert([(&info, to_job_id)]);
+            self.jobs
+                .get_mut(&to_job_id)
+                .expect("should exist")
+                .fragment_infos
+                .try_insert(fragment_id, info)
+                .expect("non duplicate");
+            self.fragment_location.insert(fragment_id, to_job_id);
+        }
+        shared_actor_writer.finish();
+    }
+
+    /// Fork: the job of a running fragment, and whether the job is created.
+    pub(crate) fn fragment_job_status(&self, fragment_id: FragmentId) -> Option<(JobId, bool)> {
+        let job_id = *self.fragment_location.get(&fragment_id)?;
+        let job = self.jobs.get(&job_id)?;
+        Some((
+            job_id,
+            matches!(job.status, CreateStreamingJobStatus::Created),
+        ))
+    }
+
+    /// Fork: ids of the running fragments of a job.
+    pub(crate) fn job_fragment_ids(&self, job_id: JobId) -> Option<HashSet<FragmentId>> {
+        self.jobs
+            .get(&job_id)
+            .map(|job| job.fragment_infos.keys().copied().collect())
+    }
+
     /// Pre-apply reschedule: update actors, vnode bitmaps, and splits.
     /// The actual removal of old actors happens in `post_apply_reschedules`.
     pub(crate) fn pre_apply_reschedule(
