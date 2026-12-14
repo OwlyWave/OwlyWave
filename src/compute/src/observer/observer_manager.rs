@@ -16,6 +16,7 @@ use risingwave_common::license::LicenseManager;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::system_param::local_manager::LocalSystemParamsManagerRef;
 use risingwave_common_service::ObserverState;
+use risingwave_connector::sink::postgres_wal_retention::set_cdc_slots;
 use risingwave_pb::meta::SubscribeResponse;
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
 use risingwave_rpc_client::ComputeClientPoolRef;
@@ -51,6 +52,9 @@ impl ObserverState for ComputeObserverNode {
                 Info::ClusterResource(resource) => {
                     LicenseManager::get().update_cluster_resource(resource);
                 }
+                // The whole list of the slots of the Postgres CDC sources, for the WAL budget of
+                // the Postgres sinks.
+                Info::CdcSlots(slots) => set_cdc_slots(&slots.slots),
                 Info::Recovery(_) => {
                     // Reset batch client pool on recovery is always unnecessary
                     // when serving and streaming have been separated.
@@ -71,6 +75,8 @@ impl ObserverState for ComputeObserverNode {
         };
         LocalSecretManager::global().init_secrets(snapshot.secrets);
         LicenseManager::get().update_cluster_resource(snapshot.cluster_resource.unwrap());
+        // After the secrets, which the slots may reference.
+        set_cdc_slots(&snapshot.cdc_slots.unwrap_or_default().slots);
     }
 }
 

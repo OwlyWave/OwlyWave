@@ -26,8 +26,8 @@ use risingwave_pb::meta::{
     MetaSnapshot, PbObject, PbObjectGroup, SubscribeResponse, SubscribeType,
 };
 use thiserror_ext::AsReport;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::{Mutex, Notify};
 use tonic::Status;
 
 use crate::controller::SqlMetaStore;
@@ -85,6 +85,9 @@ pub struct NotificationManager {
     task_tx: UnboundedSender<Task>,
     /// The current notification version generator.
     version_generator: Mutex<NotificationVersionGenerator>,
+    /// Notified when the frontends are told about a change of sources: the list of the CDC slots
+    /// sent to the compute nodes may have changed (see `start_cdc_slots_notifier`).
+    sources_changed: Arc<Notify>,
 }
 
 impl NotificationManager {
@@ -113,7 +116,14 @@ impl NotificationManager {
             core: core_clone,
             task_tx,
             version_generator: Mutex::new(version_generator),
+            sources_changed: Arc::new(Notify::new()),
         }
+    }
+
+    /// Notified after each notification to the frontends of a change of sources (create, alter,
+    /// drop, cascades included) or of databases.
+    pub fn sources_changed(&self) -> Arc<Notify> {
+        self.sources_changed.clone()
     }
 
     pub fn abort_all(&self) {
@@ -130,6 +140,9 @@ impl NotificationManager {
         info: Info,
         version: Option<NotificationVersion>,
     ) {
+        if target.subscribe_type == SubscribeType::Frontend && changes_sources(&info) {
+            self.sources_changed.notify_one();
+        }
         let task = Task {
             target,
             operation,
@@ -321,6 +334,21 @@ impl NotificationManager {
     pub async fn current_version(&self) -> NotificationVersion {
         let version_guard = self.version_generator.lock().await;
         version_guard.current_version()
+    }
+}
+
+/// Whether a notification to the frontends may change the list of sources: a source or a
+/// database (dropped with its sources) in it.
+fn changes_sources(info: &Info) -> bool {
+    match info {
+        Info::Database(_) => true,
+        Info::ObjectGroup(group) => group.objects.iter().any(|object| {
+            matches!(
+                object.object_info,
+                Some(PbObjectInfo::Source(_) | PbObjectInfo::Database(_))
+            )
+        }),
+        _ => false,
     }
 }
 

@@ -121,6 +121,9 @@ impl ObserverState for FrontendObserverNode {
             Info::TableRefillRuntimeConfig(_) => {
                 panic!("frontend node should not receive TableRefillRuntimeConfig");
             }
+            Info::CdcSlots(_) => {
+                panic!("frontend node should not receive CdcSlots");
+            }
         }
     }
 
@@ -157,6 +160,7 @@ impl ObserverState for FrontendObserverNode {
             cluster_resource,
             object_dependencies,
             table_refill_runtime_config: _,
+            cdc_slots: _,
         } = snapshot;
 
         for db in databases {

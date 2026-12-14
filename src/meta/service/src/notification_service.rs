@@ -391,9 +391,15 @@ impl NotificationServiceImpl {
     async fn compute_subscribe(&self) -> MetaResult<MetaSnapshot> {
         let (secrets, catalog_version) = self.get_decrypted_secret_snapshot().await?;
         let cluster_resource = self.get_cluster_resource().await?;
+        let cdc_slots = self
+            .metadata_manager
+            .catalog_controller
+            .list_cdc_slots()
+            .await?;
 
         Ok(MetaSnapshot {
             secrets,
+            cdc_slots: Some(cdc_slots),
             version: Some(SnapshotVersion {
                 catalog_version,
                 ..Default::default()
