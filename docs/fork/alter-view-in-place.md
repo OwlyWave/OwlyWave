@@ -910,7 +910,8 @@ Les décisions déjà prises sont en section 1.
 |---|---|---|
 | 0. Appariement et coupes | `work/alter-view-in-place-matching` | fait le 2026-12-14, tests locaux passés (voir 14.4) |
 | 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14, tests unitaires locaux verts ; suites complètes et clippy à passer sur `check/**` |
-| 1, 3, 4, puis 5 à 8 | | à faire |
+| 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | fait le 2026-12-14 : audit, compaction du sink avec débordement (réglage désactivé par défaut), MaterializedExprs borné ; tests unitaires locaux verts (voir 14.5). La moitié reprise (crash pendant la bascule) vient après le lot 3 |
+| 1, 3, puis 5 à 8 | | à faire |
 
 **Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
 
@@ -977,3 +978,88 @@ Choix prudents et questions ouvertes du lot 0 :
 4. **Agrégats** : seuls ceux dont tous les appels ont un état valeur comptent comme sortie stockée. À confirmer avec le lot 2 que leur table d'états permet de reconstituer la sortie.
 5. **Fonctions non déterministes** : détectées sur la représentation de débogage des expressions (`Proctime`, `Random`, `GenRandomUuid`, `PgSleep`).
 6. Le meta change parfois les dispatchers (singleton) : une différence de ce type rend l'arête différente, donc un recalcul de plus, jamais une erreur.
+
+### 14.5 Lot 4 : opérateurs qui gardent l'époque en mémoire
+
+Audit fait le 2026-12-14 sur le tag `v3.1.2`. Question posée pour chaque opérateur : sa mémoire
+grandit-elle avec la taille de l'époque, entre deux barrières ?
+
+| Opérateur | Ce qui grandit | Borne existante | Action |
+|---|---|---|---|
+| Canaux entre acteurs (dispatch, échange, merge) | Messages en transit | Permis de l'échange. Le merge ne lit plus une entrée qui a livré la barrière. | Rien. |
+| Mem-table d'une state table | Écritures de l'époque | `mem_table_spill_threshold` (4 Mio), si l'exécuteur appelle `try_flush`. Agrégats, jointures, TopN, OverWindow, Materialize, dedup, filtre dynamique, EOWC, watermark filter et sources l'appellent. | Rien. |
+| MaterializedExprs | Mem-table et cache LRU, vidés seulement à la barrière | Aucune | **Corrigé** : `try_flush` et éviction du cache après chaque chunk. |
+| Shared buffer Hummock | Imms non committées | Le spiller de l'uploader écrit aussi l'époque en cours, non scellée, en SST non committées. | Rien. |
+| HashAgg | Groupes modifiés | `hash_agg_max_dirty_groups_heap_size` (64 Mio) | Rien. |
+| Caches LRU : jointures, Materialize, TopN par groupe, OverWindow, dedup, lookup, jointure temporelle, AsOf | Clés touchées | Éviction en cours d'époque, après chaque message (toutes les N lignes pour les jointures). Ces caches écrivent dans la table d'état au fil de l'eau. | Rien. |
+| TopN, tampon EOWC (`SortBuffer`) | Cache | Capacité fixe | Rien. |
+| Approx percentile global | Buckets | Nombre de buckets distincts, pas la taille de l'époque | Rien. |
+| Log store des sinks (en mémoire, kv, sync) | Chunks de l'époque | Tampon borné, puis écriture dans le state store ou attente | Rien. |
+| **Sink qui réordonne l'époque** : `force_compaction`, ou pk du sink qui ne couvre pas la clé de flux | Tous les chunks de l'époque, puis une entrée par clé | Aucune | **Corrigé, derrière un réglage** : compaction par tri externe sur disque (ci-dessous). |
+| Même sink, entrée upsert | Idem | Aucune | Non traité : reste en mémoire. Voir les points ouverts. |
+| Sink append-only avec `force_append_only` et `force_compaction` | Chunks de l'époque | Aucune | Existe seulement sur `fork/sink-append-only-force-compaction`. Même mécanisme à brancher quand les deux branches se rejoignent. |
+| Écrivains des connecteurs de sink | Selon le connecteur : fichiers Iceberg ouverts, lots JDBC, etc. | Propre à chaque connecteur | Lot 4b : audit par connecteur. Réponse générale : le log store découplé. |
+| Jointure temporelle, côté table | Changements du côté droit, retenus jusqu'à la barrière (`chunks_until_barrier`) | Aucune | Lot 3 : refuser si le différentiel atteint le côté droit. Lot 4b : corriger. |
+| Changelog avec clés (`execute_keyed`) | Chunks de l'époque, compactés à la barrière | Aucune | Lot 3 : refuser. Lot 4b : réutiliser le tri externe du sink. |
+| Backfills en cours (arrangement, no-shuffle, locality provider) | Chunks amont de l'époque | Aucune sur cette branche | Lot 3 : refuser la bascule tant qu'un backfill lit une table touchée. |
+
+**Compaction du sink avec débordement**
+([compaction_spill.rs](../../src/stream/src/executor/sink/compaction_spill.rs)) :
+
+- Réglage `sink_compaction_spill_threshold_bytes` de la section `[streaming.developer]`
+  (alias `stream_sink_compaction_spill_threshold_bytes`).
+  `0`, la valeur par défaut, le désactive : le comportement est celui d'upstream.
+- Tant que les chunks d'une époque restent sous le seuil, rien ne change : la compaction en
+  mémoire d'upstream s'applique telle quelle.
+- Au-delà, les lignes de l'époque passent dans un tri externe. Les runs triés vont dans des
+  fichiers locaux, sous le répertoire de débordement du batch (`RW_BATCH_SPILL_DIR`, `/tmp`
+  par défaut). Chaque fichier est supprimé du répertoire dès sa création : la place est
+  rendue à la fermeture, même après un crash.
+- La barrière refait les mêmes étapes que la compaction en mémoire. Tri par hash de la clé de
+  flux puis position, et repli clé par clé. Puis tri par hash de la pk du sink, côté
+  (suppressions d'abord) puis position, et second repli. Chaque clé garde la position où elle
+  est entrée dans le tampon : c'est l'ordre de sortie de la table ordonnée d'upstream. Enfin
+  tri par cette position, et chunks de `chunk_size` lignes.
+- Mémoire : environ le seuil par tri, plus une entrée par clé distincte d'un même hash. Au
+  plus 64 runs fusionnés à la fois.
+- E/S hors des threads des acteurs (`spawn_blocking`).
+- Pourquoi un réglage : la sortie est identique, mais seulement d'après les tests. Et les
+  replis recopient les transitions de `ChangeBuffer`, qui changent sur l'intégration (voir
+  les points ouverts).
+
+**Tests** (`cargo test -p risingwave_stream --lib compaction_spill`, et
+`materialized_exprs`) :
+
+- Test aléatoire reproductible : 14 configurations de sink qui réordonnent (upsert et
+  retract ; pk du sink qui ne couvre pas la clé de flux, non unique, ou qui la couvre avec
+  `force_compaction` ; `preserve_row_level_changes` ; sans pk), 24 flux de 3 époques chacune,
+  seuils de 1 octet (un run par ligne), 2 Kio et 16 Kio. Les chunks émis, époque par époque,
+  sont identiques à ceux du chemin en mémoire. Les valeurs couvrent les décimaux `1.0` et
+  `1.00` (égaux, donc mise à jour sans effet), les `NULL` et des chaînes multi-octets.
+- Une époque de plus de 64 runs (fusion en plusieurs passes).
+- Pas de débordement sous le seuil ; réglage désactivé à `0` et pour une entrée upsert.
+- MaterializedExprs : suppressions et mises à jour dans l'époque de l'insertion, avec un
+  cache entièrement évincé après chaque chunk.
+
+**Points ouverts pour le lot 3 et le lot 4b** :
+
+1. **Alignement avec l'intégration.** `fork/upstream-sink-fixes` (#27756) change
+   `ChangeBuffer` : une mise à jour n'est sans effet que si les deux lignes sont
+   *identiques* (`1.0` et `1.00` diffèrent), et une entrée upsert garde la dernière opération
+   de chaque clé. Le premier point se reporte en une ligne dans `is_no_op_update` :
+   `risingwave_common::row::identical(old_row, new_row)`. Le second est hors du débordement,
+   désactivé pour les entrées upsert. Vérifié le 2026-12-14 sur la fusion avec
+   `integration/v3.1.2-planner` : sans cette ligne, le test aléatoire échoue (décimaux `1.0`
+   et `1.00`) ; avec elle, les 27 tests du sink, du débordement et de MaterializedExprs
+   passent.
+2. **Fusion avec l'intégration.** La fusion textuelle passe sans conflit. Mais `process_msg`
+   prend un paramètre de plus, et le test `test_upsert_input_retains_delete` de l'intégration
+   l'appelle directement : ajouter `None` en dernier argument dans le commit de fusion, avec
+   la ligne `NodeBody::Reconcile(_) => false` déjà connue (section 14.1).
+3. **Activation pendant la bascule.** Le réglage est par compute node. Le lot 3 peut soit le
+   fixer dans la configuration des nœuds qui hébergent des sinks en aval, soit l'activer pour
+   la seule époque de bascule. Choix prudent retenu ici : désactivé par défaut.
+4. **Entrées upsert, jointure temporelle, changelog avec clés, backfills en cours** :
+   refusés par le lot 3, ou corrigés au lot 4b.
+5. **Test d'époque géante sous mémoire contrainte** (section 7.3) : à faire avec la bascule,
+   quand une vraie époque de bascule existe (lot 4b).
