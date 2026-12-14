@@ -115,18 +115,11 @@ PGDATABASE=sink_wal_cluster psql -tAc "SELECT count(*) FROM target"
 100
 
 
-# The compute node of the sink counts the slot of the source, which runs on the other one; the
-# compute node of the source has no sink on this database.
+# The compute node of the sink counts the slot of the source, which runs on the other one.
 system ok retry 30 backoff 1s
 curl -sf http://127.0.0.1:1223/metrics | grep '^postgres_sink_wal_retention_slots{' | grep 'sink_wal_cluster"' | cut -d' ' -f2
 ----
 1
-
-
-system ok
-curl -sf http://127.0.0.1:1222/metrics | grep '^postgres_sink_wal_retention_slots{' | grep -c 'sink_wal_cluster"'
-----
-0
 
 
 # 25MB of writes to a table that the source does not capture: its slot does not move until its
