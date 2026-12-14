@@ -912,6 +912,19 @@ Les décisions déjà prises sont en section 1.
 | 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14, tests unitaires locaux verts ; suites complètes et clippy à passer sur `check/**` |
 | 1, 3, 4, puis 5 à 8 | | à faire |
 
+**Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
+
+| Vérification | Arbre | Résultat |
+|---|---|---|
+| Workflow « Fork Branches Check » (`check/candidates/alter-view-in-place`, exécution 49282662818) | branche seule sur `v3.1.2` | vert : tests unitaires, tests du planner, tests d'intégration du stockage, binaire tout-en-un. La reconstruction fusionne toutes les branches sans conflit ; son contrôle final « intégration du moteur identique à la fusion » échoue forcément tant que la branche n'est pas dans le script |
+| Workflow « Fork Validation » (`validate/alter-view-in-place`, exécution 49305121625) | `integration/v3.1.2-planner` + la branche | vert : construction, tests unitaires, montée de version en place, connecteurs, sinks, UDF et reprise, 5 tranches SLT batch, 6 tranches SLT streaming, suite des barrières sélectives avec chaos |
+| Tests locaux | même arbre | 206 tests du planner, 12 tests de l'appariement, 16 tests de la réconciliation |
+
+Le commit de fusion de la validation ajoute la ligne `NodeBody::Reconcile(_) => false` des
+barrières sélectives (section 14.1) et régénère la sortie attendue de `alter_in_place.yaml`.
+Avec les règles du planner du fork, une projection s'ajoute au-dessus d'un agrégat : un
+chemin d'opérateur change d'un niveau, et un cas refusé l'est pour la même raison.
+
 **Lot 2, ce qui est livré** ([reconcile.rs](../../src/stream/src/executor/reconcile.rs)) :
 
 - Nœud protobuf `ReconcileNode` (champ `reconcile = 300` de `StreamNode.node_body`, les
