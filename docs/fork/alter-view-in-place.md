@@ -920,7 +920,8 @@ Les décisions déjà prises sont en section 1.
 | 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14, tests unitaires locaux verts ; suites complètes et clippy à passer sur `check/**` |
 | 1. Ombre | `work/alter-view-in-place-shadow` | fait le 2026-12-14 avec une seule coupe haute, tests locaux verts (voir plus bas) ; suites complètes et clippy à passer sur `check/**` |
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | fait le 2026-12-14 : audit, compaction du sink avec débordement (réglage désactivé par défaut), MaterializedExprs borné ; tests unitaires locaux verts (voir 14.5). La moitié reprise (crash pendant la bascule) vient après le lot 3 |
-| 3, puis 5 à 8 | | à faire |
+| 3. Bascule | `work/alter-view-in-place-switch` | tranche verticale faite le 2026-12-14 : bascule en deux barrières quand la coupe haute est une arête hash entre fragments ; tests unitaires et SLT locaux verts (voir plus bas) ; suites complètes et clippy à passer sur `check/**` |
+| 5 à 8 | | à faire |
 
 **Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
 
@@ -1039,6 +1040,95 @@ Points laissés au lot 3 (bascule), avec ce que l'ombre fournit :
   l'ombre (à remplacer par un lien stocké) ; le nombre de vnodes du staging n'est pas vérifié
   après création ; les arêtes d'un fragment reconstruit vers des fragments gardés sont
   ignorées (`dropped_edges`) ; une seule coupe haute par ombre.
+
+**Lot 3, ce qui est livré** (tranche verticale ;
+[switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs),
+[alter_in_place.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_in_place.rs),
+[alter_in_place.rs (catalogue)](../../src/meta/src/controller/alter_in_place.rs),
+commande `AlterInPlaceSwitch` dans [state.rs](../../src/meta/src/barrier/checkpoint/state.rs)) :
+
+- **Déroulé.** Le frontend crée l'ombre comme au lot 1 (premier plan), puis appelle
+  `ReplaceJobPlan.ReplaceMaterializedView` avec le nouveau champ
+  `AlterMaterializedViewInPlace alter_in_place = 300` (job de l'ombre, dépendances de la
+  nouvelle définition). Si le meta refuse, le frontend supprime l'ombre et l'`ALTER` échoue
+  avec la raison ; la vue n'a pas changé. Avec `alter_in_place_keep_shadow`, pas de bascule.
+- **Planification dans le meta.** Sous le verrou d'écriture de reschedule, le meta relit les
+  fragments en place de la vue et de l'ombre (sa propre vue, pas celle du frontend) et appelle
+  `AlterPlanDiff::plan_switch` : diff et ombre recalculés, puis vérification que le job
+  d'ombre en place **est** l'ombre de cette définition (forme des nœuds, puis empreintes
+  identiques fragment par fragment, ids décalés). Il en déduit les fragments remplacés, gardés
+  et adoptés, le producteur, le consommateur et l'ancien producteur de la coupe haute, le nœud
+  de réconciliation, les tables supprimées et adoptées. Les jobs doivent être `Created`, le
+  fragment de la table de la vue doit être gardé.
+- **Aval.** Parcours des arêtes `fragment_relation` depuis le consommateur, tous jobs
+  confondus. Refus si un job aval est encore en création (backfill en cours), ou si un
+  fragment contient un opérateur dépendant du temps ou du watermark, une table nettoyée par
+  watermark ou TTL, une `TemporalJoin`, un `Changelog`, ou un sink qui réordonne l'époque
+  (pk qui ne couvre pas la clé de flux, ou `force_compaction`). **Débordement du sink** : la
+  bascule ne l'active pas (le meta ne voit pas la configuration des nœuds de calcul) ; ces
+  sinks sont donc refusés, choix conservateur.
+- **Barrière `B` (install, checkpoint, `UpdateMutation`).** Un fragment de réconciliation
+  `R`, jamais persisté, prend la place du staging : mêmes workers et vnodes (alignement sur
+  les acteurs du staging), nœud du staging où le `Materialize` devient un `Reconcile`
+  (`old_copy` = copie stockée, `new_copy` = staging, nouveau champ
+  `merge_at_first_barrier = 3`). Les fragments adoptés passent au job de la vue en mémoire.
+  Mutation : nouveaux dispatchers producteur → `R` et `R` → consommateur (stratégie de la
+  coupe haute du nouveau plan), `merge_update` du consommateur (ancien producteur → `R`),
+  `dropped_actors` = fragments remplacés et staging. Les tables de ces fragments sont encore
+  committées à `B` ; `R` lit le snapshot committé `B.prev` et émet le différentiel au
+  consommateur avant de laisser passer le flux vivant du producteur.
+- **Barrière `B+1` (finish, checkpoint).** Arête directe producteur → consommateur, `R`
+  arrêté. Comme `R` ne lit son entrée qu'après la fusion, la barrière `B+1` passe après tout
+  le différentiel.
+- **Catalogue**, une transaction après la collecte des deux barrières : fragments adoptés et
+  leurs tables internes rattachés à la vue (`job_id`, `belongs_to_job_id`, `belong_to_oid`) ;
+  tables des fragments remplacés et staging supprimées avant leurs fragments ; objet de
+  l'ombre supprimé ; `Merge` du consommateur réécrit ; arête producteur → consommateur
+  ajoutée ; définition et dépendances de la vue remplacées. Puis notifications (vue et tables
+  adoptées mises à jour, tables supprimées, mappings de service) et désenregistrement des
+  tables supprimées dans Hummock.
+- **Refus de cette version** (raison renvoyée à l'utilisateur) : coupe haute sur une arête
+  `NoShuffle` (dont toute coupe à l'intérieur d'un fragment, par exemple entre un agrégat et
+  la projection que le planner du fork met au-dessus, ou un filtre dans le fragment du
+  `Materialize`) ; fragment `Split` ; fragments `RebuiltBelowLowCut` ; `dropped_edges` ;
+  fragment gardé qui alimente un fragment remplacé ; fragment remplacé qui alimente autre
+  chose que le consommateur ; projection ou conversion sur l'arête producteur → staging ;
+  copie stockée et staging non fusionnables ; flux en pause ; ombre avec abonnés.
+- **Tests.** Unitaires (`cargo test -p risingwave_common --lib alter_plan_diff`, 25 tests
+  dont 5 de la bascule : filtre sous une jointure, agrégat sous une jointure, ombre d'une
+  autre définition, consommateur scindé, refus en aval ; `cargo test -p risingwave_stream
+  --lib reconcile`, 17 tests dont la fusion déclenchée par `merge_at_first_barrier` avec une
+  `UpdateMutation`). SLT [switch.slt](../../e2e_test/streaming/alter_in_place/switch.slt) :
+  exemple 5.4 avec trois niveaux en aval, contenu identique à l'aval recréé (multiplicités
+  comprises), avant et après de nouvelles écritures ; acteurs de l'aval et des fragments
+  gardés inchangés, un seul fragment remplacé ; refus d'un `Changelog` en aval ; refus propre
+  d'un changement d'agrégat (coupe dans le fragment) ; insertions continues d'une table
+  `datagen` pendant le rattrapage et la bascule ; variable désactivée.
+  [shadow.slt](../../e2e_test/streaming/alter_in_place/shadow.slt) adapté : le filtre direct
+  sous le `Materialize` est refusé par la bascule, l'ombre est supprimée.
+
+Ce qui reste pour le jalon 1 :
+
+- Coupe haute à l'intérieur d'un fragment ou sur une arête `NoShuffle` : c'est le cas le plus
+  courant (agrégat suivi de sa projection, filtre sous le `Materialize`). Il faut reconstruire
+  la partie gardée du fragment scindé à côté de l'ancienne, ou aligner le producteur adopté
+  sur les acteurs du consommateur.
+- Fragments `RebuiltBelowLowCut` et `dropped_edges` (rebrancher ou garder les reconstruits).
+- Mise à jour de la seule définition quand le plan ne change pas.
+- Annulation pendant la bascule elle-même : seule l'annulation de l'ombre en création est
+  testée ; `Ctrl-C` pendant les deux barrières n'est pas géré à part.
+- Passer les suites complètes et clippy sur `check/**` (non fait localement).
+
+Ce qui reste pour le lot 4b (crash pendant la bascule) :
+
+- Fenêtre entre le commit Hummock de `B` (ou `B+1`) et l'écriture du catalogue : une
+  reprise recharge l'ancienne forme (vue avec ses anciens fragments, ombre intacte) alors que
+  les tables des fragments remplacés et du staging n'ont plus été écrites après `B`. Même
+  classe de course que le replace job d'upstream, mais ici les anciennes tables ont perdu une
+  époque. Il faut persister l'intention avant `B` ou rejouer la bascule à la reprise.
+- Le fragment `R` n'est pas persisté : un crash entre `B` et `B+1` perd la fusion en cours.
+- Si `B+1` échoue après `B`, le graphe en mémoire garde `R` sans catalogue correspondant ;
+  la reprise suivante recharge l'ancienne forme (même fenêtre que ci-dessus).
 
 ### 14.4 Lot 0 : ce qui est en place
 
