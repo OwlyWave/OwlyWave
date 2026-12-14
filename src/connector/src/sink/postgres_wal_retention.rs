@@ -19,13 +19,20 @@
 //! source of RisingWave, for instance), the WAL that the sinks produce stays on disk until the
 //! slot confirms it, and a fast sink can fill the WAL volume.
 //!
-//! With `wal_retention.max_bytes` (default 32GB: every decoupled Postgres sink has a budget
-//! unless it sets `wal_retention.max_bytes = 'off'` or `'0'`), the sinks hold their writes while the WAL retained by the
-//! replication slots of the Postgres CDC sources of RisingWave on the target database is above
-//! this size, and write again once it is back under `wal_retention.resume_bytes`. The other slots
-//! of the server (other consumers) are ignored. One monitor per target database (host, port and
-//! database) and per process polls the retained size on its own connection and shares the state
-//! with every sink writing into that database: the smallest values given by these sinks apply.
+//! The limit comes from the target server: Postgres invalidates a slot (`wal_status = lost`) whose
+//! retained WAL exceeds `max_slot_wal_keep_size`. Every decoupled Postgres sink holds its writes
+//! while the WAL retained by a replication slot of a Postgres CDC source of RisingWave on the
+//! target database is above 95 % of this setting, read from `pg_settings` at every poll (a
+//! change by a reload of the configuration applies at the next poll), and writes again once it is
+//! back under the resume size (default 80 % of the threshold, `wal_retention.resume_bytes` to
+//! change it). When
+//! the setting is `-1` (unlimited) or does not exist (Postgres before 13), no slot can be
+//! invalidated and the sinks are not held. `wal_retention.max_bytes` gives a stricter threshold
+//! (the smaller one applies, it applies alone when the setting is unlimited), and `off` or `0`
+//! disables the hold of a sink. The other slots of the server (other consumers) are ignored. One
+//! monitor per target database (host, port and database) and per process polls the retained size
+//! on its own connection and shares the state with every sink writing into that database: the
+//! smallest values given by these sinks apply.
 //!
 //! The slots of the CDC sources are known from the CDC readers that run in the process (see
 //! [`register_cdc_slot`]). A slot counts for a target when its upstream is the same database of
@@ -61,18 +68,18 @@ use tokio::sync::watch;
 
 use crate::connector_common::{PgConnectionConfig, TcpKeepaliveConfig, create_pg_client};
 
-/// The size of retained WAL above which the sinks hold their writes (default
-/// [`DEFAULT_MAX_BYTES`]); `off` or `0` disables the budget.
+/// A threshold of retained WAL stricter than the one given by the server (none by default);
+/// `off` or `0` disables the hold of the sink.
 pub const MAX_BYTES_OPTION: &str = "wal_retention.max_bytes";
-/// The value of [`MAX_BYTES_OPTION`] that disables the budget (`0` does too).
+/// The value of [`MAX_BYTES_OPTION`] that disables the hold (`0` does too).
 pub const OFF: &str = "off";
-/// The budget of a sink that does not set [`MAX_BYTES_OPTION`]: 32GB.
-pub const DEFAULT_MAX_BYTES: u64 = 32 << 30;
-/// The size of retained WAL under which held sinks write again (default: 80 % of the maximum).
+/// The size of retained WAL under which held sinks write again (default: 80 % of the threshold).
 pub const RESUME_BYTES_OPTION: &str = "wal_retention.resume_bytes";
 /// How often the retained size is read (default: 5 seconds).
 pub const POLL_INTERVAL_OPTION: &str = "wal_retention.poll_interval";
 
+/// The share of `max_slot_wal_keep_size` above which the sinks hold their writes.
+const SLOT_KEEP_SIZE_PERCENT: u128 = 95;
 const DEFAULT_RESUME_PERCENT: u128 = 80;
 /// Bound of a connection or of a read of the retained WAL: a monitor never waits forever.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -81,7 +88,8 @@ const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The WAL retained by the slot that retains the most among the slots named by `$1` in the
 /// current database, with what Postgres says about its reservation. `restart_lsn` is what keeps
-/// the WAL on disk.
+/// the WAL on disk. `max_slot_wal_keep_size` limits each slot alone: the slot that retains the
+/// most is the one to compare with it.
 const RETAINED_WAL_SQL: &str = "\
     SELECT slot_name::text, \
            pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint, \
@@ -94,6 +102,10 @@ const RETAINED_WAL_SQL: &str = "\
     ORDER BY 2 DESC \
     LIMIT 1";
 
+/// The limit of WAL retained by a slot (Postgres 13 and later), in its unit. Readable by any role.
+const SLOT_KEEP_SIZE_SQL: &str =
+    "SELECT setting, unit FROM pg_settings WHERE name = 'max_slot_wal_keep_size'";
+
 /// The identity of the database of a connection, as the server reports it.
 const IDENTITY_SQL: &str =
     "SELECT system_identifier, current_database()::text FROM pg_control_system()";
@@ -101,33 +113,58 @@ const IDENTITY_SQL: &str =
 /// How long a CDC upstream whose identity could not be read waits before the next attempt.
 const IDENTITY_RETRY: Duration = Duration::from_secs(60);
 
-/// The budget of one sink, from its options.
+/// The options of one sink. The threshold itself depends on the target server, see
+/// [`WalRetentionSettings::thresholds`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalRetentionSettings {
-    pub max_bytes: u64,
-    pub resume_bytes: u64,
+    /// `wal_retention.max_bytes`: a threshold stricter than the one of the server.
+    pub max_bytes: Option<u64>,
+    /// `wal_retention.resume_bytes`.
+    pub resume_bytes: Option<u64>,
     pub poll_interval: Duration,
 }
 
+/// The sizes of retained WAL in force for the sinks of a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Thresholds {
+    /// The sinks hold above this size.
+    pub max_bytes: u64,
+    /// Held sinks write again at or under this size.
+    pub resume_bytes: u64,
+}
+
+impl Thresholds {
+    /// Whether the sinks hold their writes after reading `retained` bytes, `held` being the
+    /// current state: they hold above the maximum and write again at or under the resume size.
+    pub fn next_held(&self, held: bool, retained: u64) -> bool {
+        if held {
+            retained > self.resume_bytes
+        } else {
+            retained > self.max_bytes
+        }
+    }
+}
+
 impl WalRetentionSettings {
-    /// The budget given by the options: the default maximum without `wal_retention.max_bytes`,
-    /// `None` when it is `off` or `0` (the two other options are then checked and ignored).
+    /// The options of a sink, `None` when `wal_retention.max_bytes` is `off` or `0` (the two
+    /// other options are then checked and ignored).
     pub fn from_options(
         max_bytes: Option<&str>,
         resume_bytes: Option<&str>,
         poll_interval: Option<&str>,
     ) -> anyhow::Result<Option<Self>> {
-        let max_bytes = match max_bytes {
-            None => DEFAULT_MAX_BYTES,
-            Some(value) => parse_max_bytes(value)?,
-        };
-        let disabled = max_bytes == 0;
-        let resume_bytes = match resume_bytes {
-            Some(value) => parse_bytes(value)
-                .with_context(|| format!("failed to parse `{RESUME_BYTES_OPTION}`"))?,
-            None => (max_bytes as u128 * DEFAULT_RESUME_PERCENT / 100) as u64,
-        };
-        if resume_bytes > max_bytes && !disabled {
+        let max_bytes = max_bytes.map(parse_max_bytes).transpose()?;
+        let disabled = max_bytes == Some(0);
+        let resume_bytes = resume_bytes
+            .map(|value| {
+                parse_bytes(value)
+                    .with_context(|| format!("failed to parse `{RESUME_BYTES_OPTION}`"))
+            })
+            .transpose()?;
+        if let (Some(max_bytes), Some(resume_bytes)) = (max_bytes, resume_bytes)
+            && resume_bytes > max_bytes
+            && !disabled
+        {
             bail!("`{RESUME_BYTES_OPTION}` must not be greater than `{MAX_BYTES_OPTION}`");
         }
         let poll_interval = match poll_interval {
@@ -151,28 +188,47 @@ impl WalRetentionSettings {
         }))
     }
 
-    /// The budget shared by several sinks: the smallest value of each setting. Every resume size
-    /// is at most its maximum, so the smallest resume size is at most the smallest maximum.
+    /// The options shared by several sinks: the smallest value of each one.
     fn combine(settings: impl IntoIterator<Item = Self>) -> Option<Self> {
         settings.into_iter().reduce(|a, b| Self {
-            max_bytes: a.max_bytes.min(b.max_bytes),
-            resume_bytes: a.resume_bytes.min(b.resume_bytes),
+            max_bytes: min_some(a.max_bytes, b.max_bytes),
+            resume_bytes: min_some(a.resume_bytes, b.resume_bytes),
             poll_interval: a.poll_interval.min(b.poll_interval),
         })
     }
 
-    /// Whether the sinks hold their writes after reading `retained` bytes, `held` being the
-    /// current state: they hold above the maximum and write again at or under the resume size.
-    pub fn next_held(&self, held: bool, retained: u64) -> bool {
-        if held {
-            retained > self.resume_bytes
-        } else {
-            retained > self.max_bytes
-        }
+    /// The thresholds in force given the limit of the server (`max_slot_wal_keep_size` in bytes,
+    /// `None` when unlimited): the sinks hold above 95 % of this limit, or above
+    /// `wal_retention.max_bytes` when it is smaller. `None` when neither applies: the sinks are
+    /// not held. A limit of 0 lets Postgres invalidate any slot that falls behind by a WAL
+    /// segment, whatever the sinks do: it gives no threshold either. The resume size is
+    /// `wal_retention.resume_bytes` when it is at most the threshold, 80 % of the threshold
+    /// otherwise.
+    pub fn thresholds(&self, slot_keep_size: Option<u64>) -> Option<Thresholds> {
+        let from_server = slot_keep_size
+            .filter(|bytes| *bytes > 0)
+            .map(|bytes| (bytes as u128 * SLOT_KEEP_SIZE_PERCENT / 100) as u64);
+        let max_bytes = min_some(self.max_bytes, from_server)?;
+        let resume_bytes = self
+            .resume_bytes
+            .filter(|resume| *resume <= max_bytes)
+            .unwrap_or((max_bytes as u128 * DEFAULT_RESUME_PERCENT / 100) as u64);
+        Some(Thresholds {
+            max_bytes,
+            resume_bytes,
+        })
     }
 }
 
-/// The value of `wal_retention.max_bytes`: a size, `0` or `off` for no budget.
+/// The smaller of two optional values, a missing one meaning no bound.
+fn min_some(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The value of `wal_retention.max_bytes`: a size, `0` or `off` to disable the hold.
 fn parse_max_bytes(value: &str) -> anyhow::Result<u64> {
     if value.trim().eq_ignore_ascii_case(OFF) {
         return Ok(0);
@@ -182,9 +238,9 @@ fn parse_max_bytes(value: &str) -> anyhow::Result<u64> {
     })
 }
 
-/// Whether `wal_retention.max_bytes` is set to a budget (not absent, not `off` or `0`): such a
-/// budget requires a decoupled sink, and is checked when the sink is created. An unreadable value
-/// counts as set, so that its error is reported.
+/// Whether `wal_retention.max_bytes` is set to a threshold (not absent, not `off` or `0`): such a
+/// threshold requires a decoupled sink, and is checked when the sink is created. An unreadable
+/// value counts as set, so that its error is reported.
 pub fn is_explicit_budget(max_bytes: Option<&str>) -> bool {
     max_bytes.is_some_and(|value| parse_max_bytes(value).map_or(true, |bytes| bytes > 0))
 }
@@ -211,6 +267,66 @@ pub fn parse_bytes(value: &str) -> anyhow::Result<u64> {
     number
         .checked_mul(multiplier)
         .ok_or_else(|| anyhow!("`{value}` is too large"))
+}
+
+/// `max_slot_wal_keep_size` as the target server gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotKeepSize {
+    /// The setting does not exist (Postgres before 13): slots retain WAL without limit.
+    Absent,
+    /// `-1`: slots retain WAL without limit.
+    Unlimited,
+    Bytes(u64),
+}
+
+impl SlotKeepSize {
+    fn bytes(self) -> Option<u64> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Absent | Self::Unlimited => None,
+        }
+    }
+}
+
+/// The value of a memory setting of Postgres in bytes, from the `setting` and `unit` columns of
+/// `pg_settings`; `None` for a negative value (`-1`: unlimited). The unit is `B`, `kB`, `MB`,
+/// `GB` or `TB`, possibly preceded by a number (`8kB` for a setting counted in pages).
+fn parse_setting_bytes(setting: &str, unit: Option<&str>) -> anyhow::Result<Option<u64>> {
+    let value: i64 = setting
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("`{setting}` is not an integer setting"))?;
+    if value < 0 {
+        return Ok(None);
+    }
+    let unit = unit.unwrap_or("").trim();
+    let unit_bytes = if unit.starts_with(|c: char| c.is_ascii_digit()) {
+        parse_bytes(unit)
+    } else {
+        parse_bytes(&format!("1{unit}"))
+    }
+    .with_context(|| format!("unknown unit `{unit}` of a setting"))?;
+    (value as u64)
+        .checked_mul(unit_bytes)
+        .map(Some)
+        .ok_or_else(|| anyhow!("setting `{setting}` `{unit}` is too large"))
+}
+
+/// Reads `max_slot_wal_keep_size` on the target server.
+async fn read_slot_keep_size(client: &tokio_postgres::Client) -> anyhow::Result<SlotKeepSize> {
+    let Some(row) = client.query_opt(SLOT_KEEP_SIZE_SQL, &[]).await? else {
+        return Ok(SlotKeepSize::Absent);
+    };
+    let setting: String = row.try_get(0)?;
+    let unit: Option<String> = row.try_get(1)?;
+    Ok(
+        match parse_setting_bytes(&setting, unit.as_deref())
+            .context("failed to read `max_slot_wal_keep_size`")?
+        {
+            Some(bytes) => SlotKeepSize::Bytes(bytes),
+            None => SlotKeepSize::Unlimited,
+        },
+    )
 }
 
 /// A duration: an integer followed by `ms`, `s`, `min` or `h`; an integer alone is seconds.
@@ -553,13 +669,15 @@ pub async fn check_measurable(
     let client = create_pg_client(connection, tcp_keepalive).await?;
     async {
         read_identity(&client).await?;
+        read_slot_keep_size(&client).await?;
         read_retained(&client, &[]).await
     }
     .await
     .with_context(|| {
         format!(
-            "`{MAX_BYTES_OPTION}` needs to read the WAL retained by the replication slots \
-             (`pg_replication_slots`, `pg_current_wal_lsn()`, `pg_control_system()`): grant \
+            "`{MAX_BYTES_OPTION}` needs to read the WAL retained by the replication slots and \
+             their limit (`pg_replication_slots`, `pg_current_wal_lsn()`, \
+             `pg_control_system()`, `max_slot_wal_keep_size` in `pg_settings`): grant \
              `pg_monitor` to the user of the sink"
         )
     })?;
@@ -594,6 +712,7 @@ async fn read_retained(
 struct MonitorMetrics {
     retained_bytes: LabelGuardedIntGauge,
     max_bytes: LabelGuardedIntGauge,
+    slot_keep_size: LabelGuardedIntGauge,
     held: LabelGuardedIntGauge,
     held_ms: LabelGuardedIntCounter,
     poll_failures: LabelGuardedIntCounter,
@@ -603,6 +722,7 @@ struct MonitorMetrics {
 struct MetricVecs {
     retained_bytes: LabelGuardedIntGaugeVec,
     max_bytes: LabelGuardedIntGaugeVec,
+    slot_keep_size: LabelGuardedIntGaugeVec,
     held: LabelGuardedIntGaugeVec,
     held_ms: LabelGuardedIntCounterVec,
     poll_failures: LabelGuardedIntCounterVec,
@@ -622,7 +742,18 @@ static METRICS: LazyLock<MetricVecs> = LazyLock::new(|| {
         .unwrap(),
         max_bytes: register_guarded_int_gauge_vec_with_registry!(
             "postgres_sink_wal_retention_max_bytes",
-            "Budget of retained WAL in force for the Postgres sinks of a target",
+            "Retained WAL above which the Postgres sinks of a target hold their writes: 95 % of \
+             max_slot_wal_keep_size of the target server, or the smaller wal_retention.max_bytes; \
+             0 when none applies (no slot of a CDC source of RisingWave, or an unlimited \
+             max_slot_wal_keep_size without wal_retention.max_bytes)",
+            &["target"],
+            registry
+        )
+        .unwrap(),
+        slot_keep_size: register_guarded_int_gauge_vec_with_registry!(
+            "postgres_sink_wal_retention_slot_keep_size_bytes",
+            "max_slot_wal_keep_size of the server of a target of Postgres sinks at the last \
+             successful read, in bytes; -1 when unlimited or not supported (Postgres before 13)",
             &["target"],
             registry
         )
@@ -664,6 +795,7 @@ impl MonitorMetrics {
         Self {
             retained_bytes: METRICS.retained_bytes.with_guarded_label_values(&label),
             max_bytes: METRICS.max_bytes.with_guarded_label_values(&label),
+            slot_keep_size: METRICS.slot_keep_size.with_guarded_label_values(&label),
             held: METRICS.held.with_guarded_label_values(&label),
             held_ms: METRICS.held_ms.with_guarded_label_values(&label),
             poll_failures: METRICS.poll_failures.with_guarded_label_values(&label),
@@ -682,6 +814,9 @@ async fn poll_loop(monitor: Weak<Monitor>) {
     // The connection to the target and the identity of its database.
     let mut client: Option<(tokio_postgres::Client, DatabaseIdentity)> = None;
     let mut failing = false;
+    // The last `max_slot_wal_keep_size` read, to log its changes only.
+    let mut last_keep_size: Option<SlotKeepSize> = None;
+    let mut last_wal_status: Option<String> = None;
     let mut last_poll = Instant::now();
     tracing::info!(target = %target, "postgres sink WAL retention monitor started");
     loop {
@@ -694,7 +829,6 @@ async fn poll_loop(monitor: Weak<Monitor>) {
         else {
             break;
         };
-        metrics.max_bytes.set(settings.max_bytes as i64);
         let held = *monitor.held.borrow();
         let now = Instant::now();
         if held {
@@ -711,6 +845,7 @@ async fn poll_loop(monitor: Weak<Monitor>) {
             client = None;
             metrics.slots.set(0);
             metrics.retained_bytes.set(0);
+            metrics.max_bytes.set(0);
             if held {
                 tracing::info!(target = %target, "postgres sinks write again: no slot of a CDC source left");
                 monitor.held.send_replace(false);
@@ -742,11 +877,16 @@ async fn poll_loop(monitor: Weak<Monitor>) {
         if let Some((c, identity)) = &client {
             let slot_names = cdc_slots_on_target(identity, &connection).await;
             metrics.slots.set(slot_names.len() as i64);
-            let reading = tokio::time::timeout(READ_TIMEOUT, read_retained(c, &slot_names))
+            let reading = async {
+                let keep_size = read_slot_keep_size(c).await?;
+                let reading = read_retained(c, &slot_names).await?;
+                anyhow::Ok((keep_size, reading))
+            };
+            let reading = tokio::time::timeout(READ_TIMEOUT, reading)
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("timed out reading the retained WAL")));
             match reading {
-                Ok(reading) => {
+                Ok((keep_size, reading)) => {
                     if failing {
                         failing = false;
                         tracing::info!(
@@ -754,14 +894,42 @@ async fn poll_loop(monitor: Weak<Monitor>) {
                             "postgres sink WAL retention monitor reads the retained WAL again"
                         );
                     }
+                    let thresholds = settings.thresholds(keep_size.bytes());
+                    if last_keep_size != Some(keep_size) {
+                        last_keep_size = Some(keep_size);
+                        log_keep_size(&target, keep_size, &settings, thresholds);
+                    }
+                    if reading.wal_status != last_wal_status {
+                        // Past `max_slot_wal_keep_size` (`unreserved`), the next checkpoint of
+                        // Postgres invalidates the slot (`lost`).
+                        if matches!(reading.wal_status.as_deref(), Some("unreserved" | "lost")) {
+                            tracing::warn!(
+                                target = %target,
+                                retained_bytes = reading.retained_bytes,
+                                slot = ?reading.slot_name,
+                                wal_status = ?reading.wal_status,
+                                safe_wal_size = ?reading.safe_wal_size,
+                                "the slot of a CDC source retains more WAL than max_slot_wal_keep_size"
+                            );
+                        }
+                        last_wal_status = reading.wal_status.clone();
+                    }
+                    metrics
+                        .slot_keep_size
+                        .set(keep_size.bytes().map_or(-1, |bytes| bytes as i64));
+                    metrics
+                        .max_bytes
+                        .set(thresholds.map_or(0, |t| t.max_bytes as i64));
                     metrics.retained_bytes.set(reading.retained_bytes as i64);
-                    let next = settings.next_held(held, reading.retained_bytes);
+                    let next =
+                        thresholds.is_some_and(|t| t.next_held(held, reading.retained_bytes));
                     if next != held {
                         if next {
                             tracing::warn!(
                                 target = %target,
                                 retained_bytes = reading.retained_bytes,
-                                max_bytes = settings.max_bytes,
+                                max_bytes = thresholds.map(|t| t.max_bytes),
+                                max_slot_wal_keep_size = ?keep_size,
                                 slot = ?reading.slot_name,
                                 wal_status = ?reading.wal_status,
                                 safe_wal_size = ?reading.safe_wal_size,
@@ -771,9 +939,10 @@ async fn poll_loop(monitor: Weak<Monitor>) {
                             tracing::info!(
                                 target = %target,
                                 retained_bytes = reading.retained_bytes,
-                                resume_bytes = settings.resume_bytes,
+                                resume_bytes = thresholds.map(|t| t.resume_bytes),
+                                max_slot_wal_keep_size = ?keep_size,
                                 slot = ?reading.slot_name,
-                                "postgres sinks write again: retained WAL under the resume size"
+                                "postgres sinks write again: retained WAL under the resume size, or no limit"
                             );
                         }
                         monitor.held.send_replace(next);
@@ -790,6 +959,44 @@ async fn poll_loop(monitor: Weak<Monitor>) {
         tokio::time::sleep(settings.poll_interval).await;
     }
     tracing::info!(target = %target, "postgres sink WAL retention monitor stopped");
+}
+
+/// Logs the limit read on the target server and the thresholds it gives, at its first read and
+/// when it changes (a reload of the configuration of Postgres).
+fn log_keep_size(
+    target: &str,
+    keep_size: SlotKeepSize,
+    settings: &WalRetentionSettings,
+    thresholds: Option<Thresholds>,
+) {
+    let explicit_max_bytes = settings.max_bytes;
+    match (keep_size, thresholds) {
+        (SlotKeepSize::Absent, None) => tracing::info!(
+            target = %target,
+            "postgres sinks are not held: the server has no max_slot_wal_keep_size (before \
+             Postgres 13), its slots retain WAL without limit"
+        ),
+        (SlotKeepSize::Unlimited, None) => tracing::info!(
+            target = %target,
+            "postgres sinks are not held: max_slot_wal_keep_size is -1, the slots of the server \
+             retain WAL without limit"
+        ),
+        (SlotKeepSize::Bytes(bytes), None) => tracing::warn!(
+            target = %target,
+            max_slot_wal_keep_size = bytes,
+            "postgres sinks are not held: max_slot_wal_keep_size is 0, Postgres invalidates any \
+             slot that falls behind whatever the sinks do"
+        ),
+        (_, Some(thresholds)) => tracing::info!(
+            target = %target,
+            max_slot_wal_keep_size = ?keep_size,
+            ?explicit_max_bytes,
+            max_bytes = thresholds.max_bytes,
+            resume_bytes = thresholds.resume_bytes,
+            "postgres sinks hold their writes above max_bytes of WAL retained by the slot of a CDC \
+             source"
+        ),
+    }
 }
 
 /// A read failed: the sinks write (fail open). The first failure of a series is a warning.
@@ -823,8 +1030,8 @@ mod tests {
 
     fn settings(max: u64, resume: u64) -> WalRetentionSettings {
         WalRetentionSettings {
-            max_bytes: max,
-            resume_bytes: resume,
+            max_bytes: Some(max),
+            resume_bytes: Some(resume),
             poll_interval: DEFAULT_POLL_INTERVAL,
         }
     }
@@ -857,20 +1064,48 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_setting_bytes() {
+        let parse = |setting: &str, unit: Option<&str>| parse_setting_bytes(setting, unit).unwrap();
+        // `max_slot_wal_keep_size` is reported in MB.
+        assert_eq!(parse("131072", Some("MB")), Some(128 << 30));
+        assert_eq!(parse("1024", Some("MB")), Some(1 << 30));
+        assert_eq!(parse("0", Some("MB")), Some(0));
+        // -1 (any negative value): unlimited.
+        assert_eq!(parse("-1", Some("MB")), None);
+        assert_eq!(parse("-1", None), None);
+        // Every unit of a memory setting, with or without a multiple.
+        assert_eq!(parse("10", Some("B")), Some(10));
+        assert_eq!(parse("10", Some("kB")), Some(10 << 10));
+        assert_eq!(parse("10", Some("8kB")), Some(10 * 8192));
+        assert_eq!(parse("10", Some("16MB")), Some(10 * (16 << 20)));
+        assert_eq!(parse("3", Some("GB")), Some(3 << 30));
+        assert_eq!(parse("2", Some("TB")), Some(2 << 40));
+        assert_eq!(parse("7", None), Some(7));
+        assert_eq!(parse(" 7 ", Some("")), Some(7));
+        assert!(parse_setting_bytes("1.5", Some("MB")).is_err());
+        assert!(parse_setting_bytes("on", None).is_err());
+        assert!(parse_setting_bytes("10", Some("s")).is_err());
+        assert!(parse_setting_bytes("10", Some("XB")).is_err());
+        assert!(parse_setting_bytes(&i64::MAX.to_string(), Some("TB")).is_err());
+    }
+
+    #[test]
     fn test_settings_from_options() {
-        // No option: the default budget of 32GB, resume at 80 %.
+        // No option: no threshold of the sink, the one of the server applies.
         let default = WalRetentionSettings::from_options(None, None, None)
             .unwrap()
             .unwrap();
-        assert_eq!(default.max_bytes, 32 << 30);
-        assert_eq!(default.resume_bytes, (32u64 << 30) * 8 / 10);
+        assert_eq!(default.max_bytes, None);
+        assert_eq!(default.resume_bytes, None);
         assert_eq!(default.poll_interval, DEFAULT_POLL_INTERVAL);
-        // The other options apply to the default maximum.
-        let resume = WalRetentionSettings::from_options(None, Some("1GB"), Some("1s"))
+        // A resume size alone can not be compared with a threshold yet: accepted.
+        let resume = WalRetentionSettings::from_options(None, Some("64GB"), Some("1s"))
             .unwrap()
             .unwrap();
-        assert_eq!((resume.max_bytes, resume.resume_bytes), (32 << 30, 1 << 30));
-        assert!(WalRetentionSettings::from_options(None, Some("64GB"), None).is_err());
+        assert_eq!(
+            (resume.max_bytes, resume.resume_bytes),
+            (None, Some(64 << 30))
+        );
         // Disabled by `off` or `0`, in any case and with any unit; the other options are still
         // checked.
         for off in ["off", "OFF", " Off ", "0", "0MB"] {
@@ -884,27 +1119,50 @@ mod tests {
         assert!(WalRetentionSettings::from_options(Some("1MB"), Some("2MB"), None).is_err());
         assert!(WalRetentionSettings::from_options(Some("1MB"), None, Some("10ms")).is_err());
 
-        let default = WalRetentionSettings::from_options(Some("10GB"), None, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(default.max_bytes, 10 << 30);
-        assert_eq!(default.resume_bytes, (10u64 << 30) * 8 / 10);
-        assert_eq!(default.poll_interval, DEFAULT_POLL_INTERVAL);
-        // 80 % without overflow, rounded down.
-        let small = WalRetentionSettings::from_options(Some("99"), None, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(small.resume_bytes, 79);
-        let huge = WalRetentionSettings::from_options(Some(&u64::MAX.to_string()), None, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(huge.resume_bytes, (u64::MAX as u128 * 8 / 10) as u64);
-
         let explicit = WalRetentionSettings::from_options(Some("1GB"), Some("1GB"), Some("250ms"))
             .unwrap()
             .unwrap();
-        assert_eq!(explicit.resume_bytes, 1 << 30);
+        assert_eq!(explicit.max_bytes, Some(1 << 30));
+        assert_eq!(explicit.resume_bytes, Some(1 << 30));
         assert_eq!(explicit.poll_interval, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn test_thresholds() {
+        let no_option = WalRetentionSettings::from_options(None, None, None)
+            .unwrap()
+            .unwrap();
+        // 95 % of max_slot_wal_keep_size, resume at 80 % of that.
+        let t = no_option.thresholds(Some(128 << 30)).unwrap();
+        assert_eq!(t.max_bytes, (128u64 << 30) * 95 / 100);
+        assert_eq!(t.resume_bytes, t.max_bytes * 8 / 10);
+        // Rounded down, without overflow.
+        let t = no_option.thresholds(Some(99)).unwrap();
+        assert_eq!((t.max_bytes, t.resume_bytes), (94, 75));
+        let t = no_option.thresholds(Some(u64::MAX)).unwrap();
+        assert_eq!(t.max_bytes, (u64::MAX as u128 * 95 / 100) as u64);
+        // Unlimited, or a limit of 0: no threshold.
+        assert_eq!(no_option.thresholds(None), None);
+        assert_eq!(no_option.thresholds(Some(0)), None);
+
+        // `wal_retention.max_bytes` applies when it is smaller, and alone without limit.
+        let capped = settings(1 << 30, 1 << 20);
+        let t = capped.thresholds(Some(128 << 30)).unwrap();
+        assert_eq!((t.max_bytes, t.resume_bytes), (1 << 30, 1 << 20));
+        assert_eq!(capped.thresholds(None), Some(t));
+        assert_eq!(capped.thresholds(Some(0)), Some(t));
+        // The server is stricter: 95 % of 1MB; the resume size is above it, 80 % applies.
+        let t = capped.thresholds(Some(1 << 20)).unwrap();
+        assert_eq!(t.max_bytes, (1u64 << 20) * 95 / 100);
+        assert_eq!(t.resume_bytes, t.max_bytes * 8 / 10);
+        // A resume size alone applies while it is under the threshold.
+        let resume = WalRetentionSettings::from_options(None, Some("1GB"), None)
+            .unwrap()
+            .unwrap();
+        let t = resume.thresholds(Some(32 << 30)).unwrap();
+        assert_eq!(t.resume_bytes, 1 << 30);
+        let t = resume.thresholds(Some(1 << 30)).unwrap();
+        assert_eq!(t.resume_bytes, t.max_bytes * 8 / 10);
     }
 
     #[test]
@@ -918,7 +1176,10 @@ mod tests {
 
     #[test]
     fn test_hysteresis() {
-        let s = settings(100, 80);
+        let s = Thresholds {
+            max_bytes: 100,
+            resume_bytes: 80,
+        };
         // Writing: hold only above the maximum.
         assert!(!s.next_held(false, 0));
         assert!(!s.next_held(false, 100));
@@ -943,23 +1204,32 @@ mod tests {
 
     #[test]
     fn test_combine_takes_smallest() {
-        let a = WalRetentionSettings {
-            max_bytes: 100,
-            resume_bytes: 80,
-            poll_interval: Duration::from_secs(10),
-        };
+        let a = settings(100, 80);
         let b = WalRetentionSettings {
-            max_bytes: 60,
-            resume_bytes: 59,
+            max_bytes: Some(60),
+            resume_bytes: Some(59),
             poll_interval: Duration::from_secs(1),
+        };
+        let no_option = WalRetentionSettings {
+            max_bytes: None,
+            resume_bytes: None,
+            poll_interval: Duration::from_millis(500),
         };
         assert_eq!(WalRetentionSettings::combine([]), None);
         assert_eq!(WalRetentionSettings::combine([a]), Some(a));
         let combined = WalRetentionSettings::combine([a, b]).unwrap();
-        assert_eq!(combined.max_bytes, 60);
-        assert_eq!(combined.resume_bytes, 59);
+        assert_eq!(combined.max_bytes, Some(60));
+        assert_eq!(combined.resume_bytes, Some(59));
         assert_eq!(combined.poll_interval, Duration::from_secs(1));
-        assert!(combined.resume_bytes <= combined.max_bytes);
+        // A sink without option does not lift the threshold of another one.
+        let combined = WalRetentionSettings::combine([no_option, a]).unwrap();
+        assert_eq!(combined.max_bytes, Some(100));
+        assert_eq!(combined.resume_bytes, Some(80));
+        assert_eq!(combined.poll_interval, Duration::from_millis(500));
+        assert_eq!(
+            WalRetentionSettings::combine([no_option, no_option]),
+            Some(no_option)
+        );
     }
 
     fn slot_key(host: &str, port: u16, database: &str, slot_name: &str) -> CdcSlotKey {
@@ -1147,8 +1417,8 @@ mod tests {
         ));
         let member = WalRetentionMember::join(
             WalRetentionSettings {
-                max_bytes: 1,
-                resume_bytes: 0,
+                max_bytes: Some(1),
+                resume_bytes: Some(0),
                 poll_interval: MIN_POLL_INTERVAL,
             },
             connection("127.0.0.1", 1, "fail_open_db", "a"),
@@ -1195,8 +1465,8 @@ mod tests {
     async fn test_no_cdc_slot_no_connection() {
         let mut member = WalRetentionMember::join(
             WalRetentionSettings {
-                max_bytes: 1,
-                resume_bytes: 0,
+                max_bytes: Some(1),
+                resume_bytes: Some(0),
                 poll_interval: MIN_POLL_INTERVAL,
             },
             connection("127.0.0.1", 1, "no_cdc_slot_db", "a"),

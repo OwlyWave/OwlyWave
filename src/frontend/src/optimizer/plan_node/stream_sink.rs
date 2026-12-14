@@ -687,9 +687,10 @@ impl StreamSink {
                 .into());
             }
 
-            // A Postgres sink with a budget of retained WAL stops reading its input while the
-            // budget is exceeded. Without a log store, this would hold the barriers of the whole
-            // graph: a budget set explicitly is refused, the default one does not apply.
+            // A Postgres sink with a limit of retained WAL stops reading its input while the
+            // limit is exceeded. Without a log store, this would hold the barriers of the whole
+            // graph: a threshold set explicitly is refused, the default limit (from
+            // `max_slot_wal_keep_size` of the target) does not apply.
             if is_postgres_sink {
                 if is_explicit_budget(
                     sink_desc
@@ -707,11 +708,12 @@ impl StreamSink {
                 }
                 tracing::info!(
                     sink = %sink_desc.name,
-                    "postgres sink without sink_decouple: the default budget of retained WAL does not apply"
+                    "postgres sink without sink_decouple: the default limit of retained WAL does not apply"
                 );
                 input.ctx().session_ctx().notice_to_user(format!(
-                    "sink `{}` is not decoupled: the default budget of retained WAL \
-                     (`{WAL_RETENTION_MAX_BYTES_OPTION}`) does not apply to it",
+                    "sink `{}` is not decoupled: it is not held when the CDC slots of RisingWave \
+                     on its target approach `max_slot_wal_keep_size` \
+                     (`{WAL_RETENTION_MAX_BYTES_OPTION}`)",
                     sink_desc.name
                 ));
             }
