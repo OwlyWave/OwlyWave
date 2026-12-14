@@ -436,6 +436,18 @@ pub async fn handle_explain(
     options: ExplainOptions,
     analyze: bool,
 ) -> Result<RwPgResponse> {
+    // `EXPLAIN ALTER MATERIALIZED VIEW ... AS ...` prints the impact plan of altering the view
+    // in place. Kept first in the function so that it stays apart from the other additions of
+    // the fork to this function.
+    if !analyze
+        && let Statement::AlterView {
+            name,
+            materialized: true,
+            operation: AlterViewOperation::AsQuery { query },
+        } = stmt
+    {
+        return Box::pin(handle_explain_alter_mv(handler_args, name, query, options)).await;
+    }
     if analyze {
         // NOTE(kwannoel): This path is for explain analyze on stream and batch queries.
         // For existing stream jobs, see the handler module `explain_analyze` instead.
@@ -455,17 +467,6 @@ pub async fn handle_explain(
             "Only EXPLAIN (LOGICAL | PHYSICAL, JSON FORMAT) is supported.".to_owned(),
         )
         .into());
-    }
-
-    // `EXPLAIN ALTER MATERIALIZED VIEW ... AS ...` prints the impact plan of altering the view
-    // in place.
-    if let Statement::AlterView {
-        name,
-        materialized: true,
-        operation: AlterViewOperation::AsQuery { query },
-    } = stmt
-    {
-        return Box::pin(handle_explain_alter_mv(handler_args, name, query, options)).await;
     }
 
     let mut blocks = Vec::new();
