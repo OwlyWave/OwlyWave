@@ -215,14 +215,18 @@ const FRONTEND_BATCH_MEMORY_PROPORTION: f64 = 0.5;
 
 impl FrontendEnv {
     pub fn mock() -> Self {
-        use crate::test_utils::{MockCatalogWriter, MockFrontendMetaClient, MockUserInfoWriter};
+        use crate::test_utils::{
+            MockCatalogWriter, MockFrontendMetaClient, MockJobFragments, MockUserInfoWriter,
+        };
 
         let catalog = Arc::new(RwLock::new(Catalog::default()));
-        let meta_client = Arc::new(MockFrontendMetaClient {});
+        let job_fragments = MockJobFragments::default();
+        let meta_client = Arc::new(MockFrontendMetaClient::new(job_fragments.clone()));
         let hummock_snapshot_manager = Arc::new(HummockSnapshotManager::new(meta_client.clone()));
         let catalog_writer = Arc::new(MockCatalogWriter::new(
             catalog.clone(),
             hummock_snapshot_manager.clone(),
+            job_fragments,
         ));
         let catalog_reader = CatalogReader::new(catalog);
         let user_info_manager = Arc::new(RwLock::new(UserInfoManager::default()));

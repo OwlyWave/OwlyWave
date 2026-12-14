@@ -900,7 +900,7 @@ Les décisions déjà prises sont en section 1.
 
 | Lot | Branche de travail | État |
 |---|---|---|
-| 0. Appariement et coupes | `work/alter-view-in-place-matching` | en cours |
+| 0. Appariement et coupes | `work/alter-view-in-place-matching` | fait le 2026-12-14, tests locaux passés (voir 14.4) |
 | 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14, tests unitaires locaux verts ; suites complètes et clippy à passer sur `check/**` |
 | 1, 3, 4, puis 5 à 8 | | à faire |
 
@@ -932,3 +932,27 @@ Points laissés aux lots 1 et 3 : le signal « nouvellement ajouté » suppose q
 ajoute l'acteur par une `AddMutation` ; les deux tables doivent avoir la même clé de
 distribution (seuls la pk et les vnodes lus sont vérifiés) ; les watermarks reçus pendant
 une pause sont retenus puis émis après le changelog.
+
+
+### 14.4 Lot 0 : ce qui est en place
+
+| Point | Réalisation |
+|---|---|
+| Où vit l'appariement | Algorithme dans [`risingwave_common::util::alter_plan_diff`](../../src/common/src/util/alter_plan_diff/mod.rs), sur les seuls types protobuf, pour que le meta (lots 1 et 3) le réutilise tel quel. `EXPLAIN ALTER` l'exécute dans le frontend, contre les fragments en place renvoyés par le RPC existant `ListTableFragments` : aucun changement de protobuf, et les tests de planner le couvrent grâce au client meta simulé, qui déploie les graphes comme le meta (`deploy_for_test`). Le meta devra refaire le calcul sur sa propre vue des fragments au moment d'exécuter. |
+| Granularité | Graphe d'**opérateurs** du job (fragments aplatis, arêtes chaînées ou d'échange). Les coupes tombent entre opérateurs ; une coupe entre deux opérateurs chaînés donne une insertion de `NoShuffle`. |
+| Empreinte | Encodage canonique de chaque opérateur (identifiants, noms, époques, champs remplis par le meta effacés ; format des tables d'état inclus) et classe de bas en haut sur le sous-arbre d'entrée. Un échange `NoShuffle` qui transmet toutes les colonnes vaut un chaînage. |
+| Appariement | Inchangé : même classe, unique des deux côtés. Sinon appariement de haut en bas par position, depuis le Materialize : « même opérateur, entrée modifiée » ou « modifié ». En cas d'ambiguïté, pas d'appariement. |
+| Propagation | Point fixe : vers le haut, coupe haute sur une arête stockée à signature inchangée (côté consommateur : HashJoin, DynamicFilter, OverWindow, Materialize ; côté producteur : agrégat à états valeur seulement, format inchangé), sinon recalcul ; vers le bas, coupe basse (ancien état du consommateur, sortie stockée du producteur, table amont pour un scan), sinon l'opérateur inchangé est reconstruit dans l'ombre. |
+| Résultat | `AlterPlanDiff` : statut de chaque nouveau fragment (gardé, recalculé, coupé en deux), fragments en place remplacés, zone recalculée avec raisons, coupes basses et hautes (copie stockée, format du staging), insertions de `NoShuffle` (`apply_no_shuffle_insertions` les applique au graphe), tables réutilisées (en place ou copiées dans l'ombre), refus et avertissements. |
+| Refus (9.2) | Source, backfill de source, CDC ou fichier dans la zone ; scan sans backfill ; `now()`, filtre temporel, watermark, TTL, EOWC dans la zone ; consommateur qui absorbe un différentiel et nettoie son état ou produit un flux append-only ; coupe haute sur un flux append-only (la zone remonte) ; sortie de la MV modifiée (lot 6) ; disposition des fragments gardés incohérente. Fonctions non déterministes dans la zone : avertissement. |
+| SQL | `EXPLAIN [(VERBOSE)] ALTER MATERIALIZED VIEW … AS …` affiche le plan d'impact (avec `VERBOSE`, le nouveau graphe après insertion des `NoShuffle`). `SET alter_in_place = true` : `ALTER MATERIALIZED VIEW … AS` affiche ce plan dans une erreur au lieu de remplacer la vue. Variable désactivée : comportement d'upstream. |
+| Tests | 12 tests unitaires (`cargo test -p risingwave_common --lib alter_plan_diff`) : empreintes, plan inchangé, filtre sous une jointure (5.4, avec application de l'insertion), agrégat sous une jointure, coupe côté producteur, clé changée à gauche d'une jointure avec agrégat à droite gardé (5.3 dans un job), refus (sortie, source, watermark, append-only), avertissement. Tests de planner : `alter_in_place.yaml`. |
+
+Choix prudents et questions ouvertes du lot 0 :
+
+1. **Gabarit de planification** : le planner n'a pas de mode « ancien plan comme gabarit ». Le lot 0 replanifie avec les réglages de session courants (comme l'`ALTER` d'upstream) ; l'appariement par empreinte rattrape tout ce qui est resté identique. Un réordonnancement des jointures donne un recalcul plus large, jamais un résultat faux. Les identifiants de colonnes de la MV ne suivent pas encore le catalogue d'origine (`ColumnIdGenerator`, lot 6).
+2. **Scans** : un scan inchangé lu par la zone est reconstruit (backfill de sa table) plutôt que coupé, conformément à la section 5.4. Ses tables d'état ne sont pas copiées.
+3. **Tables de degrés** d'une jointure recalculée : jamais réutilisées (elles dépendent de l'autre côté).
+4. **Agrégats** : seuls ceux dont tous les appels ont un état valeur comptent comme sortie stockée. À confirmer avec le lot 2 que leur table d'états permet de reconstituer la sortie.
+5. **Fonctions non déterministes** : détectées sur la représentation de débogage des expressions (`Proctime`, `Random`, `GenRandomUuid`, `PgSleep`).
+6. Le meta change parfois les dispatchers (singleton) : une différence de ce type rend l'arête différente, donc un recalcul de plus, jamais une erreur.

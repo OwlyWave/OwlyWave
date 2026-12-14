@@ -1,0 +1,87 @@
+- name: unchanged definition, nothing to recompute
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, x int);
+    create materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k;
+    explain alter materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k;
+  expected_outputs:
+    - explain_output
+- name: filter change on one side of a join, the other side is kept
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, x int);
+    create materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k
+      where t2.x > 10;
+    explain alter materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k
+      where t2.x > 20;
+  expected_outputs:
+    - explain_output
+- name: aggregate change under a join
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, x int);
+    create materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k;
+    explain alter materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) filter (where a > 0) as sa from t1 group by k) s join t2 on s.k = t2.k;
+  expected_outputs:
+    - explain_output
+- name: aggregate change at the top of the view
+  sql: |
+    create table t (k int, a int);
+    create materialized view mv as select k, sum(a) as sa from t group by k;
+    explain alter materialized view mv as select k, sum(a) filter (where a > 0) as sa from t group by k;
+  expected_outputs:
+    - explain_output
+- name: left side of a join changes, the aggregation on the right side is kept
+  sql: |
+    create table clients (id int primary key, region int, segment int, active boolean);
+    create table sales (region int, amount int);
+    create materialized view mv as
+      select c.segment, count(*) as n, sum(s.total) as total
+      from (select * from clients where active) c
+      join (select region, sum(amount) as total from sales group by region) s on c.region = s.region
+      group by c.segment;
+    explain alter materialized view mv as
+      select c.segment, count(*) as n, sum(s.total) as total
+      from (select * from clients where not active) c
+      join (select region, sum(amount) as total from sales group by region) s on c.region = s.region
+      group by c.segment;
+  expected_outputs:
+    - explain_output
+- name: filter change inside the fragment of a join, verbose output with the new graph
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, x int);
+    create materialized view mv as
+      select t1.k, t1.a, t2.x from t1 join t2 on t1.k = t2.k where t1.a + t2.x > 10;
+    explain (verbose) alter materialized view mv as
+      select t1.k, t1.a, t2.x from t1 join t2 on t1.k = t2.k where t1.a + t2.x > 20;
+  expected_outputs:
+    - explain_output
+- name: refused, the output of the view changes
+  sql: |
+    create table t (k int, a int);
+    create materialized view mv as select k, sum(a) as sa from t group by k;
+    explain alter materialized view mv as select k, sum(a) as sa, count(*) as n from t group by k;
+  expected_outputs:
+    - explain_output
+- name: refused, temporal filter in the recomputed zone
+  sql: |
+    create table t (k int, ts timestamptz);
+    create materialized view mv as
+      select k, count(*) as n from t where ts > now() - interval '1 hour' and k > 0 group by k;
+    explain alter materialized view mv as
+      select k, count(*) as n from t where ts > now() - interval '2 hour' and k > 0 group by k;
+  expected_outputs:
+    - explain_output
+- name: not a materialized view
+  sql: |
+    create table t (k int, a int);
+    explain alter materialized view t as select k, a from t;
+  expected_outputs:
+    - planner_error
