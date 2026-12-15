@@ -90,6 +90,9 @@ pub(super) enum TestFailure {
     BeforeInstall,
     /// Same point, then the statement never returns: a test restarts the cluster.
     HangBeforeInstall,
+    /// `ALTER VIEW` only: same point, then the switch-over goes on after [`Self::DELAY`], for a
+    /// test that runs another DDL meanwhile.
+    DelayBeforeInstall,
     /// The finish barrier fails after the install barrier.
     BetweenBarriers,
     /// Both barriers are committed, then the meta service "crashes" before the catalog commit.
@@ -99,11 +102,14 @@ pub(super) enum TestFailure {
 }
 
 impl TestFailure {
+    pub(super) const DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+
     pub(super) fn parse(value: &str) -> MetaResult<Self> {
         let failure = match value {
             "" => return Ok(Self::None),
             "before_install" => Self::BeforeInstall,
             "hang_before_install" => Self::HangBeforeInstall,
+            "delay_before_install" => Self::DelayBeforeInstall,
             "between_barriers" => Self::BetweenBarriers,
             "before_catalog_commit" => Self::BeforeCatalogCommit,
             "hang_before_catalog_commit" => Self::HangBeforeCatalogCommit,

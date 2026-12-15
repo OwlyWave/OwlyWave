@@ -119,6 +119,12 @@ const STREAMING_CACHE_REFILL_POLICY_CONFIG_PATH: &str = "streaming.developer.cac
 pub struct CatalogController {
     pub(crate) env: MetaSrvEnv,
     pub(crate) inner: RwLock<CatalogControllerInner>,
+    /// Fork: the simple views whose in-place alteration (`ALTER VIEW` with `alter_in_place`)
+    /// is between its check of the readers of the view and its catalog commit. No streaming
+    /// job that reads one of them may be created meanwhile: it would be planned with the old
+    /// definition of the view and not switched. Registered and checked with `inner` locked,
+    /// see `crate::controller::alter_view_in_place`.
+    pub(crate) views_altered_in_place: Arc<parking_lot::Mutex<HashSet<ViewId>>>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -342,6 +348,7 @@ impl CatalogController {
                 creating_table_finish_notifier: HashMap::new(),
                 dropped_tables: HashMap::new(),
             }),
+            views_altered_in_place: Default::default(),
         };
 
         catalog_controller.init().await?;

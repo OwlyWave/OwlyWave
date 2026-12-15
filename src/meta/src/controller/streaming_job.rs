@@ -415,6 +415,10 @@ impl CatalogController {
             .await?;
         }
 
+        // Fork: no job may start reading a simple view between the check and the commit of
+        // its in-place alteration.
+        self.check_no_view_altered_in_place(&dependencies)?;
+
         // check if any dependency is in altering status.
         if !dependencies.is_empty() {
             let altering_cnt = ObjectDependency::find()

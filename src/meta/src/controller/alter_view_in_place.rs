@@ -22,6 +22,7 @@
 //! ([`CatalogController::alter_in_place_update_view`]).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use risingwave_common::id::JobId;
 use risingwave_meta_model::prelude::*;
@@ -56,6 +57,18 @@ pub enum AlterInPlaceViewDependent {
     MaterializedView(JobId, JobStatus),
     /// Anything else (sink, index, subscription...), with its object type for the message.
     Other(ObjectId, String),
+}
+
+/// Keeps a simple view registered as altered in place; unregisters it when dropped.
+pub struct ViewAlteredInPlaceGuard {
+    views: Arc<parking_lot::Mutex<HashSet<ViewId>>>,
+    view_id: ViewId,
+}
+
+impl Drop for ViewAlteredInPlaceGuard {
+    fn drop(&mut self) {
+        self.views.lock().remove(&self.view_id);
+    }
 }
 
 /// Replaces the objects that `used_by` depends on. `excluded` is never recorded.
@@ -202,6 +215,46 @@ pub fn alter_in_place_view_update(
 }
 
 impl CatalogController {
+    /// Registers the simple view `view_id` as altered in place until the guard is dropped. Call
+    /// it before reading the readers of the view: a streaming job that reads it is either
+    /// created before (and seen as a reader) or refused by
+    /// [`Self::check_no_view_altered_in_place`]. Both take `inner`, which makes them exclusive.
+    pub async fn alter_in_place_register_view(
+        &self,
+        view_id: ViewId,
+    ) -> MetaResult<ViewAlteredInPlaceGuard> {
+        let _inner = self.inner.read().await;
+        if !self.views_altered_in_place.lock().insert(view_id) {
+            return Err(MetaError::permission_denied(format!(
+                "the view {view_id} is already being altered in place"
+            )));
+        }
+        Ok(ViewAlteredInPlaceGuard {
+            views: self.views_altered_in_place.clone(),
+            view_id,
+        })
+    }
+
+    /// Refuses the creation of a streaming job that reads (`dependencies`) a simple view being
+    /// altered in place. Called with `inner` locked for writing, in the transaction that records
+    /// the job.
+    pub(crate) fn check_no_view_altered_in_place(
+        &self,
+        dependencies: &HashSet<ObjectId>,
+    ) -> MetaResult<()> {
+        let views = self.views_altered_in_place.lock();
+        if let Some(view_id) = views
+            .iter()
+            .find(|view_id| dependencies.contains(&view_id.as_object_id()))
+        {
+            return Err(MetaError::permission_denied(format!(
+                "the view {view_id} that the new job reads is being altered in place (ALTER VIEW \
+                 with alter_in_place): retry once the alteration is finished"
+            )));
+        }
+        Ok(())
+    }
+
     /// The simple view `view_id`.
     pub async fn alter_in_place_get_view(&self, view_id: ViewId) -> MetaResult<PbView> {
         let inner = self.inner.read().await;

@@ -27,6 +27,9 @@
 //! switched by the same barriers in one database, the epochs committed in Hummock roll all of
 //! them forward or all of them back.
 //!
+//! A streaming job that starts reading the view after the check of its readers is refused until
+//! the catalog commit (`CatalogController::alter_in_place_register_view`).
+//!
 //! Refused, with nothing changed: a dependent that is not a materialized view (sink...), a
 //! materialized view still being created, materialized views in different databases, and a chain
 //! (a switched materialized view downstream of another one): the shadow of the downstream one
@@ -103,6 +106,9 @@ impl DdlController {
             return Err(refused("a materialized view is listed twice"));
         }
         let mut found = HashSet::new();
+        // From here to the catalog commit, no streaming job may start reading the view: it
+        // would be planned with the old definition and not switched.
+        let _view_guard = catalog.alter_in_place_register_view(view.id).await?;
         let dependents = catalog.alter_in_place_view_dependents(view.id).await?;
         let mut has_dependents = false;
         for dependent in dependents {
@@ -251,6 +257,10 @@ impl DdlController {
         if test_failure == TestFailure::BeforeInstall {
             tracing::warn!("simulated crash before the install barrier of a switch-over");
             return self.alter_in_place_switches_outcome(&switches, true).await;
+        }
+        if test_failure == TestFailure::DelayBeforeInstall {
+            tracing::warn!("simulated delay before the install barrier of a switch-over");
+            tokio::time::sleep(TestFailure::DELAY).await;
         }
 
         let plans: Vec<_> = planned.into_iter().map(|p| p.switch).collect();
