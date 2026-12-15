@@ -729,13 +729,13 @@ mod tests {
     #[tokio::test]
     async fn test_empty_old() {
         let records = run_kv(&[], &[(1, "a"), (2, "b")], 1, 16).await;
-        assert_eq!(debug(&records), debug(&vec![ins(1, "a"), ins(2, "b")]));
+        assert_eq!(debug(&records), debug(&[ins(1, "a"), ins(2, "b")]));
     }
 
     #[tokio::test]
     async fn test_empty_new() {
         let records = run_kv(&[(1, "a"), (2, "b")], &[], 1, 16).await;
-        assert_eq!(debug(&records), debug(&vec![del(1, "a"), del(2, "b")]));
+        assert_eq!(debug(&records), debug(&[del(1, "a"), del(2, "b")]));
     }
 
     #[tokio::test]
@@ -770,7 +770,7 @@ mod tests {
         .await;
         assert_eq!(
             debug(&records),
-            debug(&vec![upd(2, "b", "B"), del(3, "c"), ins(4, "d")])
+            debug(&[upd(2, "b", "B"), del(3, "c"), ins(4, "d")])
         );
     }
 
@@ -1048,8 +1048,7 @@ mod tests {
             .is_err()
         );
         // The primary key must be read.
-        let table =
-            BatchTable::new_partial(store.clone(), vec![ColumnId::new(1)], None, &old_table.desc);
+        let table = BatchTable::new_partial(store, vec![ColumnId::new(1)], None, &old_table.desc);
         assert!(ReconcileSide::new(table, vec![0]).is_err());
     }
 
