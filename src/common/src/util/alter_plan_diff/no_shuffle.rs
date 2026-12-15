@@ -60,13 +60,13 @@ fn node_flags(node: &StreamNode) -> Vec<FragmentTypeFlag> {
 }
 
 /// The flags implied by the nodes of a tree.
-fn tree_flags(node: &StreamNode) -> HashSet<FragmentTypeFlag> {
+pub(super) fn tree_flags(node: &StreamNode) -> HashSet<FragmentTypeFlag> {
     let mut flags = HashSet::new();
     visit_stream_node(node, |n| flags.extend(node_flags(n)));
     flags
 }
 
-fn mask_of(flags: impl IntoIterator<Item = FragmentTypeFlag>) -> u32 {
+pub(super) fn mask_of(flags: impl IntoIterator<Item = FragmentTypeFlag>) -> u32 {
     let mut mask = FragmentTypeMask::empty();
     for flag in flags {
         mask.add(flag);
