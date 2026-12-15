@@ -14,7 +14,7 @@
 
 //! Tests of fingerprints, matching, propagation and cuts on hand-built fragment graphs.
 //!
-//! Each test builds the old plan as the frontend would, deploys it with [`deploy_for_test`]
+//! Each test builds the old plan as the frontend would, deploys it with [`simulate_deployment`]
 //! (global ids, `Merge` nodes, dispatchers, as the meta service stores it), then compares it
 //! with a new plan built the same way.
 
@@ -355,7 +355,7 @@ fn diff(
     new: &PbStreamFragmentGraph,
     new_mv: &PbTable,
 ) -> AlterPlanDiff {
-    let deployed = deploy_for_test(old, Some(old_mv), 100, 1000);
+    let deployed = simulate_deployment(old, Some(old_mv), 100, 1000);
     let old = PlanGraph::from_table_fragment_info(&deployed).unwrap();
     let new = PlanGraph::from_fragment_graph(new, Some(new_mv)).unwrap();
     let diff = AlterPlanDiff::compute(&old, &new);
@@ -622,7 +622,7 @@ fn test_filter_change_under_hash_join() {
     // The graph is still well formed. Compared with the plan in place, the zone is now exactly
     // the new fragment and the scan, and no further insertion is needed.
     let rebuilt = PlanGraph::from_fragment_graph(&graph, Some(&mv_table(4))).unwrap();
-    let deployed = deploy_for_test(&old, Some(&mv_table(4)), 100, 1000);
+    let deployed = simulate_deployment(&old, Some(&mv_table(4)), 100, 1000);
     let d2 = AlterPlanDiff::compute(
         &PlanGraph::from_table_fragment_info(&deployed).unwrap(),
         &rebuilt,
@@ -1440,7 +1440,7 @@ fn deploy_shadow(
     let mut staging = shadow.staging_table.clone();
     staging.id = TableId::new(STAGING_TABLE_ID);
     staging.maybe_vnode_count = Some(256);
-    deploy_for_test(&shadow.graph, Some(&staging), SHADOW_FRAGMENT_BASE, 2000)
+    simulate_deployment(&shadow.graph, Some(&staging), SHADOW_FRAGMENT_BASE, 2000)
 }
 
 /// Plans the switch from `old` to `new`, with a shadow job built from `shadow_of` (normally
@@ -1460,7 +1460,7 @@ fn plan_switch_with(
     shadow_of: &PbStreamFragmentGraph,
     job_table: PbTable,
 ) -> std::result::Result<SwitchPlan, ShadowRefusal> {
-    let deployed = deploy_for_test(old, Some(&job_table), 100, 1000);
+    let deployed = simulate_deployment(old, Some(&job_table), 100, 1000);
     let shadow_diff = diff(old, &job_table, shadow_of, &job_table);
     let shadow = shadow_diff.build_shadow(shadow_of.clone(), &shadow_options(&job_table))?;
     let shadow_job = deploy_shadow(&shadow);
@@ -1501,7 +1501,7 @@ fn test_switch_filter_change_under_hash_join() {
     assert_eq!(plan.staging_strategy.dist_key_indices, vec![0]);
 
     // The stored copy is the right side of the join in place.
-    let deployed = deploy_for_test(&old, Some(&mv_table(4)), 100, 1000);
+    let deployed = simulate_deployment(&old, Some(&mv_table(4)), 100, 1000);
     let join_node = deployed.fragments[0].actors[0].node.as_ref().unwrap();
     let Some(NodeBody::Materialize(_)) = join_node.node_body.as_ref() else {
         panic!("fragment 100 is the materialize fragment");
@@ -1597,7 +1597,7 @@ fn test_switch_rebuilds_split_consumer() {
     assert_eq!(plan.staging_strategy.dist_key_indices, vec![0]);
 
     // The rebuilt node: materialize <- join(merge f1, merge producer), same tables as in place.
-    let deployed = deploy_for_test(&old, Some(&mv_table(4)), 100, 1000);
+    let deployed = simulate_deployment(&old, Some(&mv_table(4)), 100, 1000);
     let old_node = deployed.fragments[0].actors[0].node.as_ref().unwrap();
     let node = &rebuilt.node;
     assert_eq!(
@@ -1711,7 +1711,7 @@ fn test_switched_chain_matches_plan() {
         let x = b.exchange(1, 0, DispatcherType::Hash, 4);
         let mat = b.materialize(x);
         b.fragment(0, mat);
-        let mut deployed = deploy_for_test(&b.build(), Some(&mv_table(4)), 100, 1000);
+        let mut deployed = simulate_deployment(&b.build(), Some(&mv_table(4)), 100, 1000);
         for fragment in &mut deployed.fragments {
             for actor in &mut fragment.actors {
                 let node = actor.node.as_mut().unwrap();
@@ -1901,4 +1901,268 @@ fn test_downstream_refusal() {
     assert!(downstream_refusal(&sink(vec![1], false, PbSinkType::Upsert)).is_some());
     assert!(downstream_refusal(&sink(vec![0], true, PbSinkType::Upsert)).is_some());
     assert!(downstream_refusal(&sink(vec![], false, PbSinkType::Retract)).is_some());
+}
+
+/// Section 5.3 within one job: the shadow rebuilds the sales aggregation and its scan below the
+/// low cut on the right state of the join. The fragments in place of the aggregation and of its
+/// scan only fed the old join: they are replaced, and the view adopts the shadow's copies.
+#[test]
+fn test_switch_adopts_fragments_rebuilt_below_low_cut() {
+    let switch = plan_switch_with(
+        &key_change_left_of_join_plan(false),
+        &key_change_left_of_join_plan(true),
+        &key_change_left_of_join_plan(true),
+        mv_table(2),
+    )
+    .unwrap();
+    // The join (f1), the clients scan (f2), the sales aggregation (f3) and its scan (f4) are
+    // replaced; the materialize fragment is rebuilt above the cut.
+    assert_eq!(switch.replaced_fragments, vec![101, 102, 103, 104]);
+    assert!(switch.kept_fragments.is_empty());
+    assert!(switch.duplicated_fragments.is_empty());
+    assert_eq!(switch.consumer_fragment, 100);
+    assert!(switch.rebuilt_consumer.is_some());
+    // Every fragment of the shadow job but the staging fragment is adopted: the aggregation
+    // above the join, the join, the clients scan, and the two rebuilt sales fragments.
+    assert_eq!(switch.adopted_fragments.len(), 5);
+    assert!(!switch.adopted_fragments.contains(&switch.staging_fragment));
+    // The state tables of the replaced fragments, the old aggregation above the join (below
+    // the cut, in the rebuilt fragment) and the staging table are dropped.
+    assert!(switch.dropped_state_table_ids.contains(&STAGING_TABLE_ID));
+    for table in &switch.adopted_state_table_ids {
+        assert!(
+            *table >= 2000,
+            "adopted table {table} is not a shadow table"
+        );
+        assert!(!switch.dropped_state_table_ids.contains(table));
+    }
+}
+
+/// The new plan of section 5.3 where the sales aggregation also feeds the outer join of the
+/// view: the inner join changes, the outer join absorbs the diff on its left side, and keeps
+/// reading the aggregation in place on its right side.
+fn shared_aggregate_plan(left_has_extra_column: bool) -> PbStreamFragmentGraph {
+    shared_aggregate_plan_with(left_has_extra_column, false)
+}
+
+/// [`shared_aggregate_plan`], with a projection chained above the aggregation if
+/// `project_over_agg`, as the planner puts it.
+fn shared_aggregate_plan_with(
+    left_has_extra_column: bool,
+    project_over_agg: bool,
+) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    // f4: scan "ventes"; f3: aggregation by region, read by both joins.
+    let s_sales = b.scan(T2, 2);
+    b.fragment(4, s_sales);
+    let x4 = b.exchange(4, 3, DispatcherType::Hash, 2);
+    let mut sales_agg = b.hash_agg(x4, None);
+    if project_over_agg {
+        sales_agg = b.project(sales_agg, vec![input_ref(0), input_ref(1)]);
+    }
+    b.fragment(3, sales_agg);
+    // f2: scan "clients" and projection.
+    let s_clients = b.scan(T1, 2);
+    let exprs = if left_has_extra_column {
+        vec![input_ref(0), input_ref(1), input_ref(1)]
+    } else {
+        vec![input_ref(0), input_ref(1)]
+    };
+    let project = b.project(s_clients, exprs);
+    b.fragment(2, project);
+    // f1: inner join, with the same output in both versions.
+    let ncols_left = if left_has_extra_column { 3 } else { 2 };
+    let x2 = b.exchange(2, 1, DispatcherType::Hash, ncols_left);
+    let x3 = b.exchange(3, 1, DispatcherType::Hash, 2);
+    let mut join = b.hash_join(x2, x3);
+    if let Some(NodeBody::HashJoin(j)) = join.node_body.as_mut() {
+        j.output_indices = vec![0, 1];
+    }
+    join.fields = fields(2);
+    b.fragment(1, join);
+    // f0: outer join of the inner join with the aggregation, then the materialized view.
+    let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+    let x3_outer = b.exchange(3, 0, DispatcherType::Hash, 2);
+    let outer = b.hash_join(x1, x3_outer);
+    let mat = b.materialize(outer);
+    b.fragment(0, mat);
+    b.build()
+}
+
+/// The fragments rebuilt below the low cut also feed a kept fragment (`dropped_edges`): their
+/// fragments in place keep running for it, next to the adopted copies, which feed the adopted
+/// join.
+#[test]
+fn test_switch_duplicates_rebuilt_fragments_feeding_kept_ones() {
+    let new = shared_aggregate_plan(true);
+    let job_table = mv_table(4);
+    let d = diff(&shared_aggregate_plan(false), &job_table, &new, &job_table);
+    let shadow = d
+        .build_shadow(new.clone(), &shadow_options(&job_table))
+        .unwrap();
+    assert!(!shadow.dropped_edges.is_empty(), "{:?}", shadow.fragments);
+
+    let switch = plan_switch(&shared_aggregate_plan(false), &new, &new).unwrap();
+    assert_eq!(switch.replaced_fragments, vec![101, 102]);
+    assert_eq!(switch.kept_fragments, vec![100, 103, 104]);
+    assert_eq!(switch.duplicated_fragments, vec![103, 104]);
+    assert_eq!(switch.consumer_fragment, 100);
+    assert_eq!(switch.old_producer_fragment, Some(101));
+    assert!(switch.rebuilt_consumer.is_none());
+    // The join, the clients scan and the copies of the sales fragments are adopted.
+    assert_eq!(switch.adopted_fragments.len(), 4);
+}
+
+/// The same with a projection chained above the shared aggregation: the projection is rebuilt
+/// for the new join (its output is not stored) and the aggregation below the low cut, so the
+/// fragment in place of both is split in the shadow. It also feeds the outer join: it keeps
+/// running next to the adopted copies.
+#[test]
+fn test_switch_duplicates_split_fragment_feeding_kept_ones() {
+    let old = shared_aggregate_plan_with(false, true);
+    let new = shared_aggregate_plan_with(true, true);
+    let switch = plan_switch(&old, &new, &new).unwrap();
+    assert_eq!(switch.replaced_fragments, vec![101, 102]);
+    assert_eq!(switch.kept_fragments, vec![100, 103, 104]);
+    assert_eq!(switch.duplicated_fragments, vec![103, 104]);
+    assert_eq!(switch.consumer_fragment, 100);
+    assert_eq!(switch.old_producer_fragment, Some(101));
+}
+
+/// The dry run plans the switch-over against the shadow job as it would be deployed, and gives
+/// the same plan as the switch-over itself, or the same refusal.
+#[test]
+fn test_check_switch_before_the_shadow_exists() {
+    let cases: Vec<(PbStreamFragmentGraph, PbStreamFragmentGraph, PbTable)> = vec![
+        (
+            join_over_scan_filter(10),
+            join_over_scan_filter(20),
+            mv_table(4),
+        ),
+        (join_over_filter(10), join_over_filter(20), mv_table(4)),
+        (
+            key_change_left_of_join_plan(false),
+            key_change_left_of_join_plan(true),
+            mv_table(2),
+        ),
+        (
+            shared_aggregate_plan(false),
+            shared_aggregate_plan(true),
+            mv_table(4),
+        ),
+        (
+            shared_aggregate_plan_with(false, true),
+            shared_aggregate_plan_with(true, true),
+            mv_table(4),
+        ),
+    ];
+    // The tables in place have 256 vnodes (`simulate_deployment`), the vnode count of the view.
+    fn options(job_table: &PbTable) -> ShadowOptions<'_> {
+        ShadowOptions {
+            vnode_count: 256,
+            ..shadow_options(job_table)
+        }
+    }
+    for (old, new, job_table) in cases {
+        let deployed = simulate_deployment(&old, Some(&job_table), 100, 1000);
+        let planned = plan_switch_with(&old, &new, &new, job_table.clone()).unwrap();
+        let checked =
+            AlterPlanDiff::check_switch(&deployed, new.clone(), &options(&job_table)).unwrap();
+        assert_eq!(checked.replaced_fragments, planned.replaced_fragments);
+        assert_eq!(checked.kept_fragments, planned.kept_fragments);
+        assert_eq!(checked.duplicated_fragments, planned.duplicated_fragments);
+        assert_eq!(checked.consumer_fragment, planned.consumer_fragment);
+        assert_eq!(checked.old_producer_fragment, planned.old_producer_fragment);
+        assert_eq!(
+            checked.adopted_fragments.len(),
+            planned.adopted_fragments.len()
+        );
+        assert_eq!(
+            checked.rebuilt_consumer.map(|r| r.node),
+            planned.rebuilt_consumer.map(|r| {
+                // The producer has another id in the dry run.
+                let mut node = r.node;
+                crate::util::stream_graph_visitor::visit_stream_node_mut(&mut node, |body| {
+                    if let NodeBody::Merge(m) = body
+                        && m.upstream_fragment_id.as_raw_id() == planned.producer_fragment
+                    {
+                        m.upstream_fragment_id = FragmentId::new(checked.producer_fragment);
+                    }
+                });
+                node
+            })
+        );
+    }
+
+    // A refusal of the switch-over is a refusal of the dry run.
+    fn changelog_plan(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s1 = b.scan(T1, 2);
+        b.fragment(1, s1);
+        let s2 = b.scan(T2, 2);
+        b.fragment(2, s2);
+        let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+        let x2 = b.exchange(2, 0, DispatcherType::Hash, 2);
+        let filter = b.filter_gt(x2, threshold);
+        let join = b.hash_join(x1, filter);
+        let changelog = b.node(NodeBody::Changelog(Box::default()), vec![join], 4);
+        let mat = b.materialize(changelog);
+        b.fragment(0, mat);
+        b.build()
+    }
+    let job_table = mv_table(4);
+    let deployed = simulate_deployment(&changelog_plan(10), Some(&job_table), 100, 1000);
+    let err = AlterPlanDiff::check_switch(&deployed, changelog_plan(20), &options(&job_table))
+        .unwrap_err();
+    assert!(err.0.contains("Changelog"), "{err}");
+}
+
+/// The fragmenter gives the nodes it adds ids downwards from `u32::MAX - 1`: the ids of the
+/// exchanges and nodes added by the alteration must stay unused and within 32 bits.
+#[test]
+fn test_shadow_operator_ids_fit_in_32_bits() {
+    let job_table = mv_table(2);
+    let old = key_change_left_of_join_plan(false);
+    let mut new = key_change_left_of_join_plan(true);
+    let mut high = u32::MAX as u64 - 1;
+    // Renumber the operators of the new plan downwards from `u32::MAX - 1`, links included.
+    let mut renumbered = HashMap::new();
+    fn renumber(node: &mut StreamNode, high: &mut u64, renumbered: &mut HashMap<u64, u64>) {
+        let id = *high;
+        *high -= 1;
+        renumbered.insert(node.operator_id.as_raw_id(), id);
+        node.operator_id = StreamNodeLocalOperatorId::new(id);
+        for input in &mut node.input {
+            renumber(input, high, renumbered);
+        }
+    }
+    for fragment in new.fragments.values_mut() {
+        renumber(fragment.node.as_mut().unwrap(), &mut high, &mut renumbered);
+    }
+    for edge in &mut new.edges {
+        edge.link_id = renumbered[&edge.link_id];
+    }
+    let d = diff(&old, &job_table, &new, &job_table);
+    assert!(d.is_supported(), "{:?}", d.refusals());
+    let shadow = d.build_shadow(new, &shadow_options(&job_table)).unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for fragment in shadow.graph.fragments.values() {
+        crate::util::stream_graph_visitor::visit_stream_node(
+            fragment.node.as_ref().unwrap(),
+            |n| {
+                let id = n.operator_id.as_raw_id();
+                assert!(
+                    id <= u32::MAX as u64,
+                    "operator id {id} does not fit in 32 bits"
+                );
+                assert!(
+                    ids.insert((fragment.fragment_id, id)),
+                    "operator id {id} reused"
+                );
+            },
+        );
+    }
+    for edge in &shadow.graph.edges {
+        assert!(edge.link_id <= u32::MAX as u64);
+    }
 }

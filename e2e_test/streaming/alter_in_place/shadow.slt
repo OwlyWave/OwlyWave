@@ -3,7 +3,7 @@
 # with a staging table in the format of the stored copy of the high cut. `alter_in_place_keep_shadow`
 # keeps it as `<view>__alter_in_place_shadow`, without switch-over. The switch-over itself is
 # tested in switch.slt: here it is refused (a downstream changelog cannot absorb the diff in one
-# epoch), the shadow is dropped and the statement fails.
+# epoch) by the dry run that precedes the shadow, and the statement fails before building it.
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
@@ -36,7 +36,8 @@ select count(*) from mv_filter;
 ----
 400
 
-######## Refused switch-over: the shadow is built, then dropped, and the view is unchanged.
+######## Refused switch-over: refused by the dry run, before any shadow exists, and the view is
+######## unchanged.
 
 statement ok
 create materialized view mv_filter_changelog as
@@ -45,7 +46,9 @@ with c as changelog from mv_filter select k, changelog_op from c;
 statement ok
 set alter_in_place = true;
 
-statement error Changelog keeps the chunks of an epoch until the barrier
+# The refusal comes from the dry run, before any shadow is built ("Nothing was built"), and no
+# shadow is left (checked below).
+statement error (?s)Changelog keeps the chunks of an epoch until the barrier.*Nothing was built
 alter materialized view mv_filter as select k, a from t1 where a > 300;
 
 statement ok

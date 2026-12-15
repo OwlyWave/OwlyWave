@@ -452,9 +452,11 @@ fn fill_materialize_table(node: &mut StreamNode, job_table: &PbTable) {
 /// fragment id.
 ///
 /// Used by tests and by the mock meta client of the frontend, so that `EXPLAIN ALTER` can be
-/// tested without a meta service. Global ids are `fragment_id_base + local id` and
+/// tested without a meta service, and by the dry run of a switch-over
+/// ([`super::AlterPlanDiff::check_switch`]), which plans the switch-over against the shadow job
+/// as it would be deployed, before building it. Global ids are `fragment_id_base + local id` and
 /// `table_id_base + local id`.
-pub fn deploy_for_test(
+pub fn simulate_deployment(
     graph: &PbStreamFragmentGraph,
     job_table: Option<&PbTable>,
     fragment_id_base: u32,

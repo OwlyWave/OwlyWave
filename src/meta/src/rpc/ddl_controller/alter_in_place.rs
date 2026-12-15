@@ -41,6 +41,12 @@
 //!
 //! The work runs in a task spawned by the ddl controller: cancelling the statement does not
 //! interrupt it.
+//!
+//! Before building the shadow job, the frontend asks for a dry run
+//! ([`DdlController::check_alter_materialized_view_in_place`]): the same planning and checks,
+//! against the shadow job as it would be deployed, so that a refused alteration fails at once.
+//! A failed switch-over drops its shadow job: here when the view is unchanged and no recovery
+//! is pending, or in the recovery that rolls it back.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -49,8 +55,9 @@ use risingwave_common::catalog::FragmentTypeMask;
 use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{
-    AlterPlanDiff, PlanGraph, ShadowOptions, downstream_refusal,
+    AlterPlanDiff, PlanGraph, ShadowOptions, SwitchPlan, downstream_refusal,
 };
+use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::{JobStatus, ObjectId, TableId};
 use risingwave_pb::catalog::PbTable;
 use risingwave_pb::meta::list_table_fragments_response::{
@@ -59,7 +66,7 @@ use risingwave_pb::meta::list_table_fragments_response::{
 use risingwave_pb::stream_plan::StreamFragmentGraph as StreamFragmentGraphProto;
 use thiserror_ext::AsReport;
 
-use super::DdlController;
+use super::{DdlController, DropMode};
 use crate::barrier::{
     AlterInPlaceRebuiltConsumer, AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep, Command,
 };
@@ -67,7 +74,7 @@ use crate::controller::alter_in_place::{
     AlterInPlaceCatalogSwitch, SHADOW_NAME_SUFFIX, commit_alter_in_place_switch,
 };
 use crate::controller::id::IdCategory;
-use crate::manager::NotificationVersion;
+use crate::manager::{IGNORED_NOTIFICATION_VERSION, NotificationVersion};
 use crate::model::{FragmentId, StreamContext};
 use crate::{MetaError, MetaResult};
 
@@ -81,6 +88,8 @@ enum TestFailure {
     None,
     /// The intent is persisted, then the meta service "crashes" before any barrier.
     BeforeInstall,
+    /// Same point, then the statement never returns: a test restarts the cluster.
+    HangBeforeInstall,
     /// The finish barrier fails after the install barrier.
     BetweenBarriers,
     /// Both barriers are committed, then the meta service "crashes" before the catalog commit.
@@ -94,6 +103,7 @@ impl TestFailure {
         let failure = match value {
             "" => return Ok(Self::None),
             "before_install" => Self::BeforeInstall,
+            "hang_before_install" => Self::HangBeforeInstall,
             "between_barriers" => Self::BetweenBarriers,
             "before_catalog_commit" => Self::BeforeCatalogCommit,
             "hang_before_catalog_commit" => Self::HangBeforeCatalogCommit,
@@ -152,6 +162,29 @@ impl DdlController {
         })
     }
 
+    /// Refuses to drop the view or the shadow job of a switch-over in progress, whose intent
+    /// the next recovery resolves: dropping either would leave that recovery with half of the
+    /// switch-over.
+    pub(super) async fn refuse_drop_during_alter_in_place_switch(
+        &self,
+        object_id: ObjectId,
+    ) -> MetaResult<()> {
+        let switches = self
+            .metadata_manager
+            .catalog_controller
+            .list_alter_in_place_switches(None)
+            .await?;
+        if switches.iter().any(|s| {
+            s.shadow_job_id.as_object_id() == object_id || s.view_job_id.as_object_id() == object_id
+        }) {
+            return Err(MetaError::invalid_parameter(
+                "a switch-over of an in-place alteration of this materialized view is in \
+                 progress: the next recovery finishes or undoes it, then it can be dropped",
+            ));
+        }
+        Ok(())
+    }
+
     /// Updates the definition and the dependencies of the materialized view `view` (its new
     /// catalog), whose new plan `fragment_graph` is identical to the plan in place: nothing to
     /// recompute, no barrier. Refused, with nothing changed, if the plans differ.
@@ -190,10 +223,166 @@ impl DdlController {
             .await
     }
 
+    /// Dry run of an in-place alteration, before its shadow job is built: plans the switch-over
+    /// of the materialized view `view` (its new catalog, as planned for the new definition) to
+    /// the shadow of `fragment_graph` as it would be deployed, and checks the fragments that
+    /// would receive the diff. Refused with the reason the switch-over would be refused, with
+    /// nothing changed. Advisory: the switch-over checks everything again under the lock.
+    pub(crate) async fn check_alter_materialized_view_in_place(
+        &self,
+        view: PbTable,
+        fragment_graph: StreamFragmentGraphProto,
+    ) -> MetaResult<NotificationVersion> {
+        let catalog = &self.metadata_manager.catalog_controller;
+        let view_job_id = view.id.as_job_id();
+        // The fragments must not change while they are read.
+        let _reschedule_guard = self.stream_manager.reschedule_lock_read_guard().await;
+        if catalog.get_streaming_job_status(view_job_id).await? != JobStatus::Created {
+            return Err(refused(format!("job {view_job_id} is not created")));
+        }
+        let view_in_place = catalog.get_table_by_id(view.id).await?;
+        let view_info = self.alter_in_place_fragment_info(view_job_id).await?;
+        let options = ShadowOptions {
+            job_table: &view,
+            name: format!("{}{SHADOW_NAME_SUFFIX}", view_in_place.name),
+            definition: String::new(),
+            vnode_count: view_in_place.vnode_count() as u32,
+        };
+        let plan =
+            AlterPlanDiff::check_switch(&view_info, fragment_graph, &options).map_err(refused)?;
+        self.check_alter_in_place_switch_targets(&plan, &view_in_place)
+            .await?;
+        self.alter_in_place_rebuilt_consumer(&plan).await?;
+        tracing::info!(
+            view = %view_in_place.name,
+            "dry run of the switch-over of an in-place alteration accepted:\n{}",
+            plan.explain_lines().join("\n")
+        );
+        // Nothing changed: no catalog version to wait for. The current notification version
+        // may belong to a notification that does not advance the catalog version of the
+        // frontends (a serving mapping), which a frontend would wait for forever.
+        Ok(IGNORED_NOTIFICATION_VERSION)
+    }
+
+    /// Checks of a planned switch-over against the catalog, shared by the dry run and the
+    /// switch-over: the table of the view stays where it is, and every fragment that receives
+    /// the diff can absorb it.
+    async fn check_alter_in_place_switch_targets(
+        &self,
+        plan: &SwitchPlan,
+        view_in_place: &PbTable,
+    ) -> MetaResult<()> {
+        let catalog = &self.metadata_manager.catalog_controller;
+        // The table of the view stays where it is: in a kept fragment, or in the rebuilt
+        // fragment, which keeps its id and its state tables.
+        let view_table_fragment = view_in_place.fragment_id.as_raw_id();
+        let rebuilt_fragment = plan.rebuilt_consumer.as_ref().map(|r| r.fragment_id);
+        if !plan.kept_fragments.contains(&view_table_fragment)
+            && rebuilt_fragment != Some(view_table_fragment)
+        {
+            return Err(refused(
+                "the fragment of the table of the view is recomputed: not supported yet",
+            ));
+        }
+
+        // Every fragment that receives the diff must absorb it in one epoch (section 7.3 of the
+        // design and audit of section 14.5).
+        let downstream = catalog
+            .alter_in_place_downstream_fragments(plan.consumer_fragment.into())
+            .await?;
+        tracing::info!(
+            view = %view_in_place.name,
+            consumer = plan.consumer_fragment,
+            downstream = ?downstream
+                .iter()
+                .map(|(fragment_id, job_id, _, status)| (*fragment_id, *job_id, *status))
+                .collect::<Vec<_>>(),
+            "fragments that receive the diff of an in-place alteration"
+        );
+        for (fragment_id, job_id, node, status) in &downstream {
+            // A rebuilt consumer is checked with its new node: the subtree below the cut goes.
+            let node = match &plan.rebuilt_consumer {
+                Some(rebuilt) if rebuilt.fragment_id == fragment_id.as_raw_id() => &rebuilt.node,
+                _ => node,
+            };
+            if *status != JobStatus::Created {
+                return Err(refused(format!(
+                    "job {job_id} downstream of the view is still being created"
+                )));
+            }
+            if let Some(reason) = downstream_refusal(node) {
+                return Err(refused(format!(
+                    "fragment {fragment_id} of job {job_id} downstream of the change: {reason}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The edges of a rebuilt consumer with the kept fragments around it, checked against the
+    /// plan.
+    async fn alter_in_place_rebuilt_consumer(
+        &self,
+        plan: &SwitchPlan,
+    ) -> MetaResult<Option<AlterInPlaceRebuiltConsumer>> {
+        let catalog = &self.metadata_manager.catalog_controller;
+        let fragments = |ids: &[u32]| ids.iter().copied().map(FragmentId::from).collect();
+        let Some(rebuilt) = &plan.rebuilt_consumer else {
+            return Ok(None);
+        };
+        let consumer = FragmentId::from(rebuilt.fragment_id);
+        let downstream_relations = catalog
+            .get_fragment_downstream_relations(vec![consumer])
+            .await?
+            .remove(&consumer)
+            .unwrap_or_default();
+        let mut upstream_relations = vec![];
+        for (upstream, relations) in catalog
+            .get_fragment_downstream_relations(fragments(&rebuilt.upstream_fragments))
+            .await?
+        {
+            upstream_relations.extend(
+                relations
+                    .into_iter()
+                    .filter(|r| r.downstream_fragment_id == consumer)
+                    .map(|r| (upstream, r)),
+            );
+        }
+        let mut found: Vec<u32> = upstream_relations
+            .iter()
+            .map(|(u, _)| u.as_raw_id())
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        if found != rebuilt.upstream_fragments {
+            return Err(refused(format!(
+                "the edges into fragment {consumer} come from {found:?}, expected {:?}",
+                rebuilt.upstream_fragments
+            )));
+        }
+        Ok(Some(AlterInPlaceRebuiltConsumer {
+            node: rebuilt.node.clone(),
+            fragment_type_mask: FragmentTypeMask::from(rebuilt.fragment_type_mask),
+            state_table_ids: rebuilt
+                .state_table_ids
+                .iter()
+                .copied()
+                .map(TableId::from)
+                .collect(),
+            upstream_relations,
+            downstream_relations,
+        }))
+    }
+
     /// Switches the materialized view `view` (its new catalog, as planned for the new
     /// definition) to its shadow job `shadow_job_id`, built by the frontend from
     /// `fragment_graph`. Refused, with nothing changed, when the switch-over cannot be done
-    /// safely; the frontend then drops the shadow.
+    /// safely. Without shadow job, only the definition changes.
+    ///
+    /// Whenever the switch-over fails and leaves the view unchanged, the shadow job is dropped
+    /// here, whether the statement is still waiting or was cancelled: a failed alteration
+    /// leaves no shadow behind that would block the next one. A shadow rolled back by a
+    /// recovery is dropped by the recovery itself.
     pub(crate) async fn alter_materialized_view_in_place(
         &self,
         view: PbTable,
@@ -208,6 +397,105 @@ impl DdlController {
                 .alter_materialized_view_definition_in_place(view, fragment_graph, dependencies)
                 .await;
         };
+        let view_job_id = view.id.as_job_id();
+        match Box::pin(self.switch_materialized_view_in_place(
+            view,
+            fragment_graph,
+            shadow_job_id,
+            dependencies,
+            test_failure,
+        ))
+        .await
+        {
+            Ok(version) => Ok(version),
+            Err(e) => Err(self
+                .drop_alter_in_place_shadow_after_failure(view_job_id, shadow_job_id, e)
+                .await),
+        }
+    }
+
+    /// Drops the shadow job of a failed switch-over, and says so in the error. The shadow is
+    /// only dropped if it is the shadow of the view, created, and not in the middle of a
+    /// switch-over that the next recovery resolves.
+    async fn drop_alter_in_place_shadow_after_failure(
+        &self,
+        view_job_id: JobId,
+        shadow_job_id: JobId,
+        error: MetaError,
+    ) -> MetaError {
+        let catalog = &self.metadata_manager.catalog_controller;
+        let annotate = |detail: String| {
+            MetaError::invalid_parameter(format!("{}\n{detail}", error.as_report()))
+        };
+        let Ok(shadow) = catalog
+            .get_table_by_id(shadow_job_id.as_mv_table_id())
+            .await
+        else {
+            return annotate("No shadow of the in-place alteration is left.".to_owned());
+        };
+        let Ok(view) = catalog.get_table_by_id(view_job_id.as_mv_table_id()).await else {
+            return error;
+        };
+        if shadow.name != format!("{}{SHADOW_NAME_SUFFIX}", view.name)
+            || shadow.schema_id != view.schema_id
+            || shadow.database_id != view.database_id
+        {
+            // Not the shadow of this view: never touched.
+            return error;
+        }
+        match catalog.list_alter_in_place_switches(None).await {
+            Ok(switches) if !switches.iter().any(|s| s.shadow_job_id == shadow_job_id) => {}
+            // The next recovery finishes or undoes the switch-over.
+            _ => return error,
+        }
+        match catalog.get_streaming_job_status(shadow_job_id).await {
+            Ok(JobStatus::Created) => {}
+            _ => return error,
+        }
+        match self
+            .drop_object(
+                ObjectType::Table,
+                shadow_job_id.as_object_id(),
+                DropMode::Restrict,
+            )
+            .await
+        {
+            Ok(_) => {
+                tracing::info!(
+                    shadow = %shadow.name,
+                    "dropped the shadow of a failed in-place alteration"
+                );
+                annotate(format!(
+                    "The shadow \"{}\" was dropped; the view \"{}\" is unchanged.",
+                    shadow.name, view.name
+                ))
+            }
+            Err(drop_err) => {
+                tracing::warn!(
+                    error = %drop_err.as_report(),
+                    shadow = %shadow.name,
+                    "failed to drop the shadow of a failed in-place alteration"
+                );
+                annotate(format!(
+                    "The shadow \"{}\" could not be dropped ({}): drop it with DROP \
+                     MATERIALIZED VIEW.",
+                    shadow.name,
+                    drop_err.as_report()
+                ))
+            }
+        }
+    }
+
+    /// The switch-over itself: plans it under the reschedule lock, persists its intent, runs
+    /// the two barriers and commits the catalog.
+    async fn switch_materialized_view_in_place(
+        &self,
+        view: PbTable,
+        fragment_graph: StreamFragmentGraphProto,
+        shadow_job_id: JobId,
+        dependencies: HashSet<ObjectId>,
+        test_failure: TestFailure,
+    ) -> MetaResult<NotificationVersion> {
         let catalog = &self.metadata_manager.catalog_controller;
         let view_job_id = view.id.as_job_id();
         // No reschedule may change the actors between the planning and the barriers.
@@ -232,6 +520,16 @@ impl DdlController {
                 return Err(refused(format!("job {job_id} is not created")));
             }
         }
+        // The shadow job disappears with the switch-over, or with a rollback.
+        if catalog
+            .alter_in_place_has_dependents(shadow_job_id.as_object_id())
+            .await?
+        {
+            return Err(refused(format!(
+                "other objects depend on the shadow \"{}\"",
+                shadow_table.name
+            )));
+        }
         let view_info = self.alter_in_place_fragment_info(view_job_id).await?;
         let shadow_info = self.alter_in_place_fragment_info(shadow_job_id).await?;
 
@@ -249,41 +547,8 @@ impl DdlController {
             "switch-over of an in-place alteration:\n{}",
             plan.explain_lines().join("\n")
         );
-
-        // The table of the view stays where it is: in a kept fragment, or in the rebuilt
-        // fragment, which keeps its id and its state tables.
-        let view_table_fragment = view_in_place.fragment_id.as_raw_id();
-        let rebuilt_fragment = plan.rebuilt_consumer.as_ref().map(|r| r.fragment_id);
-        if !plan.kept_fragments.contains(&view_table_fragment)
-            && rebuilt_fragment != Some(view_table_fragment)
-        {
-            return Err(refused(
-                "the fragment of the table of the view is recomputed: not supported yet",
-            ));
-        }
-
-        // Every fragment that receives the diff must absorb it in one epoch (section 7.3 of the
-        // design and audit of section 14.5).
-        let downstream = catalog
-            .alter_in_place_downstream_fragments(plan.consumer_fragment.into())
+        self.check_alter_in_place_switch_targets(&plan, &view_in_place)
             .await?;
-        for (fragment_id, job_id, node, status) in &downstream {
-            // A rebuilt consumer is checked with its new node: the subtree below the cut goes.
-            let node = match &plan.rebuilt_consumer {
-                Some(rebuilt) if rebuilt.fragment_id == fragment_id.as_raw_id() => &rebuilt.node,
-                _ => node,
-            };
-            if *status != JobStatus::Created {
-                return Err(refused(format!(
-                    "job {job_id} downstream of the view is still being created"
-                )));
-            }
-            if let Some(reason) = downstream_refusal(node) {
-                return Err(refused(format!(
-                    "fragment {fragment_id} of job {job_id} downstream of the change: {reason}"
-                )));
-            }
-        }
 
         let reconcile_fragment = FragmentId::from(
             self.env
@@ -299,53 +564,7 @@ impl DdlController {
         let fragments = |ids: &[u32]| ids.iter().copied().map(FragmentId::from).collect();
 
         // A rebuilt consumer keeps its edges with the kept fragments around it.
-        let rebuilt_consumer = match &plan.rebuilt_consumer {
-            None => None,
-            Some(rebuilt) => {
-                let consumer = fragment(rebuilt.fragment_id);
-                let downstream_relations = catalog
-                    .get_fragment_downstream_relations(vec![consumer])
-                    .await?
-                    .remove(&consumer)
-                    .unwrap_or_default();
-                let mut upstream_relations = vec![];
-                for (upstream, relations) in catalog
-                    .get_fragment_downstream_relations(fragments(&rebuilt.upstream_fragments))
-                    .await?
-                {
-                    upstream_relations.extend(
-                        relations
-                            .into_iter()
-                            .filter(|r| r.downstream_fragment_id == consumer)
-                            .map(|r| (upstream, r)),
-                    );
-                }
-                let mut found: Vec<u32> = upstream_relations
-                    .iter()
-                    .map(|(u, _)| u.as_raw_id())
-                    .collect();
-                found.sort_unstable();
-                found.dedup();
-                if found != rebuilt.upstream_fragments {
-                    return Err(refused(format!(
-                        "the edges into fragment {consumer} come from {found:?}, expected {:?}",
-                        rebuilt.upstream_fragments
-                    )));
-                }
-                Some(AlterInPlaceRebuiltConsumer {
-                    node: rebuilt.node.clone(),
-                    fragment_type_mask: FragmentTypeMask::from(rebuilt.fragment_type_mask),
-                    state_table_ids: rebuilt
-                        .state_table_ids
-                        .iter()
-                        .copied()
-                        .map(TableId::from)
-                        .collect(),
-                    upstream_relations,
-                    downstream_relations,
-                })
-            }
-        };
+        let rebuilt_consumer = self.alter_in_place_rebuilt_consumer(&plan).await?;
         let switch = AlterInPlaceSwitchPlan {
             view_job_id,
             shadow_job_id,
@@ -366,6 +585,7 @@ impl DdlController {
 
         // The catalog commit, persisted as an intent before the first barrier.
         let staging_fragment = fragment(plan.staging_fragment);
+        let producer_fragment = fragment(plan.producer_fragment);
         let catalog_switch = AlterInPlaceCatalogSwitch {
             view_job_id,
             shadow_job_id,
@@ -406,10 +626,20 @@ impl DdlController {
         };
         let database_id = catalog.get_object_database_id(view_job_id).await?;
         catalog.begin_alter_in_place_switch(&catalog_switch).await?;
+        if test_failure == TestFailure::HangBeforeInstall {
+            tracing::warn!("simulated hang before the install barrier of a switch-over");
+            return std::future::pending().await;
+        }
         if test_failure == TestFailure::BeforeInstall {
             tracing::warn!("simulated crash before the install barrier of a switch-over");
             return self
-                .alter_in_place_switch_outcome(view_job_id, shadow_job_id, staging_fragment, true)
+                .alter_in_place_switch_outcome(
+                    view_job_id,
+                    shadow_job_id,
+                    staging_fragment,
+                    producer_fragment,
+                    true,
+                )
                 .await;
         }
 
@@ -438,6 +668,7 @@ impl DdlController {
                         view_job_id,
                         shadow_job_id,
                         staging_fragment,
+                        producer_fragment,
                         false,
                     )
                     .await
@@ -453,6 +684,7 @@ impl DdlController {
                     view_job_id,
                     shadow_job_id,
                     staging_fragment,
+                    producer_fragment,
                     false,
                 )
                 .await
@@ -469,6 +701,7 @@ impl DdlController {
                                 view_job_id,
                                 shadow_job_id,
                                 staging_fragment,
+                                producer_fragment,
                                 true,
                             )
                             .await;
@@ -494,6 +727,7 @@ impl DdlController {
                             view_job_id,
                             shadow_job_id,
                             staging_fragment,
+                            producer_fragment,
                             false,
                         )
                         .await
@@ -509,6 +743,7 @@ impl DdlController {
                             view_job_id,
                             shadow_job_id,
                             staging_fragment,
+                            producer_fragment,
                             true,
                         )
                         .await
@@ -519,7 +754,7 @@ impl DdlController {
     }
 
     /// The outcome of a switch-over resolved by a recovery: success if it was rolled forward
-    /// (the shadow job is gone), an error if it was rolled back. Waits for the recovery to
+    /// (the view adopted the producer of the high cut), an error if it was rolled back. Waits for the recovery to
     /// remove the intent; `recover` asks for a recovery at once, otherwise one is only asked for
     /// if the intent is still there after [`RECOVERY_WAIT`].
     async fn alter_in_place_switch_outcome(
@@ -527,6 +762,7 @@ impl DdlController {
         view_job_id: JobId,
         shadow_job_id: JobId,
         staging_fragment: FragmentId,
+        producer_fragment: FragmentId,
         recover: bool,
     ) -> MetaResult<NotificationVersion> {
         let catalog = &self.metadata_manager.catalog_controller;
@@ -566,11 +802,14 @@ impl DdlController {
         {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let rolled_back = catalog
-            .get_table_by_id(shadow_job_id.as_mv_table_id())
-            .await
-            .is_ok();
-        if rolled_back {
+        // Rolled forward: the view adopted the producer of the high cut. Rolled back: the
+        // producer still belongs to the shadow job, or is gone with it (a recovery that rolls
+        // back drops the shadow job).
+        let rolled_forward = catalog
+            .alter_in_place_fragment_job(producer_fragment)
+            .await?
+            == Some(view_job_id);
+        if !rolled_forward {
             Err(refused(
                 "the switch-over was interrupted by a failure and rolled back by the recovery",
             ))

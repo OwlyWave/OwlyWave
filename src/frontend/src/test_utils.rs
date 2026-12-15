@@ -274,7 +274,12 @@ pub type MockJobFragments = Arc<RwLock<HashMap<JobId, TableFragmentInfo>>>;
 /// ids are `1000 * job id + local id`, internal table ids `1000 * job id + 500 + local id`.
 fn mock_deploy_job(graph: &StreamFragmentGraph, table: &PbTable) -> TableFragmentInfo {
     let base = table.id.as_raw_id() * 1000;
-    risingwave_common::util::alter_plan_diff::deploy_for_test(graph, Some(table), base, base + 500)
+    risingwave_common::util::alter_plan_diff::simulate_deployment(
+        graph,
+        Some(table),
+        base,
+        base + 500,
+    )
 }
 
 #[async_trait::async_trait]
@@ -348,9 +353,8 @@ impl CatalogWriter for MockCatalogWriter {
         &self,
         _table: PbTable,
         _graph: StreamFragmentGraph,
-        _shadow_job_id: Option<JobId>,
         _dependencies: HashSet<ObjectId>,
-        _test_failure: String,
+        _step: crate::catalog::catalog_service::AlterInPlaceStep,
     ) -> Result<()> {
         unreachable!()
     }

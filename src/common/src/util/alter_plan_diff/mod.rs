@@ -47,7 +47,7 @@ mod switch;
 #[cfg(test)]
 mod tests;
 
-pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, deploy_for_test};
+pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment};
 pub use shadow::{
     LowCutRead, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan, ShadowRefusal,
     relocate, staging_table_catalog,

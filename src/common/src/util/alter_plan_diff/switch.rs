@@ -19,8 +19,11 @@
 //! place is the shadow of that plan, and derives what the switch barriers do:
 //!
 //! - the fragments of the view replaced by the shadow stop;
-//! - the recomputed fragments of the shadow job are adopted by the view, with their state
-//!   tables;
+//! - the fragments of the shadow job are adopted by the view, with their state tables: the
+//!   recomputed fragments, and the unchanged fragments that the shadow rebuilt below a low cut
+//!   on an internal state table. The fragment in place of such a rebuilt fragment is replaced
+//!   when it only fed replaced fragments; otherwise it keeps running for the kept fragments it
+//!   feeds, next to its adopted copy (it is *duplicated*);
 //! - the staging fragment stops, and a reconcile fragment ([`SwitchPlan::reconcile_node`]),
 //!   distributed like the staging fragment, is put on the edge of the high cut: it merges the
 //!   stored copy with the staging table and emits the diff to the kept consumer, then passes
@@ -36,6 +39,10 @@
 //! hash exchange on the distribution key of the stored copy, which partitions rows exactly like
 //! the state of the consumer. Cases that this version cannot switch safely are refused with a
 //! reason, before anything is changed.
+//!
+//! [`AlterPlanDiff::check_switch`] runs the same planning before the shadow job exists, against
+//! the shadow job as it would be deployed: the frontend asks the meta service for it, so that a
+//! refused alteration fails before building a shadow that would be dropped hours later.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -48,7 +55,7 @@ use risingwave_pb::stream_plan::{
 };
 
 use super::canonical::{is_cleaned, is_time_dependent};
-use super::graph::CHAIN_MERGE_IDENTITY;
+use super::graph::{CHAIN_MERGE_IDENTITY, simulate_deployment};
 use super::no_shuffle::{mask_of, tree_flags};
 use super::shadow::{ShadowFragmentRole, ShadowOptions, ShadowPlan, ShadowRefusal};
 use super::{AlterPlanDiff, FragmentStatus, PlanGraph};
@@ -76,6 +83,10 @@ pub struct SwitchPlan {
     pub replaced_fragments: Vec<u32>,
     /// Fragments of the view that keep running, with their actors and state.
     pub kept_fragments: Vec<u32>,
+    /// Kept fragments whose operators the shadow also rebuilt below a low cut: they keep feeding
+    /// kept fragments, and the adopted copy feeds the adopted fragments. A subset of
+    /// [`Self::kept_fragments`].
+    pub duplicated_fragments: Vec<u32>,
     /// Fragments of the shadow job adopted by the view (the staging fragment excluded).
     pub adopted_fragments: Vec<u32>,
     /// The fragment of the shadow job that materializes the staging table. It stops at the
@@ -376,24 +387,6 @@ impl AlterPlanDiff {
         }
         let shadow = diff.build_shadow(new_graph, options)?;
 
-        // The shadow must only hold recomputed fragments and the staging fragment.
-        if shadow
-            .fragments
-            .iter()
-            .any(|f| f.role == ShadowFragmentRole::RebuiltBelowLowCut)
-        {
-            return Err(refuse!(
-                "the shadow rebuilds unchanged operators below a low cut on an internal state \
-                 table: adopting them is not supported by the switch-over yet"
-            ));
-        }
-        if !shadow.dropped_edges.is_empty() {
-            return Err(refuse!(
-                "a recomputed fragment also feeds kept fragments other than the consumer of the \
-                 high cut: not supported by the switch-over yet"
-            ));
-        }
-
         // The shadow job in place is the shadow graph: the meta service gives the fragments of
         // a new job the ids `offset + local id`.
         if shadow_job.fragments.len() != shadow.graph.fragments.len() {
@@ -464,41 +457,81 @@ impl AlterPlanDiff {
             ));
         }
         let producer_fragment = real(shadow.producer_fragment_id);
+        // Every fragment of the shadow job but the staging fragment is adopted by the view: the
+        // recomputed fragments, and the unchanged fragments rebuilt below a low cut on an
+        // internal state table, which feed the recomputed ones.
         let adopted_fragments: Vec<u32> = shadow
             .fragments
             .iter()
-            .filter(|f| f.role == ShadowFragmentRole::Recomputed)
+            .filter(|f| f.role != ShadowFragmentRole::Staging)
             .map(|f| real(f.fragment_id))
+            .collect();
+
+        // Fragments of the new plan (ids after the insertions) built in the shadow, and those
+        // among them rebuilt below a low cut.
+        let in_shadow: HashSet<u32> = shadow
+            .fragments
+            .iter()
+            .filter_map(|f| f.plan_fragment_id)
+            .collect();
+        let rebuilt_below: HashSet<u32> = shadow
+            .fragments
+            .iter()
+            .filter(|f| f.role == ShadowFragmentRole::RebuiltBelowLowCut)
+            .filter_map(|f| f.plan_fragment_id)
             .collect();
 
         // Fragments of the view: every fragment is kept as is, replaced, or, for the fragment
         // of the consumer of the high cut, rebuilt. A fragment of the new plan that splits a
-        // fragment in place is the kept part of that fragment above the cut: it must hold the
-        // consumer, and the cut must be the only exchange inserted into it.
+        // fragment in place is either the kept part of that fragment above the cut, which must
+        // hold the consumer with the cut as the only exchange inserted into it, or a fragment
+        // whose parts are all built in the shadow.
+        //
+        // A fragment in place whose operators are all built in the shadow, part of them as
+        // unchanged operators rebuilt below a low cut (its *counterpart*), is replaced when it
+        // only fed replaced fragments, or the consumer through the edge that the cut removes: the
+        // adopted copy takes its place. Otherwise it also feeds kept fragments, and it keeps
+        // running for them next to the adopted copy, which feeds the adopted fragments. The
+        // stream it gives a kept fragment other than the consumer is unchanged by the new
+        // definition (a changed stream would be a second high cut), so each chain stays
+        // consistent with the copy it reads.
         let mut kept = BTreeSet::new();
+        let mut counterparts = BTreeSet::new();
+        let mut replaced: BTreeSet<u32> = diff.replaced_fragments().iter().copied().collect();
         let mut split = None;
+        let mut split_in_shadow = BTreeSet::new();
         for fragment in diff.fragments() {
+            let id = fragment.new_fragment_id;
             match &fragment.status {
                 FragmentStatus::Kept {
                     old_fragment_id, ..
                 } => {
-                    kept.insert(*old_fragment_id);
+                    if rebuilt_below.contains(&id) {
+                        counterparts.insert(*old_fragment_id);
+                    } else {
+                        kept.insert(*old_fragment_id);
+                    }
                 }
                 FragmentStatus::Recomputed { .. } => {}
                 FragmentStatus::Split {
                     old_fragment_id, ..
                 } => {
-                    let insertions = shadow
-                        .insertions
-                        .iter()
-                        .filter(|(i, _)| i.fragment_id == fragment.new_fragment_id)
-                        .count();
+                    let parts: Vec<u32> = std::iter::once(id)
+                        .chain(
+                            shadow
+                                .insertions
+                                .iter()
+                                .filter(|(i, _)| i.fragment_id == id)
+                                .map(|(_, f)| *f),
+                        )
+                        .collect();
+                    let insertions = parts.len() - 1;
                     match old_fragment_id {
-                        Some(old)
-                            if fragment.new_fragment_id == shadow.consumer_fragment_id
-                                && insertions == 1 =>
-                        {
+                        Some(old) if id == shadow.consumer_fragment_id && insertions == 1 => {
                             split = Some(*old)
+                        }
+                        Some(old) if parts.iter().all(|p| in_shadow.contains(p)) => {
+                            split_in_shadow.insert(*old);
                         }
                         _ => {
                             return Err(refuse!(
@@ -538,23 +571,22 @@ impl AlterPlanDiff {
                 }
             },
         };
-        let mut replaced: BTreeSet<u32> = diff.replaced_fragments().iter().copied().collect();
         if rebuild {
             kept.remove(&consumer_fragment);
             replaced.remove(&consumer_fragment);
         }
-        let in_place: BTreeSet<u32> = view.fragments.iter().map(|f| f.id.as_raw_id()).collect();
-        let mut accounted: BTreeSet<u32> = kept.union(&replaced).copied().collect();
-        accounted.insert(consumer_fragment);
-        if !kept.is_disjoint(&replaced)
-            || kept.len() + replaced.len() + usize::from(rebuild) != accounted.len()
-            || accounted != in_place
-        {
+        // A split fragment all built in the shadow holds rebuilt operators or not: it is decided
+        // below with the counterparts.
+        for old in &split_in_shadow {
+            replaced.remove(old);
+        }
+        counterparts.extend(split_in_shadow.iter().copied());
+        if counterparts.contains(&consumer_fragment) {
             return Err(refuse!(
-                "the fragments in place are not split into kept {kept:?}, replaced {replaced:?} \
-                 and consumer {consumer_fragment} fragments"
+                "the consumer {consumer_fragment} of the high cut is rebuilt in the shadow"
             ));
         }
+        let view_edges = job_edges(view);
 
         let view_fragments: HashMap<u32, &FragmentInfo> = view
             .fragments
@@ -584,14 +616,6 @@ impl AlterPlanDiff {
                 ));
             }
         };
-        if let Some(old_producer) = old_producer_fragment
-            && !replaced.contains(&old_producer)
-        {
-            return Err(refuse!(
-                "the fragment {old_producer} that feeds the consumer of the high cut is not \
-                 replaced"
-            ));
-        }
         // Inputs of the rebuilt fragment: those below the cut disappear, those above it stay.
         let (inputs_below_cut, inputs_above_cut) = if rebuild {
             let below: Vec<u32> = merge_upstreams(below_cut);
@@ -606,10 +630,63 @@ impl AlterPlanDiff {
             (vec![], vec![])
         };
 
+        // Counterparts that only feed replaced fragments, or the consumer through the edge that
+        // the cut removes, are replaced, from the top down.
+        let feeds_removed_cut_edge = |c: u32| {
+            Some(c) == old_producer_fragment
+                || (rebuild && inputs_below_cut.contains(&c) && !inputs_above_cut.contains(&c))
+        };
+        let mut downstreams: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(upstream, downstream) in view_edges.keys() {
+            downstreams.entry(upstream).or_default().push(downstream);
+        }
+        loop {
+            let newly_replaced: Vec<u32> = counterparts
+                .iter()
+                .copied()
+                .filter(|c| !replaced.contains(c))
+                .filter(|c| {
+                    downstreams.get(c).is_some_and(|ds| {
+                        ds.iter().all(|d| {
+                            replaced.contains(d)
+                                || (*d == consumer_fragment && feeds_removed_cut_edge(*c))
+                        })
+                    })
+                })
+                .collect();
+            if newly_replaced.is_empty() {
+                break;
+            }
+            replaced.extend(newly_replaced);
+        }
+        let duplicated: BTreeSet<u32> = counterparts.difference(&replaced).copied().collect();
+        kept.extend(duplicated.iter().copied());
+        let in_place: BTreeSet<u32> = view.fragments.iter().map(|f| f.id.as_raw_id()).collect();
+        let mut accounted: BTreeSet<u32> = kept.union(&replaced).copied().collect();
+        accounted.insert(consumer_fragment);
+        if !kept.is_disjoint(&replaced)
+            || kept.len() + replaced.len() + usize::from(rebuild) != accounted.len()
+            || accounted != in_place
+        {
+            return Err(refuse!(
+                "the fragments in place are not split into kept {kept:?}, replaced {replaced:?} \
+                 and consumer {consumer_fragment} fragments"
+            ));
+        }
+
+        if let Some(old_producer) = old_producer_fragment
+            && !replaced.contains(&old_producer)
+        {
+            return Err(refuse!(
+                "the fragment {old_producer} that feeds the consumer of the high cut is not \
+                 replaced"
+            ));
+        }
+
         // Edges in place: the replaced fragments only feed each other and the consumer (through
         // the old producer, or below the cut of a rebuilt consumer), and the kept fragments
-        // never feed a replaced fragment, nor the part of a rebuilt consumer below the cut.
-        let view_edges = job_edges(view);
+        // never feed a replaced fragment, nor the part of a rebuilt consumer below the cut,
+        // except a duplicated counterpart, whose edges to them go with them.
         for &(upstream, downstream) in view_edges.keys() {
             let up_replaced = replaced.contains(&upstream);
             let down_replaced = replaced.contains(&downstream);
@@ -626,6 +703,8 @@ impl AlterPlanDiff {
                          not the consumer of the high cut"
                     ));
                 }
+            } else if duplicated.contains(&upstream) {
+                // The adopted copy feeds the adopted fragments instead.
             } else if !up_replaced && down_replaced {
                 return Err(refuse!(
                     "the kept fragment {upstream} feeds the replaced fragment {downstream}"
@@ -788,6 +867,7 @@ impl AlterPlanDiff {
             shadow,
             replaced_fragments: replaced.into_iter().collect(),
             kept_fragments: kept.into_iter().collect(),
+            duplicated_fragments: duplicated.into_iter().collect(),
             adopted_fragments,
             staging_fragment,
             producer_fragment,
@@ -800,6 +880,50 @@ impl AlterPlanDiff {
             dropped_state_table_ids,
             adopted_state_table_ids,
         })
+    }
+}
+
+/// Ids given to the shadow job by the dry run of a switch-over ([`AlterPlanDiff::check_switch`]),
+/// far above the ids of the fragments and tables in place.
+const DRY_RUN_FRAGMENT_ID_BASE: u32 = 1 << 30;
+const DRY_RUN_TABLE_ID_BASE: u32 = 1 << 30;
+
+impl AlterPlanDiff {
+    /// Dry run of the switch-over, before the shadow job exists: plans the switch-over of the
+    /// view whose fragments in place are `view` to the shadow of `new_graph` as the meta service
+    /// would deploy it ([`simulate_deployment`]), with the same checks as
+    /// [`Self::plan_switch`]. A refusal here means the switch-over would be refused once the
+    /// shadow has caught up, so the shadow is not worth building.
+    ///
+    /// The result is advisory: the fragments in place may change before the switch-over, which
+    /// plans everything again on the shadow job in place.
+    pub fn check_switch(
+        view: &TableFragmentInfo,
+        new_graph: PbStreamFragmentGraph,
+        options: &ShadowOptions<'_>,
+    ) -> Result<SwitchPlan> {
+        let old = PlanGraph::from_table_fragment_info(view)
+            .map_err(|e| refuse!("fragments in place: {}", e.0))?;
+        let new = PlanGraph::from_fragment_graph(&new_graph, Some(options.job_table))
+            .map_err(|e| refuse!("new plan: {}", e.0))?;
+        let diff = AlterPlanDiff::compute(&old, &new);
+        if !diff.is_supported() {
+            return Err(refuse!(
+                "the alteration cannot be done in place:\n{}",
+                diff.explain_lines().join("\n")
+            ));
+        }
+        let shadow = diff.build_shadow(new_graph.clone(), options)?;
+        let mut staging = shadow.staging_table.clone();
+        staging.id = risingwave_pb::id::TableId::new(DRY_RUN_TABLE_ID_BASE - 1);
+        staging.maybe_vnode_count = Some(options.vnode_count);
+        let shadow_job = simulate_deployment(
+            &shadow.graph,
+            Some(&staging),
+            DRY_RUN_FRAGMENT_ID_BASE,
+            DRY_RUN_TABLE_ID_BASE,
+        );
+        Self::plan_switch(view, &shadow_job, new_graph, options)
     }
 }
 
@@ -817,9 +941,12 @@ impl SwitchPlan {
         };
         vec![
             format!(
-                "Switch-over: replaced fragments {:?}, kept fragments {:?}, adopted fragments \
-                 {:?}",
-                self.replaced_fragments, self.kept_fragments, self.adopted_fragments
+                "Switch-over: replaced fragments {:?}, kept fragments {:?} (duplicated {:?}), \
+                 adopted fragments {:?}",
+                self.replaced_fragments,
+                self.kept_fragments,
+                self.duplicated_fragments,
+                self.adopted_fragments
             ),
             format!(
                 "  high cut: producer {} -> consumer {} ({was}), staging fragment {} replaced \

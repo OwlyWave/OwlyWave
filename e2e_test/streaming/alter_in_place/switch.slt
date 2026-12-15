@@ -187,7 +187,9 @@ statement ok
 create materialized view sw_mv_changelog as
 with c as changelog from sw_mv_l1 select k, changelog_op from c;
 
-statement error Changelog keeps the chunks of an epoch until the barrier
+# Refused by the dry run, before the shadow is built ("Nothing was built"); no shadow is left
+# (checked below).
+statement error (?s)Changelog keeps the chunks of an epoch until the barrier.*Nothing was built
 alter materialized view sw_mv_join as
 select sw_t1.k, sw_t1.a, s.b from sw_t1 join (select k, b from sw_t2 where b > 400) s on sw_t1.k = s.k;
 
@@ -678,6 +680,200 @@ drop materialized view sw_mv_gen2;
 
 statement ok
 drop table sw_tg2;
+
+######## Fragments rebuilt below a low cut on an internal state table (section 5.3 in one job):
+######## the join gets a new condition and is recomputed; it reads the sales aggregation, whose
+######## result table cannot be read with a change log, so the shadow rebuilds the aggregation
+######## and its scan. Their fragments in place only fed the old join: they are replaced, and the
+######## view adopts the shadow's copies.
+
+statement ok
+create table sw_c (id int primary key, region int, seg int);
+
+statement ok
+create table sw_s (region int, amount int);
+
+statement ok
+insert into sw_c select x, x % 20, x % 7 from generate_series(1, 300) t(x);
+
+statement ok
+insert into sw_s select x % 20, x from generate_series(1, 400) t(x);
+
+statement ok
+create materialized view sw_mv_rb as
+select c.seg, count(*) as n, sum(s.total) as total
+from sw_c c join (select region, sum(amount) as total from sw_s group by region) s on c.region = s.region
+group by c.seg;
+
+statement ok
+create materialized view sw_mv_rb_down as select count(*) as c, sum(n) as n, sum(total) as t from sw_mv_rb;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+alter materialized view sw_mv_rb as
+select c.seg, count(*) as n, sum(s.total) as total
+from sw_c c join (select region, sum(amount) as total from sw_s group by region) s on c.region = s.region and c.id < s.total
+group by c.seg;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create materialized view sw_fresh_rb as
+select c.seg, count(*) as n, sum(s.total) as total
+from sw_c c join (select region, sum(amount) as total from sw_s group by region) s on c.region = s.region and c.id < s.total
+group by c.seg;
+
+statement ok
+create materialized view sw_fresh_rb_down as select count(*) as c, sum(n) as n, sum(total) as t from sw_fresh_rb;
+
+query I
+select count(*) from sw_mv_rb x full join sw_fresh_rb y on x.seg = y.seg and x.n = y.n and x.total = y.total
+where x.seg is null or y.seg is null;
+----
+0
+
+query BBB
+select (select c from sw_mv_rb_down) = (select c from sw_fresh_rb_down),
+       (select n from sw_mv_rb_down) = (select n from sw_fresh_rb_down),
+       (select t from sw_mv_rb_down) = (select t from sw_fresh_rb_down);
+----
+t t t
+
+# New writes on both sides of the join, through the adopted copies of the aggregation.
+statement ok
+insert into sw_s select x % 20, x from generate_series(401, 500) t(x);
+
+statement ok
+insert into sw_c select x, x % 20, x % 7 from generate_series(301, 400) t(x);
+
+statement ok
+delete from sw_s where amount between 1 and 50;
+
+statement ok
+update sw_c set seg = (seg + 1) % 7 where id % 5 = 0;
+
+query I
+select count(*) from sw_mv_rb x full join sw_fresh_rb y on x.seg = y.seg and x.n = y.n and x.total = y.total
+where x.seg is null or y.seg is null;
+----
+0
+
+query BBB
+select (select c from sw_mv_rb_down) = (select c from sw_fresh_rb_down),
+       (select n from sw_mv_rb_down) = (select n from sw_fresh_rb_down),
+       (select t from sw_mv_rb_down) = (select t from sw_fresh_rb_down);
+----
+t t t
+
+statement ok
+drop materialized view sw_fresh_rb_down;
+
+statement ok
+drop materialized view sw_fresh_rb;
+
+statement ok
+drop materialized view sw_mv_rb_down;
+
+statement ok
+drop materialized view sw_mv_rb;
+
+######## The same aggregation shared with a kept join (`dropped_edges`): the outer join keeps
+######## reading the aggregation in place, which keeps running next to the adopted copy that
+######## feeds the recomputed inner join.
+
+statement ok
+create materialized view sw_mv_dup as
+with s as (select region, sum(amount) as total from sw_s group by region)
+select x.seg, x.region, x.total, s2.total as t2 from
+ (select c.seg, c.region, s.total from sw_c c join s on c.region = s.region) x
+ join s s2 on x.region = s2.region;
+
+statement ok
+create materialized view sw_mv_dup_down as select region, count(*) as n, sum(total) as t, sum(t2) as t2 from sw_mv_dup group by region;
+
+statement ok
+alter materialized view sw_mv_dup as
+with s as (select region, sum(amount) as total from sw_s group by region)
+select x.seg, x.region, x.total, s2.total as t2 from
+ (select c.seg, c.region, s.total from sw_c c join s on c.region = s.region and c.id < s.total) x
+ join s s2 on x.region = s2.region;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create materialized view sw_fresh_dup as
+with s as (select region, sum(amount) as total from sw_s group by region)
+select x.seg, x.region, x.total, s2.total as t2 from
+ (select c.seg, c.region, s.total from sw_c c join s on c.region = s.region and c.id < s.total) x
+ join s s2 on x.region = s2.region;
+
+statement ok
+create materialized view sw_fresh_dup_down as select region, count(*) as n, sum(total) as t, sum(t2) as t2 from sw_fresh_dup group by region;
+
+query I
+select count(*) from
+  (select seg, region, total, t2, count(*) as n from sw_mv_dup group by seg, region, total, t2) x
+  full join (select seg, region, total, t2, count(*) as n from sw_fresh_dup group by seg, region, total, t2) y
+  on x.seg = y.seg and x.region = y.region and x.total = y.total and x.t2 = y.t2 and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from sw_mv_dup_down x full join sw_fresh_dup_down y
+  on x.region = y.region and x.n = y.n and x.t = y.t and x.t2 = y.t2
+where x.region is null or y.region is null;
+----
+0
+
+statement ok
+insert into sw_s select x % 20, x from generate_series(501, 600) t(x);
+
+statement ok
+insert into sw_c select x, x % 20, x % 7 from generate_series(401, 450) t(x);
+
+statement ok
+delete from sw_s where amount between 51 and 120;
+
+query I
+select count(*) from
+  (select seg, region, total, t2, count(*) as n from sw_mv_dup group by seg, region, total, t2) x
+  full join (select seg, region, total, t2, count(*) as n from sw_fresh_dup group by seg, region, total, t2) y
+  on x.seg = y.seg and x.region = y.region and x.total = y.total and x.t2 = y.t2 and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from sw_mv_dup_down x full join sw_fresh_dup_down y
+  on x.region = y.region and x.n = y.n and x.t = y.t and x.t2 = y.t2
+where x.region is null or y.region is null;
+----
+0
+
+statement ok
+drop materialized view sw_fresh_dup_down;
+
+statement ok
+drop materialized view sw_fresh_dup;
+
+statement ok
+drop materialized view sw_mv_dup_down;
+
+statement ok
+drop materialized view sw_mv_dup;
+
+statement ok
+drop table sw_c;
+
+statement ok
+drop table sw_s;
 
 ######## With the variable off, ALTER MATERIALIZED VIEW behaves as upstream.
 

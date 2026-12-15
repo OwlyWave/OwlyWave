@@ -23,9 +23,12 @@
 //! cut. Once the shadow has caught up, the meta service switches the view to it in two
 //! consecutive barriers: the replaced fragments stop, the view adopts the recomputed fragments,
 //! and a reconcile of the stored copy with the staging table sends the diff to the kept
-//! fragments, which never restart. When the meta service refuses the switch-over, the shadow is
-//! dropped and the statement fails with the reason, leaving the view unchanged. With
-//! `alter_in_place_keep_shadow`, the shadow is kept for inspection and no switch-over happens.
+//! fragments, which never restart. Before building the shadow, the meta service plans the
+//! switch-over against the shadow as it would be deployed (a dry run): a refused alteration
+//! fails at once, with nothing built. When the meta service refuses the switch-over itself, or
+//! rolls it back, it drops the shadow and the statement fails with the reason, leaving the view
+//! unchanged. With `alter_in_place_keep_shadow`, the shadow is kept for inspection and no
+//! switch-over happens.
 //!
 //! The matching runs in the frontend, against the fragments in place returned by the meta
 //! service (`ListTableFragments`). The algorithm itself lives in
@@ -57,6 +60,7 @@ use super::explain::ExplainRow;
 use super::util::{LongRunningNotificationAction, execute_with_long_running_notification};
 use super::{HandlerArgs, RwPgResponse, RwPgResponseBuilderExt};
 use crate::TableCatalog;
+use crate::catalog::catalog_service::AlterInPlaceStep;
 use crate::error::{ErrorCode, Result};
 use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
@@ -247,7 +251,12 @@ pub async fn handle_alter_mv_in_place(
         }
         session
             .catalog_writer()?
-            .alter_materialized_view_in_place(table, graph, None, dependencies, String::new())
+            .alter_materialized_view_in_place(
+                table,
+                graph,
+                dependencies,
+                AlterInPlaceStep::DefinitionOnly,
+            )
             .await
             .map_err(|e| {
                 not_supported(
@@ -262,6 +271,32 @@ pub async fn handle_alter_mv_in_place(
                 original.name
             ))
             .into());
+    }
+    // Refuse before building the shadow: the meta service plans the switch-over against the
+    // shadow as it would be deployed, and checks the fragments downstream. Building a shadow can
+    // take hours on a big view, only to be refused at the end. The switch-over checks
+    // everything again, since the catalog may change in between. A kept shadow is never
+    // switched to, so it is not checked.
+    if !keep_shadow {
+        session
+            .catalog_writer()?
+            .alter_materialized_view_in_place(
+                table.clone(),
+                graph.clone(),
+                dependencies.clone(),
+                AlterInPlaceStep::DryRun,
+            )
+            .await
+            .map_err(|e| {
+                not_supported(
+                    "switching to the new definition in place",
+                    format!(
+                        "{e}\nNothing was built; the view \"{}\" is unchanged.\n{}",
+                        original.name,
+                        plan_text()
+                    ),
+                )
+            })?;
     }
     let shadow_name = shadow_name(&original.name);
     let options = ShadowOptions {
@@ -362,9 +397,11 @@ pub async fn handle_alter_mv_in_place(
         catalog_writer.alter_materialized_view_in_place(
             table,
             graph,
-            Some(shadow.id.as_job_id()),
             view_dependencies,
-            test_failure,
+            AlterInPlaceStep::Switch {
+                shadow_job_id: shadow.id.as_job_id(),
+                test_failure,
+            },
         ),
         &session,
         "ALTER MATERIALIZED VIEW (in place, switch-over)",
@@ -372,32 +409,28 @@ pub async fn handle_alter_mv_in_place(
     )
     .await;
     if let Err(e) = switched {
-        // A refused or rolled back switch-over leaves the view unchanged and the shadow in
-        // place. If the meta service could not be reached until the end (it restarted), the
-        // switch-over may have been finished by its recovery: the shadow is then gone.
-        if let Err(drop_err) = catalog_writer
-            .drop_materialized_view(shadow.id, false)
-            .await
+        // The meta service drops the shadow of a failed switch-over itself, and says so in its
+        // error, even if this statement is cancelled; a recovery that rolls a switch-over back
+        // drops it too. Dropping it here as well covers a meta service that could not answer
+        // (it restarted before the switch-over began). The meta service refuses to drop a shadow
+        // whose switch-over a recovery must still resolve.
+        if find_shadow(session.as_ref(), &original)?.is_some()
+            && let Err(drop_err) = catalog_writer
+                .drop_materialized_view(shadow.id, false)
+                .await
         {
-            tracing::warn!(
+            tracing::debug!(
                 error = %drop_err,
                 shadow = %shadow_name,
-                "failed to drop the shadow after a refused switch-over"
+                "the shadow of a failed switch-over was not dropped by the frontend"
             );
-            return Err(not_supported(
-                "switching to the new definition in place",
-                format!(
-                    "{e}\nThe shadow \"{shadow_name}\" could not be dropped ({drop_err}). If it \
-                     no longer exists, the switch-over was finished by a recovery: check the \
-                     definition of \"{}\" with SHOW CREATE MATERIALIZED VIEW.",
-                    original.name
-                ),
-            ));
         }
         return Err(not_supported(
             "switching to the new definition in place",
             format!(
-                "{e}\nThe shadow \"{shadow_name}\" was dropped; the view \"{}\" is unchanged.",
+                "{e}\nIf the meta service restarted during the statement, a recovery may have \
+                 finished the switch-over: check the definition of \"{}\" with SHOW CREATE \
+                 MATERIALIZED VIEW.",
                 original.name
             ),
         ));

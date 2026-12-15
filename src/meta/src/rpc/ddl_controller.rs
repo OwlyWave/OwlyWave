@@ -207,6 +207,8 @@ pub enum DdlCommand {
         dependencies: HashSet<ObjectId>,
         /// For tests: a simulated crash during the switch-over, empty for none.
         test_failure: String,
+        /// Only check, before the shadow job is built, that the switch-over would be accepted.
+        dry_run: bool,
     },
 }
 
@@ -574,15 +576,21 @@ impl DdlController {
                     shadow_job_id,
                     dependencies,
                     test_failure,
+                    dry_run,
                 } => {
-                    Box::pin(ctrl.alter_materialized_view_in_place(
-                        view,
-                        fragment_graph,
-                        shadow_job_id,
-                        dependencies,
-                        test_failure,
-                    ))
-                    .await
+                    if dry_run {
+                        Box::pin(ctrl.check_alter_materialized_view_in_place(view, fragment_graph))
+                            .await
+                    } else {
+                        Box::pin(ctrl.alter_materialized_view_in_place(
+                            view,
+                            fragment_graph,
+                            shadow_job_id,
+                            dependencies,
+                            test_failure,
+                        ))
+                        .await
+                    }
                 }
             }
         })
@@ -1504,6 +1512,11 @@ impl DdlController {
         // cannot race with dropped fragments.
         let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
         let _source_tick_pause_guard = self.source_manager.pause_tick().await;
+        // Fork: the shadow job and the view of a switch-over that a recovery must resolve stay.
+        if object_type == ObjectType::Table {
+            self.refuse_drop_during_alter_in_place_switch(object_id)
+                .await?;
+        }
 
         let (release_ctx, version) = self
             .metadata_manager
