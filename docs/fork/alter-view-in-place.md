@@ -1024,6 +1024,18 @@ barrières sélectives (section 14.1) et régénère la sortie attendue de `alte
 Avec les règles du planner du fork, une projection s'ajoute au-dessus d'un agrégat : un
 chemin d'opérateur change d'un niveau, et un cas refusé l'est pour la même raison.
 
+**Non-régression vérifiée le 2026-12-15 avec le lot 5 et le jalon 1** : la pointe
+`28a085ce41`, poussée telle quelle, a passé « Fork Validation » 49623380545 entièrement en
+vert à la deuxième tentative. La première a échoué sur
+`e2e_test/sink/postgres_wal_retention_cluster.slt` seul (150 lignes livrées au lieu de 100
+pendant la retenue du sink, test sensible au temps), alors qu'aucun fichier de sink ni de
+connecteur n'a changé depuis la validation précédente ; la relance du job a réussi. En local
+sur le même arbre : 35 tests de l'appariement, de l'ombre et de la bascule, 4 tests meta de
+la modification en place, 49 tests de la réconciliation, de la compaction et des sinks, et
+les SLT `views` (119 s), `switch` (118 s), `shadow` (31 s) et `switch_recovery` (93 s).
+Clippy ne signale que des erreurs « large future » dans le code de test du meta, hors de la
+branche.
+
 **Lot 2, ce qui est livré** ([reconcile.rs](../../src/stream/src/executor/reconcile.rs)) :
 
 - Nœud protobuf `ReconcileNode` (champ `reconcile = 300` de `StreamNode.node_body`, les
