@@ -556,6 +556,42 @@ retiennent leurs livraisons jusqu'à la dernière époque. C'est nettement plus 
 lecture batch qui mêle des tables touchées et d'autres tables lirait deux snapshots
 différents.
 
+### 7.4 Coupe placée selon le coût
+
+Un différentiel ne coûte pas toujours moins qu'un recalcul. Quand le staging n'a presque
+aucune ligne en commun avec la copie stockée, la réconciliation émet N suppressions puis
+N insertions. L'aval traite alors 2N lignes, et il le fait pendant l'époque de bascule,
+donc pendant le gel de la base.
+
+Recalculer le seul consommateur ne règle rien : sa sortie change elle aussi entièrement, et
+le différentiel complet réapparaît à la coupe suivante. Le travail en double ne disparaît
+que si la zone recalculée descend jusqu'aux feuilles :
+
+- **MV sans consommateur** : son Materialize adopte directement la table de l'ombre, sans
+  différentiel. Le travail tombe à N lignes, faites pendant la construction de l'ombre,
+  avant le gel.
+- **Sink externe** : il doit recevoir les suppressions de toute façon. Il borne donc
+  l'extension, sauf refus de l'opération ou rechargement complet accepté.
+
+On choisit donc, pour chaque coupe haute, entre publier le différentiel et prolonger la
+zone recalculée jusqu'aux feuilles :
+
+1. **Prévision à la planification** : quand l'expression modifiée alimente, pour toutes les
+   lignes, une colonne que l'aval lit (fonction appliquée à chaque ligne, colonne de la
+   clé), le différentiel sera presque total. La zone est prolongée d'office, sans
+   construire une ombre inutile.
+2. **Mesure avant la bascule** : l'essai à blanc fait la même fusion triée que la
+   réconciliation (section 7.1), sans rien émettre, et compte les insertions, suppressions
+   et mises à jour. C'est un parcours séquentiel, hors gel. Au-delà d'un seuil (par exemple
+   la moitié des lignes), la zone est prolongée.
+3. **Zone prolongée** : l'ombre englobe les fragments aval, à travers les jobs comme en
+   section 5.3. Aux feuilles, les tables de l'ombre sont adoptées au lieu de recevoir un
+   différentiel.
+
+Compromis : construction de l'ombre plus longue, et tout le sous-arbre aval en double
+pendant ce temps (calcul, mémoire, stockage temporaire), contre un gel presque nul. Le
+choix est automatique, avec une option pour l'imposer (question 6 de la section 13).
+
 ## 8. Quand la sortie d'une MV change de signature
 
 Dans l'exemple de la section 5.3, la table de `mv_a` change de clé primaire. L'ancienne table
@@ -812,11 +848,14 @@ flowchart LR
     l8[V2 Lot 8<br/>Deux phases]
     l5 -->|multi-jobs| l7
     l7 -->|préparation| l8
+    l9[Lot 9<br/>Coupe selon le coût]
+    l6 -->|zone prolongée| l9
+    l8 -->|après| l9
 
     classDef lot fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
     classDef par fill:#7e22ce,stroke:#581c87,color:#ffffff
     classDef mile fill:#15803d,stroke:#14532d,color:#ffffff
-    class l0,l1,l3,l4,l5,l6 lot
+    class l0,l1,l3,l4,l5,l6,l9 lot
     class l2 par
     class j1 mile
     classDef v2 fill:#c2410c,stroke:#7c2d12,color:#ffffff
@@ -837,6 +876,7 @@ Le lot 2 ne dépend que du format des tables : il peut avancer en parallèle des
 | **6. Signature de sortie d'une MV** | Échange de nom, nouvel identifiant, différentiel projeté pour les consommateurs compatibles, nouvelle liaison des vues simples et des index, copie des droits et commentaires. | lots 0 à 5, [alter_swap_rename.rs](../../src/frontend/src/handler/alter_swap_rename.rs) | SLT : colonne ajoutée, type changé, clé primaire changée. |
 | **V2 — 7. Transactions DDL** | Variable `ddl_transaction`, catalogue en attente dans la session, liste des instructions acceptées, état « en échec », `EXPLAIN` cumulé, contrôle optimiste des versions de catalogue au `COMMIT`, API meta qui reçoit un lot de nouvelles définitions (le moteur du lot 5 est déjà multi-jobs). | [transaction.rs](../../src/frontend/src/handler/transaction.rs), [session/transaction.rs](../../src/frontend/src/session/transaction.rs), catalogue du frontend, [ddl_controller.rs](../../src/meta/src/rpc/ddl_controller.rs) | SLT de l'exemple de la section 11.3. `ROLLBACK`, erreur au milieu, conflit concurrent (`40001`). |
 | **V2 — 8. Deux phases (facultatif)** | `PREPARE TRANSACTION` (ombre construite et maintenue sans session), `COMMIT PREPARED` (bascule), `ROLLBACK PREPARED`, vue `pg_prepared_xacts`. | [transaction.rs](../../src/frontend/src/handler/transaction.rs), meta | SLT : préparer, se déconnecter, basculer depuis une autre session ; annuler une opération préparée ; reprise après crash d'une opération préparée. |
+| **9. Coupe placée selon le coût** | Comptage du différentiel par l'essai à blanc, prévision d'un différentiel total à la planification, prolongation de la zone recalculée jusqu'aux feuilles, adoption des tables de l'ombre par les MV feuilles, seuil automatique et option pour l'imposer (section 7.4). | lots 0 à 6, [alter_plan_diff](../../src/common/src/util/alter_plan_diff), essai à blanc côté meta | SLT : modification qui change toutes les lignes, avec MV en aval : zone prolongée, aucun différentiel publié, résultat identique à un recréé de zéro ; sink en aval : différentiel publié. |
 
 Test d'acceptation commun à tous les lots : pour chaque scénario, l'état de chaque MV après
 l'`ALTER` doit être identique à celui obtenu en supprimant puis recréant toute la
@@ -858,8 +898,8 @@ Les décisions déjà prises sont en section 1.
    garder l'ombre pour réessayer plus tard, ou la supprimer ?
 5. **Nouveaux consommateurs pendant l'opération** : les refuser (proposé) ou les intégrer
    dynamiquement à la zone recalculée ?
-6. **Variante sans ombre (section 6.4)** : seuil automatique selon le volume estimé, ou choix
-   explicite (`WITH (mode = 'shadow' | 'inplace')`) ?
+6. **Variante sans ombre (section 6.4) et zone prolongée (section 7.4)** : seuil automatique
+   selon le volume estimé, ou choix explicite (`WITH (mode = 'shadow' | 'inplace')`) ?
 7. **V2, activation** : `SET ddl_transaction = on`, désactivé par défaut tant que seuls les
    `ALTER` sont acceptés dans une transaction. Activé par défaut plus tard, comme dans
    PostgreSQL ?
@@ -926,7 +966,7 @@ Les décisions déjà prises sont en section 1.
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery` | fait le 2026-12-15 : intention persistée avant `B`, avancée ou retour en arrière à la reprise selon les époques committées dans Hummock (voir plus bas) |
 | Jalon 1 : refus avant l'ombre, ombre résiduelle, reconstruits sous une coupe basse | `work/alter-view-in-place-milestone-one` | fait le 2026-12-15 : essai à blanc de la bascule avant l'ombre, ombre supprimée par le meta après tout échec ou retour en arrière, fragments `RebuiltBelowLowCut` adoptés et `dropped_edges` acceptés (voir « Jalon 1 » plus bas) |
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs` | fait le 2026-12-15 pour les vues simples lues par des MV indépendantes : `ALTER VIEW … AS` et `CREATE OR REPLACE VIEW`, bascule atomique de plusieurs jobs, intention étendue ; les chaînes de MV à basculer sont refusées (voir plus bas) |
-| 6 à 8 | | à faire |
+| 6 à 9 | | à faire |
 
 **Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
 
