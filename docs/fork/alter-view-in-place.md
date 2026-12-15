@@ -362,7 +362,8 @@ stateDiagram-v2
     Ombre --> Rattrapage : snapshots lus
     Rattrapage --> Bascule : ombre à jour
     Bascule --> Nettoyage : époque committée
-    Bascule --> Rattrapage : crash avant commit
+    Bascule --> Annule : crash avant le commit de l'époque B
+    Bascule --> Nettoyage : crash après, la reprise finit
     Nettoyage --> [*]
     Ombre --> Annule : CANCEL
     Rattrapage --> Annule : CANCEL
@@ -374,7 +375,7 @@ stateDiagram-v2
 | Planification | Replanification avec gabarit, appariement, propagation, coupes, verrou DDL sur les objets touchés. | oui |
 | Ombre | Les fragments de la zone recalculée sont créés à côté des anciens, avec leurs propres tables d'état. Ils lisent les coupes basses et écrivent le staging de chaque coupe haute. Les tables réutilisables d'un fragment modifié sont copiées dans l'ombre. Les anciens fragments continuent de servir lectures et consommateurs. | oui : on supprime l'ombre |
 | Rattrapage | L'ombre consomme les changements des coupes basses jusqu'à suivre les barrières vivantes. | oui |
-| Bascule | Une seule époque, ouverte par la barrière `B` et close par `B+1`, toutes deux des checkpoints. Les anciens fragments modifiés s'arrêtent. L'ombre est adoptée par les jobs concernés. Chaque coupe haute est réconciliée, et l'aval absorbe tout le différentiel. Le catalogue et tous les états sont committés ensemble avec `B+1`. | non une fois committée. Un crash avant le commit ramène à l'état d'avant `B`, et la bascule est relancée. |
+| Bascule | Une seule époque, ouverte par la barrière `B` et close par `B+1`, toutes deux des checkpoints. Les anciens fragments modifiés s'arrêtent. L'ombre est adoptée par les jobs concernés. Chaque coupe haute est réconciliée, et l'aval absorbe tout le différentiel. Le commit du catalogue, persisté comme intention avant `B`, est appliqué après le commit Hummock de `B+1`. | non une fois l'époque `B` committée : une reprise finit alors la bascule. Un crash avant ce commit ramène à l'état d'avant `B` (section 14.3, lot 4b), et l'`ALTER` est à relancer. |
 | Nettoyage | Suppression des stagings, des tables d'état abandonnées et des change logs temporaires. | sans objet |
 
 ### 6.2 Époque de bascule
@@ -921,6 +922,7 @@ Les décisions déjà prises sont en section 1.
 | 1. Ombre | `work/alter-view-in-place-shadow` | fait le 2026-12-14 avec une seule coupe haute, tests locaux verts (voir plus bas) ; suites complètes et clippy à passer sur `check/**` |
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | fait le 2026-12-14 : audit, compaction du sink avec débordement (réglage désactivé par défaut), MaterializedExprs borné ; tests unitaires locaux verts (voir 14.5). La moitié reprise (crash pendant la bascule) vient après le lot 3 |
 | 3. Bascule | `work/alter-view-in-place-switch`, puis `work/alter-view-in-place-intra-fragment` | tranche verticale faite le 2026-12-14 : bascule en deux barrières quand la coupe haute est une arête hash entre fragments. Complétée le 2026-12-15 : coupe à l'intérieur d'un fragment ou sur une arête `NoShuffle` (fragment du consommateur reconstruit), mise à jour de la seule définition quand le plan ne change pas ; tests unitaires et SLT locaux verts (voir plus bas) ; suites complètes à passer sur `check/**` |
+| 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery` | fait le 2026-12-15 : intention persistée avant `B`, avancée ou retour en arrière à la reprise selon les époques committées dans Hummock (voir plus bas) |
 | 5 à 8 | | à faire |
 
 **Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
@@ -1203,25 +1205,130 @@ Ce qui reste pour le jalon 1 :
 
 - Fragments `RebuiltBelowLowCut` et `dropped_edges` (rebrancher ou garder les reconstruits) :
   toujours refusés proprement.
-- Annulation pendant la bascule elle-même : seule l'annulation de l'ombre en création est
-  testée ; `Ctrl-C` pendant les deux barrières n'est pas géré à part.
+- Annulation pendant la bascule elle-même : traitée par le lot 4b (la bascule se termine ou
+  est défaite par une reprise, voir plus bas).
 - Vérifier, avant de construire l'ombre, les refus structurels de la bascule (aujourd'hui
   calculés par le meta après le rattrapage de l'ombre, qui est alors supprimée).
 - Passer les suites complètes et clippy sur `check/**`.
 
-Ce qui reste pour le lot 4b (crash pendant la bascule) :
+**Lot 4b, reprise pendant la bascule** (2026-12-15 ;
+[alter_in_place.rs (catalogue)](../../src/meta/src/controller/alter_in_place.rs),
+[alter_in_place.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_in_place.rs),
+`resolve_alter_in_place_switches` appelé au début des deux rechargements de
+[recovery.rs](../../src/meta/src/barrier/context/recovery.rs)) :
 
-- Fenêtre entre le commit Hummock de `B` (ou `B+1`) et l'écriture du catalogue : une
-  reprise recharge l'ancienne forme (vue avec ses anciens fragments, ombre intacte) alors que
-  les tables des fragments remplacés et du staging n'ont plus été écrites après `B`. Même
-  classe de course que le replace job d'upstream, mais ici les anciennes tables ont perdu une
-  époque. Il faut persister l'intention avant `B` ou rejouer la bascule à la reprise.
-- Le fragment `R` n'est pas persisté : un crash entre `B` et `B+1` perd la fusion en cours.
-- Fragment reconstruit : même fenêtre. Ses nouveaux acteurs n'existent qu'en mémoire jusqu'au
-  commit du catalogue ; une reprise avant ce commit recharge l'ancien nœud, dont le sous-arbre
-  retiré a perdu une époque d'écritures (tables du sous-arbre non écrites après `B`).
-- Si `B+1` échoue après `B`, le graphe en mémoire garde `R` sans catalogue correspondant ;
-  la reprise suivante recharge l'ancienne forme (même fenêtre que ci-dessus).
+- **Constat de départ.** Ce que Hummock committe à chaque barrière décide de la forme valide :
+  - la barrière `B` (époque fermée `P`, époque ouverte `B`) arrête les fragments remplacés, le
+    staging et les anciens acteurs d'un fragment reconstruit. Ils écrivent encore l'époque `P`,
+    et leurs tables sont committées à `P` (`collect_base_info` avant
+    `post_apply_remove_fragments`). Tant que l'époque `B` n'est pas committée, **toutes** les
+    tables de l'ancienne forme (vue, ombre, staging, aval) sont committées jusqu'à la même
+    époque, et l'ancienne forme y est entièrement cohérente : un retour en arrière est exact ;
+  - la barrière `B+1` committe l'époque `B` : le différentiel absorbé par l'aval, les tables des
+    fragments adoptés, la vue. Les tables supprimées n'en font plus partie et restent à `P`. Dès
+    ce commit, seule la nouvelle forme est cohérente. Avant ce lot, une reprise dans cette
+    fenêtre rechargeait l'ancienne forme avec des tables à deux époques différentes : la
+    vérification « même époque committée pour toutes les tables d'un job » de la reprise
+    (`resolve_jobs_committed_epoch`) faisait alors tomber le meta en boucle, au mieux.
+- **Choix : intention persistée avant `B` (option a), décision par Hummock à la reprise.** Le
+  commit du catalogue (`AlterInPlaceCatalogSwitch`) est écrit, avant la barrière `B`, dans le
+  nœud `Materialize` du fragment de staging de l'ombre (champ fork
+  `MaterializeNode.alter_in_place_switch_intent = 300`, message `AlterInPlaceSwitchIntent`).
+  Pas de table nouvelle, donc pas de migration propre au fork dans le meta store ; un binaire
+  upstream ignorerait le champ. L'intention disparaît soit avec le fragment de staging, dans la
+  transaction même du commit du catalogue, soit par un retour en arrière qui efface le champ.
+  À la reprise, avant toute lecture du catalogue (reprise globale, reprise d'une base, démarrage
+  du meta), chaque intention est tranchée par `alter_in_place_switch_outcome` en comparant les
+  époques committées de la table de la vue et de la table de staging :
+  égales → retour en arrière (intention effacée, l'ombre reste et l'ancienne forme repart) ;
+  vue en avance → avancée (le commit du catalogue est appliqué, les tables supprimées sont
+  désenregistrées de Hummock, la reprise charge la nouvelle forme). Tout autre état (table
+  absente, vue en retard) est une erreur, jamais une supposition. Les deux tables sont
+  committées par chaque checkpoint jusqu'à `B` (y compris avec les barrières sélectives, qui
+  committent virtuellement toutes les tables), et pendant la reprise aucune époque de la base
+  n'est committée : la décision est définitive.
+- **Pourquoi pas l'option b** (catalogue committé avec `B`, fusion rejouée) : les deux stores ne
+  sont pas atomiques entre eux, il faudrait de toute façon un marqueur persistant ; et rejouer la
+  fusion demandait de réinstaller `R` pendant la reprise, avec les acteurs de l'ancien staging.
+  Le retour en arrière n'a besoin de rien, l'avancée seulement de l'intention.
+- **Côté instruction** (`alter_materialized_view_in_place`, dans une tâche lancée par le
+  contrôleur DDL, donc non interrompue par l'annulation du client) :
+  - le planificateur dit si une commande a été injectée
+    (`run_multiple_commands_reporting_injection`). Aucune : rien n'a tourné ni ne tournera,
+    l'intention est effacée et l'erreur renvoyée ;
+  - les deux barrières collectées : `notify_collected` n'arrive qu'après le commit Hummock de
+    `B+1`, l'époque `B` est donc committée et le catalogue est committé ici
+    (`commit_alter_in_place_switch`). Si une reprise l'a déjà fait, rien à faire ; si la
+    transaction échoue, le graphe en mémoire a la nouvelle forme et le catalogue l'ancienne :
+    l'instruction demande une reprise, qui avance ;
+  - toute autre erreur (barrière qui échoue, commit qui échoue après Hummock) est suivie d'une
+    reprise, qui tranche ; l'instruction attend que l'intention ait disparu (une reprise est
+    demandée si elle est encore là après 60 s), puis que le cluster tourne, et rend le résultat :
+    succès si l'ombre a disparu (avancée), erreur « rolled back » sinon. Le frontend supprime
+    alors l'ombre, comme pour un refus.
+- **Étape finish après install.** Une étape finish qui ne peut pas tourner alors que `R` tourne
+  ne se contente plus d'un refus silencieux, qui aurait laissé `R` en mémoire et des époques
+  committées sans catalogue correspondant : elle fait échouer la barrière
+  (`AlterInPlaceSwitchRefusal::Failed`), donc une reprise. Sans `R` (install refusé ou défait
+  par une reprise), le refus reste silencieux.
+- **Fenêtres et traitement :**
+
+  | Moment du crash ou de l'échec | État Hummock | Issue |
+  |---|---|---|
+  | avant l'écriture de l'intention | rien de changé | refus, ombre supprimée par le frontend |
+  | intention écrite, `B` non injectée | toutes les tables à la même époque | retour en arrière (par l'instruction, ou par la reprise) |
+  | `B` injectée, `P` committée ou non, `B+1` non committée (crash d'un nœud de calcul, échec de `B+1`, `Ctrl-C` côté client sans effet) | toutes à la même époque, au plus `P` | retour en arrière : fusion perdue, ancienne forme complète à `P` |
+  | `B+1` committée, catalogue non écrit (crash du meta, échec de la transaction, échec d'un post-traitement après le commit) | vue à `B`, staging à `P` | avancée par la reprise |
+  | catalogue écrit, tables non encore désenregistrées | intention absente | rien à trancher ; la purge de la reprise globale (ou le désenregistrement idempotent) nettoie |
+
+- **Annulation.** Le contrôleur DDL exécute la bascule dans une tâche à part : un `Ctrl-C`
+  pendant les deux barrières n'interrompt rien, la bascule se termine (avancée) ou est défaite
+  par une reprise. Côté frontend, l'instruction annulée ne supprime pas l'ombre après un retour
+  en arrière : il faut la supprimer à la main (`DROP MATERIALIZED VIEW <vue>__alter_in_place_shadow`).
+  Après un redémarrage du meta pendant la bascule, l'instruction échoue (connexion perdue) ; si
+  la reprise a avancé, la suppression de l'ombre échoue et le message invite à vérifier la
+  définition par `SHOW CREATE MATERIALIZED VIEW`.
+- **Injection de pannes pour les tests.** Variable de session `alter_in_place_test_failure`
+  (transmise au meta dans `AlterMaterializedViewInPlace.test_failure`, honorée par les seules
+  constructions de débogage, refusée sinon) : `before_install` (intention écrite puis reprise
+  demandée sans barrière), `between_barriers` (l'étape finish fait échouer sa barrière),
+  `before_catalog_commit` (les deux barrières committées, reprise demandée au lieu du commit du
+  catalogue), `hang_before_catalog_commit` (même point, l'instruction ne rend jamais la main :
+  pour un test qui redémarre tout le cluster).
+- **Tests.** Unitaires : `alter_in_place_switch_outcome` (avancée, retour, états impossibles),
+  aller-retour de l'intention par ses octets (consommateur gardé et reconstruit), intention
+  lue dans le seul `Materialize` racine (`cargo test -p risingwave_meta --lib
+  controller::alter_in_place`) ; empreinte qui ignore l'intention (`alter_plan_diff`).
+  SLT [switch_recovery.slt](../../e2e_test/streaming/alter_in_place/switch_recovery.slt) :
+  pour un filtre sous une jointure (consommateur gardé), un filtre sous la table de la vue
+  (fragment reconstruit) et une table `datagen` qui reçoit des lignes pendant la bascule, chaque
+  point de panne, puis contenu de la vue et de tout l'aval identique (multiplicités comprises) à
+  l'aval recréé avec l'ancienne définition après un retour en arrière, avec la nouvelle après une
+  avancée, avant et après de nouvelles écritures ; nouvelle modification en place après une
+  bascule finie par la reprise.
+- **Résultats locaux (2026-12-15).** 30 tests `alter_plan_diff`, 3 tests
+  `controller::alter_in_place` ; `switch.slt`, `shadow.slt` et `switch_recovery.slt` verts sur un
+  nœud. Les sept points de panne de `switch_recovery.slt` donnent l'issue attendue (journaux du
+  meta : trois avancées, quatre retours en arrière) ; l'échec de l'étape finish passe par la
+  reprise d'une seule base (`per_database_isolation`), les autres par une reprise globale.
+  Redémarrage complet (profil local avec meta sqlite et stockage sur disque) : `ALTER` bloqué par
+  `hang_before_catalog_commit`, écritures dans la nouvelle forme, `risedev k` puis `risedev d` :
+  le démarrage du meta avance la bascule, et la vue comme l'aval sont identiques à l'aval recréé
+  après de nouvelles écritures.
+- **Point découvert en test.** Après une avancée faite par une reprise, la version de notification
+  courante peut être celle d'un mapping de service envoyé par la reprise, qui ne fait pas avancer
+  la version du catalogue des frontends : l'instruction attendait alors indéfiniment. Elle rend
+  maintenant la version d'une notification de catalogue de la vue
+  (`alter_in_place_notify_view`).
+
+Limites et suites du lot 4b :
+
+- Les reprises sont simulées dans le même processus meta (reprise ad hoc), sauf le test manuel
+  de redémarrage complet avec `hang_before_catalog_commit`. Un test de simulation (madsim) qui
+  tue le meta ou un nœud de calcul aux mêmes points reste à écrire.
+- Après un retour en arrière, l'ombre reste en place si l'instruction a été annulée ou si le
+  meta a redémarré ; une nouvelle modification de la vue est refusée tant qu'elle existe.
+- Le retour en arrière perd le rattrapage de l'ombre ; il faut relancer l'`ALTER`.
 
 ### 14.4 Lot 0 : ce qui est en place
 
