@@ -923,7 +923,8 @@ Les décisions déjà prises sont en section 1.
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | fait le 2026-12-14 : audit, compaction du sink avec débordement (réglage désactivé par défaut), MaterializedExprs borné ; tests unitaires locaux verts (voir 14.5). La moitié reprise (crash pendant la bascule) vient après le lot 3 |
 | 3. Bascule | `work/alter-view-in-place-switch`, puis `work/alter-view-in-place-intra-fragment` | tranche verticale faite le 2026-12-14 : bascule en deux barrières quand la coupe haute est une arête hash entre fragments. Complétée le 2026-12-15 : coupe à l'intérieur d'un fragment ou sur une arête `NoShuffle` (fragment du consommateur reconstruit), mise à jour de la seule définition quand le plan ne change pas ; tests unitaires et SLT locaux verts (voir plus bas) ; suites complètes à passer sur `check/**` |
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery` | fait le 2026-12-15 : intention persistée avant `B`, avancée ou retour en arrière à la reprise selon les époques committées dans Hummock (voir plus bas) |
-| 5 à 8 | | à faire |
+| 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs` | fait le 2026-12-15 pour les vues simples lues par des MV indépendantes : `ALTER VIEW … AS` et `CREATE OR REPLACE VIEW`, bascule atomique de plusieurs jobs, intention étendue ; les chaînes de MV à basculer sont refusées (voir plus bas) |
+| 6 à 8 | | à faire |
 
 **Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
 
@@ -1351,6 +1352,115 @@ Limites et suites du lot 4b :
 - Après un retour en arrière, l'ombre reste en place si l'instruction a été annulée ou si le
   meta a redémarré ; une nouvelle modification de la vue est refusée tant qu'elle existe.
 - Le retour en arrière perd le rattrapage de l'ombre ; il faut relancer l'`ALTER`.
+
+**Lot 5, entre jobs et vues simples** (2026-12-15 ;
+[alter_view_in_place.rs (frontend)](../../src/frontend/src/handler/alter_view_in_place.rs),
+[alter_view_in_place.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_view_in_place.rs),
+[alter_view_in_place.rs (catalogue)](../../src/meta/src/controller/alter_view_in_place.rs)) :
+
+- **Ce qui existait déjà entre jobs.** Quand une MV modifiée garde la signature de sa sortie, le
+  différentiel traverse son `Materialize` et les MV en aval l'absorbent dans l'époque de bascule,
+  par leurs scans : rien à replanifier. Le lot 5 ajoute ce qui demande de modifier **plusieurs
+  jobs en une opération** : une vue simple lue par plusieurs MV.
+- **Point d'entrée.** Avec `alter_in_place`, `ALTER VIEW v AS …` et `CREATE OR REPLACE VIEW v
+  AS …` (vue existante ; sinon la vue est créée normalement) passent par le nouveau gestionnaire.
+  Variable désactivée : comportement d'upstream, les deux instructions restent « not yet
+  implemented ».
+- **Déroulé côté frontend.**
+  1. La nouvelle requête de `v` est planifiée (validation, dépendances, colonnes), comme un
+     `CREATE VIEW`.
+  2. Les lecteurs de `v` sont lus dans les dépendances d'objets du catalogue. Une MV qui lit `v`
+     par d'autres vues simples dépend directement de `v` (la liaison d'une vue enregistre toutes
+     les vues traversées). Toute autre sorte de lecteur (sink, index…) fait refuser l'instruction.
+  3. Chaque MV lectrice est replanifiée avec sa propre définition, `v` étant liée avec sa
+     nouvelle définition : variable de session interne `view_definition_overrides`, lue par le
+     binder (`resolve_view_relation`) le temps de la planification, puis vidée. La définition
+     textuelle des MV ne change pas : elle nomme `v`.
+  4. **Tous les refus de planification passent avant toute construction** : diff refusé, ombre
+     impossible, chaîne, colonnes de `v` changées alors qu'elle a des lecteurs, nouvelle requête qui
+     lit `v` ou un de ses lecteurs, MV en création, modification en place déjà en cours.
+  5. Une ombre par MV dont le plan change, construites l'une après l'autre (premier plan). Un échec
+     supprime les ombres déjà construites.
+  6. Un seul appel au nouveau RPC `AlterViewInPlace` : la nouvelle `v`, ses dépendances, et pour
+     chaque MV son nouveau plan, ses dépendances et son ombre (absente si le plan est inchangé).
+     Si le meta refuse ou que la bascule est défaite par une reprise, le frontend supprime toutes
+     les ombres et rien n'a changé.
+- **Choix : une seule bascule atomique pour tous les jobs** (une paire `B` / `B+1`), et non une
+  suite de bascules. `AlterInPlaceSwitchStep::Install` et `Finish` portent désormais une liste de
+  plans. Chaque plan est pré-appliqué, les infos de base sont collectées une seule fois, puis
+  chaque plan est post-appliqué ; les mutations s'additionnent (`merge_update_mutation`).
+  `check_alter_in_place_plans_disjoint` vérifie que les plans touchent des jobs et des fragments
+  disjoints, y compris les voisins d'un consommateur reconstruit. Pourquoi :
+  - une suite de bascules laisse, entre deux, une MV calculée avec la nouvelle `v` alors que le
+    catalogue a l'ancienne, ou l'inverse ; si une bascule suivante est refusée, il faudrait une
+    compensation (une autre modification en place, qui peut échouer elle aussi) ;
+  - la reprise du lot 4b se généralise sans code nouveau. Chaque intention est tranchée seule,
+    par les époques committées de sa vue et de son staging ; comme toutes les bascules passent
+    par les mêmes barrières d'une même base, Hummock committe leurs tables ensemble, et toutes
+    sont avancées ou toutes défaites. Les MV doivent donc être dans la base de `v`.
+- **Intention étendue.** La nouvelle définition de `v` (requête, colonnes, dépendances) et les
+  nouvelles dépendances des MV dont le plan ne change pas voyagent dans l'intention de la première
+  bascule (nouveau champ `AlterInPlaceSwitchIntent.view_update = 14`, message
+  `AlterInPlaceViewUpdate`). Elles sont donc committées dans la transaction du catalogue de cette
+  bascule, par l'instruction ou par la reprise qui avance. Quand aucune MV ne change de plan (ou
+  qu'aucune ne lit `v`), la mise à jour de `v` est committée seule, dans une transaction, sans
+  barrière.
+- **Côté meta**, sous le verrou de reschedule : `v` relue (nom, schéma, base inchangés) ; la liste
+  des lecteurs de `v` doit être exactement celle de la requête (aux ombres près), sinon refus (une
+  MV créée entre-temps est refusée) ; mêmes colonnes si `v` a des lecteurs ; chaque MV à plan
+  inchangé est revérifiée, chaque bascule replanifiée sur les fragments en place
+  (`plan_alter_in_place_switch`, extrait de la bascule d'une seule MV) avec ses refus en aval ;
+  refus d'une chaîne : un job d'une bascule ne doit pas être en aval d'une autre. Puis intentions
+  (toutes retirées si l'une ne peut pas être écrite), barrières, commits du catalogue l'un après
+  l'autre ; un échec au milieu passe par une reprise, qui avance les suivantes.
+- **Refus du lot 5** :
+  - **chaîne** : une MV à basculer qui lit (directement ou non) une autre MV à basculer. Son
+    ombre lirait l'ancienne version de la MV amont, et le différentiel de celle-ci arriverait en
+    plus pendant la bascule. Une suite de bascules dans l'ordre des dépendances n'est pas sûre
+    non plus (état intermédiaire incohérent, voir plus haut). Une MV aval dont le plan ne change
+    pas n'est pas une chaîne : elle absorbe le différentiel ;
+  - lecteur de `v` qui n'est ni une MV ni une vue simple ;
+  - changement des colonnes de `v` (noms ou types) quand elle a des lecteurs (le lot 6 traitera
+    les changements de signature) ; sans lecteur, la nouvelle requête est libre ;
+  - les refus de l'`ALTER MATERIALIZED VIEW` en place, pour chaque MV.
+- **Exemple 5.3.** Testé entre jobs : l'agrégat des ventes est sa propre MV
+  (`vw_sales_by_region`), lue par un scan (coupe basse par snapshot backfill), et `vw_a` est une
+  vue simple qui passe d'une ligne par client à une ligne par contrat actif. La bascule remplace
+  les trois fragments de `vw_b` sous son `Materialize`, reconstruit celui-ci sur sa table, et ni
+  l'agrégat des ventes ni la MV en aval ne redémarrent. La forme exacte de 5.3, agrégat dans la
+  même MV, place la coupe basse sur une table interne (`RebuiltBelowLowCut`) : elle reste refusée
+  par la bascule tant que ce cas n'est pas levé.
+- **Tests.** Unitaire : `check_alter_in_place_plans_disjoint` (`cargo test -p risingwave_meta
+  --lib alter_in_place`), aller-retour de l'intention avec `view_update`. SLT
+  [views.slt](../../e2e_test/streaming/alter_in_place/views.slt) : exemple 5.3 (acteurs de
+  l'agrégat des ventes et de l'aval inchangés, contenu identique à l'aval recréé, multiplicités
+  comprises, avant et après de nouvelles écritures) ; une vue lue par deux MV, dont une à travers
+  une autre vue simple, basculées par les mêmes barrières, aval inchangé ; texte seul (aucune
+  barrière, aucun acteur touché) ; refus (colonnes, cycle, chaîne, sink, `Changelog` en aval d'une
+  des deux MV refusé par le meta après construction des ombres : ombres supprimées, rien
+  changé) ; reprise : échec de l'étape finish (les deux défaites) et crash avant le commit du
+  catalogue (les deux avancées avec la nouvelle `v`) ; insertions continues d'une table `datagen`
+  pendant la construction des ombres et la bascule ; vue sans lecteur ; `CREATE OR REPLACE VIEW`
+  qui crée ; variable désactivée.
+
+- **Résultats locaux (2026-12-15).** 30 tests `alter_plan_diff`, 4 tests `alter_in_place` du
+  meta ; `views.slt`, `switch.slt`, `shadow.slt` et `switch_recovery.slt` verts sur un nœud ;
+  clippy sans avertissement (`--tests -D warnings`) sur le meta, son service, le frontend, le
+  client RPC et le stream. Aucune variable de session nouvelle.
+
+Limites et suites du lot 5 :
+
+- Chaînes de MV à basculer : refusées. Pistes : ombre aval qui lit le staging de l'ombre amont
+  et ne reçoit pas le différentiel amont pendant la bascule, ou lot 7 (transactions DDL).
+- Sinks et index qui lisent `v` : refusés.
+- Les ombres sont construites l'une après l'autre ; un `Ctrl-C` pendant la construction laisse
+  les ombres déjà construites (à supprimer à la main, comme après un retour en arrière annulé).
+- Les MV sont replanifiées avec le `search_path` de la session courante, comme l'`ALTER
+  MATERIALIZED VIEW` d'upstream : un nom non qualifié pourrait se résoudre autrement qu'à la
+  création.
+- Une MV créée sur `v` entre la vérification du meta et le commit ne serait pas basculée
+  (question ouverte 5 de la section 13) : la vérification se fait sous le verrou de reschedule,
+  qui ne bloque pas les créations.
 
 ### 14.4 Lot 0 : ce qui est en place
 
