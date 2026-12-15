@@ -63,7 +63,11 @@ pub struct AlterInPlaceCatalogSwitch {
     pub dropped_table_ids: Vec<TableId>,
     pub producer_fragment: FragmentId,
     pub consumer_fragment: FragmentId,
-    pub old_producer_fragment: FragmentId,
+    /// The replaced fragment that fed a kept consumer, whose `Merge` is rewritten.
+    pub old_producer_fragment: Option<FragmentId>,
+    /// A rebuilt consumer: its new node, state tables, fragment type mask, and the fragments
+    /// whose edges to it are removed (they only fed the subtree below the cut).
+    pub rebuilt_consumer: Option<(PbStreamNode, Vec<TableId>, i32, Vec<FragmentId>)>,
     /// Edge from the producer to the consumer.
     pub high_cut: DownstreamFragmentRelation,
 }
@@ -90,6 +94,7 @@ impl CatalogController {
             producer_fragment,
             consumer_fragment,
             old_producer_fragment,
+            rebuilt_consumer,
             high_cut,
         } = switch;
         let view_table_id = view_job_id.as_mv_table_id();
@@ -189,67 +194,77 @@ impl CatalogController {
             )));
         }
 
-        // 3. The consumer reads the producer.
-        let consumer_node: StreamNode = Fragment::find_by_id(consumer_fragment)
-            .select_only()
-            .column(fragment::Column::StreamNode)
-            .into_tuple()
-            .one(&txn)
-            .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found("fragment", consumer_fragment))?;
-        let mut consumer_node = consumer_node.to_protobuf();
-        let mut replaced_merges = 0;
-        visit_stream_node_mut(&mut consumer_node, |body| {
-            if let PbNodeBody::Merge(m) = body
-                && m.upstream_fragment_id == old_producer_fragment
-            {
-                m.upstream_fragment_id = producer_fragment;
-                replaced_merges += 1;
+        // 3. The consumer reads the producer: a kept consumer gets its `Merge` rewritten, a
+        //    rebuilt consumer gets its new node, without the subtree below the cut.
+        match rebuilt_consumer {
+            Some((node, state_table_ids, fragment_type_mask, removed_upstreams)) => {
+                FragmentRelation::delete_many()
+                    .filter(
+                        fragment_relation::Column::TargetFragmentId
+                            .eq(consumer_fragment)
+                            .and(
+                                fragment_relation::Column::SourceFragmentId
+                                    .is_in(removed_upstreams),
+                            ),
+                    )
+                    .exec(&txn)
+                    .await?;
+                Fragment::update(fragment::ActiveModel {
+                    fragment_id: Set(consumer_fragment),
+                    stream_node: Set(StreamNode::from(&node)),
+                    state_table_ids: Set(state_table_ids.into()),
+                    fragment_type_mask: Set(fragment_type_mask),
+                    ..Default::default()
+                })
+                .exec(&txn)
+                .await?;
             }
-        });
-        if replaced_merges != 1 {
-            return Err(MetaError::from(anyhow::anyhow!(
-                "fragment {consumer_fragment} has {replaced_merges} inputs from fragment \
-                 {old_producer_fragment}, expected 1"
-            )));
+            None => {
+                let old_producer_fragment = old_producer_fragment.ok_or_else(|| {
+                    MetaError::from(anyhow::anyhow!(
+                        "the kept consumer {consumer_fragment} has no old producer"
+                    ))
+                })?;
+                let consumer_node: StreamNode = Fragment::find_by_id(consumer_fragment)
+                    .select_only()
+                    .column(fragment::Column::StreamNode)
+                    .into_tuple()
+                    .one(&txn)
+                    .await?
+                    .ok_or_else(|| {
+                        MetaError::catalog_id_not_found("fragment", consumer_fragment)
+                    })?;
+                let mut consumer_node = consumer_node.to_protobuf();
+                let mut replaced_merges = 0;
+                visit_stream_node_mut(&mut consumer_node, |body| {
+                    if let PbNodeBody::Merge(m) = body
+                        && m.upstream_fragment_id == old_producer_fragment
+                    {
+                        m.upstream_fragment_id = producer_fragment;
+                        replaced_merges += 1;
+                    }
+                });
+                if replaced_merges != 1 {
+                    return Err(MetaError::from(anyhow::anyhow!(
+                        "fragment {consumer_fragment} has {replaced_merges} inputs from fragment \
+                         {old_producer_fragment}, expected 1"
+                    )));
+                }
+                Fragment::update(fragment::ActiveModel {
+                    fragment_id: Set(consumer_fragment),
+                    stream_node: Set(StreamNode::from(&consumer_node)),
+                    ..Default::default()
+                })
+                .exec(&txn)
+                .await?;
+            }
         }
-        Fragment::update(fragment::ActiveModel {
-            fragment_id: Set(consumer_fragment),
-            stream_node: Set(StreamNode::from(&consumer_node)),
-            ..Default::default()
-        })
-        .exec(&txn)
-        .await?;
         let relations: FragmentDownstreamRelation =
             [(producer_fragment, vec![high_cut])].into_iter().collect();
         insert_fragment_relations(&txn, &relations).await?;
 
         // 4. The new definition and dependencies of the view.
-        Table::update(table::ActiveModel {
-            table_id: Set(view_table_id),
-            definition: Set(definition),
-            ..Default::default()
-        })
-        .exec(&txn)
-        .await?;
-        ObjectDependency::delete_many()
-            .filter(object_dependency::Column::UsedBy.eq(view_oid))
-            .exec(&txn)
-            .await?;
-        let dependencies: Vec<_> = dependencies
-            .into_iter()
-            .filter(|oid| *oid != view_oid && *oid != shadow_oid)
-            .map(|oid| object_dependency::ActiveModel {
-                oid: Set(oid),
-                used_by: Set(view_oid),
-                ..Default::default()
-            })
-            .collect();
-        if !dependencies.is_empty() {
-            ObjectDependency::insert_many(dependencies)
-                .exec(&txn)
-                .await?;
-        }
+        update_definition_in_txn(&txn, view_job_id, definition, dependencies, shadow_oid).await?;
 
         // Catalogs to notify: the view and the adopted tables.
         let updated_ids: Vec<TableId> = adopted_table_ids
@@ -286,7 +301,13 @@ impl CatalogController {
                 .chain([staging_fragment])
                 .collect(),
         );
-        notification_manager.notify_serving_fragment_mapping_update(adopted_fragments.clone());
+        notification_manager.notify_serving_fragment_mapping_update(
+            adopted_fragments
+                .iter()
+                .copied()
+                .chain([consumer_fragment])
+                .collect(),
+        );
 
         self.notify_users_update(user_infos).await;
         self.notify_frontend(
@@ -353,5 +374,84 @@ impl CatalogController {
             }
         }
         Ok(result)
+    }
+}
+
+/// Sets the definition and the dependencies of the view `view_job_id`. `excluded` (the shadow
+/// job, about to be dropped) is never recorded as a dependency.
+async fn update_definition_in_txn(
+    txn: &sea_orm::DatabaseTransaction,
+    view_job_id: JobId,
+    definition: String,
+    dependencies: HashSet<ObjectId>,
+    excluded: ObjectId,
+) -> MetaResult<()> {
+    let view_oid = view_job_id.as_object_id();
+    Table::update(table::ActiveModel {
+        table_id: Set(view_job_id.as_mv_table_id()),
+        definition: Set(definition),
+        ..Default::default()
+    })
+    .exec(txn)
+    .await?;
+    ObjectDependency::delete_many()
+        .filter(object_dependency::Column::UsedBy.eq(view_oid))
+        .exec(txn)
+        .await?;
+    let dependencies: Vec<_> = dependencies
+        .into_iter()
+        .filter(|oid| *oid != view_oid && *oid != excluded)
+        .map(|oid| object_dependency::ActiveModel {
+            oid: Set(oid),
+            used_by: Set(view_oid),
+            ..Default::default()
+        })
+        .collect();
+    if !dependencies.is_empty() {
+        ObjectDependency::insert_many(dependencies)
+            .exec(txn)
+            .await?;
+    }
+    Ok(())
+}
+
+impl CatalogController {
+    /// Sets the definition and the dependencies of a view whose plan does not change (an
+    /// in-place alteration with nothing to recompute), and notifies the frontends.
+    pub async fn alter_in_place_update_definition(
+        &self,
+        view_job_id: JobId,
+        definition: String,
+        dependencies: HashSet<ObjectId>,
+    ) -> MetaResult<NotificationVersion> {
+        let view_oid = view_job_id.as_object_id();
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        update_definition_in_txn(&txn, view_job_id, definition, dependencies, view_oid).await?;
+        let (table, obj) = Table::find_by_id(view_job_id.as_mv_table_id())
+            .find_also_related(Object)
+            .one(&txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("table", view_job_id))?;
+        let job = streaming_job::Entity::find_by_id(table.job_id())
+            .one(&txn)
+            .await?;
+        let object = PbObject {
+            object_info: Some(PbObjectInfo::Table(
+                ObjectModel(table, obj.unwrap(), job).into(),
+            )),
+        };
+        txn.commit().await?;
+        drop(inner);
+        let version = self
+            .notify_frontend(
+                NotificationOperation::Update,
+                NotificationInfo::ObjectGroup(PbObjectGroup {
+                    objects: vec![object],
+                    dependencies: vec![],
+                }),
+            )
+            .await;
+        Ok(version)
     }
 }

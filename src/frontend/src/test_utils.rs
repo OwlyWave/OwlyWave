@@ -348,7 +348,7 @@ impl CatalogWriter for MockCatalogWriter {
         &self,
         _table: PbTable,
         _graph: StreamFragmentGraph,
-        _shadow_job_id: JobId,
+        _shadow_job_id: Option<JobId>,
         _dependencies: HashSet<ObjectId>,
     ) -> Result<()> {
         unreachable!()

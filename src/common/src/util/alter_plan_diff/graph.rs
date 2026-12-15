@@ -57,6 +57,11 @@ pub(super) struct DispatchSig {
     pub output_mapping: Vec<u8>,
 }
 
+/// Identity of the `Merge` node that a switch-over installs in place of a chain of operators of
+/// one fragment, when it rebuilds the fragment of the consumer of a high cut (see
+/// [`super::RebuiltConsumer`]). The fingerprints treat that edge as a chain.
+pub const CHAIN_MERGE_IDENTITY: &str = "MergeExecutor (in place of a chain)";
+
 /// Signature of an edge between two operators: the properties of the stream that the consumer
 /// was planned on (section 4.2 of the design). Column names are not included: operators of
 /// one job refer to columns by position.
@@ -266,9 +271,13 @@ impl Builder<'_> {
         for (i, child) in node.input.iter().enumerate() {
             if let Some((upstream, dispatch)) = self.edges.edge_of(fragment_id, child)? {
                 self.pending.push((idx, i, upstream));
+                // An exchange installed by a switch-over in place of a chain carries the same
+                // stream as the chain it replaced, to a consumer whose state is partitioned
+                // the same way: it matches the chain of the plan.
+                let dispatch = (child.identity != CHAIN_MERGE_IDENTITY).then_some(dispatch);
                 inputs.push(OpInput {
                     from: usize::MAX,
-                    edge: EdgeSig::from_node(child, Some(dispatch)),
+                    edge: EdgeSig::from_node(child, dispatch),
                     chained: false,
                 });
             } else {

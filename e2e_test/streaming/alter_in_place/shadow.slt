@@ -2,8 +2,8 @@
 # docs/fork/alter-view-in-place.md): the recomputed fragments are built next to the running ones,
 # with a staging table in the format of the stored copy of the high cut. `alter_in_place_keep_shadow`
 # keeps it as `<view>__alter_in_place_shadow`, without switch-over. The switch-over itself is
-# tested in switch.slt: here it is refused (high cut on a NoShuffle edge), the shadow is dropped
-# and the statement fails.
+# tested in switch.slt: here it is refused (a downstream changelog cannot absorb the diff in one
+# epoch), the shadow is dropped and the statement fails.
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
@@ -39,10 +39,17 @@ select count(*) from mv_filter;
 ######## Refused switch-over: the shadow is built, then dropped, and the view is unchanged.
 
 statement ok
+create materialized view mv_filter_changelog as
+with c as changelog from mv_filter select k, changelog_op from c;
+
+statement ok
 set alter_in_place = true;
 
-statement error the high cut is on a NoShuffle edge
+statement error Changelog keeps the chunks of an epoch until the barrier
 alter materialized view mv_filter as select k, a from t1 where a > 300;
+
+statement ok
+drop materialized view mv_filter_changelog;
 
 query T
 select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
@@ -64,9 +71,14 @@ public.mv_filter CREATE MATERIALIZED VIEW mv_filter AS SELECT k, a FROM t1 WHERE
 statement error changing the output signature is not supported yet
 alter materialized view mv_filter as select k, a::bigint as a from t1 where a > 300;
 
-# The same plan: nothing to recompute.
-statement error nothing to recompute
+# The same plan: nothing to recompute, only the definition is updated (switch.slt).
+statement ok
 alter materialized view mv_filter as select k, a from t1 where a > 100;
+
+query TT
+show create materialized view mv_filter;
+----
+public.mv_filter CREATE MATERIALIZED VIEW mv_filter AS SELECT k, a FROM t1 WHERE a > 100
 
 ######## Shadow kept for inspection: high cut on the table of the view.
 
@@ -279,27 +291,49 @@ select count(*) from mv_filter where a = 1000;
 ----
 1
 
-statement error the high cut is on a NoShuffle edge
+# The filter is chained under the `Materialize`: the switch-over rebuilds the fragment of the
+# view (switch.slt), whose contents are then those of the new definition.
+statement ok
 alter materialized view mv_filter as select k, a from t1 where a > 300;
+
+query BI
+select (select count(*) from mv_filter) = (select count(*) from t1 where a > 300),
+       (select count(*) from mv_filter where a <= 300);
+----
+t 0
 
 ######## With the variable off, ALTER MATERIALIZED VIEW behaves as upstream.
 
 statement ok
 set alter_in_place = false;
 
+# After a switch-over that rebuilt a fragment, the view has one more fragment than its plan
+# (the recomputed filter feeds the rebuilt materialize through a hash exchange): the upstream
+# alteration, which requires the same fragments, refuses it and changes nothing.
+statement error graphs have different number of fragments
+alter materialized view mv_filter as select k, a from t1 where a > 100;
+
+query BI
+select (select count(*) from mv_filter) = (select count(*) from t1 where a > 300),
+       (select count(*) from mv_filter where a <= 300);
+----
+t 0
+
+# A view never switched in place.
 statement ok
-alter materialized view mv_filter as select k, a from t1 where a > 300;
+alter materialized view mv_join as
+select t1.k, t1.a, s.b from t1 join (select k, b from t2 where b > 300) s on t1.k = s.k;
 
 query TT
-show create materialized view mv_filter;
+show create materialized view mv_join;
 ----
-public.mv_filter CREATE MATERIALIZED VIEW mv_filter AS SELECT k, a FROM t1 WHERE a > 300
+public.mv_join CREATE MATERIALIZED VIEW mv_join AS SELECT t1.k, t1.a, s.b FROM t1 JOIN (SELECT k, b FROM t2 WHERE b > 300) AS s ON t1.k = s.k
 
 # Historical rows are not recomputed by the upstream alteration.
-query I
-select count(*) from mv_filter where a <= 300;
+query B
+select count(*) > 0 from mv_join where b <= 300;
 ----
-200
+t
 
 statement ok
 drop materialized view mv_join;

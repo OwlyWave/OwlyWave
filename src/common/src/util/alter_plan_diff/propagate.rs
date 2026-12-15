@@ -669,6 +669,15 @@ impl<'a> Ctx<'a> {
                         old_fragment_id: Some(old_fragment_id),
                         absorbs_diff,
                     },
+                    // Nothing to recompute: the plan is the plan in place, laid out in more
+                    // fragments (e.g. a chain replaced by an exchange by an earlier switch-over).
+                    [&old_fragment_id, ..] if diff.recomputed.is_empty() => {
+                        kept_old.extend(kept_old_fragments.iter().copied());
+                        FragmentStatus::Kept {
+                            old_fragment_id,
+                            absorbs_diff,
+                        }
+                    }
                     _ => {
                         diff.refusals.push(Refusal {
                             operator: None,

@@ -39,6 +39,8 @@ use risingwave_pb::stream_plan::{
 };
 
 use super::canonical::{canonical_table, canonicalize};
+use super::graph::CHAIN_MERGE_IDENTITY;
+use super::switch::shape;
 use super::*;
 use crate::catalog::{FragmentTypeFlag, FragmentTypeMask};
 
@@ -1432,7 +1434,16 @@ fn plan_switch(
     new: &PbStreamFragmentGraph,
     shadow_of: &PbStreamFragmentGraph,
 ) -> std::result::Result<SwitchPlan, ShadowRefusal> {
-    let job_table = mv_table(4);
+    plan_switch_with(old, new, shadow_of, mv_table(4))
+}
+
+/// [`plan_switch`] for a view whose table is `job_table`.
+fn plan_switch_with(
+    old: &PbStreamFragmentGraph,
+    new: &PbStreamFragmentGraph,
+    shadow_of: &PbStreamFragmentGraph,
+    job_table: PbTable,
+) -> std::result::Result<SwitchPlan, ShadowRefusal> {
     let deployed = deploy_for_test(old, Some(&job_table), 100, 1000);
     let shadow_diff = diff(old, &job_table, shadow_of, &job_table);
     let shadow = shadow_diff.build_shadow(shadow_of.clone(), &shadow_options(&job_table))?;
@@ -1461,7 +1472,8 @@ fn test_switch_filter_change_under_hash_join() {
     assert_eq!(plan.replaced_fragments, vec![102]);
     assert_eq!(plan.kept_fragments, vec![100, 101, 103]);
     assert_eq!(plan.consumer_fragment, 100);
-    assert_eq!(plan.old_producer_fragment, 102);
+    assert_eq!(plan.old_producer_fragment, Some(102));
+    assert!(plan.rebuilt_consumer.is_none());
     // Shadow: the scan and filter (local 0), the staging fragment (local 1).
     assert_eq!(plan.adopted_fragments, vec![200]);
     assert_eq!(plan.producer_fragment, 200);
@@ -1542,19 +1554,228 @@ fn test_switch_refuses_shadow_of_another_definition() {
 }
 
 /// The join of section 5.4 with the filter chained in the join fragment: the cut needs a
-/// `NoShuffle` insertion in the fragment of the join, whose kept part would have to be rebuilt.
+/// `NoShuffle` insertion in the fragment of the join, whose kept part (join and materialize) is
+/// rebuilt with new actors over the same state tables, reading the producer through a hash
+/// exchange on the distribution key of the right side of the join.
 #[test]
-fn test_switch_refuses_split_consumer() {
-    let err = plan_switch(
-        &join_over_filter(10),
-        &join_over_filter(20),
-        &join_over_filter(20),
-    )
-    .unwrap_err();
-    assert!(
-        err.0.contains("splits a fragment in place") || err.0.contains("NoShuffle"),
-        "{err}"
+fn test_switch_rebuilds_split_consumer() {
+    let old = join_over_filter(10);
+    let new = join_over_filter(20);
+    let plan = plan_switch(&old, &new, &new).unwrap();
+
+    // f0 (join) is rebuilt, f2 (scan of t2) is replaced, f1 and f3 are kept.
+    assert_eq!(plan.consumer_fragment, 100);
+    assert_eq!(plan.replaced_fragments, vec![102]);
+    assert_eq!(plan.kept_fragments, vec![101, 103]);
+    assert_eq!(plan.old_producer_fragment, None);
+    let rebuilt = plan.rebuilt_consumer.as_ref().unwrap();
+    assert_eq!(rebuilt.fragment_id, 100);
+    assert_eq!(rebuilt.upstream_fragments, vec![101]);
+    let mut mview = FragmentTypeMask::empty();
+    mview.add(FragmentTypeFlag::Mview);
+    assert_eq!(rebuilt.fragment_type_mask, u32::from(mview));
+
+    // The cut becomes a hash exchange on the join key of the right side.
+    assert_eq!(plan.high_cut_strategy.r#type(), DispatcherType::Hash);
+    assert_eq!(plan.high_cut_strategy.dist_key_indices, vec![0]);
+    assert_eq!(plan.staging_strategy.dist_key_indices, vec![0]);
+
+    // The rebuilt node: materialize <- join(merge f1, merge producer), same tables as in place.
+    let deployed = deploy_for_test(&old, Some(&mv_table(4)), 100, 1000);
+    let old_node = deployed.fragments[0].actors[0].node.as_ref().unwrap();
+    let node = &rebuilt.node;
+    assert_eq!(
+        shape(node),
+        vec!["Materialize", "HashJoin", "Merge", "Merge"]
     );
+    let join = &node.input[0];
+    let Some(NodeBody::Merge(right)) = join.input[1].node_body.as_ref() else {
+        panic!("the right input of the join is not a merge");
+    };
+    assert_eq!(
+        right.upstream_fragment_id.as_raw_id(),
+        plan.producer_fragment
+    );
+    assert_eq!(right.upstream_dispatcher_type(), DispatcherType::Hash);
+    assert_eq!(join.input[1].fields, old_node.input[0].input[1].fields);
+    assert_eq!(join.input[0], old_node.input[0].input[0]);
+    assert_eq!(join.node_body, old_node.input[0].node_body);
+    assert_eq!(node.node_body, old_node.node_body);
+
+    // The stored copy is the right side of the join, which stays; the scan state of the old
+    // fragment f2 and the staging table are dropped (the filter had no table).
+    let Some(NodeBody::HashJoin(join_body)) = join.node_body.as_ref() else {
+        panic!("not a join");
+    };
+    assert_eq!(
+        plan.stored_copy_table_id,
+        join_body.right_table.as_ref().unwrap().id.as_raw_id()
+    );
+    assert_eq!(plan.dropped_state_table_ids.len(), 2);
+    assert!(plan.dropped_state_table_ids.contains(&STAGING_TABLE_ID));
+}
+
+/// A filter chained directly under the `Materialize`: the materialize fragment is rebuilt, its
+/// table is the stored copy and stays.
+#[test]
+fn test_switch_rebuilds_materialize_over_filter() {
+    fn plan(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s = b.scan(T1, 4);
+        b.fragment(1, s);
+        let x = b.exchange(1, 0, DispatcherType::Hash, 4);
+        let filter = b.filter_gt(x, threshold);
+        let mat = b.materialize(filter);
+        b.fragment(0, mat);
+        b.build()
+    }
+    let switch = plan_switch(&plan(10), &plan(20), &plan(20)).unwrap();
+    assert_eq!(switch.consumer_fragment, 100);
+    assert_eq!(switch.replaced_fragments, vec![101]);
+    assert!(switch.kept_fragments.is_empty());
+    let rebuilt = switch.rebuilt_consumer.as_ref().unwrap();
+    assert_eq!(shape(&rebuilt.node), vec!["Materialize", "Merge"]);
+    assert_eq!(rebuilt.node.input[0].identity, CHAIN_MERGE_IDENTITY);
+    assert!(rebuilt.upstream_fragments.is_empty());
+    assert_eq!(switch.stored_copy_table_id, MV_TABLE_ID);
+    assert_eq!(switch.high_cut_strategy.r#type(), DispatcherType::Hash);
+}
+
+/// An aggregation change with its projection chained above it in the materialize fragment:
+/// the high cut is the result table of the aggregation (producer side), dropped after the
+/// reconciliation; the projection and the materialize are rebuilt.
+#[test]
+fn test_switch_rebuilds_projection_over_aggregate() {
+    let switch = plan_switch_with(
+        &agg_cut_on_producer_plan(None),
+        &agg_cut_on_producer_plan(Some(5)),
+        &agg_cut_on_producer_plan(Some(5)),
+        mv_table(2),
+    )
+    .unwrap();
+    assert_eq!(switch.consumer_fragment, 100);
+    assert_eq!(switch.replaced_fragments, vec![101]);
+    let rebuilt = switch.rebuilt_consumer.as_ref().unwrap();
+    assert_eq!(
+        shape(&rebuilt.node),
+        vec!["Materialize", "Project", "Merge"]
+    );
+    // The old aggregation result table is the stored copy, dropped with the old scan state
+    // and the staging table.
+    assert!(
+        switch
+            .dropped_state_table_ids
+            .contains(&switch.stored_copy_table_id)
+    );
+    assert_eq!(switch.dropped_state_table_ids.len(), 3);
+}
+
+/// After a switch-over that rebuilt the materialize fragment, the view in place has a hash
+/// exchange, marked as replacing a chain, where the plan chains the filter under the
+/// materialize. The same definition is an unchanged plan, and a new filter change can be
+/// switched again.
+#[test]
+fn test_switched_chain_matches_plan() {
+    fn chained(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s = b.scan(T1, 4);
+        let filter = b.filter_gt(s, threshold);
+        let mat = b.materialize(filter);
+        b.fragment(0, mat);
+        b.build()
+    }
+    // As left by the switch-over: materialize <- hash exchange <- filter <- scan.
+    fn switched(
+        threshold: i64,
+    ) -> risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo {
+        let mut b = Builder::default();
+        let s = b.scan(T1, 4);
+        let filter = b.filter_gt(s, threshold);
+        b.fragment(1, filter);
+        let x = b.exchange(1, 0, DispatcherType::Hash, 4);
+        let mat = b.materialize(x);
+        b.fragment(0, mat);
+        let mut deployed = deploy_for_test(&b.build(), Some(&mv_table(4)), 100, 1000);
+        for fragment in &mut deployed.fragments {
+            for actor in &mut fragment.actors {
+                let node = actor.node.as_mut().unwrap();
+                if let Some(NodeBody::Materialize(_)) = node.node_body.as_ref() {
+                    node.input[0].identity = CHAIN_MERGE_IDENTITY.to_owned();
+                }
+            }
+        }
+        deployed
+    }
+    let in_place = switched(10);
+    let old = PlanGraph::from_table_fragment_info(&in_place).unwrap();
+
+    let same = PlanGraph::from_fragment_graph(&chained(10), Some(&mv_table(4))).unwrap();
+    let d = AlterPlanDiff::compute(&old, &same);
+    assert!(d.is_unchanged(), "{}", d.explain_lines().join("\n"));
+
+    let changed = PlanGraph::from_fragment_graph(&chained(20), Some(&mv_table(4))).unwrap();
+    let d = AlterPlanDiff::compute(&old, &changed);
+    assert!(d.is_supported(), "{}", d.explain_lines().join("\n"));
+    assert_eq!(d.high_cuts().len(), 1);
+    assert_eq!(d.high_cuts()[0].consumer.to_string(), "Materialize@f0");
+
+    // Without the mark, the hash exchange differs from the chain: the output of the view
+    // changes and the alteration is refused.
+    let mut unmarked = in_place.clone();
+    for fragment in &mut unmarked.fragments {
+        for actor in &mut fragment.actors {
+            let node = actor.node.as_mut().unwrap();
+            if let Some(NodeBody::Materialize(_)) = node.node_body.as_ref() {
+                node.input[0].identity = "MergeExecutor".to_owned();
+            }
+        }
+    }
+    let old = PlanGraph::from_table_fragment_info(&unmarked).unwrap();
+    assert!(!AlterPlanDiff::compute(&old, &same).is_unchanged());
+
+    // The switch of the new change rebuilds the materialize fragment again, reading the new
+    // filter through an exchange marked again.
+    let shadow_diff = AlterPlanDiff::compute(
+        &PlanGraph::from_table_fragment_info(&in_place).unwrap(),
+        &changed,
+    );
+    let shadow = shadow_diff
+        .build_shadow(chained(20), &shadow_options(&mv_table(4)))
+        .unwrap();
+    let plan = AlterPlanDiff::plan_switch(
+        &in_place,
+        &deploy_shadow(&shadow),
+        chained(20),
+        &shadow_options(&mv_table(4)),
+    )
+    .unwrap();
+    assert_eq!(plan.consumer_fragment, 100);
+    assert_eq!(plan.old_producer_fragment, Some(101));
+    let rebuilt = plan.rebuilt_consumer.as_ref().unwrap();
+    assert_eq!(rebuilt.node.input[0].identity, CHAIN_MERGE_IDENTITY);
+}
+
+/// An operator that the switch-over cannot recreate (here a `Changelog`) kept above the cut
+/// in the rebuilt fragment: refused.
+#[test]
+fn test_switch_refuses_rebuilding_unsupported_operator() {
+    fn plan(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s1 = b.scan(T1, 2);
+        b.fragment(1, s1);
+        let s2 = b.scan(T2, 2);
+        b.fragment(2, s2);
+        let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+        let x2 = b.exchange(2, 0, DispatcherType::Hash, 2);
+        let filter = b.filter_gt(x2, threshold);
+        let join = b.hash_join(x1, filter);
+        let changelog = b.node(NodeBody::Changelog(Box::default()), vec![join], 4);
+        let mat = b.materialize(changelog);
+        b.fragment(0, mat);
+        b.build()
+    }
+    let err = plan_switch(&plan(10), &plan(20), &plan(20)).unwrap_err();
+    assert!(err.0.contains("Changelog"), "{err}");
 }
 
 /// An aggregation change under a join, with a hash exchange between them: the aggregation and
@@ -1582,7 +1803,8 @@ fn test_switch_aggregate_change_under_join() {
     assert_eq!(switch.replaced_fragments, vec![101, 103]);
     assert_eq!(switch.kept_fragments, vec![100, 102]);
     assert_eq!(switch.consumer_fragment, 100);
-    assert_eq!(switch.old_producer_fragment, 101);
+    assert_eq!(switch.old_producer_fragment, Some(101));
+    assert!(switch.rebuilt_consumer.is_none());
     assert_eq!(switch.adopted_fragments.len(), 2);
     assert!(switch.adopted_fragments.contains(&switch.producer_fragment));
     assert!(!switch.adopted_fragments.contains(&switch.staging_fragment));
