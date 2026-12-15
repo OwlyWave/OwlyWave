@@ -71,7 +71,10 @@ pub fn shadow_name(mv_name: &str) -> String {
 }
 
 /// The shadow of an in-place alteration of `mv`, if one exists (being created or kept).
-fn find_shadow(session: &SessionImpl, mv: &TableCatalog) -> Result<Option<Arc<TableCatalog>>> {
+pub(super) fn find_shadow(
+    session: &SessionImpl,
+    mv: &TableCatalog,
+) -> Result<Option<Arc<TableCatalog>>> {
     let reader = session.env().catalog_reader().read_guard();
     let schema = reader.get_schema_by_id(mv.database_id, mv.schema_id)?;
     Ok(schema
@@ -94,17 +97,17 @@ pub fn check_no_alter_in_place_in_progress(session: &SessionImpl, mv: &TableCata
 }
 
 /// The new plan of an in-place alteration and its impact plan.
-struct AlterInPlacePlan {
-    diff: AlterPlanDiff,
-    original: Arc<TableCatalog>,
-    table: PbTable,
-    graph: PbStreamFragmentGraph,
-    dependencies: HashSet<ObjectId>,
+pub(super) struct AlterInPlacePlan {
+    pub diff: AlterPlanDiff,
+    pub original: Arc<TableCatalog>,
+    pub table: PbTable,
+    pub graph: PbStreamFragmentGraph,
+    pub dependencies: HashSet<ObjectId>,
 }
 
 /// Plans the new definition of the materialized view `name` and computes its impact plan
 /// against the fragments in place.
-async fn gen_alter_in_place_plan(
+pub(super) async fn gen_alter_in_place_plan(
     handler_args: HandlerArgs,
     name: ObjectName,
     new_query: Box<Query>,
@@ -194,7 +197,7 @@ pub async fn handle_explain_alter_mv(
         .into())
 }
 
-fn not_supported(what: &str, detail: String) -> crate::error::RwError {
+pub(super) fn not_supported(what: &str, detail: String) -> crate::error::RwError {
     ErrorCode::NotSupported(what.to_owned(), detail).into()
 }
 

@@ -46,8 +46,8 @@ use crate::barrier::checkpoint::{
     DatabaseCheckpointControl, IndependentCheckpointJobControl,
 };
 use crate::barrier::command::{
-    AlterInPlaceSwitchStep, CreateStreamingJobCommandInfo, PostCollectCommand, ReschedulePlan,
-    ThrottleConfigMap,
+    AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep, CreateStreamingJobCommandInfo,
+    PostCollectCommand, ReschedulePlan, ThrottleConfigMap,
 };
 use crate::barrier::context::CreateSnapshotBackfillJobCommandInfo;
 use crate::barrier::edge_builder::{
@@ -1820,37 +1820,60 @@ impl DatabaseCheckpointControl {
         step: &AlterInPlaceSwitchStep,
     ) -> Result<(), AlterInPlaceSwitchRefusal> {
         match step {
-            AlterInPlaceSwitchStep::Install(_) => self
-                .check_alter_in_place_switch_step(step)
-                .map_err(AlterInPlaceSwitchRefusal::Refused),
-            AlterInPlaceSwitchStep::Finish(plan) => {
-                // Without the reconcile fragment, the install step did not run (refused, or
-                // undone by a recovery): nothing to finish.
-                if self
-                    .database_info
-                    .fragment_job_status(plan.reconcile_fragment)
-                    .is_none()
-                {
+            AlterInPlaceSwitchStep::Install(plans) => {
+                for plan in plans {
+                    self.check_alter_in_place_switch_step(true, plan)
+                        .map_err(AlterInPlaceSwitchRefusal::Refused)?;
+                }
+                check_alter_in_place_plans_disjoint(plans)
+                    .map_err(AlterInPlaceSwitchRefusal::Refused)
+            }
+            AlterInPlaceSwitchStep::Finish(plans) => {
+                // Without the reconcile fragments, the install step did not run (refused, or
+                // undone by a recovery): nothing to finish. It installs all of them or none.
+                let running = plans
+                    .iter()
+                    .filter(|plan| {
+                        self.database_info
+                            .fragment_job_status(plan.reconcile_fragment)
+                            .is_some()
+                    })
+                    .count();
+                if running == 0 {
                     return Err(AlterInPlaceSwitchRefusal::Refused(format!(
-                        "the reconcile fragment {} is not running",
-                        plan.reconcile_fragment
+                        "the reconcile fragments {:?} are not running",
+                        plans
+                            .iter()
+                            .map(|p| p.reconcile_fragment)
+                            .collect::<Vec<_>>()
                     )));
                 }
-                if plan.fail_finish_for_test {
+                if running != plans.len() {
+                    return Err(AlterInPlaceSwitchRefusal::Failed(format!(
+                        "only {running} of the {} reconcile fragments are running",
+                        plans.len()
+                    )));
+                }
+                if plans.iter().any(|plan| plan.fail_finish_for_test) {
                     return Err(AlterInPlaceSwitchRefusal::Failed(
                         "simulated failure of the finish step (alter_in_place_test_failure)"
                             .to_owned(),
                     ));
                 }
-                self.check_alter_in_place_switch_step(step)
-                    .map_err(AlterInPlaceSwitchRefusal::Failed)
+                for plan in plans {
+                    self.check_alter_in_place_switch_step(false, plan)
+                        .map_err(AlterInPlaceSwitchRefusal::Failed)?;
+                }
+                Ok(())
             }
         }
     }
 
+    /// Checks one plan of the install step (`install`) or of the finish step.
     fn check_alter_in_place_switch_step(
         &self,
-        step: &AlterInPlaceSwitchStep,
+        install: bool,
+        plan: &AlterInPlaceSwitchPlan,
     ) -> Result<(), String> {
         let info = &self.database_info;
         let job_of = |fragment_id: FragmentId| info.fragment_job_status(fragment_id);
@@ -1864,8 +1887,8 @@ impl DatabaseCheckpointControl {
                 None => Err(format!("fragment {fragment_id} is not running")),
             }
         };
-        match step {
-            AlterInPlaceSwitchStep::Install(plan) => {
+        if install {
+            {
                 if self.state.is_paused() {
                     return Err("the streaming graph is paused".to_owned());
                 }
@@ -1961,7 +1984,8 @@ impl DatabaseCheckpointControl {
                 }
                 Ok(())
             }
-            AlterInPlaceSwitchStep::Finish(plan) => {
+        } else {
+            {
                 for fragment_id in [
                     plan.reconcile_fragment,
                     plan.producer_fragment,
@@ -1982,335 +2006,104 @@ impl DatabaseCheckpointControl {
         let control_stream_manager = partial_graph_manager.control_stream_manager();
         let partial_graph_id = to_partial_graph_id(self.database_info.database_id, None);
         match step {
-            AlterInPlaceSwitchStep::Install(plan) => {
-                let actor_id_generator = control_stream_manager.env.actor_id_generator();
-                // The reconcile fragment runs where the staging fragment runs, with the same
-                // vnodes: it reads the staging table and the stored copy on these vnodes.
-                let staging = self.database_info.fragment(plan.staging_fragment);
-                let (reconcile_info, reconcile_actors) = aligned_fragment(
-                    staging,
-                    plan.reconcile_fragment,
-                    FragmentTypeMask::empty(),
-                    plan.reconcile_node.clone(),
-                    HashSet::new(),
-                    &plan.ctx,
-                    actor_id_generator,
-                );
-
-                // A rebuilt consumer gets new actors placed like its old ones, over the same
-                // state tables, and reads the reconcile fragment during the switch.
-                let rebuilt = plan.rebuilt_consumer.as_ref().map(|rebuilt| {
-                    let old = self.database_info.fragment(plan.consumer_fragment);
-                    let old_actors: Vec<ActorId> = old.actors.keys().copied().collect();
-                    let mut node = rebuilt.node.clone();
-                    visit_stream_node_mut(&mut node, |body| {
-                        if let NodeBody::Merge(m) = body
-                            && m.upstream_fragment_id == plan.producer_fragment
-                        {
-                            m.upstream_fragment_id = plan.reconcile_fragment;
-                        }
-                    });
-                    let (info, actors) = aligned_fragment(
-                        old,
-                        plan.consumer_fragment,
-                        rebuilt.fragment_type_mask,
-                        node,
-                        rebuilt.state_table_ids.clone(),
-                        &plan.ctx,
-                        actor_id_generator,
-                    );
-                    (info, actors, old_actors)
-                });
-
-                // Edges: producer -> reconcile -> consumer. A kept consumer replaces the old
-                // producer with the reconcile fragment. A rebuilt consumer gets its edges from
-                // the kept fragments upstream and to the fragments downstream, which only
-                // replace its old actors with the new ones.
-                let edge_info = |info: &InflightFragmentInfo| {
-                    EdgeBuilderFragmentInfo::from_inflight(
-                        info,
-                        partial_graph_id,
-                        control_stream_manager,
-                    )
-                };
-                let mut builder_fragments = vec![
-                    (
-                        plan.producer_fragment,
-                        edge_info(self.database_info.fragment(plan.producer_fragment)),
-                    ),
-                    (plan.reconcile_fragment, edge_info(&reconcile_info)),
-                    (
-                        plan.consumer_fragment,
-                        match &rebuilt {
-                            Some((info, _, _)) => edge_info(info),
-                            None => edge_info(self.database_info.fragment(plan.consumer_fragment)),
-                        },
-                    ),
-                ];
-                let mut neighbours = HashSet::new();
-                if let Some(rebuilt) = &plan.rebuilt_consumer {
-                    for fragment_id in rebuilt.upstream_relations.iter().map(|(f, _)| *f).chain(
-                        rebuilt
-                            .downstream_relations
-                            .iter()
-                            .map(|r| r.downstream_fragment_id),
-                    ) {
-                        if neighbours.insert(fragment_id) {
-                            builder_fragments.push((
-                                fragment_id,
-                                edge_info(self.database_info.fragment(fragment_id)),
-                            ));
-                        }
+            AlterInPlaceSwitchStep::Install(plans) => {
+                // Every plan is pre-applied, then the base info is collected once: the dropped
+                // fragments and the old actors of the rebuilt consumers are still collected,
+                // and their tables committed. The plans touch disjoint fragments
+                // (`check_alter_in_place_plans_disjoint`), so their mutations add up.
+                let mut mutation = PbUpdateMutation::default();
+                let mut actors_to_create = StreamJobActorsToCreate::default();
+                let mut post_applies = vec![];
+                for plan in plans {
+                    let (plan_mutation, plan_actors, post_apply) =
+                        self.pre_apply_alter_in_place_install(plan, partial_graph_manager)?;
+                    merge_update_mutation(&mut mutation, plan_mutation);
+                    for (worker_id, fragments) in plan_actors {
+                        actors_to_create
+                            .entry(worker_id)
+                            .or_default()
+                            .extend(fragments);
                     }
+                    post_applies.push(post_apply);
                 }
-                let mut builder = FragmentEdgeBuilder::new(builder_fragments);
-                builder.add_edge(
-                    plan.producer_fragment,
-                    &DownstreamFragmentRelation::from((
-                        plan.reconcile_fragment,
-                        plan.staging_strategy.clone(),
-                    )),
-                );
-                builder.add_edge(
-                    plan.reconcile_fragment,
-                    &DownstreamFragmentRelation::from((
-                        plan.consumer_fragment,
-                        plan.high_cut_strategy.clone(),
-                    )),
-                );
-                let mut downstream_fragments = vec![];
-                if let Some(rebuilt) = &plan.rebuilt_consumer {
-                    for (upstream, relation) in &rebuilt.upstream_relations {
-                        builder.add_edge(*upstream, relation);
-                    }
-                    for relation in &rebuilt.downstream_relations {
-                        builder.add_edge(plan.consumer_fragment, relation);
-                        if !downstream_fragments.contains(&relation.downstream_fragment_id) {
-                            downstream_fragments.push(relation.downstream_fragment_id);
-                        }
-                    }
-                    for &downstream in &downstream_fragments {
-                        builder.replace_upstream(
-                            downstream,
-                            plan.consumer_fragment,
-                            plan.consumer_fragment,
-                        );
-                    }
-                } else if let Some(old_producer) = plan.old_producer_fragment {
-                    builder.replace_upstream(
-                        plan.consumer_fragment,
-                        old_producer,
-                        plan.reconcile_fragment,
-                    );
-                }
-                let mut edges = builder.build();
-
-                let dropped_fragments: Vec<FragmentId> = plan
-                    .replaced_fragments
-                    .iter()
-                    .copied()
-                    .chain([plan.staging_fragment])
-                    .collect();
-                let mut dropped_actors: Vec<ActorId> = dropped_fragments
-                    .iter()
-                    .flat_map(|&fragment_id| {
-                        self.database_info
-                            .fragment(fragment_id)
-                            .actors
-                            .keys()
-                            .copied()
-                    })
-                    .collect();
-
-                // The update mutation: new dispatchers on the producer; for a kept consumer, a
-                // new upstream; for a rebuilt consumer, the new actors in the dispatchers of its
-                // upstream fragments and in the merges of its downstream fragments.
-                let actor_new_dispatchers = edges
-                    .dispatchers
-                    .remove(&plan.producer_fragment)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(actor_id, dispatchers)| (actor_id, PbDispatchers { dispatchers }))
-                    .collect();
-                let mut merge_update = vec![];
-                let mut dispatcher_update = vec![];
-                match (&plan.rebuilt_consumer, &rebuilt) {
-                    (Some(rebuilt_plan), Some((_, _, old_actors))) => {
-                        dropped_actors.extend(old_actors.iter().copied());
-                        for downstream in &downstream_fragments {
-                            merge_update
-                                .extend(edges.merge_updates.remove(downstream).unwrap_or_default());
-                        }
-                        let upstreams: HashSet<FragmentId> = rebuilt_plan
-                            .upstream_relations
-                            .iter()
-                            .map(|(f, _)| *f)
-                            .collect();
-                        for upstream in upstreams {
-                            for (actor_id, dispatchers) in
-                                edges.dispatchers.remove(&upstream).unwrap_or_default()
-                            {
-                                for dispatcher in dispatchers {
-                                    dispatcher_update.push(PbDispatcherUpdate {
-                                        actor_id,
-                                        dispatcher_id: dispatcher.dispatcher_id,
-                                        hash_mapping: dispatcher.hash_mapping,
-                                        added_downstream_actor_id: dispatcher.downstream_actor_id,
-                                        removed_downstream_actor_id: old_actors.clone(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        merge_update = edges
-                            .merge_updates
-                            .remove(&plan.consumer_fragment)
-                            .unwrap_or_default();
-                    }
-                }
-                let mutation = Mutation::Update(PbUpdateMutation {
-                    actor_new_dispatchers,
-                    merge_update,
-                    dispatcher_update,
-                    dropped_actors,
-                    ..Default::default()
-                });
-
-                // Actors to create: the reconcile fragment and, if rebuilt, the consumer.
-                let subscribers: Vec<_> = match &rebuilt {
-                    Some(_) => self
-                        .database_info
-                        .fragment_subscribers(plan.consumer_fragment)
-                        .collect(),
-                    None => vec![],
-                };
-                let mut to_create: Vec<ActorsOfFragment<'_>> = vec![(
-                    plan.reconcile_fragment,
-                    &reconcile_info.nodes,
-                    reconcile_actors
-                        .iter()
-                        .map(|actor| (actor, reconcile_info.actors[&actor.actor_id].worker_id))
-                        .collect(),
-                    vec![],
-                )];
-                if let Some((info, actors, _)) = &rebuilt {
-                    to_create.push((
-                        plan.consumer_fragment,
-                        &info.nodes,
-                        actors
-                            .iter()
-                            .map(|actor| (actor, info.actors[&actor.actor_id].worker_id))
-                            .collect(),
-                        subscribers,
-                    ));
-                }
-                let actors_to_create = edges.collect_actors_to_create(to_create.into_iter().map(
-                    |(fragment_id, node, actors, subscribers)| {
-                        (fragment_id, node, actors.into_iter(), subscribers)
-                    },
-                ));
-
-                // Pre-apply: the view adopts the recomputed fragments and the reconcile
-                // fragment, and the consumer reads the reconcile fragment.
-                self.database_info.pre_apply_move_fragments_to_job(
-                    plan.adopted_fragments.iter().copied(),
-                    plan.view_job_id,
-                );
-                let new_fragments = [(plan.reconcile_fragment, plan.view_job_id, reconcile_info)];
-                self.database_info.pre_apply_new_fragments(new_fragments);
-                let rebuilt_post_apply = match rebuilt {
-                    Some((info, _, old_actors)) => {
-                        self.database_info.pre_apply_rebuild_fragment(
-                            plan.consumer_fragment,
-                            info.nodes,
-                            info.actors,
-                        );
-                        Some((old_actors, info.state_table_ids, info.fragment_type_mask))
-                    }
-                    None => {
-                        if let Some(old_producer) = plan.old_producer_fragment {
-                            self.database_info.pre_apply_replace_node_upstream(
-                                plan.consumer_fragment,
-                                &HashMap::from([(old_producer, plan.reconcile_fragment)]),
-                            );
-                        }
-                        None
-                    }
-                };
-
-                // The dropped fragments and the old actors of a rebuilt consumer are still
-                // collected, and their tables committed.
                 let (table_ids, node_actors) = self.collect_base_info();
 
-                self.database_info
-                    .post_apply_remove_fragments(dropped_fragments);
-                if let Some((old_actors, state_table_ids, mask)) = rebuilt_post_apply {
-                    self.database_info.post_apply_rebuild_fragment(
-                        plan.consumer_fragment,
-                        &old_actors,
-                        state_table_ids,
-                        mask,
-                    );
+                for (consumer_fragment, dropped_fragments, rebuilt_post_apply) in post_applies {
+                    self.database_info
+                        .post_apply_remove_fragments(dropped_fragments);
+                    if let Some((old_actors, state_table_ids, mask)) = rebuilt_post_apply {
+                        self.database_info.post_apply_rebuild_fragment(
+                            consumer_fragment,
+                            &old_actors,
+                            state_table_ids,
+                            mask,
+                        );
+                    }
                 }
 
                 Ok((
-                    Some(mutation),
+                    Some(Mutation::Update(mutation)),
                     table_ids,
                     Some(actors_to_create),
                     node_actors,
                     PostCollectCommand::Command("AlterInPlaceSwitchInstall".to_owned()),
                 ))
             }
-            AlterInPlaceSwitchStep::Finish(plan) => {
-                let edge_info = |fragment_id: FragmentId| {
-                    EdgeBuilderFragmentInfo::from_inflight(
-                        self.database_info.fragment(fragment_id),
-                        partial_graph_id,
-                        control_stream_manager,
-                    )
-                };
-                let mut builder = FragmentEdgeBuilder::new([
-                    (plan.producer_fragment, edge_info(plan.producer_fragment)),
-                    (plan.consumer_fragment, edge_info(plan.consumer_fragment)),
-                ]);
-                builder.add_edge(
-                    plan.producer_fragment,
-                    &DownstreamFragmentRelation::from((
+            AlterInPlaceSwitchStep::Finish(plans) => {
+                let mut mutation = PbUpdateMutation::default();
+                for plan in &plans {
+                    let edge_info = |fragment_id: FragmentId| {
+                        EdgeBuilderFragmentInfo::from_inflight(
+                            self.database_info.fragment(fragment_id),
+                            partial_graph_id,
+                            control_stream_manager,
+                        )
+                    };
+                    let mut builder = FragmentEdgeBuilder::new([
+                        (plan.producer_fragment, edge_info(plan.producer_fragment)),
+                        (plan.consumer_fragment, edge_info(plan.consumer_fragment)),
+                    ]);
+                    builder.add_edge(
+                        plan.producer_fragment,
+                        &DownstreamFragmentRelation::from((
+                            plan.consumer_fragment,
+                            plan.high_cut_strategy.clone(),
+                        )),
+                    );
+                    builder.replace_upstream(
                         plan.consumer_fragment,
-                        plan.high_cut_strategy.clone(),
-                    )),
-                );
-                builder.replace_upstream(
-                    plan.consumer_fragment,
-                    plan.reconcile_fragment,
-                    plan.producer_fragment,
-                );
-                let mut edges = builder.build();
-                let dropped_actors: Vec<ActorId> = self
-                    .database_info
-                    .fragment(plan.reconcile_fragment)
-                    .actors
-                    .keys()
-                    .copied()
-                    .collect();
+                        plan.reconcile_fragment,
+                        plan.producer_fragment,
+                    );
+                    let mut edges = builder.build();
+                    let dropped_actors: Vec<ActorId> = self
+                        .database_info
+                        .fragment(plan.reconcile_fragment)
+                        .actors
+                        .keys()
+                        .copied()
+                        .collect();
 
-                self.database_info.pre_apply_replace_node_upstream(
-                    plan.consumer_fragment,
-                    &HashMap::from([(plan.reconcile_fragment, plan.producer_fragment)]),
-                );
+                    self.database_info.pre_apply_replace_node_upstream(
+                        plan.consumer_fragment,
+                        &HashMap::from([(plan.reconcile_fragment, plan.producer_fragment)]),
+                    );
+                    merge_update_mutation(
+                        &mut mutation,
+                        alter_in_place_update_mutation(
+                            &mut edges,
+                            plan.producer_fragment,
+                            plan.consumer_fragment,
+                            dropped_actors,
+                        ),
+                    );
+                }
                 let (table_ids, node_actors) = self.collect_base_info();
-                let mutation = alter_in_place_update_mutation(
-                    &mut edges,
-                    plan.producer_fragment,
-                    plan.consumer_fragment,
-                    dropped_actors,
-                );
                 self.database_info
-                    .post_apply_remove_fragments([plan.reconcile_fragment]);
+                    .post_apply_remove_fragments(plans.iter().map(|plan| plan.reconcile_fragment));
 
                 Ok((
-                    Some(mutation),
+                    Some(Mutation::Update(mutation)),
                     table_ids,
                     None,
                     node_actors,
@@ -2319,6 +2112,350 @@ impl DatabaseCheckpointControl {
             }
         }
     }
+
+    /// Pre-applies the install step of one plan: returns its part of the update mutation, its
+    /// actors to create, and what to post-apply once the base info is collected (the consumer,
+    /// the dropped fragments, and for a rebuilt consumer its old actors, state tables and type
+    /// mask).
+    fn pre_apply_alter_in_place_install(
+        &mut self,
+        plan: AlterInPlaceSwitchPlan,
+        partial_graph_manager: &PartialGraphManager,
+    ) -> MetaResult<(
+        PbUpdateMutation,
+        StreamJobActorsToCreate,
+        AlterInPlaceInstallPostApply,
+    )> {
+        let control_stream_manager = partial_graph_manager.control_stream_manager();
+        let partial_graph_id = to_partial_graph_id(self.database_info.database_id, None);
+        let actor_id_generator = control_stream_manager.env.actor_id_generator();
+        // The reconcile fragment runs where the staging fragment runs, with the same
+        // vnodes: it reads the staging table and the stored copy on these vnodes.
+        let staging = self.database_info.fragment(plan.staging_fragment);
+        let (reconcile_info, reconcile_actors) = aligned_fragment(
+            staging,
+            plan.reconcile_fragment,
+            FragmentTypeMask::empty(),
+            plan.reconcile_node.clone(),
+            HashSet::new(),
+            &plan.ctx,
+            actor_id_generator,
+        );
+
+        // A rebuilt consumer gets new actors placed like its old ones, over the same
+        // state tables, and reads the reconcile fragment during the switch.
+        let rebuilt = plan.rebuilt_consumer.as_ref().map(|rebuilt| {
+            let old = self.database_info.fragment(plan.consumer_fragment);
+            let old_actors: Vec<ActorId> = old.actors.keys().copied().collect();
+            let mut node = rebuilt.node.clone();
+            visit_stream_node_mut(&mut node, |body| {
+                if let NodeBody::Merge(m) = body
+                    && m.upstream_fragment_id == plan.producer_fragment
+                {
+                    m.upstream_fragment_id = plan.reconcile_fragment;
+                }
+            });
+            let (info, actors) = aligned_fragment(
+                old,
+                plan.consumer_fragment,
+                rebuilt.fragment_type_mask,
+                node,
+                rebuilt.state_table_ids.clone(),
+                &plan.ctx,
+                actor_id_generator,
+            );
+            (info, actors, old_actors)
+        });
+
+        // Edges: producer -> reconcile -> consumer. A kept consumer replaces the old
+        // producer with the reconcile fragment. A rebuilt consumer gets its edges from
+        // the kept fragments upstream and to the fragments downstream, which only
+        // replace its old actors with the new ones.
+        let edge_info = |info: &InflightFragmentInfo| {
+            EdgeBuilderFragmentInfo::from_inflight(info, partial_graph_id, control_stream_manager)
+        };
+        let mut builder_fragments = vec![
+            (
+                plan.producer_fragment,
+                edge_info(self.database_info.fragment(plan.producer_fragment)),
+            ),
+            (plan.reconcile_fragment, edge_info(&reconcile_info)),
+            (
+                plan.consumer_fragment,
+                match &rebuilt {
+                    Some((info, _, _)) => edge_info(info),
+                    None => edge_info(self.database_info.fragment(plan.consumer_fragment)),
+                },
+            ),
+        ];
+        let mut neighbours = HashSet::new();
+        if let Some(rebuilt) = &plan.rebuilt_consumer {
+            for fragment_id in rebuilt.upstream_relations.iter().map(|(f, _)| *f).chain(
+                rebuilt
+                    .downstream_relations
+                    .iter()
+                    .map(|r| r.downstream_fragment_id),
+            ) {
+                if neighbours.insert(fragment_id) {
+                    builder_fragments.push((
+                        fragment_id,
+                        edge_info(self.database_info.fragment(fragment_id)),
+                    ));
+                }
+            }
+        }
+        let mut builder = FragmentEdgeBuilder::new(builder_fragments);
+        builder.add_edge(
+            plan.producer_fragment,
+            &DownstreamFragmentRelation::from((
+                plan.reconcile_fragment,
+                plan.staging_strategy.clone(),
+            )),
+        );
+        builder.add_edge(
+            plan.reconcile_fragment,
+            &DownstreamFragmentRelation::from((
+                plan.consumer_fragment,
+                plan.high_cut_strategy.clone(),
+            )),
+        );
+        let mut downstream_fragments = vec![];
+        if let Some(rebuilt) = &plan.rebuilt_consumer {
+            for (upstream, relation) in &rebuilt.upstream_relations {
+                builder.add_edge(*upstream, relation);
+            }
+            for relation in &rebuilt.downstream_relations {
+                builder.add_edge(plan.consumer_fragment, relation);
+                if !downstream_fragments.contains(&relation.downstream_fragment_id) {
+                    downstream_fragments.push(relation.downstream_fragment_id);
+                }
+            }
+            for &downstream in &downstream_fragments {
+                builder.replace_upstream(
+                    downstream,
+                    plan.consumer_fragment,
+                    plan.consumer_fragment,
+                );
+            }
+        } else if let Some(old_producer) = plan.old_producer_fragment {
+            builder.replace_upstream(
+                plan.consumer_fragment,
+                old_producer,
+                plan.reconcile_fragment,
+            );
+        }
+        let mut edges = builder.build();
+
+        let dropped_fragments: Vec<FragmentId> = plan
+            .replaced_fragments
+            .iter()
+            .copied()
+            .chain([plan.staging_fragment])
+            .collect();
+        let mut dropped_actors: Vec<ActorId> = dropped_fragments
+            .iter()
+            .flat_map(|&fragment_id| {
+                self.database_info
+                    .fragment(fragment_id)
+                    .actors
+                    .keys()
+                    .copied()
+            })
+            .collect();
+
+        // The update mutation: new dispatchers on the producer; for a kept consumer, a
+        // new upstream; for a rebuilt consumer, the new actors in the dispatchers of its
+        // upstream fragments and in the merges of its downstream fragments.
+        let actor_new_dispatchers = edges
+            .dispatchers
+            .remove(&plan.producer_fragment)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(actor_id, dispatchers)| (actor_id, PbDispatchers { dispatchers }))
+            .collect();
+        let mut merge_update = vec![];
+        let mut dispatcher_update = vec![];
+        match (&plan.rebuilt_consumer, &rebuilt) {
+            (Some(rebuilt_plan), Some((_, _, old_actors))) => {
+                dropped_actors.extend(old_actors.iter().copied());
+                for downstream in &downstream_fragments {
+                    merge_update.extend(edges.merge_updates.remove(downstream).unwrap_or_default());
+                }
+                let upstreams: HashSet<FragmentId> = rebuilt_plan
+                    .upstream_relations
+                    .iter()
+                    .map(|(f, _)| *f)
+                    .collect();
+                for upstream in upstreams {
+                    for (actor_id, dispatchers) in
+                        edges.dispatchers.remove(&upstream).unwrap_or_default()
+                    {
+                        for dispatcher in dispatchers {
+                            dispatcher_update.push(PbDispatcherUpdate {
+                                actor_id,
+                                dispatcher_id: dispatcher.dispatcher_id,
+                                hash_mapping: dispatcher.hash_mapping,
+                                added_downstream_actor_id: dispatcher.downstream_actor_id,
+                                removed_downstream_actor_id: old_actors.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {
+                merge_update = edges
+                    .merge_updates
+                    .remove(&plan.consumer_fragment)
+                    .unwrap_or_default();
+            }
+        }
+        let mutation = PbUpdateMutation {
+            actor_new_dispatchers,
+            merge_update,
+            dispatcher_update,
+            dropped_actors,
+            ..Default::default()
+        };
+
+        // Actors to create: the reconcile fragment and, if rebuilt, the consumer.
+        let subscribers: Vec<_> = match &rebuilt {
+            Some(_) => self
+                .database_info
+                .fragment_subscribers(plan.consumer_fragment)
+                .collect(),
+            None => vec![],
+        };
+        let mut to_create: Vec<ActorsOfFragment<'_>> = vec![(
+            plan.reconcile_fragment,
+            &reconcile_info.nodes,
+            reconcile_actors
+                .iter()
+                .map(|actor| (actor, reconcile_info.actors[&actor.actor_id].worker_id))
+                .collect(),
+            vec![],
+        )];
+        if let Some((info, actors, _)) = &rebuilt {
+            to_create.push((
+                plan.consumer_fragment,
+                &info.nodes,
+                actors
+                    .iter()
+                    .map(|actor| (actor, info.actors[&actor.actor_id].worker_id))
+                    .collect(),
+                subscribers,
+            ));
+        }
+        let actors_to_create = edges.collect_actors_to_create(to_create.into_iter().map(
+            |(fragment_id, node, actors, subscribers)| {
+                (fragment_id, node, actors.into_iter(), subscribers)
+            },
+        ));
+
+        // Pre-apply: the view adopts the recomputed fragments and the reconcile
+        // fragment, and the consumer reads the reconcile fragment.
+        self.database_info.pre_apply_move_fragments_to_job(
+            plan.adopted_fragments.iter().copied(),
+            plan.view_job_id,
+        );
+        let new_fragments = [(plan.reconcile_fragment, plan.view_job_id, reconcile_info)];
+        self.database_info.pre_apply_new_fragments(new_fragments);
+        let rebuilt_post_apply = match rebuilt {
+            Some((info, _, old_actors)) => {
+                self.database_info.pre_apply_rebuild_fragment(
+                    plan.consumer_fragment,
+                    info.nodes,
+                    info.actors,
+                );
+                Some((old_actors, info.state_table_ids, info.fragment_type_mask))
+            }
+            None => {
+                if let Some(old_producer) = plan.old_producer_fragment {
+                    self.database_info.pre_apply_replace_node_upstream(
+                        plan.consumer_fragment,
+                        &HashMap::from([(old_producer, plan.reconcile_fragment)]),
+                    );
+                }
+                None
+            }
+        };
+
+        Ok((
+            mutation,
+            actors_to_create,
+            (
+                plan.consumer_fragment,
+                dropped_fragments,
+                rebuilt_post_apply,
+            ),
+        ))
+    }
+}
+
+/// What the install step of one plan post-applies: the consumer, the dropped fragments, and for
+/// a rebuilt consumer its old actors, state tables and fragment type mask.
+type AlterInPlaceInstallPostApply = (
+    FragmentId,
+    Vec<FragmentId>,
+    Option<(Vec<ActorId>, HashSet<TableId>, FragmentTypeMask)>,
+);
+
+/// Adds the update mutation of one plan of a switch-over to that of the step.
+fn merge_update_mutation(into: &mut PbUpdateMutation, from: PbUpdateMutation) {
+    into.actor_new_dispatchers
+        .extend(from.actor_new_dispatchers);
+    into.merge_update.extend(from.merge_update);
+    into.dispatcher_update.extend(from.dispatcher_update);
+    into.dropped_actors.extend(from.dropped_actors);
+}
+
+/// Checks that the plans of one step touch disjoint jobs and fragments: each materialized view
+/// and shadow job is switched once, and no plan stops, adopts or rebuilds a fragment that
+/// another plan touches.
+fn check_alter_in_place_plans_disjoint(plans: &[AlterInPlaceSwitchPlan]) -> Result<(), String> {
+    let mut jobs = HashSet::new();
+    let mut fragments = HashSet::new();
+    for plan in plans {
+        for job_id in [plan.view_job_id, plan.shadow_job_id] {
+            if !jobs.insert(job_id) {
+                return Err(format!("job {job_id} is switched twice"));
+            }
+        }
+        for &fragment_id in plan
+            .replaced_fragments
+            .iter()
+            .chain(&plan.adopted_fragments)
+            .chain([
+                &plan.staging_fragment,
+                &plan.consumer_fragment,
+                &plan.reconcile_fragment,
+            ])
+        {
+            if !fragments.insert(fragment_id) {
+                return Err(format!(
+                    "fragment {fragment_id} is touched by two switch-overs"
+                ));
+            }
+        }
+    }
+    for plan in plans {
+        if let Some(rebuilt) = &plan.rebuilt_consumer {
+            for fragment_id in rebuilt.upstream_relations.iter().map(|(f, _)| *f).chain(
+                rebuilt
+                    .downstream_relations
+                    .iter()
+                    .map(|r| r.downstream_fragment_id),
+            ) {
+                if fragments.contains(&fragment_id) {
+                    return Err(format!(
+                        "fragment {fragment_id} next to the rebuilt fragment {} is touched by \
+                         another switch-over",
+                        plan.consumer_fragment
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The actors of a fragment to create: fragment, node, actors with their worker, subscribers.
@@ -2385,7 +2522,7 @@ fn alter_in_place_update_mutation(
     producer_fragment: FragmentId,
     consumer_fragment: FragmentId,
     dropped_actors: Vec<ActorId>,
-) -> Mutation {
+) -> PbUpdateMutation {
     let actor_new_dispatchers = edges
         .dispatchers
         .remove(&producer_fragment)
@@ -2397,10 +2534,65 @@ fn alter_in_place_update_mutation(
         .merge_updates
         .remove(&consumer_fragment)
         .unwrap_or_default();
-    Mutation::Update(PbUpdateMutation {
+    PbUpdateMutation {
         actor_new_dispatchers,
         merge_update,
         dropped_actors,
         ..Default::default()
-    })
+    }
+}
+
+#[cfg(test)]
+mod alter_in_place_tests {
+    use super::*;
+    use crate::barrier::AlterInPlaceRebuiltConsumer;
+
+    fn plan(view: u32, shadow: u32, base: u32) -> AlterInPlaceSwitchPlan {
+        let f = |offset: u32| FragmentId::from(base + offset);
+        AlterInPlaceSwitchPlan {
+            view_job_id: JobId::from(view),
+            shadow_job_id: JobId::from(shadow),
+            replaced_fragments: vec![f(1)],
+            adopted_fragments: vec![f(2)],
+            staging_fragment: f(3),
+            producer_fragment: f(2),
+            consumer_fragment: f(4),
+            old_producer_fragment: Some(f(1)),
+            rebuilt_consumer: None,
+            reconcile_fragment: f(5),
+            reconcile_node: PbStreamNode::default(),
+            staging_strategy: Default::default(),
+            high_cut_strategy: Default::default(),
+            ctx: StreamContext::default(),
+            fail_finish_for_test: false,
+        }
+    }
+
+    /// Several materialized views switched by the same barriers touch disjoint jobs and
+    /// fragments.
+    #[test]
+    fn test_plans_disjoint() {
+        assert!(check_alter_in_place_plans_disjoint(&[plan(1, 2, 10)]).is_ok());
+        assert!(check_alter_in_place_plans_disjoint(&[plan(1, 2, 10), plan(3, 4, 20)]).is_ok());
+        // The same view twice.
+        assert!(check_alter_in_place_plans_disjoint(&[plan(1, 2, 10), plan(1, 4, 20)]).is_err());
+        // A fragment touched by both.
+        assert!(check_alter_in_place_plans_disjoint(&[plan(1, 2, 10), plan(3, 4, 13)]).is_err());
+        // A rebuilt consumer next to a fragment replaced by the other plan.
+        let mut rebuilt = plan(3, 4, 20);
+        rebuilt.old_producer_fragment = None;
+        rebuilt.rebuilt_consumer = Some(AlterInPlaceRebuiltConsumer {
+            node: PbStreamNode::default(),
+            fragment_type_mask: FragmentTypeMask::empty(),
+            state_table_ids: HashSet::new(),
+            upstream_relations: vec![],
+            downstream_relations: vec![DownstreamFragmentRelation {
+                downstream_fragment_id: FragmentId::from(11),
+                dispatcher_type: DispatcherType::Hash,
+                dist_key_indices: vec![],
+                output_mapping: Default::default(),
+            }],
+        });
+        assert!(check_alter_in_place_plans_disjoint(&[plan(1, 2, 10), rebuilt]).is_err());
+    }
 }

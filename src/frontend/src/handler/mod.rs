@@ -69,6 +69,7 @@ pub mod alter_table_props;
 mod alter_table_with_sr;
 pub mod alter_user;
 mod alter_utils;
+mod alter_view_in_place;
 mod alter_watermark;
 mod backup;
 pub mod cancel_job;
@@ -675,6 +676,17 @@ pub async fn handle(
             emit_mode,
         } => {
             if or_replace {
+                // Fork: with `alter_in_place`, a simple view is replaced in place.
+                if !materialized && handler_args.session.config().alter_in_place() {
+                    return alter_view_in_place::handle_create_or_replace_view(
+                        handler_args,
+                        if_not_exists,
+                        name,
+                        columns,
+                        *query,
+                    )
+                    .await;
+                }
                 bail_not_implemented!("CREATE OR REPLACE VIEW");
             }
             if materialized {
@@ -1213,6 +1225,17 @@ pub async fn handle(
                 }
                 AlterViewOperation::AsQuery { query } => {
                     if !materialized {
+                        // Fork: with `alter_in_place`, a simple view is altered in place.
+                        if handler_args.session.config().alter_in_place() {
+                            return alter_view_in_place::handle_alter_view_in_place(
+                                handler_args,
+                                name,
+                                vec![],
+                                query,
+                                StatementType::ALTER_VIEW,
+                            )
+                            .await;
+                        }
                         bail_not_implemented!("ALTER VIEW AS QUERY");
                     }
                     if handler_args.session.config().alter_in_place() {

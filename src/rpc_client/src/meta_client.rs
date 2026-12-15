@@ -847,6 +847,29 @@ impl MetaClient {
         Ok(resp.snapshot_id)
     }
 
+    /// Fork: in-place `ALTER VIEW` of a simple view (`alter_in_place`).
+    pub async fn alter_view_in_place(
+        &self,
+        view: PbView,
+        view_dependencies: HashSet<ObjectId>,
+        jobs: Vec<PbAlterInPlaceJob>,
+        test_failure: String,
+    ) -> Result<WaitVersion> {
+        let request = AlterViewInPlaceRequest {
+            view: Some(view),
+            view_dependencies: view_dependencies
+                .into_iter()
+                .map(|id| id.as_raw_id())
+                .collect(),
+            jobs,
+            test_failure,
+        };
+        let resp = self.inner.alter_view_in_place(request).await?;
+        Ok(resp
+            .version
+            .ok_or_else(|| anyhow!("wait version not set"))?)
+    }
+
     pub async fn create_view(
         &self,
         view: PbView,
@@ -2733,6 +2756,7 @@ macro_rules! for_all_meta_rpc {
             ,{ ddl_client, alter_database_param, AlterDatabaseParamRequest, AlterDatabaseParamResponse }
             ,{ ddl_client, create_materialized_view, CreateMaterializedViewRequest, CreateMaterializedViewResponse }
             ,{ ddl_client, create_view, CreateViewRequest, CreateViewResponse }
+            ,{ ddl_client, alter_view_in_place, AlterViewInPlaceRequest, AlterViewInPlaceResponse }
             ,{ ddl_client, create_source, CreateSourceRequest, CreateSourceResponse }
             ,{ ddl_client, create_sink, CreateSinkRequest, CreateSinkResponse }
             ,{ ddl_client, create_subscription, CreateSubscriptionRequest, CreateSubscriptionResponse }
