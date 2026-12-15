@@ -948,6 +948,28 @@ sur le même arbre : compilation sans avertissement, test `alter_in_place` du pl
 de l'appariement, de l'ombre et de la bascule, 49 tests de la réconciliation, de la compaction
 avec débordement et des sinks. La bascule n'a demandé aucune colle d'intégration nouvelle.
 
+**Non-régression vérifiée le 2026-12-15, quatrième et cinquième passes** :
+
+- **Coupures dans un fragment et changements de définition seule.** « Fork Validation »
+  49494361731 est entièrement vert. « Fork Branches Check » 49490651180 est vert, avec
+  l'échec attendu du contrôle final.
+- **Bascule résistante aux pannes.**
+  - « Fork Validation » 49508781758 est entièrement vert.
+  - Sur le même arbre, en local et sur un nœud, `switch.slt`, `shadow.slt` et
+    `switch_recovery.slt` passent avec les barrières sélectives présentes. Les journaux
+    du meta montrent 4 retours arrière (époques égales) et 3 reprises en avant (vue en
+    avance).
+  - Le commit de fusion ajoute une colle de plus : les imports de
+    `barrier/checkpoint/control.rs`, qui fusionnent `SelectiveBarrierState` et
+    `AlterInPlaceSwitchRefusal`.
+  - Le même conflit fait désormais échouer la reconstruction de « Fork Branches Check »
+    49508809511 sur une vraie fusion, et non plus sur le seul contrôle final. Il disparaîtra
+    quand la branche sera rebasée sur `fork/selective-barriers`, ce qui est prévu avant
+    son entrée dans le script.
+- **Clippy.** En local sur l'arbre d'intégration, clippy signale des erreurs dans des
+  fichiers que la branche ne touche pas : 5 dans les tests de `row/mod.rs` et des « large
+  future » dans les utilitaires de test du meta.
+
 Le commit de fusion de la validation ajoute la ligne `NodeBody::Reconcile(_) => false` des
 barrières sélectives (section 14.1) et régénère la sortie attendue de `alter_in_place.yaml`.
 Avec les règles du planner du fork, une projection s'ajoute au-dessus d'un agrégat : un
