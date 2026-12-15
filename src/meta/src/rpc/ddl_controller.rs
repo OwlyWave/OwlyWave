@@ -202,7 +202,8 @@ pub enum DdlCommand {
     AlterMaterializedViewInPlace {
         view: PbTable,
         fragment_graph: StreamFragmentGraphProto,
-        shadow_job_id: JobId,
+        /// `None` when only the definition changes: the plan is the same.
+        shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
     },
 }
@@ -571,12 +572,12 @@ impl DdlController {
                     shadow_job_id,
                     dependencies,
                 } => {
-                    ctrl.alter_materialized_view_in_place(
+                    Box::pin(ctrl.alter_materialized_view_in_place(
                         view,
                         fragment_graph,
                         shadow_job_id,
                         dependencies,
-                    )
+                    ))
                     .await
                 }
             }

@@ -623,7 +623,12 @@ pub struct AlterInPlaceSwitchPlan {
     pub staging_fragment: FragmentId,
     pub producer_fragment: FragmentId,
     pub consumer_fragment: FragmentId,
-    pub old_producer_fragment: FragmentId,
+    /// The replaced fragment that fed the consumer, when the high cut was an edge between
+    /// fragments in place.
+    pub old_producer_fragment: Option<FragmentId>,
+    /// Set when the consumer fragment is rebuilt with new actors (the high cut falls inside it
+    /// or on a `NoShuffle` edge).
+    pub rebuilt_consumer: Option<AlterInPlaceRebuiltConsumer>,
     /// Id of the reconcile fragment, allocated by the ddl controller.
     pub reconcile_fragment: FragmentId,
     /// Root node of the reconcile fragment.
@@ -634,6 +639,20 @@ pub struct AlterInPlaceSwitchPlan {
     pub high_cut_strategy: risingwave_pb::stream_plan::DispatchStrategy,
     /// Context of the view, for the actors of the reconcile fragment.
     pub ctx: crate::model::StreamContext,
+}
+
+/// Fork: the consumer fragment of a switch-over, rebuilt with new actors placed like the old
+/// ones (same workers and vnodes), over the same state tables. It keeps its fragment id.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceRebuiltConsumer {
+    /// The new root node, which reads the producer of the high cut.
+    pub node: PbStreamNode,
+    pub fragment_type_mask: risingwave_common::catalog::FragmentTypeMask,
+    pub state_table_ids: HashSet<TableId>,
+    /// Edges from the kept fragments that feed the operators above the cut.
+    pub upstream_relations: Vec<(FragmentId, crate::model::DownstreamFragmentRelation)>,
+    /// Edges from the rebuilt fragment to its downstream fragments, in any job.
+    pub downstream_relations: Vec<crate::model::DownstreamFragmentRelation>,
 }
 
 #[derive(Debug, Clone, Copy)]

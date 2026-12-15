@@ -905,7 +905,8 @@ impl DdlService for DdlServiceImpl {
                 view: table.ok_or_else(|| Status::invalid_argument("missing table"))?,
                 fragment_graph: fragment_graph
                     .ok_or_else(|| Status::invalid_argument("missing fragment graph"))?,
-                shadow_job_id: alter_in_place.shadow_job_id,
+                shadow_job_id: (!alter_in_place.definition_only)
+                    .then_some(alter_in_place.shadow_job_id),
                 dependencies: alter_in_place.dependencies.into_iter().collect(),
             },
             replace_job => {
