@@ -603,14 +603,26 @@ pub enum Command {
 /// Fork: one step of the switch-over of an in-place `ALTER MATERIALIZED VIEW` (lot 3 of
 /// `docs/fork/alter-view-in-place.md`). The ddl controller schedules `Install` then `Finish`,
 /// and commits the catalog once both are collected.
+///
+/// A step carries one plan per materialized view switched (several for an `ALTER VIEW` of a
+/// simple view read by several materialized views, lot 5): all of them are switched by the same
+/// barrier, so that the epochs committed in Hummock decide the fate of all of them at once.
 #[derive(Debug, Clone)]
 pub enum AlterInPlaceSwitchStep {
     /// Stops the replaced fragments of the view and the staging fragment of the shadow job,
     /// moves the adopted fragments of the shadow job to the view, and puts a reconcile
     /// fragment, never persisted, on the edge of the high cut.
-    Install(AlterInPlaceSwitchPlan),
+    Install(Vec<AlterInPlaceSwitchPlan>),
     /// Replaces the reconcile fragment with the direct edge from the producer to the consumer.
-    Finish(AlterInPlaceSwitchPlan),
+    Finish(Vec<AlterInPlaceSwitchPlan>),
+}
+
+impl AlterInPlaceSwitchStep {
+    pub fn plans(&self) -> &[AlterInPlaceSwitchPlan] {
+        match self {
+            AlterInPlaceSwitchStep::Install(plans) | AlterInPlaceSwitchStep::Finish(plans) => plans,
+        }
+    }
 }
 
 /// The fragments and edges of the switch-over, with the global ids of the meta service.
@@ -745,11 +757,19 @@ impl std::fmt::Display for Command {
                 }
             },
             Command::AlterInPlaceSwitch(step) => match step {
-                AlterInPlaceSwitchStep::Install(plan) => {
-                    write!(f, "AlterInPlaceSwitch(install): {}", plan.view_job_id)
+                AlterInPlaceSwitchStep::Install(plans) => {
+                    write!(
+                        f,
+                        "AlterInPlaceSwitch(install): {}",
+                        plans.iter().map(|p| p.view_job_id).join(", ")
+                    )
                 }
-                AlterInPlaceSwitchStep::Finish(plan) => {
-                    write!(f, "AlterInPlaceSwitch(finish): {}", plan.view_job_id)
+                AlterInPlaceSwitchStep::Finish(plans) => {
+                    write!(
+                        f,
+                        "AlterInPlaceSwitch(finish): {}",
+                        plans.iter().map(|p| p.view_job_id).join(", ")
+                    )
                 }
             },
             Command::InjectSourceOffsets {

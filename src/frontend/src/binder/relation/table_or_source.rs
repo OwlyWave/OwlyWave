@@ -595,6 +595,12 @@ impl Binder {
         &mut self,
         view_catalog: &ViewCatalog,
     ) -> Result<(Relation, Vec<(bool, Field)>)> {
+        // Fork: an in-place `ALTER VIEW` binds the new definition of the view.
+        let overridden = self
+            .view_definition_overrides
+            .get(&view_catalog.id)
+            .cloned();
+        let view_catalog = overridden.as_ref().unwrap_or(view_catalog);
         if !view_catalog.is_system_view() {
             self.check_privilege(
                 ObjectCheckItem::new(

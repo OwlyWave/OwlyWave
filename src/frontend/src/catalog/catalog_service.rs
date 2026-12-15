@@ -32,8 +32,8 @@ use risingwave_pb::ddl_service::replace_job_plan::{
     ReplaceJob, ReplaceMaterializedView, ReplaceSink, ReplaceSource, ReplaceTable,
 };
 use risingwave_pb::ddl_service::{
-    AlterMaterializedViewInPlace, PbTableJobType, StreamingJobResourceType, TableJobType,
-    WaitVersion, alter_name_request, alter_owner_request, alter_set_schema_request,
+    AlterMaterializedViewInPlace, PbAlterInPlaceJob, PbTableJobType, StreamingJobResourceType,
+    TableJobType, WaitVersion, alter_name_request, alter_owner_request, alter_set_schema_request,
     alter_swap_rename_request, create_connection_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::PbTableParallelism;
@@ -126,6 +126,17 @@ pub trait CatalogWriter: Send + Sync {
         graph: StreamFragmentGraph,
         shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
+        test_failure: String,
+    ) -> Result<()>;
+
+    /// Fork: gives the simple view `view` its new query and columns, and switches every
+    /// materialized view that reads it to its new plan (`jobs`) in one atomic switch-over.
+    /// Refused with nothing changed when that cannot be done safely.
+    async fn alter_view_in_place(
+        &self,
+        view: PbView,
+        view_dependencies: HashSet<ObjectId>,
+        jobs: Vec<PbAlterInPlaceJob>,
         test_failure: String,
     ) -> Result<()>;
 
@@ -463,6 +474,20 @@ impl CatalogWriter for CatalogWriterImpl {
 
     async fn create_view(&self, view: PbView, dependencies: HashSet<ObjectId>) -> Result<()> {
         let version = self.meta_client.create_view(view, dependencies).await?;
+        self.wait_version(version).await
+    }
+
+    async fn alter_view_in_place(
+        &self,
+        view: PbView,
+        view_dependencies: HashSet<ObjectId>,
+        jobs: Vec<PbAlterInPlaceJob>,
+        test_failure: String,
+    ) -> Result<()> {
+        let version = self
+            .meta_client
+            .alter_view_in_place(view, view_dependencies, jobs, test_failure)
+            .await?;
         self.wait_version(version).await
     }
 

@@ -14,8 +14,12 @@
 
 //! Handle creation of logical (non-materialized) views.
 
+use std::collections::HashSet;
+
 use either::Either;
 use pgwire::pg_response::{PgResponse, StatementType};
+use risingwave_common::catalog::Field;
+use risingwave_common::id::ObjectId;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::catalog::PbView;
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
@@ -50,6 +54,44 @@ pub async fn handle_create_view(
         return Ok(resp);
     }
 
+    let (dependencies, columns) = plan_view_query(handler_args, columns, &query)?;
+
+    let (properties, secret_refs, connection_refs) = properties.into_parts();
+    if !secret_refs.is_empty() || !connection_refs.is_empty() {
+        return Err(crate::error::ErrorCode::InvalidParameterValue(
+            "Secret reference and Connection reference are not allowed in create view options"
+                .to_owned(),
+        )
+        .into());
+    }
+
+    let view = PbView {
+        id: 0.into(),
+        schema_id,
+        database_id,
+        name: view_name,
+        properties,
+        owner: session.user_id(),
+        sql: format!("{}", query),
+        columns: columns.into_iter().map(|f| f.to_prost()).collect(),
+        created_at_epoch: None,
+        created_at_cluster_version: None,
+    };
+
+    let catalog_writer = session.catalog_writer()?;
+    catalog_writer.create_view(view, dependencies).await?;
+
+    Ok(PgResponse::empty_result(StatementType::CREATE_VIEW))
+}
+
+/// Plans the query of a view to validate it: returns the objects it depends on (relations and
+/// secrets) and the columns of the view, named after `columns` if given.
+pub(super) fn plan_view_query(
+    handler_args: HandlerArgs,
+    columns: Vec<Ident>,
+    query: &Query,
+) -> Result<(HashSet<ObjectId>, Vec<Field>)> {
+    let session = handler_args.session.clone();
     // plan the query to validate it and resolve dependencies
     let (dependent_relations, dependent_secrets, schema) = {
         let context = OptimizerContext::from_handler_args(handler_args);
@@ -90,44 +132,14 @@ pub async fn handle_create_view(
             })
             .collect()
     };
-
-    let (properties, secret_refs, connection_refs) = properties.into_parts();
-    if !secret_refs.is_empty() || !connection_refs.is_empty() {
-        return Err(crate::error::ErrorCode::InvalidParameterValue(
-            "Secret reference and Connection reference are not allowed in create view options"
-                .to_owned(),
+    let dependencies = dependent_relations
+        .into_iter()
+        .chain(
+            dependent_secrets
+                .iter()
+                .copied()
+                .map(|id| id.as_object_id()),
         )
-        .into());
-    }
-
-    let view = PbView {
-        id: 0.into(),
-        schema_id,
-        database_id,
-        name: view_name,
-        properties,
-        owner: session.user_id(),
-        sql: format!("{}", query),
-        columns: columns.into_iter().map(|f| f.to_prost()).collect(),
-        created_at_epoch: None,
-        created_at_cluster_version: None,
-    };
-
-    let catalog_writer = session.catalog_writer()?;
-    catalog_writer
-        .create_view(
-            view,
-            dependent_relations
-                .into_iter()
-                .chain(
-                    dependent_secrets
-                        .iter()
-                        .copied()
-                        .map(|id| id.as_object_id()),
-                )
-                .collect(),
-        )
-        .await?;
-
-    Ok(PgResponse::empty_result(StatementType::CREATE_VIEW))
+        .collect();
+    Ok((dependencies, columns))
 }

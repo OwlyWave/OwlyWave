@@ -595,6 +595,24 @@ message AlterInPlaceSwitchIntent {
   optional RebuiltConsumer rebuilt_consumer = 12;
   // Edge from the producer to the consumer.
   DispatchStrategy high_cut_strategy = 13;
+  // Set on one switch-over of an `ALTER VIEW` that switches several materialized views at once:
+  // the catalog changes of the simple view, committed with this switch-over.
+  optional AlterInPlaceViewUpdate view_update = 14;
+}
+
+// Fork (alter a view in place): the catalog changes of an `ALTER VIEW` of a simple view.
+message AlterInPlaceViewUpdate {
+  // The new catalog of the simple view (new query and columns).
+  catalog.View view = 1;
+  // The objects that the new query depends on.
+  repeated uint32 view_dependencies = 2;
+  message DependencyUpdate {
+    uint32 job_id = 1;
+    repeated uint32 dependencies = 2;
+  }
+  // The materialized views that read the view and whose plan does not change: their new
+  // dependencies.
+  repeated DependencyUpdate unchanged_jobs = 3;
 }
 
 message AggCallState {

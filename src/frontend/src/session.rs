@@ -103,8 +103,9 @@ use crate::catalog::root_catalog::{Catalog, SchemaPath};
 use crate::catalog::secret_catalog::SecretCatalog;
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::subscription_catalog::SubscriptionCatalog;
+use crate::catalog::view_catalog::ViewCatalog;
 use crate::catalog::{
-    CatalogError, CatalogErrorInner, DatabaseId, OwnedByUserCatalog, SchemaId, TableId,
+    CatalogError, CatalogErrorInner, DatabaseId, OwnedByUserCatalog, SchemaId, TableId, ViewId,
     check_schema_writable,
 };
 use crate::error::{
@@ -790,6 +791,11 @@ pub struct SessionImpl {
 
     /// staging catalogs for the current session
     staging_catalog_manager: Arc<Mutex<StagingCatalogManager>>,
+
+    /// Fork (alter a view in place): new definitions of simple views, used instead of their
+    /// catalog when binding, while an in-place `ALTER VIEW` replans the materialized views
+    /// that read them.
+    view_definition_overrides: Arc<Mutex<HashMap<ViewId, ViewCatalog>>>,
 }
 
 /// If TEMPORARY or TEMP is specified, the source is created as a temporary source.
@@ -901,6 +907,7 @@ impl SessionImpl {
             cursor_manager: Arc::new(CursorManager::new(cursor_metrics)),
             temporary_source_manager: Default::default(),
             staging_catalog_manager: Default::default(),
+            view_definition_overrides: Default::default(),
         }
     }
 
@@ -934,6 +941,7 @@ impl SessionImpl {
             cursor_manager: Arc::new(CursorManager::new(env.cursor_metrics)),
             temporary_source_manager: Default::default(),
             staging_catalog_manager: Default::default(),
+            view_definition_overrides: Default::default(),
         }
     }
 
@@ -1493,6 +1501,17 @@ impl SessionImpl {
 
     pub fn staging_catalog_manager(&self) -> StagingCatalogManager {
         self.staging_catalog_manager.lock().clone()
+    }
+
+    /// Fork: the new definitions of simple views that binding uses instead of their catalog.
+    pub fn view_definition_overrides(&self) -> HashMap<ViewId, ViewCatalog> {
+        self.view_definition_overrides.lock().clone()
+    }
+
+    /// Fork: sets the new definitions of simple views that binding uses instead of their
+    /// catalog (empty to remove them).
+    pub fn set_view_definition_overrides(&self, overrides: HashMap<ViewId, ViewCatalog>) {
+        *self.view_definition_overrides.lock() = overrides;
     }
 
     pub async fn check_cluster_limits(&self) -> Result<()> {

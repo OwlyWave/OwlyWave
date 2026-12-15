@@ -542,6 +542,39 @@ message AlterMaterializedViewInPlace {
   string test_failure = 4;
 }
 
+// Fork (alter a view in place): one materialized view of an `AlterViewInPlaceRequest`.
+message AlterInPlaceJob {
+  // The new catalog of the materialized view, planned with the new definition of the view.
+  catalog.Table table = 1;
+  // Its new plan.
+  stream_plan.StreamFragmentGraph fragment_graph = 2;
+  // The shadow job that recomputed its modified fragments. Unset when the new plan is the plan
+  // in place: only the dependencies of the materialized view change.
+  optional uint32 shadow_job_id = 3;
+  // The objects that the new plan depends on.
+  repeated uint32 dependencies = 4;
+}
+
+// Fork (alter a view in place): `ALTER VIEW ... AS` or `CREATE OR REPLACE VIEW` of a simple view
+// with `alter_in_place`. Every materialized view that reads the view is switched to its new plan
+// in one atomic switch-over (one pair of barriers), and the view gets its new definition in the
+// same catalog commit.
+message AlterViewInPlaceRequest {
+  // The new catalog of the simple view: same id, new query and columns.
+  catalog.View view = 1;
+  // The objects that the new query of the view depends on.
+  repeated uint32 view_dependencies = 2;
+  // Every materialized view that depends on the view.
+  repeated AlterInPlaceJob jobs = 3;
+  // For tests: simulate a crash at a point of the switch-over (`alter_in_place_test_failure`).
+  string test_failure = 4;
+}
+
+message AlterViewInPlaceResponse {
+  common.Status status = 1;
+  WaitVersion version = 2;
+}
+
 message ReplaceJobPlanRequest {
   ReplaceJobPlan plan = 1;
 }
@@ -819,4 +852,6 @@ service DdlService {
   rpc AlterCdcTableBackfillParallelism(AlterCdcTableBackfillParallelismRequest) returns (AlterCdcTableBackfillParallelismResponse);
   rpc AlterStreamingJobConfig(AlterStreamingJobConfigRequest) returns (AlterStreamingJobConfigResponse);
   rpc WaitIcebergPkIndexSinkEpoch(WaitIcebergPkIndexSinkEpochRequest) returns (WaitIcebergPkIndexSinkEpochResponse);
+  // Fork: alter a simple view and switch the materialized views that read it in place.
+  rpc AlterViewInPlace(AlterViewInPlaceRequest) returns (AlterViewInPlaceResponse);
 }

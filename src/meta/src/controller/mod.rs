@@ -37,6 +37,7 @@ use sea_orm::{ConnectOptions, DatabaseConnection, DbBackend, ModelTrait};
 use crate::{MetaError, MetaResult, MetaStoreBackend};
 
 pub mod alter_in_place;
+pub mod alter_view_in_place;
 pub mod catalog;
 pub mod cluster;
 pub mod fragment;

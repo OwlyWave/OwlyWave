@@ -40,7 +40,9 @@ use risingwave_pb::meta::subscribe_response::{
 use risingwave_pb::meta::{PbObject, PbObjectGroup};
 use risingwave_pb::stream_plan::alter_in_place_switch_intent::PbRebuiltConsumer;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use risingwave_pb::stream_plan::{PbAlterInPlaceSwitchIntent, PbDispatchStrategy, PbStreamNode};
+use risingwave_pb::stream_plan::{
+    PbAlterInPlaceSwitchIntent, PbAlterInPlaceViewUpdate, PbDispatchStrategy, PbStreamNode,
+};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::SimpleExpr;
 use sea_orm::{
@@ -49,6 +51,7 @@ use sea_orm::{
 };
 
 use crate::controller::ObjectModel;
+use crate::controller::alter_view_in_place::apply_view_update_in_txn;
 use crate::controller::catalog::CatalogController;
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, insert_fragment_relations, list_user_info_by_ids,
@@ -85,6 +88,9 @@ pub struct AlterInPlaceCatalogSwitch {
     pub rebuilt_consumer: Option<(PbStreamNode, Vec<TableId>, i32, Vec<FragmentId>)>,
     /// Edge from the producer to the consumer.
     pub high_cut_strategy: PbDispatchStrategy,
+    /// The catalog changes of the simple view of an `ALTER VIEW`, committed with this
+    /// switch-over (set on one switch-over of the statement).
+    pub view_update: Option<PbAlterInPlaceViewUpdate>,
 }
 
 impl AlterInPlaceCatalogSwitch {
@@ -119,6 +125,7 @@ impl AlterInPlaceCatalogSwitch {
                 },
             ),
             high_cut_strategy: Some(self.high_cut_strategy.clone()),
+            view_update: self.view_update.clone(),
         }
     }
 
@@ -166,6 +173,7 @@ impl AlterInPlaceCatalogSwitch {
                     "the intent of a switch-over has no high cut strategy"
                 ))
             })?,
+            view_update: intent.view_update.clone(),
         })
     }
 }
@@ -294,6 +302,7 @@ impl CatalogController {
             old_producer_fragment,
             rebuilt_consumer,
             high_cut_strategy,
+            view_update,
         } = switch;
         let view_table_id = view_job_id.as_mv_table_id();
         let view_oid = view_job_id.as_object_id();
@@ -462,6 +471,14 @@ impl CatalogController {
         // 4. The new definition and dependencies of the view.
         update_definition_in_txn(&txn, view_job_id, definition, dependencies, shadow_oid).await?;
 
+        // 5. The simple view of an `ALTER VIEW`, if this switch-over carries it.
+        let view_update = match &view_update {
+            Some(update) => {
+                Some(apply_view_update_in_txn(&txn, update, &HashSet::from([shadow_oid])).await?)
+            }
+            None => None,
+        };
+
         // Catalogs to notify: the view and the adopted tables.
         let updated_ids: Vec<TableId> = adopted_table_ids
             .iter()
@@ -506,6 +523,9 @@ impl CatalogController {
         );
 
         self.notify_users_update(user_infos).await;
+        if let Some(view_update) = view_update {
+            self.notify_view_update(view_update).await;
+        }
         self.notify_frontend(
             NotificationOperation::Update,
             NotificationInfo::ObjectGroup(PbObjectGroup {
@@ -913,6 +933,15 @@ mod tests {
                 dist_key_indices: vec![0, 2],
                 output_mapping: None,
             },
+            view_update: rebuilt.then(|| PbAlterInPlaceViewUpdate {
+                view: Some(risingwave_pb::catalog::PbView {
+                    id: 30.into(),
+                    sql: "SELECT 2".to_owned(),
+                    ..Default::default()
+                }),
+                view_dependencies: vec![1, 3],
+                unchanged_jobs: vec![],
+            }),
         }
     }
 

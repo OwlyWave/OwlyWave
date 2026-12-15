@@ -502,6 +502,16 @@ impl CatalogWriter for MockCatalogWriter {
         unreachable!()
     }
 
+    async fn alter_view_in_place(
+        &self,
+        _view: PbView,
+        _view_dependencies: HashSet<ObjectId>,
+        _jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceJob>,
+        _test_failure: String,
+    ) -> Result<()> {
+        unreachable!()
+    }
+
     async fn replace_materialized_view(
         &self,
         mut table: PbTable,

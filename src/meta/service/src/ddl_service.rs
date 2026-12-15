@@ -62,7 +62,7 @@ use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
 use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{MetaSrvEnv, StreamingJob};
 use crate::rpc::ddl_controller::{
-    DdlCommand, DdlController, DropMode, ReplaceStreamJobInfo, StreamingJobId,
+    AlterViewInPlaceJob, DdlCommand, DdlController, DropMode, ReplaceStreamJobInfo, StreamingJobId,
 };
 use crate::stream::{GlobalStreamManagerRef, SourceManagerRef};
 
@@ -921,6 +921,43 @@ impl DdlService for DdlServiceImpl {
         let version = self.ddl_controller.run_command(command).await?;
 
         Ok(Response::new(ReplaceJobPlanResponse {
+            status: None,
+            version,
+        }))
+    }
+
+    /// Fork: in-place `ALTER VIEW` of a simple view (`alter_in_place`).
+    async fn alter_view_in_place(
+        &self,
+        request: Request<AlterViewInPlaceRequest>,
+    ) -> Result<Response<AlterViewInPlaceResponse>, Status> {
+        let req = request.into_inner();
+        let view = req
+            .view
+            .ok_or_else(|| Status::invalid_argument("missing view"))?;
+        let mut jobs = vec![];
+        for job in req.jobs {
+            jobs.push(AlterViewInPlaceJob {
+                table: job
+                    .table
+                    .ok_or_else(|| Status::invalid_argument("missing table"))?,
+                fragment_graph: job
+                    .fragment_graph
+                    .ok_or_else(|| Status::invalid_argument("missing fragment graph"))?,
+                shadow_job_id: job.shadow_job_id.map(Into::into),
+                dependencies: job.dependencies.into_iter().map(Into::into).collect(),
+            });
+        }
+        let version = self
+            .ddl_controller
+            .run_command(DdlCommand::AlterViewInPlace {
+                view,
+                view_dependencies: req.view_dependencies.into_iter().map(Into::into).collect(),
+                jobs,
+                test_failure: req.test_failure,
+            })
+            .await?;
+        Ok(Response::new(AlterViewInPlaceResponse {
             status: None,
             version,
         }))

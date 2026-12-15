@@ -210,6 +210,14 @@ pub enum DdlCommand {
         /// For tests: a simulated crash during the switch-over, empty for none.
         test_failure: String,
     },
+    /// Fork: in-place `ALTER VIEW` of a simple view, with an atomic switch-over of the
+    /// materialized views that read it.
+    AlterViewInPlace {
+        view: View,
+        view_dependencies: HashSet<ObjectId>,
+        jobs: Vec<AlterViewInPlaceJob>,
+        test_failure: String,
+    },
 }
 
 impl DdlCommand {
@@ -251,6 +259,7 @@ impl DdlCommand {
             DdlCommand::AlterDatabaseResourceGroup(id, _, _) => Right(id.as_object_id()),
             DdlCommand::AlterStreamingJobConfig(job_id, _, _) => Right(job_id.as_object_id()),
             DdlCommand::AlterMaterializedViewInPlace { view, .. } => Left(view.name.clone()),
+            DdlCommand::AlterViewInPlace { view, .. } => Left(view.name.clone()),
         }
     }
 
@@ -285,6 +294,7 @@ impl DdlCommand {
             | DdlCommand::CreateNonSharedSource(_, _)
             | DdlCommand::ReplaceStreamJob(_)
             | DdlCommand::AlterMaterializedViewInPlace { .. }
+            | DdlCommand::AlterViewInPlace { .. }
             | DdlCommand::AlterNonSharedSource(_)
             | DdlCommand::ResetSource(_)
             | DdlCommand::CreateSubscription(_) => false,
@@ -585,6 +595,15 @@ impl DdlController {
                         test_failure,
                     ))
                     .await
+                }
+                DdlCommand::AlterViewInPlace {
+                    view,
+                    view_dependencies,
+                    jobs,
+                    test_failure,
+                } => {
+                    Box::pin(ctrl.alter_view_in_place(view, view_dependencies, jobs, test_failure))
+                        .await
                 }
             }
         })
@@ -2728,3 +2747,5 @@ mod tests {
 
 /// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW`.
 mod alter_in_place;
+mod alter_view_in_place;
+pub use alter_view_in_place::AlterViewInPlaceJob;
