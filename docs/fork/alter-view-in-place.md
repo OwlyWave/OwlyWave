@@ -870,38 +870,39 @@ Les décisions déjà prises sont en section 1.
 
 | | |
 |---|---|
-| Branche | `fork/alter-view-in-place`, couche moteur du fork (voir [branches.md](branches.md)) |
-| Base | tag upstream `v3.1.2`, comme toutes les branches `fork/*` |
-| Branches de travail | `work/alter-view-in-place-matching` (lot 0), `work/alter-view-in-place-reconcile` (lot 2), `work/alter-view-in-place-shadow` (lot 1), `work/alter-view-in-place-switch` et `work/alter-view-in-place-intra-fragment` (lot 3), fusionnées dans la branche principale quand leurs tests passent |
-| Intégration | pas encore dans `scripts/fork/rebuild-integration.sh` : la branche n'y entre qu'au jalon 1, quand `ALTER MATERIALIZED VIEW … AS` fonctionne de bout en bout |
-| Activation | variable de session `alter_in_place`, désactivée par défaut. Désactivée, le comportement est exactement celui d'upstream |
+| Branche | `fork/alter-view-in-place` |
+| Base | depuis le 2026-12-15, la version OwlyWave 1.0.1 (tag `owlywave-v1.0.1`, `9242ff90e6`), fusionnée dans la branche. Les lots 0 à 4 ont été développés sur le tag upstream `v3.1.2` |
+| Branches de travail | `work/alter-view-in-place-matching` (lot 0), `work/alter-view-in-place-reconcile` (lot 2), `work/alter-view-in-place-shadow` (lot 1), `work/alter-view-in-place-switch` et `work/alter-view-in-place-intra-fragment` (lot 3), `work/alter-view-in-place-switch-recovery` (lot 4b), fusionnées dans la branche principale quand leurs tests passent |
+| Intégration | la branche n'entre pas dans `scripts/fork/rebuild-integration.sh`, qui assemble les branches posées sur `v3.1.2`. Elle porte elle-même toute l'intégration avec OwlyWave 1.0.1 ; une version qui contiendra la fonctionnalité partira de cette branche |
+| Activation | variable de session `alter_in_place`, désactivée par défaut. Désactivée, le comportement est exactement celui d'OwlyWave 1.0.1 |
 
 ### 14.1 Règles de la branche
 
 - **Aucun changement de comportement par défaut.** Tant que la variable est désactivée,
-  les plans, les catalogues et les messages échangés sont ceux d'upstream. Le nouveau code
-  n'est atteint que par la nouvelle variable ou par `EXPLAIN ALTER`.
+  les plans, les catalogues et les messages échangés sont ceux d'OwlyWave 1.0.1. Le
+  nouveau code n'est atteint que par la nouvelle variable ou par `EXPLAIN ALTER`.
 - **Protobuf** : uniquement des ajouts (nouveaux messages, nouveaux champs). Les numéros de
-  champ sont pris au-dessus des plus grands numéros utilisés dans `integration/v3.1.2-planner`,
-  pour ne pas entrer en collision avec les autres branches du fork.
-- **Indépendance** : la branche se construit et passe ses tests seule sur le tag, et se
-  fusionne sans conflit avec les autres branches `fork/*`.
+  champ sont pris au-dessus des plus grands numéros utilisés dans OwlyWave, pour ne pas
+  entrer en collision avec les autres branches du fork.
+- **Base** : le 2026-12-15, l'utilisateur a choisi de baser la branche sur OwlyWave 1.0.1
+  plutôt que sur `v3.1.2`. Quatre points de contact ne pouvaient vivre que dans un commit
+  de fusion. Ils sont désormais dans la branche, dans le commit qui fusionne le tag :
+  - la ligne `NodeBody::Reconcile(_) => false` du `match` exhaustif `is_input_driven` des
+    barrières sélectives (`src/meta/src/barrier/checkpoint/selective.rs`) ;
+  - les imports de `src/meta/src/barrier/checkpoint/control.rs`, qui réunissent
+    `SelectiveBarrierState` et `AlterInPlaceSwitchRefusal` ;
+  - `is_no_op_update` (`src/stream/src/executor/sink/compaction_spill.rs`), qui appelle
+    `risingwave_common::row::identical`. Une mise à jour entre valeurs égales mais non
+    identiques (`1.0` → `1.00`) est un vrai changement, comme dans la compaction en mémoire
+    d'OwlyWave. Le débordement ne traite jamais une entrée upsert, toujours compactée en
+    mémoire : la nouvelle sémantique upsert rétroportée d'upstream (#27756) ne le
+    concerne pas ;
+  - l'argument `None` ajouté à `process_msg` dans le test `test_upsert_input_retains_delete`.
 
-- **Point de contact avec `fork/selective-barriers`** : cette branche classe chaque nœud de
-  streaming dans un `match` exhaustif (`is_input_driven`, `src/meta/src/barrier/checkpoint/selective.rs`).
-  Le nœud `Reconcile` n'existe pas sur cette branche, et `selective.rs` n'existe pas sur
-  celle-ci : aucune des deux ne peut porter seule la ligne `NodeBody::Reconcile(_) => false`.
-  Pour les validations, elle est ajoutée dans le commit de fusion. Avant d'entrer dans le
-  script de reconstruction (jalon 1), il faudra baser cette branche sur
-  `fork/selective-barriers` (colonne « Continues » de [branches.md](branches.md)).
-
-- **Autres points de contact avec l'intégration** (lot 4) : `fork/upstream-sink-fixes`
-  considère une mise à jour entre lignes égales mais non identiques (`1.0` → `1.00`) comme
-  un vrai changement. La compaction avec débordement doit suivre la même règle : dans la
-  fusion, `is_no_op_update` (`src/stream/src/executor/sink/compaction_spill.rs`) appelle
-  `risingwave_common::row::identical`, qui n'existe pas sur le tag. La même fusion ajoute
-  l'argument `None` à `process_msg` dans le test `test_upsert_input_retains_delete` de
-  cette branche.
+  La sortie attendue de `alter_in_place.yaml` est régénérée dans le même commit : avec les
+  règles du planner d'OwlyWave, une projection s'ajoute au-dessus d'un agrégat.
+- **Validation** : la pointe de la branche est poussée telle quelle sur
+  `validate/alter-view-in-place`, puisqu'elle contient déjà OwlyWave 1.0.1 et ses workflows.
 
 ### 14.2 Tests de non-régression
 
