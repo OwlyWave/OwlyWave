@@ -871,7 +871,7 @@ Les décisions déjà prises sont en section 1.
 |---|---|
 | Branche | `fork/alter-view-in-place`, couche moteur du fork (voir [branches.md](branches.md)) |
 | Base | tag upstream `v3.1.2`, comme toutes les branches `fork/*` |
-| Branches de travail | `work/alter-view-in-place-matching` (lot 0), `work/alter-view-in-place-reconcile` (lot 2) et `work/alter-view-in-place-shadow` (lot 1), fusionnées dans la branche principale quand leurs tests passent |
+| Branches de travail | `work/alter-view-in-place-matching` (lot 0), `work/alter-view-in-place-reconcile` (lot 2), `work/alter-view-in-place-shadow` (lot 1), `work/alter-view-in-place-switch` et `work/alter-view-in-place-intra-fragment` (lot 3), fusionnées dans la branche principale quand leurs tests passent |
 | Intégration | pas encore dans `scripts/fork/rebuild-integration.sh` : la branche n'y entre qu'au jalon 1, quand `ALTER MATERIALIZED VIEW … AS` fonctionne de bout en bout |
 | Activation | variable de session `alter_in_place`, désactivée par défaut. Désactivée, le comportement est exactement celui d'upstream |
 
@@ -920,7 +920,7 @@ Les décisions déjà prises sont en section 1.
 | 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14, tests unitaires locaux verts ; suites complètes et clippy à passer sur `check/**` |
 | 1. Ombre | `work/alter-view-in-place-shadow` | fait le 2026-12-14 avec une seule coupe haute, tests locaux verts (voir plus bas) ; suites complètes et clippy à passer sur `check/**` |
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | fait le 2026-12-14 : audit, compaction du sink avec débordement (réglage désactivé par défaut), MaterializedExprs borné ; tests unitaires locaux verts (voir 14.5). La moitié reprise (crash pendant la bascule) vient après le lot 3 |
-| 3. Bascule | `work/alter-view-in-place-switch` | tranche verticale faite le 2026-12-14 : bascule en deux barrières quand la coupe haute est une arête hash entre fragments ; tests unitaires et SLT locaux verts (voir plus bas) ; suites complètes et clippy à passer sur `check/**` |
+| 3. Bascule | `work/alter-view-in-place-switch`, puis `work/alter-view-in-place-intra-fragment` | tranche verticale faite le 2026-12-14 : bascule en deux barrières quand la coupe haute est une arête hash entre fragments. Complétée le 2026-12-15 : coupe à l'intérieur d'un fragment ou sur une arête `NoShuffle` (fragment du consommateur reconstruit), mise à jour de la seule définition quand le plan ne change pas ; tests unitaires et SLT locaux verts (voir plus bas) ; suites complètes à passer sur `check/**` |
 | 5 à 8 | | à faire |
 
 **Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
@@ -1097,7 +1097,7 @@ commande `AlterInPlaceSwitch` dans [state.rs](../../src/meta/src/barrier/checkpo
 - **Refus de cette version** (raison renvoyée à l'utilisateur) : coupe haute sur une arête
   `NoShuffle` (dont toute coupe à l'intérieur d'un fragment, par exemple entre un agrégat et
   la projection que le planner du fork met au-dessus, ou un filtre dans le fragment du
-  `Materialize`) ; fragment `Split` ; fragments `RebuiltBelowLowCut` ; `dropped_edges` ;
+  `Materialize`) et fragment `Split`, levés depuis (« Lot 3, suite » ci-dessous) ; fragments `RebuiltBelowLowCut` ; `dropped_edges` ;
   fragment gardé qui alimente un fragment remplacé ; fragment remplacé qui alimente autre
   chose que le consommateur ; projection ou conversion sur l'arête producteur → staging ;
   copie stockée et staging non fusionnables ; flux en pause ; ombre avec abonnés.
@@ -1114,17 +1114,92 @@ commande `AlterInPlaceSwitch` dans [state.rs](../../src/meta/src/barrier/checkpo
   [shadow.slt](../../e2e_test/streaming/alter_in_place/shadow.slt) adapté : le filtre direct
   sous le `Materialize` est refusé par la bascule, l'ombre est supprimée.
 
+**Lot 3, suite : coupe dans un fragment et définition seule** (2026-12-15 ;
+[switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs), `RebuiltConsumer`) :
+
+- **Plan inchangé.** Le frontend calcule le diff avant toute ombre. S'il est vide
+  (`is_unchanged`), il appelle le même RPC avec le nouveau champ `definition_only = 3` de
+  `AlterMaterializedViewInPlace`, sans ombre. Le meta, sous le verrou de reschedule, recalcule
+  le diff sur ses propres fragments, refuse s'il n'est plus vide, puis remplace la définition et
+  les dépendances de la vue dans une transaction et notifie les frontends. Aucune barrière,
+  aucun acteur touché. Les noms de colonnes de la table de la vue font partie de l'empreinte du
+  `Materialize` : un renommage n'est pas un plan inchangé. Avec `alter_in_place_keep_shadow`, ce
+  cas est refusé (il n'y a pas d'ombre à garder).
+- **Coupe dans un fragment ou sur une arête `NoShuffle` : choix retenu.** Le fragment en place
+  qui porte le consommateur de la coupe haute est **reconstruit**, en gardant son identifiant :
+  - les opérateurs au-dessus de la coupe sont inchangés (même empreinte). Le nouveau nœud est le
+    nœud en place, où le sous-arbre sous la coupe devient un `Merge` depuis le producteur adopté.
+    Les tables d'état gardent leurs identifiants et leur contenu : **aucun état n'est recalculé
+    ni copié**. Les tables du sous-arbre retiré sont supprimées (dont la copie stockée côté
+    producteur, lue par la réconciliation) ;
+  - nouveaux acteurs **placés comme les anciens** (mêmes workers, mêmes bitmaps de vnodes, par le
+    même alignement que le fragment `R`). Les arêtes avec les fragments gardés, y compris les
+    `NoShuffle` vers les scans des MV en aval, restent donc valides : les dispatchers des
+    fragments amont gardés reçoivent un `DispatcherUpdate` (anciens acteurs retirés, nouveaux
+    ajoutés), les merges des fragments aval un `MergeUpdate` (même fragment amont, nouveaux
+    acteurs). C'est le mécanisme du rescaling : un acteur recréé relit ses tables au snapshot de
+    `B.prev`, après avoir laissé passer la barrière `B` ;
+  - l'arête de la coupe devient un échange **hash** sur la clé de distribution de la copie
+    stockée (celle du staging), au lieu du `NoShuffle` du nouveau plan : le producteur adopté n'a
+    pas le placement du consommateur. La copie stockée est une table du fragment reconstruit (ou
+    du producteur `NoShuffle` qui lui était aligné), donc cette clé répartit les lignes
+    exactement comme l'état du fragment. `Simple` si le fragment est singleton ;
+  - pendant la bascule, le fragment reconstruit lit `R` ; à `B+1`, le producteur, comme un
+    consommateur gardé. Catalogue : nœud, `state_table_ids` et masque de type du fragment
+    réécrits, arête producteur → fragment ajoutée, arêtes des fragments (de la vue ou d'un job
+    amont, par exemple la table lue par un scan retiré) qui n'alimentaient que le sous-arbre
+    retiré supprimées.
+
+  L'autre option (aligner le producteur adopté sur les acteurs du consommateur pour garder un
+  `NoShuffle`) demandait de replacer les fragments de l'ombre, donc de reprogrammer un job avec
+  état dans la même barrière. La reconstruction n'ajoute qu'un échange hash, au prix d'un réseau
+  de plus sur cette arête.
+- **Refus propres à la reconstruction** : opérateur gardé au-dessus de la coupe hors de la liste
+  `Materialize`, `Project`, `Filter`, `HashAgg`, `SimpleAgg`, `HashJoin`, `Merge`, TopN (toutes
+  variantes), `Union`, `Expand`, `HopWindow`, `ProjectSet`, `DynamicFilter`, `OverWindow` (un
+  scan, une source, `Now`, `Values`, un `Changelog`… ont besoin d'informations du meta ou d'un
+  état hors des tables), ou dépendant du temps ; fragment scindé ailleurs qu'à la coupe haute
+  (par exemple partie gardée au-dessus et en dessous de la zone) ; fragment gardé qui alimente le
+  sous-arbre retiré ; fragment voisin dans un job en création ; plusieurs fragments scindés.
+- **Tests.** Unitaires : 29 tests `alter_plan_diff`, dont plan basculé apparié au plan chaîné, jointure sur filtre chaîné (5.4 avec le
+  filtre dans le fragment de la jointure), filtre directement sous le `Materialize`, projection
+  sur agrégat (copie stockée côté producteur), refus d'un `Changelog` gardé au-dessus de la coupe.
+  SLT [switch.slt](../../e2e_test/streaming/alter_in_place/switch.slt) : changement d'agrégat
+  (projection reconstruite, jointure et vue aval gardées, acteurs de l'aval inchangés, un
+  fragment de plus), puis seconde modification en place depuis le plan basculé ; filtre sous le
+  `Materialize` avec deux vues en aval (agrégat et filtre), acteurs de l'aval inchangés ;
+  définition seule juste après la reconstruction (acteurs de la vue et de l'aval inchangés,
+  dépendances conservées) ;
+  insertions continues d'une table `datagen` pendant la bascule d'un fragment reconstruit. À
+  chaque fois : contenu identique, multiplicités comprises, à l'aval recréé, avant et après de
+  nouvelles écritures. [shadow.slt](../../e2e_test/streaming/alter_in_place/shadow.slt) : le
+  refus de bascule passe par un `Changelog` en aval, le filtre sous le `Materialize` bascule.
+
+Limites connues et suites :
+
+- Le `Merge` qui remplace le chaînage est marqué par son `identity`
+  (`CHAIN_MERGE_IDENTITY`, persisté avec le nœud). L'appariement traite cette arête comme un
+  chaînage : une modification suivante de la même vue retrouve le plan en place (définition
+  seule, ou nouvelle bascule qui reconstruit à nouveau le fragment). Sans ce marquage, l'arête
+  hash changerait la signature de l'entrée du `Materialize`, et toute modification suivante
+  serait refusée (sortie de la vue modifiée). Quand la zone est vide, des opérateurs gardés
+  répartis sur plusieurs fragments en place ne sont plus refusés.
+- Après une bascule qui a reconstruit un fragment, l'`ALTER MATERIALIZED VIEW … AS` d'upstream
+  (variable désactivée) est refusé proprement (« graphs have different number of fragments ») :
+  la vue a un fragment de plus que son plan. La modification en place reste possible.
+- Le placement des acteurs du fragment reconstruit n'est pas persisté (pas plus que celui des
+  autres) : à la reprise, il est recalculé comme pour tout fragment, sans contrainte avec le
+  producteur puisque l'arête est hash.
+
 Ce qui reste pour le jalon 1 :
 
-- Coupe haute à l'intérieur d'un fragment ou sur une arête `NoShuffle` : c'est le cas le plus
-  courant (agrégat suivi de sa projection, filtre sous le `Materialize`). Il faut reconstruire
-  la partie gardée du fragment scindé à côté de l'ancienne, ou aligner le producteur adopté
-  sur les acteurs du consommateur.
-- Fragments `RebuiltBelowLowCut` et `dropped_edges` (rebrancher ou garder les reconstruits).
-- Mise à jour de la seule définition quand le plan ne change pas.
+- Fragments `RebuiltBelowLowCut` et `dropped_edges` (rebrancher ou garder les reconstruits) :
+  toujours refusés proprement.
 - Annulation pendant la bascule elle-même : seule l'annulation de l'ombre en création est
   testée ; `Ctrl-C` pendant les deux barrières n'est pas géré à part.
-- Passer les suites complètes et clippy sur `check/**` (non fait localement).
+- Vérifier, avant de construire l'ombre, les refus structurels de la bascule (aujourd'hui
+  calculés par le meta après le rattrapage de l'ombre, qui est alors supprimée).
+- Passer les suites complètes et clippy sur `check/**`.
 
 Ce qui reste pour le lot 4b (crash pendant la bascule) :
 
@@ -1134,6 +1209,9 @@ Ce qui reste pour le lot 4b (crash pendant la bascule) :
   classe de course que le replace job d'upstream, mais ici les anciennes tables ont perdu une
   époque. Il faut persister l'intention avant `B` ou rejouer la bascule à la reprise.
 - Le fragment `R` n'est pas persisté : un crash entre `B` et `B+1` perd la fusion en cours.
+- Fragment reconstruit : même fenêtre. Ses nouveaux acteurs n'existent qu'en mémoire jusqu'au
+  commit du catalogue ; une reprise avant ce commit recharge l'ancien nœud, dont le sous-arbre
+  retiré a perdu une époque d'écritures (tables du sous-arbre non écrites après `B`).
 - Si `B+1` échoue après `B`, le graphe en mémoire garde `R` sans catalogue correspondant ;
   la reprise suivante recharge l'ancienne forme (même fenêtre que ci-dessus).
 
