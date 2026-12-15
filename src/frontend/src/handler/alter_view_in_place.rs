@@ -434,9 +434,26 @@ pub async fn handle_alter_view_in_place(
         });
         match found {
             Ok(shadow) => built.push((plan.original.clone(), shadow)),
+            // A failure or a cancel (Ctrl-C cancels the creating shadow job) of this build.
             Err(e) => {
-                drop_shadows(session.as_ref(), &built).await;
-                return Err(e);
+                let dropped = drop_shadows(session.as_ref(), &built).await;
+                return Err(not_supported(
+                    "building the shadows of the in-place alteration of the view",
+                    format!(
+                        "shadow \"{shadow_name}\": {e}\n{}",
+                        if dropped {
+                            format!(
+                                "No shadow is left; the view \"{}\" and the materialized views \
+                                 that read it are unchanged.",
+                                view.name
+                            )
+                        } else {
+                            "Some shadows already built could not be dropped: drop them with \
+                             DROP MATERIALIZED VIEW."
+                                .to_owned()
+                        }
+                    ),
+                ));
             }
         }
     }
