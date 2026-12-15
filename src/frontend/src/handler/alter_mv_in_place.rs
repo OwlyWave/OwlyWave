@@ -233,14 +233,35 @@ pub async fn handle_alter_mv_in_place(
         ));
     }
     if diff.is_unchanged() {
-        return Err(not_supported(
-            "switching to the new definition in place",
-            format!(
-                "the new definition has the same plan: nothing to recompute, and updating the \
-                 definition alone is not implemented yet.\n{}",
-                plan_text()
-            ),
-        ));
+        // Same plan: nothing to recompute. Only the definition and the dependencies of the view
+        // change, which the meta service does after checking the plan again on its own view of
+        // the fragments.
+        if keep_shadow {
+            return Err(not_supported(
+                "keeping the shadow of this in-place alteration",
+                format!(
+                    "the new definition has the same plan: there is no shadow to build.\n{}",
+                    plan_text()
+                ),
+            ));
+        }
+        session
+            .catalog_writer()?
+            .alter_materialized_view_in_place(table, graph, None, dependencies)
+            .await
+            .map_err(|e| {
+                not_supported(
+                    "updating the definition in place",
+                    format!("{e}\nThe view \"{}\" is unchanged.", original.name),
+                )
+            })?;
+        return Ok(PgResponse::builder(StatementType::ALTER_MATERIALIZED_VIEW)
+            .notice(format!(
+                "the new definition of \"{}\" has the same plan: only the definition was \
+                 updated, nothing was recomputed",
+                original.name
+            ))
+            .into());
     }
     let shadow_name = shadow_name(&original.name);
     let options = ShadowOptions {
@@ -340,7 +361,7 @@ pub async fn handle_alter_mv_in_place(
         catalog_writer.alter_materialized_view_in_place(
             table,
             graph,
-            shadow.id.as_job_id(),
+            Some(shadow.id.as_job_id()),
             view_dependencies,
         ),
         &session,

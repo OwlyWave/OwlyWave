@@ -107,12 +107,13 @@ pub trait CatalogWriter: Send + Sync {
 
     /// Fork: switches the materialized view `table` (its new catalog) to the shadow job of an
     /// in-place alteration, built from `graph`. Refused with nothing changed when the
-    /// switch-over cannot be done safely.
+    /// switch-over cannot be done safely. Without shadow job, the plan `graph` is the plan in
+    /// place and only the definition and dependencies of the view change.
     async fn alter_materialized_view_in_place(
         &self,
         table: PbTable,
         graph: StreamFragmentGraph,
-        shadow_job_id: JobId,
+        shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
     ) -> Result<()>;
 
@@ -425,7 +426,7 @@ impl CatalogWriter for CatalogWriterImpl {
         &self,
         table: PbTable,
         graph: StreamFragmentGraph,
-        shadow_job_id: JobId,
+        shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
     ) -> Result<()> {
         let version = self
@@ -435,8 +436,9 @@ impl CatalogWriter for CatalogWriterImpl {
                 ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView {
                     table: Some(table),
                     alter_in_place: Some(AlterMaterializedViewInPlace {
-                        shadow_job_id,
+                        shadow_job_id: shadow_job_id.unwrap_or_default(),
                         dependencies: dependencies.into_iter().collect(),
+                        definition_only: shadow_job_id.is_none(),
                     }),
                 }),
             )
