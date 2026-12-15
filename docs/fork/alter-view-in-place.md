@@ -42,6 +42,15 @@ Décisions prises le 2026-12-09 :
 | V2 | Plusieurs modifications dans une **transaction DDL** (`BEGIN` / `COMMIT` / `ROLLBACK`), pour mettre en commun ombres, différentiels et bascule (section 11). |
 | Upstream | Conception proposable upstream, même si on ne la propose probablement pas : pas de dépendance au code propre au fork, briques upstream réutilisées, point d'entrée `ALTER MATERIALIZED VIEW AS` d'upstream. |
 
+Décisions prises le 2026-12-15 (questions ouvertes de la section 13) :
+
+| Sujet | Décision |
+|---|---|
+| Sinks sans transaction en aval | **Livraison après commit imposée** par le log store découplé : un tel sink ne livre rien de l'époque de bascule avant son commit (section 7.3). |
+| Échec de la bascule | **Une seule tentative.** Un échec ou un retour en arrière par la reprise fait échouer l'`ALTER`, l'ombre est supprimée, et l'utilisateur relance s'il le souhaite. Une nouvelle tentative automatique referait le même travail pour, le plus souvent, le même échec. |
+| Nouveaux consommateurs pendant l'opération | **Refusés**, ou **mis en attente** jusqu'à la fin de la bascule quand c'est possible (section 9.4). Jamais intégrés dynamiquement à la zone recalculée. |
+| Deux phases (V2) | **Plus tard** : idée retenue, mais hors de la V2 initiale. |
+
 ## 2. Vocabulaire
 
 | Terme | Sens |
@@ -538,8 +547,8 @@ Conséquences d'une époque longue, à accepter :
   la base gèlent pendant ce temps, pas seulement celles qui sont touchées. Les autres bases
   continuent normalement.
 - **Reprise** : un crash pendant l'époque annule toute l'époque. On revient à l'état d'avant
-  `B`, ombre comprise, et la bascule est relancée. Après N échecs, la bascule est abandonnée :
-  les anciens fragments restent en place et l'opération est annulable.
+  `B` : les anciens fragments restent en place, l'`ALTER` échoue et l'ombre est supprimée.
+  Il n'y a pas de nouvelle tentative automatique (décision du 2026-12-15, section 1).
 - **Alertes** : la latence de barrière est très élevée pendant la bascule. Il faut la
   signaler comme attendue (vue de progression, journal).
 - **Sinks** : l'atomicité vue d'un service distant dépend du sink. Un sink qui committe par
@@ -547,7 +556,8 @@ Conséquences d'une époque longue, à accepter :
   en une transaction. Un sink sans transaction (webhook, Kafka at-least-once, etc.) envoie
   ses messages au fil de l'époque, éventuellement plusieurs par clé. Pour qu'il ne livre
   qu'après le commit, il faut passer par le log store découplé, et vérifier que son lecteur
-  ne lit que des époques committées.
+  ne lit que des époques committées. Décision du 2026-12-15 : cette livraison après commit est
+  imposée à tout sink sans transaction situé en aval de la bascule.
 
 **Option ultérieure, si le gel est trop long** : une atomicité *logique* sur plusieurs
 époques physiques. Les époques sont committées normalement (mémoire et reprise bornées),
@@ -658,8 +668,10 @@ d'après la bascule.
 ### 9.4 Concurrence avec d'autres DDL
 
 - De la planification à la fin de la bascule, `DROP` et `ALTER` sont refusés sur les objets
-  touchés. Un nouveau consommateur d'un fragment recalculé est refusé aussi (première
-  version), car il se brancherait sur l'ancien fragment.
+  touchés. Un nouveau consommateur d'un fragment recalculé est refusé aussi, car il se
+  brancherait sur l'ancien fragment. Quand c'est possible, sa création est plutôt mise en
+  attente jusqu'à la fin de la bascule, puis se branche sur les nouveaux fragments
+  (décision du 2026-12-15).
 - `CANCEL` est possible jusqu'à la bascule. Un crash pendant la bascule ramène à l'état
   d'avant `B`. Une fois l'époque de bascule committée, la seule façon de revenir en arrière
   est un nouvel `ALTER` avec l'ancienne définition.
@@ -870,7 +882,7 @@ Le lot 2 ne dépend que du format des tables : il peut avancer en parallèle des
 | **1. Ombre** | Création des fragments de la zone recalculée à côté des anciens. Lecture des coupes basses par snapshot backfill et change log temporaire. Copie des tables réutilisables. Staging au format de chaque coupe haute. Verrou DDL, `CANCEL`, vue de progression (`rw_alter_progress`). | [snapshot_backfill/](../../src/stream/src/executor/backfill/snapshot_backfill), [ddl_controller.rs](../../src/meta/src/rpc/ddl_controller.rs) | SLT : création, rattrapage, annulation. |
 | **2. Exécuteur de réconciliation** | Fusion par vnode au snapshot `B.prev` (après son commit), « rien si identique », différentiel projeté, insertion sur l'arête de la coupe haute. | nouvel exécuteur sous [executor/](../../src/stream/src/executor), [stream_plan.proto](../../proto/stream_plan.proto) | Tests unitaires et fuzz : le changelog émis transforme exactement la copie stockée en staging. |
 | **3. Bascule par fragments** | Commande de barrière qui ne remplace que les fragments modifiés : arrêt des anciens, adoption de l'ombre par le job, réaffectation des tables d'état table par table, rebranchement des fragments inchangés par `UpdateMutation`. Checkpoints forcés sur `B` et `B+1`. Catalogue committé avec `B+1`. | [command.rs](../../src/meta/src/barrier/command.rs), [ddl_controller.rs](../../src/meta/src/rpc/ddl_controller.rs), [fragment.rs](../../src/meta/src/stream/stream_graph/fragment.rs), [actor.rs](../../src/meta/src/stream/stream_graph/actor.rs) | SLT de l'exemple de la section 5.4 avec trois niveaux d'aval. Résultat identique à un recréé de zéro. Vérification que les acteurs inchangés n'ont pas redémarré. |
-| **4. Époques géantes et reprise** | Compaction du sink avec débordement, audit des opérateurs qui gardent des données jusqu'à la barrière, livraison après commit pour les sinks découplés. Crash pendant la bascule → retour avant `B` et nouvelle tentative, abandon après N échecs. | [sink.rs](../../src/stream/src/executor/sink.rs), opérateurs audités, récupération côté meta | Test d'époque géante sous mémoire contrainte. Tests de récupération madsim : crash pendant l'ombre, pendant la bascule, juste avant le commit. |
+| **4. Époques géantes et reprise** | Compaction du sink avec débordement, audit des opérateurs qui gardent des données jusqu'à la barrière, livraison après commit pour les sinks découplés. Crash pendant la bascule → retour avant `B`, échec de l'`ALTER` et suppression de l'ombre, sans nouvelle tentative. | [sink.rs](../../src/stream/src/executor/sink.rs), opérateurs audités, récupération côté meta | Test d'époque géante sous mémoire contrainte. Tests de récupération madsim : crash pendant l'ombre, pendant la bascule, juste avant le commit. |
 | **Jalon 1** | `ALTER MATERIALIZED VIEW … AS` sur une MV dont la sortie garde sa signature, aval quelconque, en ne recalculant que les fragments modifiés. | | |
 | **5. Entre jobs et vues simples** | Propagation à travers les arêtes Materialize → scan, ombre et bascule couvrant plusieurs jobs, `ALTER VIEW` et `CREATE OR REPLACE VIEW` (section 10). | lots 0 à 4, [create_view.rs](../../src/frontend/src/handler/create_view.rs) | SLT de l'exemple de la section 5.3 : les fragments de l'agrégat des ventes ne redémarrent pas. |
 | **6. Signature de sortie d'une MV** | Échange de nom, nouvel identifiant, différentiel projeté pour les consommateurs compatibles, nouvelle liaison des vues simples et des index, copie des droits et commentaires. | lots 0 à 5, [alter_swap_rename.rs](../../src/frontend/src/handler/alter_swap_rename.rs) | SLT : colonne ajoutée, type changé, clé primaire changée. |
@@ -889,22 +901,20 @@ Les décisions déjà prises sont en section 1.
 1. **Gel de la base** : pendant que l'aval absorbe le différentiel, plus rien n'est committé
    dans la base (section 7.3). Ce gel est-il acceptable, au moins pour commencer ? Sinon,
    il faudra l'atomicité logique sur plusieurs époques, nettement plus complexe.
-2. **Sinks sans transaction en aval** : accepter qu'ils envoient leurs messages au fil de
-   l'époque de bascule, imposer une livraison après commit par le log store découplé, ou
-   refuser l'opération ?
+2. ~~**Sinks sans transaction en aval**~~ : tranché le 2026-12-15, livraison après commit
+   imposée par le log store découplé (section 1).
 3. **Lecture des coupes basses (section 6.3)** : change log temporaire (ombre découplée) ou
    branchement direct (plus simple, mais l'ombre peut freiner la production) ?
-4. **Échecs répétés de la bascule** : combien de tentatives avant d'abandonner ? Faut-il
-   garder l'ombre pour réessayer plus tard, ou la supprimer ?
-5. **Nouveaux consommateurs pendant l'opération** : les refuser (proposé) ou les intégrer
-   dynamiquement à la zone recalculée ?
+4. ~~**Échecs répétés de la bascule**~~ : tranché le 2026-12-15, une seule tentative, ombre
+   supprimée après l'échec (section 1).
+5. ~~**Nouveaux consommateurs pendant l'opération**~~ : tranché le 2026-12-15, refusés ou
+   mis en attente jusqu'à la fin de la bascule quand c'est possible (section 9.4).
 6. **Variante sans ombre (section 6.4) et zone prolongée (section 7.4)** : seuil automatique
    selon le volume estimé, ou choix explicite (`WITH (mode = 'shadow' | 'inplace')`) ?
 7. **V2, activation** : `SET ddl_transaction = on`, désactivé par défaut tant que seuls les
    `ALTER` sont acceptés dans une transaction. Activé par défaut plus tard, comme dans
    PostgreSQL ?
-8. **V2, deux phases (section 11.6)** : utile pour choisir le moment du gel ? À faire dès la
-   V2, ou plus tard ?
+8. ~~**V2, deux phases (section 11.6)**~~ : tranché le 2026-12-15, plus tard (section 1).
 
 ## 14. Branche de développement
 
