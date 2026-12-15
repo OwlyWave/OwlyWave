@@ -410,6 +410,22 @@ fn test_fingerprint_ignores_ids_and_names() {
     );
 }
 
+/// The intent of a switch-over in progress, written by the meta service on the staging
+/// `Materialize` of a shadow job, is catalog-only state: it does not change the fingerprint, so a
+/// shadow holding one is still recognized as the shadow of its definition.
+#[test]
+fn test_fingerprint_ignores_switch_intent() {
+    let mut b = Builder::default();
+    let scan = b.scan(T1, 2);
+    let a = b.materialize(scan);
+    let mut c = a.clone();
+    let Some(NodeBody::Materialize(m)) = c.node_body.as_mut() else {
+        panic!("not a materialize");
+    };
+    m.alter_in_place_switch_intent = Some(Default::default());
+    assert_eq!(canonicalize(&a, false).local, canonicalize(&c, false).local);
+}
+
 #[test]
 fn test_fingerprint_sees_expressions_and_tables() {
     let mut b = Builder::default();

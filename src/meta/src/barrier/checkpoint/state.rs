@@ -1802,12 +1802,53 @@ impl DatabaseCheckpointControl {
     }
 }
 
+/// Fork: why a step of a switch-over cannot run.
+pub(super) enum AlterInPlaceSwitchRefusal {
+    /// Nothing ran: the step is refused and changes nothing.
+    Refused(String),
+    /// The install step ran but the finish step cannot: the barrier fails and a recovery
+    /// resolves the switch-over.
+    Failed(String),
+}
+
 /// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW` (lot 3 of
 /// `docs/fork/alter-view-in-place.md`).
 impl DatabaseCheckpointControl {
     /// Checks, before the barrier is injected, that the fragments the step expects are in place.
-    /// A refused step changes nothing.
     pub(super) fn check_alter_in_place_switch(
+        &self,
+        step: &AlterInPlaceSwitchStep,
+    ) -> Result<(), AlterInPlaceSwitchRefusal> {
+        match step {
+            AlterInPlaceSwitchStep::Install(_) => self
+                .check_alter_in_place_switch_step(step)
+                .map_err(AlterInPlaceSwitchRefusal::Refused),
+            AlterInPlaceSwitchStep::Finish(plan) => {
+                // Without the reconcile fragment, the install step did not run (refused, or
+                // undone by a recovery): nothing to finish.
+                if self
+                    .database_info
+                    .fragment_job_status(plan.reconcile_fragment)
+                    .is_none()
+                {
+                    return Err(AlterInPlaceSwitchRefusal::Refused(format!(
+                        "the reconcile fragment {} is not running",
+                        plan.reconcile_fragment
+                    )));
+                }
+                if plan.fail_finish_for_test {
+                    return Err(AlterInPlaceSwitchRefusal::Failed(
+                        "simulated failure of the finish step (alter_in_place_test_failure)"
+                            .to_owned(),
+                    ));
+                }
+                self.check_alter_in_place_switch_step(step)
+                    .map_err(AlterInPlaceSwitchRefusal::Failed)
+            }
+        }
+    }
+
+    fn check_alter_in_place_switch_step(
         &self,
         step: &AlterInPlaceSwitchStep,
     ) -> Result<(), String> {

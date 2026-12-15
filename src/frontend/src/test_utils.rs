@@ -350,6 +350,7 @@ impl CatalogWriter for MockCatalogWriter {
         _graph: StreamFragmentGraph,
         _shadow_job_id: Option<JobId>,
         _dependencies: HashSet<ObjectId>,
+        _test_failure: String,
     ) -> Result<()> {
         unreachable!()
     }

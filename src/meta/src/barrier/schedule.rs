@@ -297,6 +297,39 @@ impl BarrierScheduler {
         Ok(())
     }
 
+    /// Fork: like `run_multiple_commands`, but an error tells whether any command was injected.
+    /// When none was, none ever will be and nothing changed (the switch-over of an in-place
+    /// alteration can then be rolled back at once).
+    pub(crate) async fn run_multiple_commands_reporting_injection(
+        &self,
+        database_id: DatabaseId,
+        commands: Vec<Command>,
+    ) -> Result<(), (bool, MetaError)> {
+        let mut contexts = Vec::with_capacity(commands.len());
+        let mut scheduleds = Vec::with_capacity(commands.len());
+        for command in commands {
+            let (notifier, started_rx) = Notifier::new();
+            contexts.push(started_rx);
+            scheduleds.push((command, notifier));
+        }
+        self.push(database_id, scheduleds).map_err(|e| (false, e))?;
+        for (i, injected_rx) in contexts.into_iter().enumerate() {
+            let injected = i > 0;
+            let collect_rxs = injected_rx
+                .instrument_await("wait_injected")
+                .await
+                .ok()
+                .context("failed to inject barrier")
+                .map_err(|e| (injected, e.into()))?
+                .map_err(|e| (injected, e))?;
+            wait_collection(collect_rxs)
+                .instrument_await("wait_collected")
+                .await
+                .map_err(|e| (true, e))?;
+        }
+        Ok(())
+    }
+
     /// Run a command and return when it's completely finished (i.e., collected).
     ///
     /// Returns the barrier info of the actual command.

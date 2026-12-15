@@ -28,8 +28,22 @@
 //!
 //! The catalog is committed once both barriers are collected, in one transaction. The
 //! reconcile fragment is never persisted.
+//!
+//! Crash safety: the catalog commit is persisted as an intent before the first barrier
+//! (`CatalogController::begin_alter_in_place_switch`). Whatever happens afterwards, the
+//! switch-over ends in one of two consistent states, and the statement reports which one:
+//!
+//! - nothing was injected: the intent is removed, the view is unchanged;
+//! - both barriers are committed: the catalog is committed, here or by a recovery;
+//! - any other failure goes through a recovery, which rolls the switch-over forward or back
+//!   from the epochs committed in Hummock (`alter_in_place_switch_outcome`); the statement
+//!   waits for it and reports its outcome.
+//!
+//! The work runs in a task spawned by the ddl controller: cancelling the statement does not
+//! interrupt it.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use risingwave_common::catalog::FragmentTypeMask;
 use risingwave_common::hash::VnodeCountCompat;
@@ -43,19 +57,60 @@ use risingwave_pb::meta::list_table_fragments_response::{
     ActorInfo, FragmentInfo, TableFragmentInfo,
 };
 use risingwave_pb::stream_plan::StreamFragmentGraph as StreamFragmentGraphProto;
+use thiserror_ext::AsReport;
 
 use super::DdlController;
 use crate::barrier::{
     AlterInPlaceRebuiltConsumer, AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep, Command,
 };
-use crate::controller::alter_in_place::AlterInPlaceCatalogSwitch;
+use crate::controller::alter_in_place::{
+    AlterInPlaceCatalogSwitch, SHADOW_NAME_SUFFIX, commit_alter_in_place_switch,
+};
 use crate::controller::id::IdCategory;
 use crate::manager::NotificationVersion;
-use crate::model::{DownstreamFragmentRelation, FragmentId, StreamContext};
+use crate::model::{FragmentId, StreamContext};
 use crate::{MetaError, MetaResult};
 
-/// Suffix of the name of the shadow job (`SHADOW_NAME_SUFFIX` in the frontend).
-const SHADOW_NAME_SUFFIX: &str = "__alter_in_place_shadow";
+/// How long a statement whose switch-over failed waits for the recovery to resolve it before
+/// asking for one.
+const RECOVERY_WAIT: Duration = Duration::from_secs(60);
+
+/// A simulated crash during the switch-over (session variable `alter_in_place_test_failure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestFailure {
+    None,
+    /// The intent is persisted, then the meta service "crashes" before any barrier.
+    BeforeInstall,
+    /// The finish barrier fails after the install barrier.
+    BetweenBarriers,
+    /// Both barriers are committed, then the meta service "crashes" before the catalog commit.
+    BeforeCatalogCommit,
+    /// Same point, then the statement never returns: a test restarts the cluster.
+    HangBeforeCatalogCommit,
+}
+
+impl TestFailure {
+    fn parse(value: &str) -> MetaResult<Self> {
+        let failure = match value {
+            "" => return Ok(Self::None),
+            "before_install" => Self::BeforeInstall,
+            "between_barriers" => Self::BetweenBarriers,
+            "before_catalog_commit" => Self::BeforeCatalogCommit,
+            "hang_before_catalog_commit" => Self::HangBeforeCatalogCommit,
+            other => {
+                return Err(MetaError::invalid_parameter(format!(
+                    "unknown alter_in_place_test_failure \"{other}\""
+                )));
+            }
+        };
+        if !cfg!(debug_assertions) {
+            return Err(MetaError::invalid_parameter(
+                "alter_in_place_test_failure is only honored by debug builds",
+            ));
+        }
+        Ok(failure)
+    }
+}
 
 fn refused(reason: impl std::fmt::Display) -> MetaError {
     MetaError::invalid_parameter(format!(
@@ -145,7 +200,9 @@ impl DdlController {
         fragment_graph: StreamFragmentGraphProto,
         shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
+        test_failure: String,
     ) -> MetaResult<NotificationVersion> {
+        let test_failure = TestFailure::parse(&test_failure)?;
         let Some(shadow_job_id) = shadow_job_id else {
             return self
                 .alter_materialized_view_definition_in_place(view, fragment_graph, dependencies)
@@ -304,71 +361,222 @@ impl DdlController {
             staging_strategy: plan.staging_strategy.clone(),
             high_cut_strategy: plan.high_cut_strategy.clone(),
             ctx,
+            fail_finish_for_test: test_failure == TestFailure::BetweenBarriers,
         };
 
+        // The catalog commit, persisted as an intent before the first barrier.
+        let staging_fragment = fragment(plan.staging_fragment);
+        let catalog_switch = AlterInPlaceCatalogSwitch {
+            view_job_id,
+            shadow_job_id,
+            definition: view.definition.clone(),
+            dependencies,
+            adopted_fragments: fragments(&plan.adopted_fragments),
+            adopted_table_ids: plan
+                .adopted_state_table_ids
+                .iter()
+                .copied()
+                .map(TableId::from)
+                .collect(),
+            replaced_fragments: fragments(&plan.replaced_fragments),
+            staging_fragment,
+            dropped_table_ids: plan
+                .dropped_state_table_ids
+                .iter()
+                .copied()
+                .map(TableId::from)
+                .collect(),
+            producer_fragment: fragment(plan.producer_fragment),
+            consumer_fragment: fragment(plan.consumer_fragment),
+            old_producer_fragment: plan.old_producer_fragment.map(fragment),
+            rebuilt_consumer: plan.rebuilt_consumer.as_ref().map(|rebuilt| {
+                (
+                    rebuilt.node.clone(),
+                    rebuilt
+                        .state_table_ids
+                        .iter()
+                        .copied()
+                        .map(TableId::from)
+                        .collect(),
+                    rebuilt.fragment_type_mask as i32,
+                    fragments(&rebuilt.removed_upstream_fragments),
+                )
+            }),
+            high_cut_strategy: plan.high_cut_strategy.clone(),
+        };
         let database_id = catalog.get_object_database_id(view_job_id).await?;
-        self.stream_manager
+        catalog.begin_alter_in_place_switch(&catalog_switch).await?;
+        if test_failure == TestFailure::BeforeInstall {
+            tracing::warn!("simulated crash before the install barrier of a switch-over");
+            return self
+                .alter_in_place_switch_outcome(view_job_id, shadow_job_id, staging_fragment, true)
+                .await;
+        }
+
+        let result = self
+            .stream_manager
             .barrier_scheduler
-            .run_multiple_commands(
+            .run_multiple_commands_reporting_injection(
                 database_id,
                 vec![
                     Command::AlterInPlaceSwitch(AlterInPlaceSwitchStep::Install(switch.clone())),
                     Command::AlterInPlaceSwitch(AlterInPlaceSwitchStep::Finish(switch)),
                 ],
             )
-            .await?;
-
-        // Both barriers are collected: commit the catalog.
-        let dropped_table_ids: Vec<TableId> = plan
-            .dropped_state_table_ids
-            .iter()
-            .copied()
-            .map(TableId::from)
-            .collect();
-        let version = catalog
-            .finish_alter_in_place_switch(AlterInPlaceCatalogSwitch {
-                view_job_id,
-                shadow_job_id,
-                definition: view.definition.clone(),
-                dependencies,
-                adopted_fragments: fragments(&plan.adopted_fragments),
-                adopted_table_ids: plan
-                    .adopted_state_table_ids
-                    .iter()
-                    .copied()
-                    .map(TableId::from)
-                    .collect(),
-                replaced_fragments: fragments(&plan.replaced_fragments),
-                staging_fragment: fragment(plan.staging_fragment),
-                dropped_table_ids: dropped_table_ids.clone(),
-                producer_fragment: fragment(plan.producer_fragment),
-                consumer_fragment: fragment(plan.consumer_fragment),
-                old_producer_fragment: plan.old_producer_fragment.map(fragment),
-                rebuilt_consumer: plan.rebuilt_consumer.as_ref().map(|rebuilt| {
-                    (
-                        rebuilt.node.clone(),
-                        rebuilt
-                            .state_table_ids
-                            .iter()
-                            .copied()
-                            .map(TableId::from)
-                            .collect(),
-                        rebuilt.fragment_type_mask as i32,
-                        fragments(&rebuilt.removed_upstream_fragments),
+            .await;
+        match result {
+            // No barrier ran and none will: roll back at once.
+            Err((false, e)) => {
+                if catalog
+                    .abort_alter_in_place_switch(shadow_job_id, staging_fragment)
+                    .await?
+                {
+                    Err(e)
+                } else {
+                    // A recovery resolved it first (necessarily by a rollback).
+                    self.alter_in_place_switch_outcome(
+                        view_job_id,
+                        shadow_job_id,
+                        staging_fragment,
+                        false,
                     )
-                }),
-                high_cut: DownstreamFragmentRelation::from((
-                    fragment(plan.consumer_fragment),
-                    plan.high_cut_strategy.clone(),
-                )),
-            })
-            .await?;
+                    .await
+                }
+            }
+            // A barrier failed: the recovery that follows resolves the switch-over.
+            Err((true, e)) => {
+                tracing::warn!(
+                    error = %e.as_report(),
+                    "the switch-over of an in-place alteration was interrupted by a failure"
+                );
+                self.alter_in_place_switch_outcome(
+                    view_job_id,
+                    shadow_job_id,
+                    staging_fragment,
+                    false,
+                )
+                .await
+            }
+            // Both barriers are committed: commit the catalog.
+            Ok(()) => {
+                match test_failure {
+                    TestFailure::BeforeCatalogCommit => {
+                        tracing::warn!(
+                            "simulated crash before the catalog commit of a switch-over"
+                        );
+                        return self
+                            .alter_in_place_switch_outcome(
+                                view_job_id,
+                                shadow_job_id,
+                                staging_fragment,
+                                true,
+                            )
+                            .await;
+                    }
+                    TestFailure::HangBeforeCatalogCommit => {
+                        tracing::warn!("simulated hang before the catalog commit of a switch-over");
+                        return std::future::pending().await;
+                    }
+                    _ => {}
+                }
+                match commit_alter_in_place_switch(
+                    catalog,
+                    &self.stream_manager.hummock_manager,
+                    shadow_job_id,
+                    staging_fragment,
+                )
+                .await
+                {
+                    Ok(Some(version)) => Ok(version),
+                    // Already rolled forward by a recovery.
+                    Ok(None) => {
+                        self.alter_in_place_switch_outcome(
+                            view_job_id,
+                            shadow_job_id,
+                            staging_fragment,
+                            false,
+                        )
+                        .await
+                    }
+                    // The running graph has the new shape but the catalog the old one: only a
+                    // recovery can bring them together, and it rolls forward.
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e.as_report(),
+                            "failed to commit the catalog of a switch-over, recovering"
+                        );
+                        self.alter_in_place_switch_outcome(
+                            view_job_id,
+                            shadow_job_id,
+                            staging_fragment,
+                            true,
+                        )
+                        .await
+                    }
+                }
+            }
+        }
+    }
 
-        self.stream_manager
-            .hummock_manager
-            .unregister_table_ids(dropped_table_ids.clone())
-            .await?;
-        catalog.complete_dropped_tables(dropped_table_ids).await;
-        Ok(version)
+    /// The outcome of a switch-over resolved by a recovery: success if it was rolled forward
+    /// (the shadow job is gone), an error if it was rolled back. Waits for the recovery to
+    /// remove the intent; `recover` asks for a recovery at once, otherwise one is only asked for
+    /// if the intent is still there after [`RECOVERY_WAIT`].
+    async fn alter_in_place_switch_outcome(
+        &self,
+        view_job_id: JobId,
+        shadow_job_id: JobId,
+        staging_fragment: FragmentId,
+        recover: bool,
+    ) -> MetaResult<NotificationVersion> {
+        let catalog = &self.metadata_manager.catalog_controller;
+        let in_progress = || async {
+            MetaResult::Ok(
+                catalog
+                    .list_alter_in_place_switches(None)
+                    .await?
+                    .iter()
+                    .any(|s| {
+                        s.shadow_job_id == shadow_job_id && s.staging_fragment == staging_fragment
+                    }),
+            )
+        };
+        if recover {
+            self.barrier_manager.adhoc_recovery().await?;
+        } else {
+            let deadline = tokio::time::Instant::now() + RECOVERY_WAIT;
+            while in_progress().await? && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if in_progress().await? {
+                self.barrier_manager.adhoc_recovery().await?;
+            }
+        }
+        if in_progress().await? {
+            return Err(MetaError::from(anyhow::anyhow!(
+                "the switch-over of the in-place alteration is still in progress after a \
+                 recovery: the next recovery will finish or undo it"
+            )));
+        }
+        // The intent is resolved at the start of the recovery: let it finish, so that the
+        // statement that follows (dropping the shadow after a rollback) finds a running cluster.
+        let deadline = tokio::time::Instant::now() + RECOVERY_WAIT;
+        while self.barrier_manager.check_status_running().is_err()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let rolled_back = catalog
+            .get_table_by_id(shadow_job_id.as_mv_table_id())
+            .await
+            .is_ok();
+        if rolled_back {
+            Err(refused(
+                "the switch-over was interrupted by a failure and rolled back by the recovery",
+            ))
+        } else {
+            tracing::info!("the switch-over of an in-place alteration was rolled forward");
+            catalog.alter_in_place_notify_view(view_job_id).await
+        }
     }
 }
