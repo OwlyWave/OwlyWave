@@ -971,6 +971,12 @@ avec débordement et des sinks. La bascule n'a demandé aucune colle d'intégrat
   fichiers que la branche ne touche pas : 5 dans les tests de `row/mod.rs` et des « large
   future » dans les utilitaires de test du meta.
 
+**Non-régression vérifiée le 2026-12-15 sur la base OwlyWave 1.0.1** : la pointe
+`16c84d0a2f`, poussée telle quelle, a passé « Fork Validation » 49571162878 entièrement en
+vert (17 jobs). En local sur le même arbre : compilation sans avertissement, test
+`alter_in_place` du planner, 30 tests de l'appariement, de l'ombre et de la bascule,
+49 tests de la réconciliation, de la compaction avec débordement et des sinks.
+
 Le commit de fusion de la validation ajoute la ligne `NodeBody::Reconcile(_) => false` des
 barrières sélectives (section 14.1) et régénère la sortie attendue de `alter_in_place.yaml`.
 Avec les règles du planner du fork, une projection s'ajoute au-dessus d'un agrégat : un
