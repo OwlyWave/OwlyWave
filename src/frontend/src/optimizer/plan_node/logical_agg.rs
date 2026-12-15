@@ -18,22 +18,24 @@ use risingwave_common::types::{DataType, ScalarImpl};
 use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
 use risingwave_common::{bail, bail_not_implemented, not_implemented};
 use risingwave_expr::aggregate::{AggType, PbAggKind, agg_types};
+use risingwave_pb::plan_common::JoinType;
 
 use super::generic::{self, Agg, GenericPlanRef, PlanAggCall, ProjectBuilder};
 use super::utils::impl_distill_by_unit;
 use super::{
     BatchHashAgg, BatchSimpleAgg, ColPrunable, ExprRewritable, Logical, LogicalPlanRef as PlanRef,
-    PlanBase, PlanTreeNodeUnary, PredicatePushdown, StreamHashAgg, StreamPlanRef, StreamProject,
-    StreamShare, StreamSimpleAgg, StreamStatelessSimpleAgg, ToBatch, ToStream,
+    PlanBase, PlanTreeNode, PlanTreeNodeUnary, PredicatePushdown, StreamHashAgg, StreamPlanRef,
+    StreamProject, StreamShare, StreamSimpleAgg, StreamStatelessSimpleAgg, ToBatch, ToStream,
     try_enforce_locality_requirement,
 };
 use crate::error::{ErrorCode, Result, RwError};
 use crate::expr::{
     AggCall, Expr, ExprImpl, ExprRewriter, ExprType, ExprVisitor, FunctionCall, InputRef, Literal,
-    OrderBy, OrderByExpr, WindowFunction,
+    OrderBy, OrderByExpr, SubqueryKind, WindowFunction,
 };
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::generic::GenericPlanNode;
+use crate::optimizer::plan_node::logical_union::input_to_stream_for_required_dist;
 use crate::optimizer::plan_node::stream_global_approx_percentile::StreamGlobalApproxPercentile;
 use crate::optimizer::plan_node::stream_local_approx_percentile::StreamLocalApproxPercentile;
 use crate::optimizer::plan_node::stream_row_merge::StreamRowMerge;
@@ -41,7 +43,7 @@ use crate::optimizer::plan_node::{
     BatchSortAgg, ColumnPruningContext, LogicalDedup, LogicalProject, PredicatePushdownContext,
     RewriteStreamContext, ToStreamContext, gen_filter_and_pushdown,
 };
-use crate::optimizer::property::{Distribution, Order, RequiredDist};
+use crate::optimizer::property::{Distribution, Order, RequiredDist, StreamKind};
 use crate::utils::{
     ColIndexMapping, ColIndexMappingRewriteExt, Condition, GroupBy, IndexSet, Substitute,
 };
@@ -1060,7 +1062,7 @@ impl ExprRewriter for LogicalAggBuilder {
         }
     }
 
-    fn rewrite_subquery(&mut self, subquery: crate::expr::Subquery) -> ExprImpl {
+    fn rewrite_subquery(&mut self, mut subquery: crate::expr::Subquery) -> ExprImpl {
         if subquery.is_correlated_by_depth(0) {
             self.error = Some(
                 not_implemented!(
@@ -1070,6 +1072,14 @@ impl ExprRewriter for LogicalAggBuilder {
                 .into(),
             );
         }
+        // The expression compared by `IN`, `SOME` or `ALL` is evaluated on the rows of the
+        // aggregation, like the rest of the expression: it must refer to its outputs.
+        subquery.kind = match subquery.kind {
+            SubqueryKind::In(expr) => SubqueryKind::In(self.rewrite_expr(expr)),
+            SubqueryKind::Some(expr, op) => SubqueryKind::Some(self.rewrite_expr(expr), op),
+            SubqueryKind::All(expr, op) => SubqueryKind::All(self.rewrite_expr(expr), op),
+            kind => kind,
+        };
         subquery.into()
     }
 }
@@ -1137,6 +1147,42 @@ impl LogicalAgg {
 
     pub fn grouping_sets(&self) -> &Vec<IndexSet> {
         &self.core.grouping_sets
+    }
+
+    /// Whether an aggregate call of this aggregation keeps the rows of its input in a state table
+    /// (a materialized input state): `min` and `max` on an input that may retract rows, and the
+    /// calls that always do (`first_value`, `last_value`, `string_agg`, `array_agg`, ...).
+    /// `internal_last_seen_value`, `count`, `sum` and the other single value states do not.
+    fn has_materialized_input_calls(&self) -> bool {
+        let mut input_append_only = None;
+        self.agg_calls().iter().any(|call| match call.agg_type {
+            agg_types::single_value_state_iff_in_append_only!() => {
+                !*input_append_only.get_or_insert_with(|| is_append_only(&self.input()))
+            }
+            agg_types::materialized_input_state!() => true,
+            _ => false,
+        })
+    }
+
+    /// `locality_backfill_skip_provider_below_materialized_agg`: whether `with_locality`, the
+    /// input of this aggregation with the locality of its group key enforced, is a locality
+    /// provider to leave out. That is the case when the aggregation has materialized input
+    /// states and the provider buffers anything else than a table scan (a join, a union, an
+    /// expand, an aggregation, ...): the provider emits its buffered rows only once every
+    /// backfill below it is done, without the pace of the barriers, so the aggregation receives
+    /// most of its input in a few huge epochs and writes the rows of every group into its state
+    /// tables within them. Only this aggregation loses the locality; the operators below keep
+    /// theirs.
+    fn skips_locality_provider(&self, with_locality: &PlanRef) -> bool {
+        let Some(provider) = with_locality.as_logical_locality_provider() else {
+            return false;
+        };
+        self.ctx()
+            .session_ctx()
+            .config()
+            .locality_backfill_skip_provider_below_materialized_agg()
+            && !is_table_scan(&provider.input())
+            && self.has_materialized_input_calls()
     }
 
     pub fn decompose(self) -> (Vec<PlanAggCall>, IndexSet, Vec<IndexSet>, PlanRef, bool) {
@@ -1342,10 +1388,21 @@ impl PredicatePushdown for LogicalAgg {
             return gen_filter_and_pushdown(self, predicate, Condition::true_cond(), ctx);
         }
 
-        // If the filter references agg_calls, we can not push it.
+        // If the filter references agg_calls, we can not push it. An impure predicate must also
+        // remain above the aggregation because pushing it down changes its evaluation cardinality
+        // from once per group to once per input row.
+        // Fork: a predicate that is impure only through `NOW()` is still pushed. `NOW()` has one
+        // value per batch query and per streaming epoch, so the number of evaluations does not
+        // change the result, and a temporal filter on a group key must reach the input of the
+        // aggregation: above it, the aggregation would keep the state of every expired group.
         let mut agg_call_columns = FixedBitSet::with_capacity(num_group_key + num_agg_calls);
         agg_call_columns.insert_range(num_group_key..num_group_key + num_agg_calls);
-        let (agg_call_pred, pushed_predicate) = predicate.split_disjoint(&agg_call_columns);
+        let [agg_call_pred, pushed_predicate] = predicate.group_by::<_, 2>(|expr| {
+            (expr.is_pure_or_now()
+                && expr
+                    .collect_input_refs(self.schema().len())
+                    .is_disjoint(&agg_call_columns)) as usize
+        });
 
         // convert the predicate to one that references the child of the agg
         let mut subst = Substitute {
@@ -1424,27 +1481,98 @@ fn new_stream_hash_agg(
     StreamHashAgg::new(logical, vnode_col_idx, row_count_idx)
 }
 
-impl ToStream for LogicalAgg {
-    fn to_stream(&self, ctx: &mut ToStreamContext) -> Result<StreamPlanRef> {
+impl LogicalAgg {
+    /// Aggregates like `sum` should output NULL once no non-NULL input is left in the group. Their
+    /// retractable value state can't tell that apart from inputs cancelling out (e.g. `sum` goes
+    /// back to `0`), and the group's row count can't either because it also counts NULL inputs.
+    ///
+    /// For retractable input, pair each such call with a `count` of the same input and filter
+    /// (reusing an existing one if any), and output NULL when the count is `0`. `DISTINCT` doesn't
+    /// change whether the count is `0`, so a new `count` is non-distinct to avoid dedup state.
+    ///
+    /// Returns the agg with the extra `count` calls and the exprs projecting it back to the original
+    /// output, or `None` if there's no such call.
+    fn guard_empty_input_with_count(&self) -> Option<(LogicalAgg, Vec<ExprImpl>)> {
+        let needs_guard = |call: &PlanAggCall| {
+            matches!(
+                call.agg_type,
+                AggType::Builtin(
+                    PbAggKind::Sum
+                        | PbAggKind::BitAnd
+                        | PbAggKind::BitOr
+                        | PbAggKind::BitXor
+                        | PbAggKind::BoolAnd
+                        | PbAggKind::BoolOr
+                )
+            )
+        };
+        if !self.agg_calls().iter().any(needs_guard) {
+            return None;
+        }
+
+        let offset = self.group_key().len();
+        let mut exprs = self
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, field)| InputRef::new(i, field.data_type()).into())
+            .collect_vec();
+        let mut core = self.core.clone();
+        for (i, call) in self.agg_calls().iter().enumerate() {
+            if !needs_guard(call) {
+                continue;
+            }
+            let count_type: AggType = PbAggKind::Count.into();
+            let existing = core.agg_calls.iter().position(|c| {
+                c.agg_type == count_type && c.inputs == call.inputs && c.filter == call.filter
+            });
+            let count_idx = match existing {
+                Some(idx) => idx,
+                None => {
+                    core.agg_calls.push(PlanAggCall {
+                        agg_type: count_type,
+                        return_type: DataType::Int64,
+                        inputs: call.inputs.clone(),
+                        distinct: false,
+                        order_by: vec![],
+                        filter: call.filter.clone(),
+                        direct_args: vec![],
+                    });
+                    core.agg_calls.len() - 1
+                }
+            };
+            let is_empty = FunctionCall::new_unchecked(
+                ExprType::Equal,
+                vec![
+                    InputRef::new(offset + count_idx, DataType::Int64).into(),
+                    ExprImpl::literal_bigint(0),
+                ],
+                DataType::Boolean,
+            );
+            exprs[offset + i] = FunctionCall::new_unchecked(
+                ExprType::Case,
+                vec![
+                    is_empty.into(),
+                    ExprImpl::literal_null(call.return_type.clone()),
+                    InputRef::new(offset + i, call.return_type.clone()).into(),
+                ],
+                call.return_type.clone(),
+            )
+            .into();
+        }
+        Some((core.into(), exprs))
+    }
+
+    /// Converts to a stream plan on top of the already converted `stream_input`.
+    fn to_stream_with_stream_input(
+        &self,
+        stream_input: StreamPlanRef,
+        ctx: &ToStreamContext,
+    ) -> Result<StreamPlanRef> {
         use super::stream::prelude::*;
 
         let eowc = ctx.emit_on_window_close();
-        let input = self.input();
-
-        let stream_input = input.to_stream(ctx)?;
-
-        // Use Dedup operator, if possible.
-        if stream_input.append_only() && self.agg_calls().is_empty() && !self.group_key().is_empty()
-        {
-            let group_key = self.group_key().to_vec();
-            let input_schema_len = input.schema().len();
-            let dedup: PlanRef = LogicalDedup::new(input, group_key.clone()).into();
-            let project = LogicalProject::with_mapping(
-                dedup,
-                ColIndexMapping::with_remaining_columns(&group_key, input_schema_len),
-            );
-            return project.to_stream(ctx);
-        }
 
         if self.agg_calls().iter().any(|call| {
             matches!(
@@ -1528,6 +1656,82 @@ impl ToStream for LogicalAgg {
             Ok(project.into())
         }
     }
+}
+
+/// Whether a logical plan is proven to never retract rows in a streaming job: the scan of an
+/// append-only table or an append-only source, through filters and projections without `now()`,
+/// `UNION ALL` and inner joins without `now()`. False when not proven.
+fn is_append_only(plan: &PlanRef) -> bool {
+    let has_now = |condition: &Condition| condition.conjunctions.iter().any(|e| e.count_nows() > 0);
+    if let Some(scan) = plan.as_logical_scan() {
+        scan.table().append_only
+    } else if let Some(source) = plan.as_logical_source() {
+        source.core.stream_kind() == StreamKind::AppendOnly
+    } else if let Some(filter) = plan.as_logical_filter() {
+        !has_now(filter.predicate()) && is_append_only(&filter.input())
+    } else if let Some(project) = plan.as_logical_project() {
+        !project.exprs().iter().any(|e| e.count_nows() > 0) && is_append_only(&project.input())
+    } else if let Some(union) = plan.as_logical_union() {
+        union.all() && union.inputs().iter().all(is_append_only)
+    } else if let Some(join) = plan.as_logical_join() {
+        join.join_type() == JoinType::Inner
+            && !has_now(join.on())
+            && is_append_only(&join.core().left)
+            && is_append_only(&join.core().right)
+    } else {
+        false
+    }
+}
+
+/// Whether a logical plan is the scan of a table, through filters and projections.
+fn is_table_scan(plan: &PlanRef) -> bool {
+    if let Some(filter) = plan.as_logical_filter() {
+        is_table_scan(&filter.input())
+    } else if let Some(project) = plan.as_logical_project() {
+        is_table_scan(&project.input())
+    } else {
+        plan.as_logical_scan().is_some()
+    }
+}
+
+impl ToStream for LogicalAgg {
+    fn to_stream(&self, ctx: &mut ToStreamContext) -> Result<StreamPlanRef> {
+        use super::stream::prelude::*;
+
+        let input = self.input();
+
+        // `streaming_distributed_union`: a shuffle aggregation (`gen_shuffle_plan`) asks a union
+        // below it to be distributed by the group key directly.
+        let stream_input = if !self.group_key().is_empty() && !self.core.must_try_two_phase_agg() {
+            let required =
+                RequiredDist::shard_by_key(input.schema().len(), &self.group_key().to_vec());
+            input_to_stream_for_required_dist(&input, &required, ctx)?
+        } else {
+            input.to_stream(ctx)?
+        };
+
+        // Use Dedup operator, if possible.
+        if stream_input.append_only() && self.agg_calls().is_empty() && !self.group_key().is_empty()
+        {
+            let group_key = self.group_key().to_vec();
+            let input_schema_len = input.schema().len();
+            let dedup: PlanRef = LogicalDedup::new(input, group_key.clone()).into();
+            let project = LogicalProject::with_mapping(
+                dedup,
+                ColIndexMapping::with_remaining_columns(&group_key, input_schema_len),
+            );
+            return project.to_stream(ctx);
+        }
+
+        if !stream_input.append_only()
+            && let Some((agg, exprs)) = self.guard_empty_input_with_count()
+        {
+            let plan = agg.to_stream_with_stream_input(stream_input, ctx)?;
+            return Ok(StreamProject::new(generic::Project::new(exprs, plan)).into());
+        }
+
+        self.to_stream_with_stream_input(stream_input, ctx)
+    }
 
     fn try_better_locality(&self, columns: &[usize]) -> Option<PlanRef> {
         if columns.is_empty() {
@@ -1554,11 +1758,16 @@ impl ToStream for LogicalAgg {
         let logical_input = if self.group_key().is_empty() {
             self.input()
         } else {
-            try_enforce_locality_requirement(
+            let with_locality = try_enforce_locality_requirement(
                 self.input(),
                 &self.group_key().to_vec(),
                 ctx.locality_backfill_enabled(),
-            )
+            );
+            if self.skips_locality_provider(&with_locality) {
+                self.input()
+            } else {
+                with_locality
+            }
         };
         let (input, input_col_change) = logical_input.logical_rewrite_for_stream(ctx)?;
         let (agg, out_col_change) = self.rewrite_with_input(input, input_col_change);

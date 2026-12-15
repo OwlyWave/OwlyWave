@@ -153,7 +153,12 @@ impl Strategy for OnlyOutputIfHasInput {
             }
             (_, _) => {
                 // Update output row.
-                if prev_row.expect("must exist previous row") == curr_row {
+                // Identical, not only equal: `max` going from `1.0` to `1.00` (`numeric`) changes
+                // the output.
+                if risingwave_common::row::identical(
+                    prev_row.expect("must exist previous row"),
+                    curr_row,
+                ) {
                     // No output change.
                     None
                 } else {
@@ -226,6 +231,10 @@ pub struct AggGroup<S: StateStore, Strtg: Strategy> {
     /// Whether the emit policy is EOWC.
     emit_on_window_close: bool,
 
+    /// Set by [`Self::assume_empty_in_storage`] and taken by the first chunk applied to the
+    /// group: whether no state table of the aggregation holds a row of the group yet.
+    empty_in_storage: bool,
+
     _phantom: PhantomData<(S, Strtg)>,
 }
 
@@ -243,11 +252,20 @@ impl<S: StateStore, Strtg: Strategy> Debug for AggGroup<S, Strtg> {
 
 impl<S: StateStore, Strtg: Strategy> EstimateSize for AggGroup<S, Strtg> {
     fn estimated_heap_size(&self) -> usize {
-        // TODO(rc): should include the size of `prev_inter_states` and `prev_outputs`
-        self.states
+        // The buffer of `states`, what each state holds, and the rows kept next to the states:
+        // the group key and, once the group has been flushed, a copy of its intermediate states
+        // and of its outputs. The table pk projection of the group key is shared.
+        let states_heap_size: usize = self
+            .states
             .iter()
             .map(|state| state.estimated_heap_size())
-            .sum()
+            .sum();
+        self.states.capacity() * std::mem::size_of::<AggState>()
+            + states_heap_size
+            + (self.ctx.group_key.as_ref())
+                .map_or(0, |group_key| group_key.row_prefix.estimated_heap_size())
+            + self.prev_inter_states.estimated_heap_size()
+            + self.prev_outputs.estimated_heap_size()
     }
 }
 
@@ -301,6 +319,7 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
             prev_outputs: None, // will be set below
             row_count_index,
             emit_on_window_close,
+            empty_in_storage: false,
             _phantom: PhantomData,
         };
 
@@ -351,6 +370,7 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
             prev_outputs: None,      // this will make sure the outputs change to be `Insert`
             row_count_index,
             emit_on_window_close,
+            empty_in_storage: false,
             _phantom: PhantomData,
         })
     }
@@ -370,6 +390,70 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
 
     pub(crate) fn is_uninitialized(&self) -> bool {
         self.prev_inter_states.is_none()
+    }
+
+    /// Declares that no state table of the aggregation holds a row of this group, which was just
+    /// created and found no row in the intermediate state table: its materialized input states
+    /// start synced with an empty table, and their output is built without reading it.
+    ///
+    /// A hash aggregation that emits on update writes the row of a group in the intermediate
+    /// state table as soon as the group has rows, at the flush that follows the chunk, and deletes
+    /// it when the row count of the group goes back to 0. The rows of a materialized input state
+    /// (and of a distinct deduplication table) are those of the group that its call sees: once
+    /// every row of the group is deleted, none is left there either. All these tables are flushed
+    /// together and committed in the same epoch, are cleaned by the same watermark on the first
+    /// column of the group key, and hold a group in the same vnode. A group is only created when
+    /// it is in memory neither as dirty nor in the cache, and a group leaves the dirty groups only
+    /// at a flush, after its intermediate states are written. So a group without a row in the
+    /// intermediate state table has no row in the other tables either, as long as the input is
+    /// consistent: the caller only declares it under strict consistency.
+    ///
+    /// Not for an aggregation that emits on window close, which removes the row of a group from
+    /// the intermediate state table when its window closes (and never builds the output of the
+    /// groups it creates here anyway).
+    pub fn assume_empty_in_storage(&mut self) {
+        assert!(
+            self.prev_inter_states.is_none() && !self.emit_on_window_close,
+            "only a new group of an aggregation that emits on update is empty in storage"
+        );
+        for state in &mut self.states {
+            state.init_empty_materialized_input();
+        }
+        self.empty_in_storage = true;
+    }
+
+    /// Whether no state table of the aggregation holds a row of the group yet, see
+    /// [`Self::assume_empty_in_storage`]: true only for the first call after it, which must come
+    /// before the first chunk is applied to the group (the deduplication of that chunk writes the
+    /// tables of distinct calls).
+    pub fn take_empty_in_storage(&mut self) -> bool {
+        std::mem::take(&mut self.empty_in_storage)
+    }
+
+    /// Whether the intermediate states of the group can be written now and decoded later without
+    /// losing anything, see [`AggregateFunction::encodes_state_exactly`]. When they cannot, the
+    /// group must stay in memory until they can, which is the case at the next barrier at the
+    /// latest.
+    ///
+    /// The row count of the group is given to every value state: the caller checks that the
+    /// functions that use it receive the same rows as the row count call.
+    ///
+    /// [`AggregateFunction::encodes_state_exactly`]: risingwave_expr::aggregate::AggregateFunction::encodes_state_exactly
+    pub fn encodes_states_exactly(&self, funcs: &[BoxedAggregateFunction]) -> bool {
+        let row_count_state = must_match!(
+            self.states[self.row_count_index],
+            AggState::Value(ref state) => state
+        );
+        // Not `curr_row_count`, which hides a negative count.
+        let Some(row_count) = row_count_state.as_datum().as_ref().map(|c| *c.as_int64()) else {
+            return false;
+        };
+        (self.states.iter())
+            .zip_eq_fast(funcs)
+            .all(|(state, func)| match state {
+                AggState::Value(state) => func.encodes_state_exactly(state, row_count),
+                AggState::MaterializedInput(_) => true,
+            })
     }
 
     /// Apply input chunk to all managed agg states.
@@ -439,8 +523,9 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
             // This is important because for some agg calls (e.g. `sum`), if no row is applied,
             // they should output NULL, for some other calls (e.g. `sum0`), they should output 0.
             // This actually also prevents inconsistent negative row count from being worse.
-            // FIXME(rc): Deciding whether to reset states according to `row_count` is not precisely
-            // correct, see https://github.com/risingwavelabs/risingwave/issues/7412 for bug description.
+            // Note that `row_count` also counts rows whose input is NULL or filtered out, so it can't
+            // tell whether e.g. `sum` has no input left. For retractable input, the frontend pairs such
+            // calls with a `count` of the same input to output NULL in that case.
             self.reset(funcs)?;
         }
         let mut stats = AggStateCacheStats::default();

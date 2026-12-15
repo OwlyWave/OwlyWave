@@ -13,14 +13,16 @@
 // limitations under the License.
 
 mod barrier_control;
+mod lag;
 mod status;
 
 use std::cmp::max;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::mem::take;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use lag::{LagSample, LagWarner, LagWarning};
 use risingwave_common::catalog::{DatabaseId, TableId};
 use risingwave_common::id::JobId;
 use risingwave_common::metrics::LabelGuardedIntGauge;
@@ -34,20 +36,19 @@ use risingwave_pb::stream_plan::barrier_mutation::Mutation;
 use risingwave_pb::stream_plan::{AddMutation, StopMutation};
 use risingwave_pb::stream_service::BarrierCompleteResponse;
 use status::CreatingStreamingJobStatus;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::super::state::RenderResult;
 use super::IndependentCheckpointJobControl;
 use crate::MetaResult;
 use crate::barrier::backfill_order_control::get_nodes_with_backfill_dependencies;
 use crate::barrier::checkpoint::independent_job::creating_job::barrier_control::CreatingStreamingJobBarrierStats;
-use crate::barrier::checkpoint::independent_job::creating_job::status::CreateMviewLogStoreProgressTracker;
 use crate::barrier::command::{
     PostCollectCommand, TableLogEpochs, ThrottleConfigMap, UpstreamTableLogEpochs,
 };
 use crate::barrier::context::CreateSnapshotBackfillJobCommandInfo;
 use crate::barrier::edge_builder::FragmentEdgeBuildResult;
-use crate::barrier::info::{BarrierInfo, InflightStreamingJobInfo};
+use crate::barrier::info::BarrierInfo;
 use crate::barrier::notifier::NotifierStarter;
 use crate::barrier::partial_graph::{
     CollectedBarrier, PartialGraphBarrierInfo, PartialGraphManager, PartialGraphRecoverer,
@@ -59,15 +60,18 @@ use crate::barrier::{
     TracedEpoch,
 };
 use crate::controller::fragment::InflightFragmentInfo;
-use crate::manager::MetaOpts;
 use crate::model::{FragmentDownstreamRelation, StreamActor, StreamJobActorsToCreate};
 use crate::rpc::metrics::GLOBAL_META_METRICS;
 use crate::stream::source_manager::SplitAssignment;
 use crate::stream::{ExtendedFragmentBackfillOrder, build_actor_connector_splits};
 
-fn snapshot_backfill_max_pending_barrier_num(opts: &MetaOpts) -> usize {
-    opts.in_flight_barrier_nums
-        .saturating_mul(opts.snapshot_backfill_barrier_amplification_factor.max(1))
+/// The maximum number of upstream barriers a snapshot backfill partial graph may queue before
+/// the upstream is back-pressured.
+pub fn snapshot_backfill_max_pending_barrier_num(
+    in_flight_barrier_nums: usize,
+    snapshot_backfill_barrier_amplification_factor: usize,
+) -> usize {
+    in_flight_barrier_nums.saturating_mul(snapshot_backfill_barrier_amplification_factor.max(1))
 }
 
 #[derive(Debug)]
@@ -93,6 +97,7 @@ pub(crate) struct CreatingStreamingJobControl {
     status: CreatingStreamingJobStatus,
     max_lagged_barrier_num: usize,
     max_pending_barrier_num: usize,
+    lag_warner: LagWarner,
 
     upstream_lag: LabelGuardedIntGauge,
 }
@@ -128,8 +133,6 @@ impl CreatingStreamingJobControl {
                 split_assignment,
             )
             .collect();
-        let snapshot_backfill_actors: HashSet<ActorId> =
-            InflightStreamingJobInfo::snapshot_backfill_actor_ids(&fragment_infos).collect();
         let backfill_nodes_to_pause =
             get_nodes_with_backfill_dependencies(&info.fragment_backfill_ordering)
                 .into_iter()
@@ -224,7 +227,14 @@ impl CreatingStreamingJobControl {
             .opts
             .snapshot_backfill_finish_max_lagged_barriers;
         let opts = &partial_graph_manager.control_stream_manager().env.opts;
-        let max_pending_barrier_num = snapshot_backfill_max_pending_barrier_num(opts);
+        let max_pending_barrier_num = snapshot_backfill_max_pending_barrier_num(
+            opts.in_flight_barrier_nums,
+            opts.snapshot_backfill_barrier_amplification_factor,
+        );
+        let lag_warner = LagWarner::new(
+            opts.snapshot_backfill_lag_warn_threshold_secs,
+            opts.snapshot_backfill_lag_warn_max_interval_secs,
+        );
 
         let IndependentCheckpointJobControl::CreatingStreamingJob(job) = entry.insert(
             IndependentCheckpointJobControl::CreatingStreamingJob(Self {
@@ -236,6 +246,7 @@ impl CreatingStreamingJobControl {
                 status: CreatingStreamingJobStatus::PlaceHolder, // filled in later code
                 max_lagged_barrier_num,
                 max_pending_barrier_num,
+                lag_warner,
                 upstream_lag: GLOBAL_META_METRICS
                     .snapshot_backfill_lag
                     .with_guarded_label_values(&[&format!("{}", job_id)]),
@@ -281,17 +292,9 @@ impl CreatingStreamingJobControl {
                     .collect(),
             };
             if let Some(log_store_barriers_to_inject) = log_store_barriers_to_inject {
-                let upstream_lag = log_store_barriers_to_inject
-                    .last()
-                    .map(|info| info.prev_epoch().saturating_sub(snapshot_epoch))
-                    .unwrap_or(0);
                 job.status = CreatingStreamingJobStatus::ConsumingLogStore {
                     tracking_job: TrackingJob::recovered(job_id, &job_info.fragment_infos),
                     info: job_info,
-                    log_store_progress_tracker: CreateMviewLogStoreProgressTracker::new(
-                        snapshot_backfill_actors.iter().cloned(),
-                        upstream_lag,
-                    ),
                     pending_barriers: log_store_barriers_to_inject.into(),
                 };
             } else {
@@ -301,7 +304,6 @@ impl CreatingStreamingJobControl {
                     pending_upstream_barriers: vec![],
                     version_stats: version_stat.clone(),
                     create_mview_tracker,
-                    snapshot_backfill_actors,
                     snapshot_epoch,
                     info: job_info,
                     pending_non_checkpoint_barriers,
@@ -318,7 +320,8 @@ impl CreatingStreamingJobControl {
                 info,
                 ..
             } => create_mview_tracker.collect_fragment_progress(&info.fragment_infos, true),
-            CreatingStreamingJobStatus::ConsumingLogStore { info, .. } => {
+            CreatingStreamingJobStatus::ConsumingLogStore { info, .. }
+            | CreatingStreamingJobStatus::ConsumingUpstream { info, .. } => {
                 collect_done_fragments(self.job_id, &info.fragment_infos)
             }
             CreatingStreamingJobStatus::Finishing(_, _)
@@ -574,10 +577,6 @@ impl CreatingStreamingJobControl {
                 )?,
                 version_stats: version_stat.clone(),
                 create_mview_tracker,
-                snapshot_backfill_actors: InflightStreamingJobInfo::snapshot_backfill_actor_ids(
-                    &info.fragment_infos,
-                )
-                .collect(),
                 info,
                 snapshot_epoch,
                 pending_non_checkpoint_barriers,
@@ -609,13 +608,6 @@ impl CreatingStreamingJobControl {
         Ok((
             CreatingStreamingJobStatus::ConsumingLogStore {
                 tracking_job: TrackingJob::recovered(job_id, &info.fragment_infos),
-                log_store_progress_tracker: CreateMviewLogStoreProgressTracker::new(
-                    InflightStreamingJobInfo::snapshot_backfill_actor_ids(&info.fragment_infos),
-                    pending_barriers
-                        .back()
-                        .map(|info| info.prev_epoch() - committed_epoch)
-                        .unwrap_or(0),
-                ),
                 pending_barriers,
                 info,
             },
@@ -724,7 +716,14 @@ impl CreatingStreamingJobControl {
             .opts
             .snapshot_backfill_finish_max_lagged_barriers;
         let opts = &partial_graph_recoverer.control_stream_manager().env.opts;
-        let max_pending_barrier_num = snapshot_backfill_max_pending_barrier_num(opts);
+        let max_pending_barrier_num = snapshot_backfill_max_pending_barrier_num(
+            opts.in_flight_barrier_nums,
+            opts.snapshot_backfill_barrier_amplification_factor,
+        );
+        let lag_warner = LagWarner::new(
+            opts.snapshot_backfill_lag_warn_threshold_secs,
+            opts.snapshot_backfill_lag_warn_max_interval_secs,
+        );
 
         partial_graph_recoverer.recover_graph(
             partial_graph_id,
@@ -747,6 +746,7 @@ impl CreatingStreamingJobControl {
             status,
             max_lagged_barrier_num,
             max_pending_barrier_num,
+            lag_warner,
             upstream_lag: GLOBAL_META_METRICS
                 .snapshot_backfill_lag
                 .with_guarded_label_values(&[&format!("{}", job_id)]),
@@ -767,14 +767,9 @@ impl CreatingStreamingJobControl {
                 }
             }
             CreatingStreamingJobStatus::ConsumingLogStore {
-                log_store_progress_tracker,
-                ..
-            } => {
-                format!(
-                    "LogStore [{}]",
-                    log_store_progress_tracker.gen_backfill_progress()
-                )
-            }
+                pending_barriers, ..
+            } => format!("LogStore [pending barriers: {}]", pending_barriers.len()),
+            CreatingStreamingJobStatus::ConsumingUpstream { .. } => "Upstream".to_owned(),
             CreatingStreamingJobStatus::Finishing(finish_epoch, ..) => {
                 let committed_epoch = self.max_committed_epoch.expect("should have committed");
                 let lag = Duration::from_millis(
@@ -840,15 +835,30 @@ impl CreatingStreamingJobControl {
 
     pub(crate) fn start_consume_upstream(
         &mut self,
+        barrier_info: &BarrierInfo,
+    ) -> &CreatingJobInfo {
+        info!(
+            job_id = %self.job_id,
+            prev_epoch = barrier_info.prev_epoch(),
+            "start consuming upstream"
+        );
+        if let Some(line) = self.lag_warner.end(Instant::now()) {
+            log_lag_warning(self.job_id, "upstream", &line);
+        }
+        self.status.start_consume_upstream(barrier_info)
+    }
+
+    pub(crate) fn start_finishing(
+        &mut self,
         partial_graph_manager: &mut PartialGraphManager,
         barrier_info: &BarrierInfo,
     ) -> MetaResult<CreatingJobInfo> {
         info!(
             job_id = %self.job_id,
             prev_epoch = barrier_info.prev_epoch(),
-            "start consuming upstream"
+            "start merging into database graph"
         );
-        let info = self.status.start_consume_upstream(barrier_info);
+        let info = self.status.start_finishing(barrier_info);
         Self::inject_barrier(
             self.partial_graph_id,
             partial_graph_manager,
@@ -914,6 +924,18 @@ impl CreatingStreamingJobControl {
                 None,
             )?;
         }
+        if let Some(queued_barrier_num) = self.status.log_store_queued_barrier_num() {
+            let lag = LagSample {
+                epoch_lag_ms: Epoch(barrier_info.prev_epoch())
+                    .physical_time()
+                    .saturating_sub(Epoch(progress_epoch).physical_time()),
+                barriers: queued_barrier_num
+                    + partial_graph_manager.uncollected_barrier_num(self.partial_graph_id),
+            };
+            if let Some(line) = self.lag_warner.observe(lag, Instant::now()) {
+                log_lag_warning(self.job_id, "log_store", &line);
+            }
+        }
         Ok(())
     }
 
@@ -933,36 +955,45 @@ impl CreatingStreamingJobControl {
                 .values()
                 .flat_map(|resp| &resp.create_mview_progress),
         );
-        self.is_ready_to_merge() && pending_barrier_num <= self.max_lagged_barrier_num
+        self.is_ready_to_consume_upstream() && pending_barrier_num <= self.max_lagged_barrier_num
     }
 
-    fn is_ready_to_merge(&self) -> bool {
+    fn is_ready_to_consume_upstream(&self) -> bool {
         if let CreatingStreamingJobStatus::ConsumingLogStore {
-            log_store_progress_tracker,
-            pending_barriers,
-            ..
+            pending_barriers, ..
         } = &self.status
-            && pending_barriers.is_empty()
-            && log_store_progress_tracker.is_finished()
         {
-            true
+            pending_barriers.is_empty()
         } else {
             false
         }
     }
 
-    pub(crate) fn should_merge_to_upstream(
+    pub(crate) fn is_consuming_upstream(&self) -> bool {
+        matches!(
+            &self.status,
+            CreatingStreamingJobStatus::ConsumingUpstream { .. }
+        )
+    }
+
+    pub(crate) fn should_start_consume_upstream(
         &self,
         partial_graph_manager: &PartialGraphManager,
     ) -> bool {
-        if !self.is_ready_to_merge() {
+        if !self.is_ready_to_consume_upstream() {
             return false;
         }
 
-        // A job that is ready to merge has finished initialization and is not resetting, so its
-        // partial graph must be running.
+        // A job that is ready to consume upstream has finished initialization and is not
+        // resetting, so its partial graph must be running.
         partial_graph_manager.pending_barrier_num(self.partial_graph_id)
             <= self.max_lagged_barrier_num
+    }
+
+    /// Whether the job can be dropped now. A job whose delayed upstream edge is being activated
+    /// cannot be dropped without a recovery.
+    pub(crate) fn can_drop(&self) -> bool {
+        self.status.can_drop()
     }
 }
 
@@ -996,7 +1027,8 @@ impl CreatingStreamingJobControl {
                 (Some(*finish_at_epoch), epoch_end_bound)
             }
             CreatingStreamingJobStatus::ConsumingSnapshot { .. }
-            | CreatingStreamingJobStatus::ConsumingLogStore { .. } => (
+            | CreatingStreamingJobStatus::ConsumingLogStore { .. }
+            | CreatingStreamingJobStatus::ConsumingUpstream { .. } => (
                 None,
                 min_upstream_inflight_epoch
                     .map(Excluded)
@@ -1044,6 +1076,7 @@ impl CreatingStreamingJobControl {
         match &self.status {
             CreatingStreamingJobStatus::ConsumingSnapshot { .. }
             | CreatingStreamingJobStatus::ConsumingLogStore { .. }
+            | CreatingStreamingJobStatus::ConsumingUpstream { .. }
             | CreatingStreamingJobStatus::Finishing(_, _) => {
                 partial_graph_manager.ack_completed(self.partial_graph_id, completed_epoch);
                 if let Some(prev_max_committed_epoch) =
@@ -1070,6 +1103,7 @@ impl CreatingStreamingJobControl {
         match self.status {
             CreatingStreamingJobStatus::ConsumingSnapshot { .. }
             | CreatingStreamingJobStatus::ConsumingLogStore { .. }
+            | CreatingStreamingJobStatus::ConsumingUpstream { .. }
             | CreatingStreamingJobStatus::Resetting(..)
             | CreatingStreamingJobStatus::PlaceHolder => {
                 unreachable!("expect finish")
@@ -1087,6 +1121,7 @@ impl CreatingStreamingJobControl {
             }
             CreatingStreamingJobStatus::ConsumingSnapshot { .. }
             | CreatingStreamingJobStatus::ConsumingLogStore { .. }
+            | CreatingStreamingJobStatus::ConsumingUpstream { .. }
             | CreatingStreamingJobStatus::Finishing(_, _) => {
                 panic!(
                     "should be resetting when receiving reset partial graph resp, but at {:?}",
@@ -1113,7 +1148,11 @@ impl CreatingStreamingJobControl {
                 true
             }
             CreatingStreamingJobStatus::ConsumingSnapshot { .. }
-            | CreatingStreamingJobStatus::ConsumingLogStore { .. } => {
+            | CreatingStreamingJobStatus::ConsumingLogStore { .. }
+            | CreatingStreamingJobStatus::ConsumingUpstream { .. } => {
+                if let Some(line) = self.lag_warner.end(Instant::now()) {
+                    log_lag_warning(self.job_id, "dropped", &line);
+                }
                 partial_graph_manager.reset_partial_graphs([self.partial_graph_id]);
                 self.status = CreatingStreamingJobStatus::Resetting(
                     notifier
@@ -1134,6 +1173,7 @@ impl CreatingStreamingJobControl {
         match self.status {
             CreatingStreamingJobStatus::ConsumingSnapshot { .. }
             | CreatingStreamingJobStatus::ConsumingLogStore { .. }
+            | CreatingStreamingJobStatus::ConsumingUpstream { .. }
             | CreatingStreamingJobStatus::Finishing(_, _) => false,
             CreatingStreamingJobStatus::Resetting(notifiers) => {
                 for notifier in notifiers {
@@ -1148,26 +1188,88 @@ impl CreatingStreamingJobControl {
     }
 }
 
+/// Writes a line about the lag of a job in the log store phase. Ids and numbers only.
+fn log_lag_warning(job_id: JobId, phase: &str, line: &LagWarning) {
+    fn change(lag: &LagSample, previous: &LagSample) -> (i64, i64) {
+        (
+            (lag.epoch_lag_ms / 1000) as i64 - (previous.epoch_lag_ms / 1000) as i64,
+            lag.barriers as i64 - previous.barriers as i64,
+        )
+    }
+    match line {
+        LagWarning::NotDecreasing {
+            warning,
+            not_decreasing_for,
+            lag,
+            previous,
+        } => {
+            let (lag_secs_change, lag_barriers_change) = change(lag, previous);
+            warn!(
+                %job_id,
+                phase,
+                warning,
+                not_decreasing_secs = not_decreasing_for.as_secs(),
+                lag_secs = lag.epoch_lag_ms / 1000,
+                lag_barriers = lag.barriers,
+                lag_secs_change,
+                lag_barriers_change,
+                "snapshot backfill job not catching up: its lag behind the upstream has not decreased"
+            );
+        }
+        LagWarning::DecreasingAgain {
+            warnings,
+            not_decreasing_for,
+            lag,
+            previous,
+        } => {
+            let (lag_secs_change, lag_barriers_change) = change(lag, previous);
+            warn!(
+                %job_id,
+                phase,
+                warnings,
+                not_decreasing_secs = not_decreasing_for.as_secs(),
+                lag_secs = lag.epoch_lag_ms / 1000,
+                lag_barriers = lag.barriers,
+                lag_secs_change,
+                lag_barriers_change,
+                "snapshot backfill job catching up again: its lag behind the upstream decreases"
+            );
+        }
+        LagWarning::Ended {
+            warnings,
+            behind_for,
+            lag,
+            previous,
+        } => {
+            let (lag_secs_change, lag_barriers_change) = change(lag, previous);
+            warn!(
+                %job_id,
+                phase,
+                warnings,
+                behind_secs = behind_for.as_secs(),
+                lag_secs = lag.epoch_lag_ms / 1000,
+                lag_barriers = lag.barriers,
+                lag_secs_change,
+                lag_barriers_change,
+                "snapshot backfill job left the log store phase after lag warnings"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_snapshot_backfill_max_pending_barrier_num() {
-        let mut opts = MetaOpts::test(false);
-        opts.in_flight_barrier_nums = 10;
-
-        opts.snapshot_backfill_barrier_amplification_factor = 0;
-        assert_eq!(snapshot_backfill_max_pending_barrier_num(&opts), 10);
-
-        opts.snapshot_backfill_barrier_amplification_factor = 1;
-        assert_eq!(snapshot_backfill_max_pending_barrier_num(&opts), 10);
-
-        opts.snapshot_backfill_barrier_amplification_factor = 10;
-        assert_eq!(snapshot_backfill_max_pending_barrier_num(&opts), 100);
-
-        opts.in_flight_barrier_nums = usize::MAX;
-        assert_eq!(snapshot_backfill_max_pending_barrier_num(&opts), usize::MAX);
+        assert_eq!(snapshot_backfill_max_pending_barrier_num(10, 0), 10);
+        assert_eq!(snapshot_backfill_max_pending_barrier_num(10, 1), 10);
+        assert_eq!(snapshot_backfill_max_pending_barrier_num(10, 10), 100);
+        assert_eq!(
+            snapshot_backfill_max_pending_barrier_num(usize::MAX, 10),
+            usize::MAX
+        );
     }
 
     #[test]

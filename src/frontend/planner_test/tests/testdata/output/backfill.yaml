@@ -145,41 +145,39 @@
          joined1234 as (select union12.v1 from union12 left join union34 on union12.v1 = union34.v1)
     select * from joined1234;
   stream_plan: |-
-    StreamMaterialize { columns: [v1, fact1._row_id(hidden), dim1._row_id(hidden), fact1.v1(hidden), $src(hidden), fact3._row_id(hidden), dim3._row_id(hidden), fact3.v1(hidden), $src#1(hidden)], stream_key: [fact1._row_id, dim1._row_id, fact1.v1, $src, fact3._row_id, dim3._row_id, fact3.v1, $src#1, v1], pk_columns: [fact1._row_id, dim1._row_id, fact1.v1, $src, fact3._row_id, dim3._row_id, fact3.v1, $src#1, v1], pk_conflict: NoCheck }
+    StreamMaterialize { columns: [v1, fact1._row_id(hidden), dim1._row_id(hidden), fact1.v1(hidden), $src(hidden), fact3._row_id(hidden), dim3._row_id(hidden), fact3.v1(hidden), $src#1(hidden)], stream_key: [fact1._row_id, dim1._row_id, fact1.v1, $src, v1, fact3._row_id, dim3._row_id, fact3.v1, $src#1], pk_columns: [fact1._row_id, dim1._row_id, fact1.v1, $src, v1, fact3._row_id, dim3._row_id, fact3.v1, $src#1], pk_conflict: NoCheck }
     └─StreamExchange { dist: HashShard(fact1.v1, fact1._row_id, dim1._row_id, fact1.v1, $src, fact3._row_id, dim3._row_id, fact3.v1, $src) }
       └─StreamHashJoin { type: LeftOuter, predicate: fact1.v1 = fact3.v1, output: [fact1.v1, fact1._row_id, dim1._row_id, fact1.v1, $src, fact3._row_id, dim3._row_id, fact3.v1, $src] }
-        ├─StreamExchange { dist: HashShard(fact1.v1) }
-        │ └─StreamUnion { all: true }
-        │   ├─StreamExchange { dist: HashShard(fact1._row_id, dim1._row_id, fact1.v1, 0:Int32) }
-        │   │ └─StreamProject { exprs: [fact1.v1, fact1._row_id, dim1._row_id, fact1.v1, 0:Int32] }
-        │   │   └─StreamHashJoin { type: LeftOuter, predicate: fact1.v1 = dim1.v1, output: [fact1.v1, fact1._row_id, dim1._row_id] }
-        │   │     ├─StreamExchange { dist: HashShard(fact1.v1) }
-        │   │     │ └─StreamTableScan { table: fact1, columns: [fact1.v1, fact1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [fact1._row_id], pk: [_row_id], dist: UpstreamHashShard(fact1._row_id) }
-        │   │     └─StreamExchange { dist: HashShard(dim1.v1) }
-        │   │       └─StreamTableScan { table: dim1, columns: [dim1.v1, dim1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [dim1._row_id], pk: [_row_id], dist: UpstreamHashShard(dim1._row_id) }
-        │   └─StreamExchange { dist: HashShard(fact2._row_id, dim2._row_id, fact2.v1, 1:Int32) }
-        │     └─StreamProject { exprs: [fact2.v1, fact2._row_id, dim2._row_id, fact2.v1, 1:Int32] }
-        │       └─StreamHashJoin { type: LeftOuter, predicate: fact2.v1 = dim2.v1, output: [fact2.v1, fact2._row_id, dim2._row_id] }
-        │         ├─StreamExchange { dist: HashShard(fact2.v1) }
-        │         │ └─StreamTableScan { table: fact2, columns: [fact2.v1, fact2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [fact2._row_id], pk: [_row_id], dist: UpstreamHashShard(fact2._row_id) }
-        │         └─StreamExchange { dist: HashShard(dim2.v1) }
-        │           └─StreamTableScan { table: dim2, columns: [dim2.v1, dim2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [dim2._row_id], pk: [_row_id], dist: UpstreamHashShard(dim2._row_id) }
-        └─StreamExchange { dist: HashShard(fact3.v1) }
-          └─StreamUnion { all: true }
-            ├─StreamExchange { dist: HashShard(fact3._row_id, dim3._row_id, fact3.v1, 0:Int32) }
-            │ └─StreamProject { exprs: [fact3.v1, fact3._row_id, dim3._row_id, fact3.v1, 0:Int32] }
-            │   └─StreamHashJoin { type: LeftOuter, predicate: fact3.v1 = dim3.v1, output: [fact3.v1, fact3._row_id, dim3._row_id] }
-            │     ├─StreamExchange { dist: HashShard(fact3.v1) }
-            │     │ └─StreamTableScan { table: fact3, columns: [fact3.v1, fact3._row_id], stream_scan_type: SnapshotBackfill, stream_key: [fact3._row_id], pk: [_row_id], dist: UpstreamHashShard(fact3._row_id) }
-            │     └─StreamExchange { dist: HashShard(dim3.v1) }
-            │       └─StreamTableScan { table: dim3, columns: [dim3.v1, dim3._row_id], stream_scan_type: SnapshotBackfill, stream_key: [dim3._row_id], pk: [_row_id], dist: UpstreamHashShard(dim3._row_id) }
-            └─StreamExchange { dist: HashShard(fact4._row_id, dim4._row_id, fact4.v1, 1:Int32) }
-              └─StreamProject { exprs: [fact4.v1, fact4._row_id, dim4._row_id, fact4.v1, 1:Int32] }
-                └─StreamHashJoin { type: LeftOuter, predicate: fact4.v1 = dim4.v1, output: [fact4.v1, fact4._row_id, dim4._row_id] }
-                  ├─StreamExchange { dist: HashShard(fact4.v1) }
-                  │ └─StreamTableScan { table: fact4, columns: [fact4.v1, fact4._row_id], stream_scan_type: SnapshotBackfill, stream_key: [fact4._row_id], pk: [_row_id], dist: UpstreamHashShard(fact4._row_id) }
-                  └─StreamExchange { dist: HashShard(dim4.v1) }
-                    └─StreamTableScan { table: dim4, columns: [dim4.v1, dim4._row_id], stream_scan_type: SnapshotBackfill, stream_key: [dim4._row_id], pk: [_row_id], dist: UpstreamHashShard(dim4._row_id) }
+        ├─StreamUnion { all: true }
+        │ ├─StreamExchange { dist: HashShard(fact1.v1) }
+        │ │ └─StreamProject { exprs: [fact1.v1, fact1._row_id, dim1._row_id, fact1.v1, 0:Int32] }
+        │ │   └─StreamHashJoin { type: LeftOuter, predicate: fact1.v1 = dim1.v1, output: [fact1.v1, fact1._row_id, dim1._row_id] }
+        │ │     ├─StreamExchange { dist: HashShard(fact1.v1) }
+        │ │     │ └─StreamTableScan { table: fact1, columns: [fact1.v1, fact1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [fact1._row_id], pk: [_row_id], dist: UpstreamHashShard(fact1._row_id) }
+        │ │     └─StreamExchange { dist: HashShard(dim1.v1) }
+        │ │       └─StreamTableScan { table: dim1, columns: [dim1.v1, dim1._row_id], stream_scan_type: SnapshotBackfill, stream_key: [dim1._row_id], pk: [_row_id], dist: UpstreamHashShard(dim1._row_id) }
+        │ └─StreamExchange { dist: HashShard(fact2.v1) }
+        │   └─StreamProject { exprs: [fact2.v1, fact2._row_id, dim2._row_id, fact2.v1, 1:Int32] }
+        │     └─StreamHashJoin { type: LeftOuter, predicate: fact2.v1 = dim2.v1, output: [fact2.v1, fact2._row_id, dim2._row_id] }
+        │       ├─StreamExchange { dist: HashShard(fact2.v1) }
+        │       │ └─StreamTableScan { table: fact2, columns: [fact2.v1, fact2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [fact2._row_id], pk: [_row_id], dist: UpstreamHashShard(fact2._row_id) }
+        │       └─StreamExchange { dist: HashShard(dim2.v1) }
+        │         └─StreamTableScan { table: dim2, columns: [dim2.v1, dim2._row_id], stream_scan_type: SnapshotBackfill, stream_key: [dim2._row_id], pk: [_row_id], dist: UpstreamHashShard(dim2._row_id) }
+        └─StreamUnion { all: true }
+          ├─StreamExchange { dist: HashShard(fact3.v1) }
+          │ └─StreamProject { exprs: [fact3.v1, fact3._row_id, dim3._row_id, fact3.v1, 0:Int32] }
+          │   └─StreamHashJoin { type: LeftOuter, predicate: fact3.v1 = dim3.v1, output: [fact3.v1, fact3._row_id, dim3._row_id] }
+          │     ├─StreamExchange { dist: HashShard(fact3.v1) }
+          │     │ └─StreamTableScan { table: fact3, columns: [fact3.v1, fact3._row_id], stream_scan_type: SnapshotBackfill, stream_key: [fact3._row_id], pk: [_row_id], dist: UpstreamHashShard(fact3._row_id) }
+          │     └─StreamExchange { dist: HashShard(dim3.v1) }
+          │       └─StreamTableScan { table: dim3, columns: [dim3.v1, dim3._row_id], stream_scan_type: SnapshotBackfill, stream_key: [dim3._row_id], pk: [_row_id], dist: UpstreamHashShard(dim3._row_id) }
+          └─StreamExchange { dist: HashShard(fact4.v1) }
+            └─StreamProject { exprs: [fact4.v1, fact4._row_id, dim4._row_id, fact4.v1, 1:Int32] }
+              └─StreamHashJoin { type: LeftOuter, predicate: fact4.v1 = dim4.v1, output: [fact4.v1, fact4._row_id, dim4._row_id] }
+                ├─StreamExchange { dist: HashShard(fact4.v1) }
+                │ └─StreamTableScan { table: fact4, columns: [fact4.v1, fact4._row_id], stream_scan_type: SnapshotBackfill, stream_key: [fact4._row_id], pk: [_row_id], dist: UpstreamHashShard(fact4._row_id) }
+                └─StreamExchange { dist: HashShard(dim4.v1) }
+                  └─StreamTableScan { table: dim4, columns: [dim4.v1, dim4._row_id], stream_scan_type: SnapshotBackfill, stream_key: [dim4._row_id], pk: [_row_id], dist: UpstreamHashShard(dim4._row_id) }
   backfill_order_plan: |
     digraph G {
       "public.dim1" -> "public.fact1";
@@ -379,6 +377,36 @@
         └─StreamProject { exprs: [t.a, t.b, t.c, 2:Int32] }
           └─StreamFilter { predicate: (t.a = 5:Int32) }
             └─StreamTableScan { table: t, columns: [t.a, t.b, t.c], pk_scan_range: a = Some(Int32(5)), stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b], pk: [a, b], dist: UpstreamHashShard(t.a, t.b) }
+- name: snapshot backfill IS NULL in an OR predicate produces an IS NULL branch
+  sql: |
+    create table t(a int, b int, c int, primary key(a, b));
+    select * from t where a is null or a = 1;
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, c, $src(hidden)], stream_key: [a, b, $src], pk_columns: [a, b, $src], pk_conflict: NoCheck }
+    └─StreamUnion { all: true }
+      ├─StreamExchange { dist: HashShard(t.a, t.b, 0:Int32) }
+      │ └─StreamProject { exprs: [t.a, t.b, t.c, 0:Int32] }
+      │   └─StreamFilter { predicate: IsNull(t.a) }
+      │     └─StreamTableScan { table: t, columns: [t.a, t.b, t.c], pk_scan_range: a = None, stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b], pk: [a, b], dist: UpstreamHashShard(t.a, t.b) }
+      └─StreamExchange { dist: HashShard(t.a, t.b, 1:Int32) }
+        └─StreamProject { exprs: [t.a, t.b, t.c, 1:Int32] }
+          └─StreamFilter { predicate: (t.a = 1:Int32) }
+            └─StreamTableScan { table: t, columns: [t.a, t.b, t.c], pk_scan_range: a = Some(Int32(1)), stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b], pk: [a, b], dist: UpstreamHashShard(t.a, t.b) }
+- name: snapshot backfill merged eq ranges produce an IS NULL branch
+  sql: |
+    create table t(a int, b int, c int, d int, primary key(a, b, c));
+    select * from t where a is null or a = 1 or (a is null and b = 2 and c > 3);
+  stream_plan: |-
+    StreamMaterialize { columns: [a, b, c, d, $src(hidden)], stream_key: [a, b, c, $src], pk_columns: [a, b, c, $src], pk_conflict: NoCheck }
+    └─StreamUnion { all: true }
+      ├─StreamExchange { dist: HashShard(t.a, t.b, t.c, 0:Int32) }
+      │ └─StreamProject { exprs: [t.a, t.b, t.c, t.d, 0:Int32] }
+      │   └─StreamFilter { predicate: (t.a = 1:Int32) AND ((IsNull(t.a) OR (t.a = 1:Int32)) OR ((IsNull(t.a) AND (t.b = 2:Int32)) AND (t.c > 3:Int32))) }
+      │     └─StreamTableScan { table: t, columns: [t.a, t.b, t.c, t.d], pk_scan_range: a = Some(Int32(1)), stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b, t.c], pk: [a, b, c], dist: UpstreamHashShard(t.a, t.b, t.c) }
+      └─StreamExchange { dist: HashShard(t.a, t.b, t.c, 1:Int32) }
+        └─StreamProject { exprs: [t.a, t.b, t.c, t.d, 1:Int32] }
+          └─StreamFilter { predicate: IsNull(t.a) AND ((IsNull(t.a) OR (t.a = 1:Int32)) OR ((IsNull(t.a) AND (t.b = 2:Int32)) AND (t.c > 3:Int32))) }
+            └─StreamTableScan { table: t, columns: [t.a, t.b, t.c, t.d], pk_scan_range: a = None, stream_scan_type: SnapshotBackfill, stream_key: [t.a, t.b, t.c], pk: [a, b, c], dist: UpstreamHashShard(t.a, t.b, t.c) }
 - name: snapshot backfill covering index selection
   sql: |
     create table t(a int, b int, c int, primary key(a));

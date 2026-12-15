@@ -288,6 +288,11 @@ pub enum ExternalTableReaderImpl {
 pub struct ExternalTableConfig {
     pub connector: String,
 
+    /// Skip CDC primary-key ordering validation, accepting possible snapshot/CDC inconsistencies.
+    /// This does not change snapshot ordering expressions or relax type decoding.
+    #[serde(default, deserialize_with = "crate::deserialize_bool_from_string")]
+    pub bypass_pk_order_validation: bool,
+
     #[serde(rename = "hostname")]
     pub host: String,
     pub port: String,
@@ -330,6 +335,10 @@ impl ExternalTableConfig {
             LocalSecretManager::global().fill_secrets(connect_properties, secret_refs)?;
         let json_value = serde_json::to_value(options_with_secret)?;
         let config = serde_json::from_value::<ExternalTableConfig>(json_value)?;
+        if config.bypass_pk_order_validation {
+            tracing::warn!(connector = %config.connector, table = %config.table,
+                "CDC primary-key ordering validation is bypassed; snapshot/CDC ordering may be inconsistent");
+        }
         Ok(config)
     }
 
@@ -563,6 +572,22 @@ impl ExternalTableImpl {
         }
     }
 
+    /// Checks, when a CDC table is created, that its backfill can read the upstream table in
+    /// the order RisingWave compares its primary key (`pk_names`, in the order of the RisingWave
+    /// table): the checks of the reader of the backfill, run before the table exists. Only
+    /// Postgres for now.
+    pub async fn check_backfill_pk_ordering(
+        config: &ExternalTableConfig,
+        pk_names: &[String],
+    ) -> ConnectorResult<()> {
+        match CdcSourceType::from(config.connector.as_str()) {
+            CdcSourceType::Postgres => {
+                PostgresExternalTableReader::check_pk_ordering_for_backfill(config, pk_names).await
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Discover CDC backfill comparison semantics without loading the full table schema.
     /// Used when SQL defines the columns explicitly, so there is no existing table
     /// instance whose metadata can be reused via [`Self::pk_column_comparisons`].
@@ -585,3 +610,33 @@ impl ExternalTableImpl {
 }
 
 pub const CDC_TABLE_SPLIT_ID_START: i64 = 1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bypass_pk_order_validation_config() {
+        // Connection properties arrive from persisted CDC table descriptors as strings.
+        let mut properties = serde_json::json!({
+            "connector": "postgres-cdc", "hostname": "localhost", "port": "5432",
+            "username": "user", "password": "", "database.name": "db", "table.name": "t"
+        });
+        assert!(
+            !serde_json::from_value::<ExternalTableConfig>(properties.clone())
+                .unwrap()
+                .bypass_pk_order_validation
+        );
+        for (value, expected) in [("true", true), ("false", false), ("TRUE", true)] {
+            properties["bypass_pk_order_validation"] = value.into();
+            assert_eq!(
+                serde_json::from_value::<ExternalTableConfig>(properties.clone())
+                    .unwrap()
+                    .bypass_pk_order_validation,
+                expected
+            );
+        }
+        properties["bypass_pk_order_validation"] = "typo".into();
+        assert!(serde_json::from_value::<ExternalTableConfig>(properties).is_err());
+    }
+}

@@ -55,8 +55,9 @@
     └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
   batch_plan: 'BatchValues { rows: [[ARRAY[]:List(Timestamptz)]] }'
   stream_plan: |-
-    StreamMaterialize { columns: [array, _row_id(hidden)], stream_key: [_row_id], pk_columns: [_row_id], pk_conflict: NoCheck }
-    └─StreamValues { rows: [[ARRAY[]:List(Timestamptz), 0:Int64]] }
+    StreamMaterialize { columns: [array], stream_key: [array], pk_columns: [array], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [$expr10005] }
+      └─StreamValues { rows: [[ARRAY[]:List(Timestamptz), 0:Int64]] }
 - sql: |
     select ARRAY[]::STRUCT<f1 INT>[];
   logical_plan: |-
@@ -64,8 +65,9 @@
     └─LogicalValues { rows: [[]], schema: Schema { fields: [] } }
   batch_plan: 'BatchValues { rows: [[ARRAY[]:List(Struct(Int32))]] }'
   stream_plan: |-
-    StreamMaterialize { columns: [array, _row_id(hidden)], stream_key: [_row_id], pk_columns: [_row_id], pk_conflict: NoCheck }
-    └─StreamValues { rows: [[ARRAY[]:List(Struct(Int32)), 0:Int64]] }
+    StreamMaterialize { columns: [array], stream_key: [array], pk_columns: [array], pk_conflict: NoCheck }
+    └─StreamProject { exprs: [$expr10005] }
+      └─StreamValues { rows: [[ARRAY[]:List(Struct(Int32)), 0:Int64]] }
 - sql: |
     select array_cat(array[66], array[123]);
   logical_plan: |-

@@ -207,6 +207,10 @@ impl TableCatalogBuilder {
             watermark_columns,
             dist_key_in_pk: self.dist_key_in_pk.unwrap_or_default(),
             cardinality: Cardinality::unknown(), // TODO(card): cardinality of internal table
+            proven_unique_keys: vec![],
+            proven_functional_dependencies: vec![],
+            proven_non_null_columns: vec![],
+            proven_inclusions: vec![],
             created_at_epoch: None,
             initialized_at_epoch: None,
             // NOTE(kwannoel): This may not match the create type of the materialized table.

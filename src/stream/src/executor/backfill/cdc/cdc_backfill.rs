@@ -53,7 +53,7 @@ use crate::executor::backfill::utils::{
 use crate::executor::monitor::CdcBackfillMetrics;
 use crate::executor::prelude::*;
 use crate::executor::source::get_infinite_backoff_strategy;
-use crate::task::CreateMviewProgressReporter;
+use crate::task::{CreateMviewProgressReporter, LocalBarrierManager};
 
 /// `split_id`, `is_finished`, `row_count`, `cdc_offset` all occupy 1 column each.
 const METADATA_STATE_LEN: usize = 4;
@@ -146,6 +146,9 @@ pub struct CdcBackfillExecutor<S: StateStore> {
     options: CdcScanOptions,
 
     properties: BTreeMap<String, String>,
+
+    /// Used to ring meta while the snapshot is being read and selective barriers are enabled.
+    pending_input_reporter: Option<LocalBarrierManager>,
 }
 
 impl<S: StateStore> CdcBackfillExecutor<S> {
@@ -184,7 +187,20 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
             rate_limit_rps,
             options,
             properties,
+            pending_input_reporter: None,
         }
+    }
+
+    /// Enable the snapshot gate required by selective barriers, ringing meta through the given
+    /// barrier manager. See `docs/dev/src/design/selective-barriers.md`.
+    ///
+    /// Meta does not know that a CDC table is being backfilled: the table is created as soon as
+    /// its job starts. Snapshot rows are therefore only read in an epoch opened by a barrier that
+    /// releases this fragment, and the executor rings at every barrier until the backfill ends,
+    /// so that the fragment and its descendants stay awake.
+    pub fn with_pending_input_reporter(mut self, barrier_manager: LocalBarrierManager) -> Self {
+        self.pending_input_reporter = Some(barrier_manager);
+        self
     }
 
     fn report_metrics(
@@ -561,6 +577,23 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
             // otherwise the upstream changelog may be blocked by the snapshot read stream
             let _ = Pin::new(&mut upstream).peek().await;
 
+            // Selective barriers: whether the snapshot must not be read in the epoch opened by the
+            // given barrier, because this barrier does not release the fragment. Rings meta so
+            // that a next barrier releases it.
+            let fragment_id = self.actor_ctx.fragment_id;
+            let pending_input_reporter = self.pending_input_reporter.clone();
+            let hold_snapshot = |barrier: &Barrier| -> bool {
+                let Some(reporter) = &pending_input_reporter else {
+                    return false;
+                };
+                if barrier.selective.is_none() {
+                    return false;
+                }
+                reporter.report_pending_input(fragment_id);
+                !barrier.is_fragment_released(fragment_id)
+            };
+            let mut selective_hold = false;
+
             // wait for a barrier to make sure the backfill starts after upstream source
             #[for_await]
             for msg in upstream.by_ref() {
@@ -587,6 +620,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                 // ignore other mutations
                             }
                         }
+                        selective_hold = hold_snapshot(&barrier);
                         // Commit after all preceding recovery chunks have been emitted.
                         state_impl.commit_state(barrier.epoch).await?;
                         yield Message::Barrier(barrier);
@@ -658,9 +692,11 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                         .map(Either::Right)
                 );
                 let (right_snapshot, snapshot_valve) = pausable(right_snapshot);
-                if is_snapshot_paused {
+                if is_snapshot_paused || selective_hold {
                     snapshot_valve.pause();
                 }
+                // Applies to the epoch opened by the barrier being processed, once it is yielded.
+                let mut next_selective_hold = selective_hold;
 
                 // Prefer to select upstream, so we can stop snapshot stream when barrier comes.
                 let mut backfill_stream =
@@ -672,6 +708,8 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 let mut cur_barrier_upstream_processed_rows: u64 = 0;
                 let mut barrier_count: u32 = 0;
                 let mut pending_barrier = None;
+                // Whether the pending barrier wakes the fragment up, see `wakes_up` below.
+                let mut pending_barrier_wakes_up = false;
 
                 #[for_await]
                 for either in &mut backfill_stream {
@@ -680,6 +718,26 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                         Either::Left(msg) => {
                             match msg? {
                                 Message::Barrier(barrier) => {
+                                    // Selective barriers: this barrier wakes the fragment up
+                                    // after it slept, so the state table and the operators
+                                    // downstream skip the epochs in between, which they only
+                                    // accept if nothing was written since the previous barrier.
+                                    // What the executor does on its own at a barrier (emit the
+                                    // buffered upstream rows, take the end of the snapshot into
+                                    // account, persist a state set earlier in memory) is left
+                                    // for a barrier that follows the previous one. There is one
+                                    // soon: the executor rings at every barrier, and the barrier
+                                    // that follows a barrier releasing the fragment is always
+                                    // delivered to it.
+                                    let wakes_up = state_impl.commit_skips_epochs(barrier.epoch);
+                                    if wakes_up {
+                                        tracing::debug!(
+                                            %table_id,
+                                            epoch = ?barrier.epoch,
+                                            "cdc backfill woken up by a barrier that skips epochs"
+                                        );
+                                    }
+
                                     // increase the barrier count and check whether need to start a new snapshot
                                     barrier_count += 1;
                                     let can_start_new_snapshot =
@@ -727,11 +785,14 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                         }
                                     }
 
+                                    next_selective_hold = hold_snapshot(&barrier);
+
                                     // when processing a barrier, check whether can start a new snapshot
                                     // if the number of barriers reaches the snapshot interval
                                     if can_start_new_snapshot || needs_rebuild_snapshot {
                                         // staging the barrier
                                         pending_barrier = Some(barrier);
+                                        pending_barrier_wakes_up = wakes_up;
                                         tracing::debug!(
                                             %table_id,
                                             ?current_pk_pos,
@@ -741,24 +802,39 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                         // Break the loop for consuming snapshot and prepare to start a new snapshot
                                         break;
                                     } else {
+                                        // No snapshot row is read between this point and the
+                                        // barrier yielded below.
+                                        selective_hold = next_selective_hold;
+                                        if is_snapshot_paused || selective_hold {
+                                            snapshot_valve.pause();
+                                        } else {
+                                            snapshot_valve.resume();
+                                        }
+
                                         // Drain the in-memory buffer to ensure no data is lost during the recovery process.
+                                        // Not at a barrier that wakes the fragment up: the
+                                        // buffer is kept as it is.
                                         let (
                                             emitted_upstream_chunks,
                                             consumed_upstream_row_count,
                                             consumed_binlog_offset,
-                                        ) = Self::consume_upstream_chunk_buffer(
-                                            &offset_parse_func,
-                                            &mut upstream_chunk_buffer,
-                                            current_pk_pos.as_ref(),
-                                            PkCompareInfo {
-                                                indices: &pk_indices,
-                                                order: &pk_order,
-                                                needs_unsigned_i64_compare:
-                                                    &pk_needs_unsigned_i64_compare,
-                                            },
-                                            &last_binlog_offset,
-                                            &self.output_indices,
-                                        )?;
+                                        ) = if wakes_up {
+                                            (vec![], 0, None)
+                                        } else {
+                                            Self::consume_upstream_chunk_buffer(
+                                                &offset_parse_func,
+                                                &mut upstream_chunk_buffer,
+                                                current_pk_pos.as_ref(),
+                                                PkCompareInfo {
+                                                    indices: &pk_indices,
+                                                    order: &pk_order,
+                                                    needs_unsigned_i64_compare:
+                                                        &pk_needs_unsigned_i64_compare,
+                                                },
+                                                &last_binlog_offset,
+                                                &self.output_indices,
+                                            )?
+                                        };
                                         cur_barrier_upstream_processed_rows +=
                                             consumed_upstream_row_count;
                                         if let Some(consumed_binlog_offset) = consumed_binlog_offset
@@ -776,14 +852,16 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                         );
 
                                         // update and persist current backfill progress
-                                        state_impl
-                                            .mutate_state(
-                                                current_pk_pos.clone(),
-                                                last_binlog_offset.clone(),
-                                                total_snapshot_row_count,
-                                                false,
-                                            )
-                                            .await?;
+                                        if !wakes_up {
+                                            state_impl
+                                                .mutate_state(
+                                                    current_pk_pos.clone(),
+                                                    last_binlog_offset.clone(),
+                                                    total_snapshot_row_count,
+                                                    false,
+                                                )
+                                                .await?;
+                                        }
 
                                         state_impl.commit_state(barrier.epoch).await?;
 
@@ -886,7 +964,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 // It maybe a cancellation bug of the mysql driver.
                 let (_, mut snapshot_stream) = backfill_stream.into_inner();
                 // Resume the snapshot stream so that the snapshot stream patch won't block.
-                if !should_bypass_snapshot_stream_patch && is_snapshot_paused {
+                if !should_bypass_snapshot_stream_patch && (is_snapshot_paused || selective_hold) {
                     snapshot_valve.resume();
                 }
                 if !should_bypass_snapshot_stream_patch
@@ -899,6 +977,10 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                         bail!("BUG: snapshot_read contains upstream messages");
                     };
                     match msg? {
+                        // The pending barrier wakes the fragment up: whatever was read is
+                        // dropped, including the end of the snapshot, which the next snapshot
+                        // stream reports again.
+                        _ if pending_barrier_wakes_up => {}
                         None => {
                             tracing::info!(
                                 %table_id,
@@ -928,7 +1010,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                             // end of backfill loop, since backfill has finished
                             break 'backfill_loop;
                         }
-                        Some(_) if is_snapshot_paused => {
+                        Some(_) if is_snapshot_paused || selective_hold => {
                             // Since the snapshot stream is paused, drop the chunk.
                         }
                         Some(chunk) => {
@@ -953,7 +1035,10 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
 
                 // If the number of barriers reaches the snapshot interval,
                 // consume the buffered upstream chunks.
-                if let Some(current_pos) = &current_pk_pos {
+                if pending_barrier_wakes_up {
+                    // Not at a barrier that wakes the fragment up: the buffer is kept as it is
+                    // and the state is not modified.
+                } else if let Some(current_pos) = &current_pk_pos {
                     for chunk in upstream_chunk_buffer.drain(..) {
                         cur_barrier_upstream_processed_rows += chunk.cardinality() as u64;
 
@@ -982,7 +1067,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 }
 
                 // Update last seen binlog offset
-                if consumed_binlog_offset.is_some() {
+                if !pending_barrier_wakes_up && consumed_binlog_offset.is_some() {
                     last_binlog_offset.clone_from(&consumed_binlog_offset);
                 }
 
@@ -993,17 +1078,20 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                 );
 
                 // update and persist current backfill progress
-                state_impl
-                    .mutate_state(
-                        current_pk_pos.clone(),
-                        last_binlog_offset.clone(),
-                        total_snapshot_row_count,
-                        false,
-                    )
-                    .await?;
+                if !pending_barrier_wakes_up {
+                    state_impl
+                        .mutate_state(
+                            current_pk_pos.clone(),
+                            last_binlog_offset.clone(),
+                            total_snapshot_row_count,
+                            false,
+                        )
+                        .await?;
+                }
 
                 state_impl.commit_state(pending_barrier.epoch).await?;
                 yield Message::Barrier(pending_barrier);
+                selective_hold = next_selective_hold;
             }
             upstream_table_reader.disconnect().await?;
         } else if self.options.disable_backfill {
@@ -1213,10 +1301,11 @@ impl<S: StateStore> Execute for CdcBackfillExecutor<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
     use std::str::FromStr;
+    use std::sync::Arc;
 
-    use futures::{StreamExt, pin_mut, stream};
+    use futures::{Stream, StreamExt, pin_mut, stream};
     use risingwave_common::array::{Array, DataChunk, Op, StreamChunk};
     use risingwave_common::catalog::{
         CdcKeyComparison, ColumnDesc, ColumnId, Field, Schema, TableId,
@@ -1240,14 +1329,16 @@ mod tests {
     };
     use crate::common::table::test_utils::gen_pbtable;
     use crate::executor::backfill::cdc::cdc_backfill::transform_upstream;
-    use crate::executor::backfill::cdc::state::CdcBackfillState;
+    use crate::executor::backfill::cdc::state::{CdcBackfillState, CdcStateRecord};
     use crate::executor::monitor::StreamingMetrics;
     use crate::executor::prelude::StateTable;
     use crate::executor::source::default_source_internal_table;
     use crate::executor::test_utils::{MessageSender, MockSource};
     use crate::executor::{
         ActorContext, Barrier, CdcBackfillExecutor, ExternalStorageTable, Message,
+        SelectiveBarrierInfo, StreamExecutorResult,
     };
+    use crate::task::{FragmentId, LocalBarrierManager};
 
     #[tokio::test]
     async fn test_transform_upstream_chunk() {
@@ -2444,5 +2535,369 @@ mod tests {
             state.last_cdc_offset,
             Some(CdcOffset::MySql(MySqlOffset::new("1.binlog".to_owned(), 4)))
         );
+    }
+
+    /// The fragment of the actor context of the tests.
+    const TEST_FRAGMENT_ID: u32 = 0;
+
+    /// A barrier of selective injection (`docs/dev/src/design/selective-barriers.md`) as the
+    /// fragment of the executor receives it. The fragment wakes up when it did not receive the
+    /// barrier of the previous epoch.
+    fn selective_barrier(curr: u64, prev: u64, released: bool) -> Barrier {
+        let fragments = |included: bool| -> HashSet<FragmentId> {
+            included
+                .then_some(FragmentId::new(TEST_FRAGMENT_ID))
+                .into_iter()
+                .collect()
+        };
+        let mut barrier = Barrier::with_prev_epoch_for_test(test_epoch(curr), test_epoch(prev));
+        barrier.selective = Some(Arc::new(SelectiveBarrierInfo {
+            sleeping_fragments: Default::default(),
+            waking_fragments: fragments(prev + 1 != curr),
+            released_fragments: fragments(released),
+            cdc_routes: vec![],
+        }));
+        barrier
+    }
+
+    /// The insert of the row `id` in the upstream table, at position `pos` of the binlog.
+    fn insert_event(id: i64, pos: u64) -> StreamChunk {
+        let payload = format!(
+            r#"{{ "payload": {{ "before": null, "after": {{ "id": {id}, "price": 1.5 }}, "op": "c" }} }}"#
+        );
+        let offset = format!(
+            r#"{{"sourcePartition":{{}},"sourceOffset":{{"file":"1.binlog","pos":{pos}}},"isHeartbeat":false}}"#
+        );
+        create_raw_cdc_chunk(&[(payload.as_str(), offset.as_str())])
+    }
+
+    fn binlog_offset(pos: u64) -> Option<CdcOffset> {
+        Some(CdcOffset::MySql(MySqlOffset::new(
+            "1.binlog".to_owned(),
+            pos,
+        )))
+    }
+
+    /// Polls the executor until the barrier of `epoch`, which must be the next one, and returns
+    /// the rows emitted before it.
+    async fn rows_until_barrier<S>(executor: &mut S, epoch: u64) -> Vec<(Op, OwnedRow)>
+    where
+        S: Stream<Item = StreamExecutorResult<Message>> + Unpin,
+    {
+        let mut rows = vec![];
+        loop {
+            match executor.next().await.unwrap().unwrap() {
+                Message::Chunk(chunk) => {
+                    rows.extend(chunk.rows().map(|(op, row)| (op, row.to_owned_row())));
+                }
+                Message::Barrier(barrier) => {
+                    assert_eq!(barrier.epoch.curr, test_epoch(epoch));
+                    return rows;
+                }
+                Message::Watermark(_) => panic!("unexpected watermark during backfill"),
+            }
+        }
+    }
+
+    /// The state persisted by the executor at the barrier of `epoch`.
+    async fn persisted_state(memory_state_store: MemoryStateStore, epoch: u64) -> CdcStateRecord {
+        let mut state = CdcBackfillState::new(
+            TableId::new(1234),
+            create_cdc_state_table(memory_state_store).await,
+            5,
+        );
+        state
+            .init_epoch(Barrier::new_test_barrier(test_epoch(epoch)).epoch)
+            .await
+            .unwrap();
+        state.restore_state().await.unwrap()
+    }
+
+    /// A backfill recovered at PK 5 and binlog position 2, with the snapshot gate of selective
+    /// barriers. Without `read_snapshot` its rate limit is 0: it reads no snapshot row, so that
+    /// a test only sees how the changes of the upstream table are handled.
+    async fn create_gated_cdc_backfill(
+        read_snapshot: bool,
+        snapshot_barrier_interval: u32,
+    ) -> (
+        MessageSender,
+        CdcBackfillExecutor<MemoryStateStore>,
+        MemoryStateStore,
+    ) {
+        let (tx, mut executor, memory_state_store) = create_recovering_cdc_backfill().await;
+        executor.options.snapshot_barrier_interval = snapshot_barrier_interval;
+        if !read_snapshot {
+            executor.rate_limit_rps = Some(0);
+        }
+        let executor = executor.with_pending_input_reporter(LocalBarrierManager::for_test());
+        (tx, executor, memory_state_store)
+    }
+
+    // The tests below feed the executor with the barriers that meta delivers to a fragment whose
+    // ring arrived late (a node that lags by more than a barrier interval): the fragment is
+    // released at some barriers only, is left out after a checkpoint, and is woken up later by a
+    // barrier whose `prev` is newer than the last epoch of the fragment. The state table only
+    // accepts such a barrier if nothing was written since the previous one
+    // ("state table .. cannot jump from epoch ..").
+
+    /// The barrier that restarts the snapshot used to set the offset back to the one of the
+    /// last buffer it had drained, which is stale when another barrier consumed the buffer
+    /// since: a change of the state without any input.
+    #[tokio::test]
+    async fn test_wake_up_barrier_does_not_restore_stale_offset() {
+        let (mut tx, executor, memory_state_store) = create_gated_cdc_backfill(false, 2).await;
+        let executor = executor.execute_inner();
+        pin_mut!(executor);
+
+        tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
+        assert!(rows_until_barrier(&mut executor, 3).await.is_empty());
+        tx.send_barrier(selective_barrier(4, 3, false));
+        assert!(rows_until_barrier(&mut executor, 4).await.is_empty());
+
+        // Changes of rows that the snapshot already read are emitted at the next barrier: the
+        // first one of a snapshot stream...
+        tx.push_chunk(insert_event(1, 3));
+        tx.send_barrier(selective_barrier(5, 4, true));
+        assert_eq!(rows_until_barrier(&mut executor, 5).await.len(), 1);
+        assert_eq!(
+            persisted_state(memory_state_store.clone(), 5)
+                .await
+                .last_cdc_offset,
+            binlog_offset(3)
+        );
+        // ... the second one, which restarts the snapshot and remembers the offset it drained...
+        tx.push_chunk(insert_event(2, 4));
+        tx.send_barrier(selective_barrier(6, 5, true));
+        assert_eq!(rows_until_barrier(&mut executor, 6).await.len(), 1);
+        assert_eq!(
+            persisted_state(memory_state_store.clone(), 6)
+                .await
+                .last_cdc_offset,
+            binlog_offset(4)
+        );
+        // ... and the first one of the next snapshot stream, which does not release the
+        // fragment: it sleeps afterwards.
+        tx.push_chunk(insert_event(3, 6));
+        tx.send_barrier(selective_barrier(7, 6, false));
+        assert_eq!(rows_until_barrier(&mut executor, 7).await.len(), 1);
+        assert_eq!(
+            persisted_state(memory_state_store.clone(), 7)
+                .await
+                .last_cdc_offset,
+            binlog_offset(6)
+        );
+
+        // The fragment wakes up at a barrier that restarts the snapshot, with nothing received
+        // meanwhile: the state must not change.
+        tx.send_barrier(selective_barrier(12, 11, true));
+        assert!(rows_until_barrier(&mut executor, 12).await.is_empty());
+        assert_eq!(
+            persisted_state(memory_state_store, 12)
+                .await
+                .last_cdc_offset,
+            binlog_offset(6)
+        );
+    }
+
+    /// The change of a row that the snapshot has not reached yet stays in the buffer until the
+    /// barrier that restarts the snapshot, which drains the buffer and moves the offset. When
+    /// this barrier wakes the fragment up, the buffer waits for the next one.
+    #[tokio::test]
+    async fn test_wake_up_barrier_keeps_buffered_rows() {
+        let (mut tx, executor, memory_state_store) = create_gated_cdc_backfill(false, 2).await;
+        let executor = executor.execute_inner();
+        pin_mut!(executor);
+
+        tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
+        assert!(rows_until_barrier(&mut executor, 3).await.is_empty());
+        tx.send_barrier(selective_barrier(4, 3, false));
+        assert!(rows_until_barrier(&mut executor, 4).await.is_empty());
+
+        // The fragment receives the barrier that closes the epoch of the change, then sleeps.
+        tx.push_chunk(insert_event(100, 3));
+        tx.send_barrier(selective_barrier(5, 4, false));
+        assert!(rows_until_barrier(&mut executor, 5).await.is_empty());
+
+        // It wakes up at the barrier that restarts the snapshot.
+        tx.send_barrier(selective_barrier(12, 11, true));
+        assert!(rows_until_barrier(&mut executor, 12).await.is_empty());
+        assert_eq!(
+            persisted_state(memory_state_store.clone(), 12)
+                .await
+                .last_cdc_offset,
+            binlog_offset(2)
+        );
+
+        // The buffer is drained by the next barrier that restarts the snapshot and follows the
+        // previous barrier. The row is beyond the position of the snapshot, which will read it.
+        tx.send_barrier(selective_barrier(13, 12, false));
+        assert!(rows_until_barrier(&mut executor, 13).await.is_empty());
+        tx.send_barrier(selective_barrier(14, 13, false));
+        assert!(rows_until_barrier(&mut executor, 14).await.is_empty());
+        assert_eq!(
+            persisted_state(memory_state_store, 14)
+                .await
+                .last_cdc_offset,
+            binlog_offset(3)
+        );
+    }
+
+    /// The barrier that restarts the snapshot reads the snapshot stream once, even on hold. When
+    /// the stream is exhausted, the backfill used to finish at this barrier, whether or not it
+    /// wakes the fragment up.
+    #[tokio::test]
+    async fn test_wake_up_barrier_does_not_end_snapshot() {
+        let (tx, executor, memory_state_store) = create_gated_cdc_backfill(true, 3).await;
+        let executor = executor.execute_inner();
+        pin_mut!(executor);
+
+        tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
+        assert!(rows_until_barrier(&mut executor, 3).await.is_empty());
+        tx.send_barrier(selective_barrier(4, 3, false));
+        assert!(rows_until_barrier(&mut executor, 4).await.is_empty());
+
+        // The snapshot is read in the epoch opened by a barrier that releases the fragment.
+        tx.send_barrier(selective_barrier(5, 4, true));
+        assert!(rows_until_barrier(&mut executor, 5).await.is_empty());
+        let Message::Chunk(chunk) = executor.next().await.unwrap().unwrap() else {
+            panic!("expected the rows of the snapshot");
+        };
+        assert_eq!(chunk.cardinality(), 6);
+        // The barrier that closes this epoch comes before the end of the snapshot stream is
+        // seen and does not release the fragment: the stream is on hold and the fragment sleeps.
+        tx.send_barrier(selective_barrier(6, 5, false));
+        assert!(rows_until_barrier(&mut executor, 6).await.is_empty());
+
+        // It wakes up at the barrier that restarts the snapshot.
+        tx.send_barrier(selective_barrier(12, 11, true));
+        assert!(rows_until_barrier(&mut executor, 12).await.is_empty());
+        let state = persisted_state(memory_state_store.clone(), 12).await;
+        assert!(!state.is_finished);
+        assert_eq!(state.row_count, 11);
+
+        // The end of the snapshot is seen again by the next snapshot stream, here when the
+        // snapshot restarts once more.
+        for epoch in 13..=15 {
+            tx.send_barrier(selective_barrier(epoch, epoch - 1, true));
+        }
+        for epoch in 13..=15 {
+            assert!(rows_until_barrier(&mut executor, epoch).await.is_empty());
+        }
+        let state = persisted_state(memory_state_store, 15).await;
+        assert!(state.is_finished);
+        assert_eq!(state.row_count, 11);
+    }
+
+    /// A change received while the backfill starts again moves the offset in memory, which the
+    /// first barrier of the backfill loop persists.
+    #[tokio::test]
+    async fn test_wake_up_barrier_does_not_persist_recovery_offset() {
+        let (mut tx, executor, memory_state_store) = create_gated_cdc_backfill(false, 10).await;
+        let executor = executor.execute_inner();
+        pin_mut!(executor);
+
+        tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
+        assert!(rows_until_barrier(&mut executor, 3).await.is_empty());
+        tx.push_chunk(insert_event(1, 3));
+        tx.send_barrier(selective_barrier(4, 3, false));
+        assert_eq!(rows_until_barrier(&mut executor, 4).await.len(), 1);
+
+        // The fragment slept after the barrier above and wakes up.
+        tx.send_barrier(selective_barrier(10, 9, true));
+        assert!(rows_until_barrier(&mut executor, 10).await.is_empty());
+        assert_eq!(
+            persisted_state(memory_state_store.clone(), 10)
+                .await
+                .last_cdc_offset,
+            binlog_offset(2)
+        );
+
+        tx.send_barrier(selective_barrier(11, 10, false));
+        assert!(rows_until_barrier(&mut executor, 11).await.is_empty());
+        assert_eq!(
+            persisted_state(memory_state_store, 11)
+                .await
+                .last_cdc_offset,
+            binlog_offset(3)
+        );
+    }
+
+    /// The first barrier of the backfill loop of a new table inserts the state row.
+    #[tokio::test]
+    async fn test_wake_up_barrier_does_not_insert_initial_state() {
+        let memory_state_store = MemoryStateStore::new();
+        let (tx, source) = MockSource::channel();
+        let source = source.into_executor(
+            Schema::new(vec![
+                Field::unnamed(DataType::Jsonb),
+                Field::unnamed(DataType::Varchar),
+            ]),
+            vec![0],
+        );
+        let external_table = ExternalStorageTable::new(
+            TableId::new(1234),
+            SchemaTableName {
+                schema_name: "public".to_owned(),
+                table_name: "mock_table".to_owned(),
+            },
+            "mydb".to_owned(),
+            ExternalTableConfig::default(),
+            ExternalCdcTableType::Mock,
+            Schema::new(vec![
+                Field::with_name(DataType::Int64, "id"),
+                Field::with_name(DataType::Float64, "price"),
+            ]),
+            vec![OrderType::ascending()],
+            Some(vec![CdcKeyComparison::Native]),
+            vec![0],
+        );
+        let output_columns = vec![
+            ColumnDesc::named("id", ColumnId::new(1), DataType::Int64),
+            ColumnDesc::named("price", ColumnId::new(2), DataType::Float64),
+        ];
+        let executor = CdcBackfillExecutor::new(
+            ActorContext::for_test(0x1a),
+            external_table,
+            source,
+            vec![0, 1],
+            output_columns,
+            None,
+            StreamingMetrics::unused().into(),
+            create_cdc_state_table(memory_state_store.clone()).await,
+            None,
+            CdcScanOptions::default(),
+            BTreeMap::default(),
+        )
+        .with_pending_input_reporter(LocalBarrierManager::for_test())
+        .execute_inner();
+        pin_mut!(executor);
+
+        tx.send_barrier(Barrier::new_test_barrier(test_epoch(1)));
+        assert!(rows_until_barrier(&mut executor, 1).await.is_empty());
+        tx.send_barrier(selective_barrier(2, 1, false));
+        assert!(rows_until_barrier(&mut executor, 2).await.is_empty());
+
+        // The fragment slept after the barrier above and wakes up: no state row yet.
+        tx.send_barrier(selective_barrier(8, 7, true));
+        assert!(rows_until_barrier(&mut executor, 8).await.is_empty());
+        assert_eq!(
+            persisted_state(memory_state_store.clone(), 8)
+                .await
+                .last_cdc_offset,
+            None
+        );
+
+        // This barrier releases the fragment: the snapshot is read, and the next barrier
+        // persists the state.
+        let Message::Chunk(chunk) = executor.next().await.unwrap().unwrap() else {
+            panic!("expected the rows of the snapshot");
+        };
+        assert_eq!(chunk.cardinality(), 6);
+        tx.send_barrier(selective_barrier(9, 8, false));
+        assert!(rows_until_barrier(&mut executor, 9).await.is_empty());
+        let state = persisted_state(memory_state_store, 9).await;
+        assert!(!state.is_finished);
+        assert_eq!(state.row_count, 6);
+        assert_eq!(state.last_cdc_offset, binlog_offset(2));
     }
 }

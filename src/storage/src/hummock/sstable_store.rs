@@ -53,7 +53,10 @@ use crate::hummock::block_stream::{
 use crate::hummock::none::NoneRecentFilter;
 use crate::hummock::vector::file::{VectorBlock, VectorBlockMeta, VectorFileMeta};
 use crate::hummock::vector::monitor::VectorStoreCacheStats;
-use crate::hummock::{BlockEntry, BlockHolder, HummockError, HummockResult, RecentFilterTrait};
+use crate::hummock::{
+    BlockEntry, BlockHolder, HummockError, HummockResult, RecentFilterTrait,
+    evicted_held_block_bytes,
+};
 use crate::monitor::{HummockStateStoreMetrics, StoreLocalStatistic};
 
 macro_rules! impl_vector_index_meta_file {
@@ -147,6 +150,11 @@ impl EventListener for BlockCacheEventListener {
         self.metrics
             .block_efficiency_histogram
             .observe(value.efficiency());
+        // The cache no longer counts the block, which stays in memory as long as it is held.
+        value.mark_left_cache();
+        self.metrics
+            .block_cache_evicted_held_bytes
+            .set(evicted_held_block_bytes());
     }
 }
 
@@ -403,7 +411,13 @@ impl SstableStore {
                 .map(|meta| meta.len as usize)
                 .sum::<usize>();
         let data_path = self.get_sst_data_path(object_id);
-        let memory_usage = end_offset - start_offset;
+        // The prefetch buffer holds the decoded blocks: count their decoded size, which is several
+        // times the size read for compressible rows.
+        let memory_usage = sst.meta.block_metas[block_index..end_index]
+            .iter()
+            .map(|meta| meta.uncompressed_size as usize)
+            .sum::<usize>()
+            .max(end_offset - start_offset);
         let tracker = MemoryUsageTracker::new(self.prefetch_buffer_usage.clone(), memory_usage);
         let span = await_tree::span!("Prefetch SST-{}", object_id).verbose();
         let store = self.store.clone();
@@ -499,6 +513,10 @@ impl SstableStore {
         self.recent_filter
             .extend([(object_id, usize::MAX), (object_id, block_index)]);
 
+        // A block that goes into the cache must not keep the read buffer alive, see
+        // `Block::decode_owned`. Other blocks only live as long as the read.
+        let keep_block = matches!(policy, CachePolicy::Fill(_));
+
         // future: fetch block if hybrid cache miss
         let fetch_block = async move {
             let block_data = match store
@@ -517,8 +535,12 @@ impl SstableStore {
                     return Err(HummockError::from(e));
                 }
             };
-            let block = Box::new(Block::decode(block_data, uncompressed_capacity)?);
-            Ok(block)
+            let block = if keep_block {
+                Block::decode_owned(block_data, uncompressed_capacity)?
+            } else {
+                Block::decode(block_data, uncompressed_capacity)?
+            };
+            Ok(Box::new(block))
         };
 
         match policy {

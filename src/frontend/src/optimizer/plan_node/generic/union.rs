@@ -29,6 +29,10 @@ pub struct Union<PlanRef> {
     /// from which source input.
     /// We add it as a logical property, because we need to derive the logical pk based on it.
     pub source_col: Option<usize>,
+    /// Fork (`streaming_distributed_union_widen_key`): columns added to the stream key of a
+    /// streaming union whose inputs are shuffled by them. A stream key with more columns is
+    /// still one, and it then holds the distribution key of the union.
+    pub extra_stream_key: Vec<usize>,
 }
 
 impl<PlanRef: GenericPlanRef> GenericPlanNode for Union<PlanRef> {
@@ -55,6 +59,11 @@ impl<PlanRef: GenericPlanRef> GenericPlanNode for Union<PlanRef> {
         if let Some(source_col) = self.source_col {
             pk_indices.push(source_col)
         }
+        for column in &self.extra_stream_key {
+            if !pk_indices.contains(column) {
+                pk_indices.push(*column);
+            }
+        }
         Some(pk_indices)
     }
 
@@ -76,6 +85,7 @@ impl<PlanRef: GenericPlanRef> Union<PlanRef> {
             all: self.all,
             inputs,
             source_col: self.source_col,
+            extra_stream_key: self.extra_stream_key.clone(),
         }
     }
 

@@ -30,7 +30,10 @@ use crate::catalog::index_catalog::{TableIndex, VectorIndex};
 use crate::catalog::table_catalog::TableType;
 use crate::expr::{Expr, ExprImpl, ExprRewriter, ExprVisitor, FunctionCall, InputRef};
 use crate::optimizer::optimizer_context::OptimizerContextRef;
-use crate::optimizer::property::{FunctionalDependencySet, Order, WatermarkColumns};
+use crate::optimizer::property::{
+    FunctionalDependencySet, Order, WatermarkColumns, extended_keys_enabled,
+    mv_functional_dependencies_enabled,
+};
 use crate::utils::{ColIndexMappingRewriteExt, Condition};
 
 /// [`TableScan`] returns contents of a RisingWave Table.
@@ -420,10 +423,41 @@ impl GenericPlanNode for TableScan {
     fn functional_dependency(&self) -> FunctionalDependencySet {
         let pk_indices = self.stream_key();
         let col_num = self.output_col_idx.len();
-        match &pk_indices {
+        let mut fd = match &pk_indices {
             Some(pk_indices) => FunctionalDependencySet::with_key(col_num, pk_indices),
             None => FunctionalDependencySet::new(col_num),
+        };
+        // Fork: the proven unique keys of a materialized view.
+        if !self.table_catalog.proven_unique_keys.is_empty() && extended_keys_enabled(&self.ctx) {
+            for key in self.proven_unique_keys() {
+                fd.add_key(&key);
+            }
         }
+        // Fork: the proven functional dependencies of a materialized view, when the scan outputs
+        // all their determining columns, on the determined columns that it outputs.
+        if !self.table_catalog.proven_functional_dependencies.is_empty()
+            && mv_functional_dependencies_enabled(&self.ctx)
+        {
+            let id_to_op_idx =
+                Self::get_id_to_op_idx_mapping(&self.output_col_idx, &self.table_catalog);
+            for (from, to) in &self.table_catalog.proven_functional_dependencies {
+                let Some(from) = from
+                    .iter()
+                    .map(|id| id_to_op_idx.get(id).copied())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                let to = to
+                    .iter()
+                    .filter_map(|id| id_to_op_idx.get(id).copied())
+                    .collect::<Vec<_>>();
+                if !to.is_empty() {
+                    fd.add_functional_dependency_by_column_indices(&from, &to);
+                }
+            }
+        }
+        fd
     }
 }
 
@@ -445,6 +479,22 @@ impl TableScan {
     }
 
     /// Helper function to create a mapping from `column_id` to `operator_idx`
+    /// Fork: the proven unique keys of the scanned materialized view whose columns are all
+    /// output, as output columns.
+    pub fn proven_unique_keys(&self) -> Vec<Vec<usize>> {
+        let id_to_op_idx =
+            Self::get_id_to_op_idx_mapping(&self.output_col_idx, &self.table_catalog);
+        self.table_catalog
+            .proven_unique_keys
+            .iter()
+            .filter_map(|key| {
+                key.iter()
+                    .map(|id| id_to_op_idx.get(id).copied())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect()
+    }
+
     pub fn get_id_to_op_idx_mapping(
         output_col_idx: &[usize],
         table_catalog: &TableCatalog,

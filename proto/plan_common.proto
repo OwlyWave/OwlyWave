@@ -248,6 +248,50 @@ message Cardinality {
   uint64 lo = 1;
   // Unbounded if not set.
   optional uint64 hi = 2;
+  // Fork, in the cardinality of a materialized view only: the unique keys that the planner proved
+  // for its rows when it was created, other than its primary key. Planning metadata like the
+  // bounds: the storage and the primary key do not depend on it. Kept here because the cardinality
+  // is stored as a blob by the meta node (no schema migration). A high number, apart from the
+  // numbers of upstream.
+  repeated ProvenUniqueKey fork_proven_unique_keys = 1001;
+  // Fork, in the cardinality of a materialized view only: functional dependencies that the planner
+  // proved for its rows when it was created. Planning metadata, like the proven unique keys.
+  repeated ProvenFunctionalDependency fork_proven_functional_dependencies = 1002;
+  // Fork, in the cardinality of a materialized view only: the columns, by column id, that the
+  // planner proved never `NULL` in its rows when it was created. Planning metadata.
+  repeated int32 fork_proven_non_null_column_ids = 1003;
+  // Fork, in the cardinality of a materialized view only: the inclusions that the planner proved
+  // between its rows and those of the relations that it reads when it was created. Planning
+  // metadata.
+  repeated ProvenInclusion fork_proven_inclusions = 1004;
+}
+
+// Fork: an inclusion between the rows of a materialized view and those of a relation `table_id`
+// that it reads, at every barrier. The column `column_ids[i]` of the view is paired with the
+// column `table_column_ids[i]` of the relation, and two rows correspond when they hold the same
+// values in every pair (`NULL` compared as a value). With `covers`, every row of the relation has
+// a corresponding row in the view; with `within`, every row of the view has a corresponding row
+// in the relation. By column id.
+message ProvenInclusion {
+  uint32 table_id = 1;
+  repeated int32 table_column_ids = 2;
+  repeated int32 column_ids = 3;
+  bool covers = 4;
+  bool within = 5;
+}
+
+// Fork: in the rows of a materialized view at every barrier, two rows that hold the same values
+// in the columns `from_column_ids` (`NULL` compared as a value; every row when empty) hold the
+// same values in the columns `to_column_ids`. By column id.
+message ProvenFunctionalDependency {
+  repeated int32 from_column_ids = 1;
+  repeated int32 to_column_ids = 2;
+}
+
+// Fork: a set of columns of a materialized view, by column id, that holds a different value in
+// every row at every barrier (`NULL` compared as a value).
+message ProvenUniqueKey {
+  repeated int32 column_ids = 1;
 }
 
 // Provide statement-local context, e.g. session info like time zone, for execution.

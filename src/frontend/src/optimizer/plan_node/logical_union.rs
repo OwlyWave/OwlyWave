@@ -27,13 +27,17 @@ use crate::Explain;
 use crate::error::Result;
 use crate::expr::{ExprImpl, InputRef, Literal};
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
-use crate::optimizer::plan_node::generic::GenericPlanRef;
+use crate::optimizer::plan_node::generic::{GenericPlanNode, GenericPlanRef};
 use crate::optimizer::plan_node::stream_union::StreamUnion;
 use crate::optimizer::plan_node::{
     BatchHashAgg, BatchUnion, ColumnPruningContext, LogicalProject, PlanTreeNode,
-    PredicatePushdownContext, RewriteStreamContext, ToStreamContext, generic,
+    PlanTreeNodeUnary, PredicatePushdownContext, RewriteStreamContext, ToStreamContext, generic,
 };
-use crate::optimizer::property::RequiredDist;
+// planner/extended-unique-keys
+use crate::optimizer::property::{
+    Distribution, RequiredDist, extended_keys_enabled, union_discriminators,
+    union_functional_dependency,
+};
 use crate::utils::{ColIndexMapping, Condition};
 
 /// `LogicalUnion` returns the union of the rows of its inputs.
@@ -57,8 +61,23 @@ impl LogicalUnion {
             all,
             inputs,
             source_col,
+            extra_stream_key: vec![],
         };
-        let base = PlanBase::new_logical_with_core(&core);
+        // Fork: the dependencies of the branches that hold on the union thanks to a column that
+        // tells the branches apart (see `property::unique_key`).
+        let ctx = core.ctx();
+        let base = if all && extended_keys_enabled(&ctx) {
+            let discriminators = union_discriminators(&core.inputs);
+            let mut fd = core.functional_dependency();
+            for dependency in
+                union_functional_dependency(&core.inputs, &discriminators).into_dependencies()
+            {
+                fd.add_functional_dependency(dependency);
+            }
+            PlanBase::new_logical(ctx, core.schema(), core.stream_key(), fd)
+        } else {
+            PlanBase::new_logical_with_core(&core)
+        };
         LogicalUnion { base, core }
     }
 
@@ -72,6 +91,97 @@ impl LogicalUnion {
 
     pub fn source_col(&self) -> Option<usize> {
         self.core.source_col
+    }
+
+    /// `streaming_distributed_union`: the distribution key by which the inputs of this union are
+    /// shuffled to satisfy `required` directly, instead of being shuffled by the stream key of the
+    /// union and the union then shuffled again by its parent. `None` keeps the default plan.
+    ///
+    /// The key must be a subset of the stream key of the union: every change of a row of the
+    /// union (identified by its stream key) then has the same key, hence goes through the same
+    /// exchange channel to the same actor, in order, as with the default shuffle by the whole
+    /// stream key (which is the case `key == stream key`). The union then also satisfies the
+    /// invariant asserted by `StreamExchange::new`, a distribution key inside the stream key.
+    fn distributed_target(&self, required: &RequiredDist) -> Option<Vec<usize>> {
+        if !streaming_distributed_union_enabled(&self.base.ctx())
+            || !self.all()
+            || self.source_col().is_none()
+        {
+            return None;
+        }
+        let stream_key = self.base.stream_key()?;
+        // The default distribution already satisfies the requirement: no exchange to remove.
+        if Distribution::HashShard(stream_key.to_vec()).satisfies(required) {
+            return None;
+        }
+        let key = required_hash_key(required)?;
+        // `streaming_distributed_union_widen_key`: the columns of the key that are not in the
+        // stream key are added to it (see `to_stream_with_dist_required`).
+        if !key.iter().all(|col| stream_key.contains(col))
+            && !self
+                .base
+                .ctx()
+                .session_ctx()
+                .config()
+                .streaming_distributed_union_widen_key()
+        {
+            return None;
+        }
+        Some(key)
+    }
+}
+
+/// `streaming_distributed_union`: the hash distribution key that a parent would enforce above the
+/// union for `required` (`RequiredDist::to_dist`), if it is a hash requirement.
+pub(crate) fn required_hash_key(required: &RequiredDist) -> Option<Vec<usize>> {
+    let key = match required {
+        RequiredDist::ShardByKey(cols) | RequiredDist::ShardByExactKey(cols) => {
+            cols.ones().collect_vec()
+        }
+        RequiredDist::PhysicalDist(Distribution::HashShard(key)) => key.clone(),
+        _ => return None,
+    };
+    (!key.is_empty()).then_some(key)
+}
+
+/// Whether `streaming_distributed_union` applies to this streaming job (not to the plan built
+/// without the prototype's rewrites to report what they saved).
+fn streaming_distributed_union_enabled(ctx: &crate::optimizer::OptimizerContextRef) -> bool {
+    ctx.session_ctx().config().streaming_distributed_union() && !ctx.is_stream_prune_baseline()
+}
+
+/// `streaming_distributed_union`: whether `plan`, a union possibly below projections, would
+/// satisfy `required` by shuffling its inputs directly (see `LogicalUnion::distributed_target`).
+/// The projections pass the requirement down through their column mapping.
+pub(crate) fn union_takes_required_dist(plan: &PlanRef, required: &RequiredDist) -> bool {
+    if !streaming_distributed_union_enabled(&plan.ctx()) {
+        return false;
+    }
+    if let Some(union) = plan.as_logical_union() {
+        return union.distributed_target(required).is_some();
+    }
+    if let Some(project) = plan.as_logical_project() {
+        return union_takes_required_dist(
+            &project.input(),
+            &project.input_required_dist_for_union(required),
+        );
+    }
+    false
+}
+
+/// Converts the input of a parent that shuffles it by `required` itself after `to_stream`. With
+/// `streaming_distributed_union` and a union (possibly below projections) that can satisfy
+/// `required` by shuffling its inputs directly, the requirement is passed down to the union; any
+/// other input is converted as before. The parent still enforces `required` on the result.
+pub(crate) fn input_to_stream_for_required_dist(
+    input: &PlanRef,
+    required: &RequiredDist,
+    ctx: &mut ToStreamContext,
+) -> Result<crate::optimizer::plan_node::StreamPlanRef> {
+    if union_takes_required_dist(input, required) {
+        input.to_stream_with_dist_required(required, ctx)
+    } else {
+        input.to_stream(ctx)
     }
 }
 
@@ -89,6 +199,22 @@ impl_distill_by_unit!(LogicalUnion, core, "LogicalUnion");
 
 impl ColPrunable for LogicalUnion {
     fn prune_col(&self, required_cols: &[usize], ctx: &mut ColumnPruningContext) -> PlanRef {
+        // A `UNION` without `ALL` removes the rows that are equal on every column: the columns that
+        // the parent does not read still decide which rows are duplicates, so none is pruned below
+        // it (this matters when the columns are pruned before the union becomes an aggregation).
+        if !self.all() {
+            let all_cols = (0..self.schema().len()).collect_vec();
+            let new_inputs = self
+                .inputs()
+                .iter()
+                .map(|input| input.prune_col(&all_cols, ctx))
+                .collect_vec();
+            let set_op = self.clone_with_inputs(&new_inputs);
+            if required_cols == all_cols.as_slice() {
+                return set_op;
+            }
+            return LogicalProject::with_out_col_idx(set_op, required_cols.iter().copied()).into();
+        }
         let new_inputs = self
             .inputs()
             .iter()
@@ -128,6 +254,7 @@ impl ToBatch for LogicalUnion {
             all: true,
             inputs: new_inputs,
             source_col: None,
+            extra_stream_key: vec![],
         };
         // We still need to handle !all even if we already have `UnionToDistinctRule`, because it
         // can be generated by index selection which is an optimization during the `to_batch`.
@@ -168,6 +295,52 @@ impl ToStream for LogicalUnion {
             "After UnionToDistinctRule, union should become union all"
         );
         Ok(StreamUnion::new(core).into())
+    }
+
+    fn to_stream_with_dist_required(
+        &self,
+        required_dist: &RequiredDist,
+        ctx: &mut ToStreamContext,
+    ) -> Result<crate::optimizer::plan_node::StreamPlanRef> {
+        use super::generic::PhysicalPlanRef;
+
+        // `streaming_distributed_union`: shuffle each input by the key the parent needs, so that
+        // the union is distributed as the parent requires, without an exchange above it.
+        let Some(key) = self.distributed_target(required_dist) else {
+            let plan = self.to_stream(ctx)?;
+            return required_dist.streaming_enforce_if_not_satisfies(plan);
+        };
+        // The inputs have the schema of the union: the key designates the same columns in each.
+        let input_dist = RequiredDist::hash_shard(&key);
+        let new_inputs: Vec<_> = self
+            .inputs()
+            .iter()
+            .map(|input| input.to_stream_with_dist_required(&input_dist, ctx))
+            .try_collect()?;
+        let mut core = self.core.clone_with_inputs(new_inputs);
+        // `streaming_distributed_union_widen_key`: the columns of the key that the stream key
+        // lacks are added to it. A row of the union is then identified by its old stream key
+        // and these columns: the changes of one such value are all shuffled to the same actor,
+        // in the order of the input that they come from (an update that changes these columns
+        // is a delete of one key and an insert of another one), and the stream key holds the
+        // distribution key, as `StreamExchange::new` asserts for the exchanges above.
+        if let Some(stream_key) = self.base.stream_key() {
+            core.extra_stream_key = key
+                .iter()
+                .copied()
+                .filter(|column| !stream_key.contains(column))
+                .collect();
+        }
+        // `StreamUnion::new` checks that every input is distributed as `HashShard(key)`.
+        let plan: crate::optimizer::plan_node::StreamPlanRef = StreamUnion::new(core).into();
+        if !plan.distribution().satisfies(required_dist) {
+            // Not expected (the key is the one the requirement asks for): fall back to the
+            // default plan rather than add an exchange above the union.
+            let plan = self.to_stream(ctx)?;
+            return required_dist.streaming_enforce_if_not_satisfies(plan);
+        }
+        self.base.ctx().add_stream_prune_rule_applied(1);
+        Ok(plan)
     }
 
     fn logical_rewrite_for_stream(
@@ -342,7 +515,7 @@ mod tests {
 
     use super::*;
     use crate::optimizer::optimizer_context::OptimizerContext;
-    use crate::optimizer::plan_node::{LogicalValues, PlanTreeNodeUnary};
+    use crate::optimizer::plan_node::LogicalValues;
 
     #[tokio::test]
     async fn test_prune_union() {
@@ -356,19 +529,30 @@ mod tests {
         let values1 = LogicalValues::new(vec![], Schema { fields }, ctx);
 
         let values2 = values1.clone();
-
-        let union: PlanRef = LogicalUnion::new(false, vec![values1.into(), values2.into()]).into();
-
-        // Perform the prune
         let required_cols = vec![1, 2];
+
+        // `UNION ALL`: the inputs are pruned to the required columns.
+        let union: PlanRef =
+            LogicalUnion::new(true, vec![values1.clone().into(), values2.clone().into()]).into();
         let plan = union.prune_col(
             &required_cols,
             &mut ColumnPruningContext::new(union.clone()),
         );
-
-        // Check the result
         let union = plan.as_logical_union().unwrap();
         assert_eq!(union.base.schema().len(), 2);
+
+        // `UNION`: every column decides which rows are duplicates, so the union keeps them all
+        // and a projection above it outputs the required ones.
+        let union: PlanRef = LogicalUnion::new(false, vec![values1.into(), values2.into()]).into();
+        let plan = union.prune_col(
+            &required_cols,
+            &mut ColumnPruningContext::new(union.clone()),
+        );
+        assert_eq!(plan.schema().len(), 2);
+        let project = plan.as_logical_project().unwrap();
+        let union = project.input();
+        let union = union.as_logical_union().unwrap();
+        assert_eq!(union.base.schema().len(), 3);
     }
 
     #[tokio::test]

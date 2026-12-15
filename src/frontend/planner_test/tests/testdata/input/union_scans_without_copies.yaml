@@ -1,0 +1,285 @@
+# Tests for the single read of the branches of a `UNION ALL` without useless copies:
+# `*_merge_disjoint_union_scans` (branches that no row can pass together: no `Expand`),
+# `*_merge_union_scans_conditional_copies` (overlapping branches: a copy only for the branches
+# whose filter is true), `streaming_expand_branch_column_key` (a projection over the branches keyed
+# by a column that tells them apart instead of the flag) and `streaming_project_set_element_key`
+# (a set-returning function that yields distinct values keyed by the value).
+- id: setup
+  sql: |
+    set streaming_merge_union_scans = true;
+    set streaming_merge_disjoint_union_scans = true;
+    set streaming_merge_union_scans_conditional_copies = true;
+    set streaming_expand_branch_column_key = true;
+    set streaming_project_set_element_key = true;
+    set batch_merge_union_scans = true;
+    set batch_merge_disjoint_union_scans = true;
+    set batch_merge_union_scans_conditional_copies = true;
+    create table t (k int primary key, a int, b int, x varchar, y varchar, flag boolean, st varchar);
+    create table u (k int, v int);
+    create table j (r int primary key, f jsonb, arr int[]);
+  expected_outputs: []
+- id: setup_off
+  sql: |
+    set streaming_merge_union_scans = true;
+    set batch_merge_union_scans = true;
+    set streaming_merge_disjoint_union_scans = false;
+    set batch_merge_disjoint_union_scans = false;
+    set streaming_merge_union_scans_conditional_copies = false;
+    set batch_merge_union_scans_conditional_copies = false;
+    set streaming_expand_branch_column_key = false;
+    set streaming_project_set_element_key = false;
+    create table t (k int primary key, a int, b int, x varchar, y varchar, flag boolean, st varchar);
+    create table u (k int, v int);
+    create table j (r int primary key, f jsonb, arr int[]);
+  expected_outputs: []
+
+# Disjoint branches.
+- name: off - disjoint branches copied by an Expand
+  before: [setup_off]
+  sql: |
+    select k, a, 'a' as kind from t where st = 'a'
+    union all
+    select k, b, 'b' from t where st = 'b';
+  expected_outputs:
+  - stream_plan
+- name: disjoint - equalities to different constants, two branches
+  before: [setup]
+  sql: |
+    select k, a, 'a' as kind from t where st = 'a'
+    union all
+    select k, b, 'b' from t where st = 'b';
+  expected_outputs:
+  - optimized_logical_plan_for_stream
+  - stream_plan
+- name: disjoint - three branches
+  before: [setup]
+  sql: |
+    select k, a, 'a' as kind from t where st = 'a'
+    union all
+    select k, b, 'b' from t where st = 'b'
+    union all
+    select k, a + b, 'c' from t where st = 'c';
+  expected_outputs:
+  - stream_plan
+- name: disjoint - eight branches
+  before: [setup]
+  sql: |
+    select k, a, 0 as n from t where st = 's0'
+    union all select k, a + 1, 1 from t where st = 's1'
+    union all select k, a + 2, 2 from t where st = 's2'
+    union all select k, a + 3, 3 from t where st = 's3'
+    union all select k, a + 4, 4 from t where st = 's4'
+    union all select k, a + 5, 5 from t where st = 's5'
+    union all select k, a + 6, 6 from t where st = 's6'
+    union all select k, a + 7, 7 from t where st = 's7';
+  expected_outputs:
+  - stream_plan
+- name: disjoint - ranges that do not overlap
+  before: [setup]
+  sql: |
+    select k, 'neg' as s from t where a < 0
+    union all
+    select k, 'small' from t where a >= 0 and a < 5
+    union all
+    select k, 'big' from t where a >= 5;
+  expected_outputs:
+  - stream_plan
+- name: disjoint - IS NULL against a comparison
+  before: [setup]
+  sql: |
+    select k, b as v from t where a is null
+    union all
+    select k, a from t where a > 0;
+  expected_outputs:
+  - stream_plan
+- name: disjoint - a boolean column and its negation
+  before: [setup]
+  sql: |
+    select k, x from t where flag
+    union all
+    select k, y from t where not flag;
+  expected_outputs:
+  - stream_plan
+- name: disjoint - a predicate and its negation
+  before: [setup]
+  sql: |
+    select k, x from t where a > b
+    union all
+    select k, y from t where not (a > b);
+  expected_outputs:
+  - stream_plan
+- name: disjoint - an equality and its exclusion
+  before: [setup]
+  sql: |
+    select k, a, b from t where st = 'a'
+    union all
+    select k, b, a from t where st <> 'a';
+  expected_outputs:
+  - stream_plan
+- name: disjoint - over a shared sub-plan
+  before: [setup]
+  sql: |
+    with c as (select k, a, b, st from t where b is not null)
+    select k, a, 'a' as kind from c where st = 'a'
+    union all
+    select k, b, 'b' from c where st = 'b';
+  expected_outputs:
+  - stream_plan
+- name: disjoint - batch
+  before: [setup]
+  sql: |
+    select k, a, 'a' as kind from t where st = 'a'
+    union all
+    select k, b, 'b' from t where st = 'b'
+    union all
+    select k, a + b, 'c' from t where st = 'c';
+  expected_outputs:
+  - batch_plan
+
+# Overlapping branches: conditional copies.
+- name: off - overlapping branches copied for every branch
+  before: [setup_off]
+  sql: |
+    select k, a, 'pa' as kind from t where a > 0
+    union all
+    select k, b, 'pb' from t where b > 0;
+  expected_outputs:
+  - stream_plan
+- name: overlapping - a constant per branch, keyed by it
+  before: [setup]
+  sql: |
+    select k, a, 'pa' as kind from t where a > 0
+    union all
+    select k, b, 'pb' from t where b > 0;
+  expected_outputs:
+  - optimized_logical_plan_for_stream
+  - stream_plan
+- name: overlapping - no column tells the branches apart, keyed by the flag
+  before: [setup]
+  sql: |
+    select k, a from t where a > 0
+    union all
+    select k, a from t where b > 0;
+  expected_outputs:
+  - stream_plan
+- name: overlapping - three branches, NULL filters
+  before: [setup]
+  sql: |
+    select k, a, 1 as n from t where a > b
+    union all
+    select k, b, 2 from t where a < 3
+    union all
+    select k, a, 3 from t where x = y;
+  expected_outputs:
+  - stream_plan
+- name: overlapping - eight branches
+  before: [setup]
+  sql: |
+    select k, b, 0 as n from t where a > -4
+    union all select k, b, 1 from t where a > -3
+    union all select k, b, 2 from t where a > -2
+    union all select k, b, 3 from t where a > -1
+    union all select k, b, 4 from t where a > 0
+    union all select k, b, 5 from t where a > 1
+    union all select k, b, 6 from t where a > 2
+    union all select k, b, 7 from t where a > 3;
+  expected_outputs:
+  - stream_plan
+- name: overlapping - a branch without a filter
+  before: [setup]
+  sql: |
+    select k, 'all' as s, a from t
+    union all
+    select k, 'some', b from t where a > 2;
+  expected_outputs:
+  - stream_plan
+- name: overlapping - batch
+  before: [setup]
+  sql: |
+    select k, a, 'pa' as kind from t where a > 0
+    union all
+    select k, b, 'pb' from t where b > 0;
+  expected_outputs:
+  - batch_plan
+
+# Operators above the merged branches.
+- name: join above overlapping branches, keyed by the kind column
+  before: [setup]
+  sql: |
+    select s.k, s.kind, u.v from (
+      select k, a, 'pa' as kind from t where a > 0
+      union all
+      select k, b, 'pb' from t where b > 0) s join u on s.k = u.k;
+  expected_outputs:
+  - stream_plan
+- name: off - join above overlapping branches, keyed by the flag
+  before: [setup_off]
+  sql: |
+    select s.k, s.kind, u.v from (
+      select k, a, 'pa' as kind from t where a > 0
+      union all
+      select k, b, 'pb' from t where b > 0) s join u on s.k = u.k;
+  expected_outputs:
+  - stream_plan
+- name: aggregation above overlapping branches
+  before: [setup]
+  sql: |
+    select kind, count(*), sum(v) from (
+      select k, a as v, 'pa' as kind from t where a > 0
+      union all
+      select k, b, 'pb' from t where b > 0) s group by kind;
+  expected_outputs:
+  - stream_plan
+- name: top-1 per key above overlapping branches
+  before: [setup]
+  sql: |
+    select k, s from (select k, s, row_number() over (partition by k order by p desc) as rn from (
+      select k, 'low' as s, 1 as p from t where a > 0
+      union all
+      select k, 'high', 2 from t where b > 2) v) r where rn = 1;
+  expected_outputs:
+  - stream_plan
+
+# Set-returning functions.
+- name: off - generate_series keyed by its position
+  before: [setup_off]
+  sql: |
+    select k, generate_series(1, a) as g from t;
+  expected_outputs:
+  - stream_plan
+- name: generate_series keyed by its value
+  before: [setup]
+  sql: |
+    select k, generate_series(1, a) as g from t;
+  expected_outputs:
+  - stream_plan
+- name: jsonb_object_keys keyed by the key
+  before: [setup]
+  sql: |
+    select r, jsonb_object_keys(f) as key from j;
+  expected_outputs:
+  - stream_plan
+- name: generate_subscripts keyed by the index
+  before: [setup]
+  sql: |
+    select r, generate_subscripts(arr, 1) as i from j;
+  expected_outputs:
+  - stream_plan
+- name: aggregation over generate_series
+  before: [setup]
+  sql: |
+    select g, count(*) from (select k, generate_series(0, b) as g from t) s group by g;
+  expected_outputs:
+  - stream_plan
+- name: unnest keeps its position (an array may hold duplicates)
+  before: [setup]
+  sql: |
+    select r, unnest(arr) as e from j;
+  expected_outputs:
+  - stream_plan
+- name: two set-returning functions keep the position (padding with NULL)
+  before: [setup]
+  sql: |
+    select r, jsonb_object_keys(f) as key, generate_subscripts(arr, 1) as i from j;
+  expected_outputs:
+  - stream_plan

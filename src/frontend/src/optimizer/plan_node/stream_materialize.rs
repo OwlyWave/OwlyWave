@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::assert_matches;
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 
 use fixedbitset::FixedBitSet;
@@ -25,7 +26,7 @@ use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::FragmentId;
 use risingwave_common::types::DataType;
 use risingwave_common::util::column_index_mapping::ColIndexMapping;
-use risingwave_common::util::iter_util::ZipEqFast;
+use risingwave_common::util::iter_util::{ZipEqDebug, ZipEqFast};
 use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
 use risingwave_pb::catalog::PbWebhookSourceInfo;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
@@ -34,12 +35,14 @@ use super::derive::derive_columns;
 use super::stream::prelude::*;
 use super::utils::{Distill, TableCatalogBuilder, childless_record};
 use super::{
-    ExprRewritable, PlanTreeNodeUnary, StreamNode, StreamPlanRef as PlanRef, reorganize_elements_id,
+    ExprRewritable, PlanTreeNodeBinary, PlanTreeNodeUnary, StreamNode, StreamPlanRef as PlanRef,
+    reorganize_elements_id,
 };
-use crate::catalog::table_catalog::{TableCatalog, TableType, TableVersion};
+use crate::catalog::table_catalog::{ProvenInclusion, TableCatalog, TableType, TableVersion};
 use crate::catalog::{DatabaseId, SchemaId};
 use crate::error::Result;
 use crate::optimizer::StreamOptimizedLogicalPlanRoot;
+use crate::optimizer::optimizer_context::PlanInclusion;
 use crate::optimizer::plan_node::derive::derive_pk;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::utils::plan_can_use_background_ddl;
@@ -62,6 +65,59 @@ pub struct StreamMaterialize {
 }
 
 impl StreamMaterialize {
+    /// See [`Self::with_proven_functional_dependencies`].
+    const MAX_PROVEN_FUNCTIONAL_DEPENDENCIES: usize = 256;
+    /// See [`Self::with_proven_inclusions`].
+    const MAX_PROVEN_INCLUSIONS: usize = 64;
+
+    /// Fork: records the columns proven never `NULL` in the rows of the view, given as columns of
+    /// the input (the columns of the table, in the same order), by column id.
+    pub fn with_proven_non_null_columns(mut self, columns: &[usize]) -> Self {
+        let mut columns: Vec<usize> = columns
+            .iter()
+            .copied()
+            .filter(|&c| c < self.table.columns.len())
+            .collect();
+        columns.sort_unstable();
+        columns.dedup();
+        let recorded = columns
+            .into_iter()
+            .map(|c| self.table.columns[c].column_id())
+            .collect();
+        self.table.proven_non_null_columns = recorded;
+        self
+    }
+
+    /// Fork: records the inclusions proven between the rows of the view and those of the
+    /// relations that it reads, given on columns of the input (the columns of the table, in the
+    /// same order), by column id. None for a view whose stored rows expire.
+    pub fn with_proven_inclusions(mut self, inclusions: &[PlanInclusion]) -> Self {
+        if self.table.retention_seconds.is_some() {
+            return self;
+        }
+        let len = self.table.columns.len();
+        let recorded = inclusions
+            .iter()
+            .take(Self::MAX_PROVEN_INCLUSIONS)
+            .filter_map(|inclusion| {
+                let columns: Vec<_> = inclusion
+                    .columns
+                    .iter()
+                    .filter(|(_, c)| *c < len)
+                    .map(|&(k, c)| (k, self.table.columns[c].column_id()))
+                    .collect();
+                (!columns.is_empty()).then_some(ProvenInclusion {
+                    table_id: inclusion.table_id,
+                    columns,
+                    covers: inclusion.covers,
+                    within: inclusion.within,
+                })
+            })
+            .collect();
+        self.table.proven_inclusions = recorded;
+        self
+    }
+
     pub fn new(input: PlanRef, table: TableCatalog) -> Result<Self> {
         Self::new_with_staging_and_progress(input, table, None, None)
     }
@@ -127,7 +183,11 @@ impl StreamMaterialize {
         cardinality: Cardinality,
         retention_seconds: Option<NonZeroU32>,
     ) -> Result<Self> {
-        let input = Self::rewrite_input(input, user_distributed_by.clone(), table_type)?;
+        let input =
+            match Self::preferred_mv_distribution(&input, table_type, &user_cols, &out_names) {
+                Some(required) => required.streaming_enforce_if_not_satisfies(input)?,
+                None => Self::rewrite_input(input, user_distributed_by.clone(), table_type)?,
+            };
         // the hidden column name might refer some expr id
         let input = reorganize_elements_id(input);
         let columns = derive_columns(input.schema(), out_names, &user_cols)?;
@@ -246,6 +306,101 @@ impl StreamMaterialize {
         Self::new_with_staging_and_progress(input, table, staging_table, refresh_progress_table)
     }
 
+    /// `streaming_preserve_mv_key`: the distribution of a materialized view by the columns that
+    /// the view would be distributed by without the plan reductions (see
+    /// `OptimizerContext::preferred_mv_distribution`), if they are visible columns, still part of
+    /// the stream key. A batch lookup join by those columns (the shortest prefix of the primary key
+    /// that holds the distribution key) or a streaming join on them then reads the view as before.
+    fn preferred_mv_distribution(
+        input: &PlanRef,
+        table_type: TableType,
+        user_cols: &FixedBitSet,
+        out_names: &[String],
+    ) -> Option<RequiredDist> {
+        if table_type != TableType::MaterializedView
+            || matches!(input.distribution(), Distribution::Single)
+        {
+            return None;
+        }
+        let names = input.ctx().preferred_mv_distribution()?;
+        if names.is_empty() {
+            return None;
+        }
+        // The visible columns are those of `user_cols`, named by `out_names` in this order.
+        let columns: Vec<usize> = names
+            .iter()
+            .map(|name| {
+                user_cols
+                    .ones()
+                    .zip_eq_debug(out_names)
+                    .find(|(_, out_name)| *out_name == name)
+                    .map(|(column, _)| column)
+            })
+            .collect::<Option<_>>()?;
+        let stream_key = input.stream_key()?;
+        columns
+            .iter()
+            .all(|column| stream_key.contains(column))
+            .then(|| RequiredDist::shard_by_exact_key(input.schema().len(), &columns))
+    }
+
+    /// Fork (`streaming_mv_distribution_guard`): whether the input of a materialized view keeps
+    /// the hash distribution of a join through row-wise operators (projections, filters, project
+    /// sets, materialized expressions, dynamic filters on their left input), and that distribution
+    /// may put many rows on one virtual node: its columns are not a unique key of the rows (they
+    /// do not determine the stream key), or they all hold one value (one virtual node). The view
+    /// is then shuffled by its stream key, as upstream does when its input is the join itself
+    /// (<https://github.com/risingwavelabs/risingwave/issues/12824>), so that a low-cardinality
+    /// join key does not skew the view and every backfill that reads it.
+    ///
+    /// Only a distribution within the stream key is shuffled again (otherwise changes of one key
+    /// may already be on several actors), and only for a retractable or append-only input alike:
+    /// the shuffle never changes the rows.
+    fn inherits_skewed_join_distribution(input: &PlanRef) -> bool {
+        let Distribution::HashShard(dist_key) = input.distribution() else {
+            return false;
+        };
+        let Some(stream_key) = input.stream_key() else {
+            return false;
+        };
+        if dist_key.is_empty() || !dist_key.iter().all(|column| stream_key.contains(column)) {
+            return false;
+        }
+        // The node that decides the distribution: the first one below the row-wise operators.
+        let mut node = input.clone();
+        loop {
+            node = if let Some(project) = node.as_stream_project() {
+                project.input()
+            } else if let Some(filter) = node.as_stream_filter() {
+                filter.input()
+            } else if let Some(project_set) = node.as_stream_project_set() {
+                project_set.input()
+            } else if let Some(exprs) = node.as_stream_materialized_exprs() {
+                exprs.input()
+            } else if let Some(dynamic_filter) = node.as_stream_dynamic_filter() {
+                dynamic_filter.left()
+            } else {
+                break;
+            };
+        }
+        let is_join = node.as_stream_hash_join().is_some()
+            || node.as_stream_temporal_join().is_some()
+            || node.as_stream_delta_join().is_some();
+        if !is_join {
+            return false;
+        }
+        let len = input.schema().len();
+        let bits = |columns: &[usize]| {
+            let mut bits = FixedBitSet::with_capacity(len);
+            columns.iter().for_each(|&column| bits.insert(column));
+            bits
+        };
+        let fd = input.functional_dependency();
+        let constant = fd.is_determined_by(&FixedBitSet::with_capacity(len), &bits(dist_key));
+        let unique = fd.is_determined_by(&bits(dist_key), &bits(stream_key));
+        constant || !unique
+    }
+
     /// Rewrite the input to satisfy the required distribution if necessary, according to the type.
     fn rewrite_input(
         input: PlanRef,
@@ -277,6 +432,19 @@ impl StreamMaterialize {
                         || matches!(input.as_stream_delta_join(), Some(_join));
 
                     if is_stream_join {
+                        return Ok(required_dist.stream_enforce(input));
+                    }
+
+                    // Fork (`streaming_mv_distribution_guard`): the same when the distribution
+                    // of a join reaches the view through row-wise operators, unless it is a
+                    // unique key of the rows.
+                    if input
+                        .ctx()
+                        .session_ctx()
+                        .config()
+                        .streaming_mv_distribution_guard()
+                        && Self::inherits_skewed_join_distribution(&input)
+                    {
                         return Ok(required_dist.stream_enforce(input));
                     }
 
@@ -396,6 +564,10 @@ impl StreamMaterialize {
             watermark_columns,
             dist_key_in_pk: vec![],
             cardinality,
+            proven_unique_keys: vec![],
+            proven_functional_dependencies: vec![],
+            proven_non_null_columns: vec![],
+            proven_inclusions: vec![],
             created_at_epoch: None,
             initialized_at_epoch: None,
             create_type,
@@ -441,6 +613,10 @@ impl StreamMaterialize {
             distribution_key,
             append_only,
             cardinality,
+            proven_unique_keys: _,
+            proven_functional_dependencies: _,
+            proven_non_null_columns: _,
+            proven_inclusions: _,
             owner,
             retention_seconds,
             fragment_id,
@@ -512,6 +688,10 @@ impl StreamMaterialize {
             watermark_columns: FixedBitSet::new(),
             append_only,
             cardinality,
+            proven_unique_keys: vec![],
+            proven_functional_dependencies: vec![],
+            proven_non_null_columns: vec![],
+            proven_inclusions: vec![],
             owner,
             retention_seconds: None,
             fragment_id,
@@ -614,6 +794,85 @@ impl StreamMaterialize {
 
     /// Get a reference to the stream materialize's table.
     #[must_use]
+    /// Fork: records the unique keys proven for the rows of the view, given as columns of the
+    /// input (the columns of the table, in the same order): by column id, without the keys that
+    /// hold the whole primary key and the keys that hold another one.
+    pub fn with_proven_unique_keys(mut self, keys: &[Vec<usize>]) -> Self {
+        let pk: HashSet<usize> = self.table.pk.iter().map(|o| o.column_index).collect();
+        let mut kept: Vec<Vec<usize>> = vec![];
+        for key in keys {
+            let mut key = key.clone();
+            key.sort_unstable();
+            key.dedup();
+            if key.is_empty()
+                || pk.iter().all(|c| key.contains(c))
+                || key.iter().any(|&c| c >= self.table.columns.len())
+                || kept.iter().any(|k| k.iter().all(|c| key.contains(c)))
+            {
+                continue;
+            }
+            kept.retain(|k| !key.iter().all(|c| k.contains(c)));
+            kept.push(key);
+        }
+        self.table.proven_unique_keys = kept
+            .into_iter()
+            .map(|key| {
+                key.into_iter()
+                    .map(|c| self.table.columns[c].column_id())
+                    .collect()
+            })
+            .collect();
+        self
+    }
+
+    /// Fork: records the functional dependencies proven for the rows of the view, given as
+    /// columns of the input (the columns of the table, in the same order): by column id, without
+    /// those that the primary key gives (its columns are among the determining ones), and at
+    /// most [`Self::MAX_PROVEN_FUNCTIONAL_DEPENDENCIES`] of them (any subset is true).
+    pub fn with_proven_functional_dependencies(
+        mut self,
+        dependencies: &[(Vec<usize>, Vec<usize>)],
+    ) -> Self {
+        let pk: HashSet<usize> = self.table.pk.iter().map(|o| o.column_index).collect();
+        let len = self.table.columns.len();
+        let mut kept: Vec<(Vec<usize>, Vec<usize>)> = vec![];
+        for (from, to) in dependencies {
+            let mut from = from.clone();
+            from.sort_unstable();
+            from.dedup();
+            let mut to: Vec<usize> = to
+                .iter()
+                .copied()
+                .filter(|c| *c < len && !from.contains(c))
+                .collect();
+            to.sort_unstable();
+            to.dedup();
+            if to.is_empty()
+                || from.iter().any(|&c| c >= len)
+                || pk.iter().all(|c| from.contains(c))
+                || kept.contains(&(from.clone(), to.clone()))
+            {
+                continue;
+            }
+            kept.push((from, to));
+            if kept.len() == Self::MAX_PROVEN_FUNCTIONAL_DEPENDENCIES {
+                break;
+            }
+        }
+        let ids = |columns: Vec<usize>| -> Vec<risingwave_common::catalog::ColumnId> {
+            columns
+                .into_iter()
+                .map(|c| self.table.columns[c].column_id())
+                .collect()
+        };
+        let recorded = kept
+            .into_iter()
+            .map(|(from, to)| (ids(from), ids(to)))
+            .collect();
+        self.table.proven_functional_dependencies = recorded;
+        self
+    }
+
     pub fn table(&self) -> &TableCatalog {
         &self.table
     }

@@ -268,6 +268,7 @@ message ConnectionParams {
     CONNECTION_TYPE_ICEBERG = 2;
     CONNECTION_TYPE_SCHEMA_REGISTRY = 3;
     CONNECTION_TYPE_ELASTICSEARCH = 4;
+    CONNECTION_TYPE_POSTGRES = 5;
   }
 
   ConnectionType connection_type = 1;
@@ -366,6 +367,20 @@ message Function {
   optional uint64 created_at_epoch = 22;
   // Cluster version (tracked by git commit) when created
   optional string created_at_cluster_version = 23;
+  // Unsafe: whether to skip materializing evaluated results of this function for retractable
+  // streams. Re-evaluation can produce inconsistent results or fail if the function is not truly
+  // deterministic and side-effect-free. Only supported for scalar functions; other kinds reject the
+  // option. False by default.
+  bool unsafe_skip_materializing_exprs = 24;
+  // Whether the function is declared `IMMUTABLE`. The planner trusts the declaration and treats
+  // the function as pure when all of its arguments are pure. Only supported for scalar functions;
+  // other kinds reject `IMMUTABLE`. False by default.
+  bool is_immutable = 25;
+  // Fork: the user asserts that the function is injective in all its arguments jointly
+  // (`WITH (unsafe_assume_injective = true)`): two calls with different arguments never return
+  // the same value. The planner derives functional dependencies and unique keys from it. Only for
+  // scalar functions. Fork fields use numbers from 1001, apart from the numbers of upstream.
+  bool unsafe_assume_injective = 1001;
 
   oneof kind {
     ScalarFunction scalar = 11;

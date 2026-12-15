@@ -34,6 +34,7 @@ mod asynchronous;
 mod correlated_input_ref;
 mod function_call;
 mod function_call_with_lambda;
+mod injective;
 mod input_ref;
 mod literal;
 mod now;
@@ -63,6 +64,7 @@ pub use expr_rewriter::{ExprRewriter, default_rewrite_expr};
 pub use expr_visitor::{ExprVisitor, default_visit_expr};
 pub use function_call::{FunctionCall, FunctionCallDisplay, is_row_function};
 pub use function_call_with_lambda::FunctionCallWithLambda;
+pub use injective::*;
 pub use input_ref::{InputRef, InputRefDisplay, input_ref_to_column_indices};
 pub use literal::Literal;
 pub use now::{InlineNowProcTime, Now, NowProcTimeFinder};
@@ -292,6 +294,15 @@ impl ExprImpl {
 
     pub fn is_impure(&self) -> bool {
         is_impure(self)
+    }
+
+    /// Whether `NOW()` is the only source of impurity of the expression, if any.
+    pub fn is_pure_or_now(&self) -> bool {
+        is_pure_or_now(self)
+    }
+
+    pub fn needs_materialization(&self) -> bool {
+        needs_materialization(self)
     }
 
     /// Count `Now`s in the expression.

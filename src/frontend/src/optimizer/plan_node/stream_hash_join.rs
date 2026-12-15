@@ -272,6 +272,11 @@ impl StreamHashJoin {
         self.core.join_type
     }
 
+    /// The logical join of this hash join.
+    pub fn core(&self) -> &generic::Join<PlanRef> {
+        &self.core
+    }
+
     /// Get a reference to the hash join's eq join predicate.
     pub fn eq_join_predicate(&self) -> &EqJoinPredicate {
         self.core
@@ -547,6 +552,16 @@ impl Distill for StreamHashJoin {
                 input_schema: &concat_schema,
             }),
         ));
+
+        // Fork (`streaming_broadcast_small_join_side`): the side copied to every actor.
+        if let Some(salt) = self.core.broadcast_salt {
+            let side = if salt.small_side_is_right {
+                "right"
+            } else {
+                "left"
+            };
+            vec.push(("broadcast", Pretty::from(side)));
+        }
 
         let get_other_cond = |conjunction_idx| {
             Pretty::debug(&ExprDisplay {

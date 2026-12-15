@@ -39,7 +39,10 @@ use risingwave_pb::id::{DatabaseId, TableId};
 use risingwave_pb::plan_common::ExternalTableDesc;
 use risingwave_pb::source::PbCdcTableSnapshotSplits;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
-use risingwave_pb::stream_plan::{StreamCdcScanNode, StreamCdcScanOptions, StreamNode};
+use risingwave_pb::stream_plan::{
+    StreamCdcScanNode, StreamCdcScanOptions, StreamFragmentGraph as PbStreamFragmentGraph,
+    StreamNode,
+};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, RelationTrait, Set,
     TransactionTrait,
@@ -49,17 +52,18 @@ use crate::MetaResult;
 use crate::controller::SqlMetaStore;
 use crate::model::Fragment;
 
-/// A CDC table snapshot splits can only be successfully initialized once.
-/// Subsequent attempts to write to the metastore with the same primary key will be rejected.
-pub(crate) async fn try_init_parallel_cdc_table_snapshot_splits(
-    table_id: TableId,
+/// Computes the snapshot splits of a parallel CDC backfill from the upstream table.
+///
+/// It only reads the upstream table, and can take long on a big table (index scans, or estimates
+/// from the statistics): it runs before the job takes the creation permit and the reschedule lock,
+/// so that it does not block the other DDLs. The splits are persisted with the job by
+/// [`persist_parallel_cdc_table_snapshot_splits`].
+pub(crate) async fn compute_parallel_cdc_table_snapshot_splits(
     table_desc: &ExternalTableDesc,
-    meta_store: &SqlMetaStore,
     per_table_options: &StreamCdcScanOptions,
-    insert_batch_size: u64,
     sleep_split_interval: u64,
     sleep_duration_millis: u64,
-) -> MetaResult<Vec<CdcTableSnapshotSplitRaw>> {
+) -> MetaResult<Vec<CdcTableSnapshotSplit>> {
     let split_options = CdcTableSnapshotSplitOption {
         backfill_num_rows_per_split: per_table_options.backfill_num_rows_per_split,
         backfill_as_even_splits: per_table_options.backfill_as_even_splits,
@@ -104,15 +108,33 @@ pub(crate) async fn try_init_parallel_cdc_table_snapshot_splits(
         )
         .await?;
     let stream = reader.get_parallel_cdc_splits(split_options);
-    let mut insert_batch = vec![];
-    let mut splits_num = 0;
     let mut splits = vec![];
-    let txn = meta_store.conn.begin().await?;
     pin_mut!(stream);
     #[for_await]
     for split in stream {
-        let split: CdcTableSnapshotSplit = split?;
-        splits_num += 1;
+        splits.push(split?);
+        if splits.len() as u64 % sleep_split_interval == 0 {
+            tokio::time::sleep(Duration::from_millis(sleep_duration_millis)).await;
+        }
+    }
+    Ok(splits)
+}
+
+/// Persists the snapshot splits of a parallel CDC backfill, computed by
+/// [`compute_parallel_cdc_table_snapshot_splits`].
+///
+/// A CDC table snapshot splits can only be successfully initialized once.
+/// Subsequent attempts to write to the metastore with the same primary key will be rejected.
+pub(crate) async fn persist_parallel_cdc_table_snapshot_splits(
+    table_id: TableId,
+    splits: Vec<CdcTableSnapshotSplit>,
+    meta_store: &SqlMetaStore,
+    insert_batch_size: u64,
+) -> MetaResult<Vec<CdcTableSnapshotSplitRaw>> {
+    let mut insert_batch = vec![];
+    let mut raw_splits = vec![];
+    let txn = meta_store.conn.begin().await?;
+    for split in splits {
         let left = split.left_bound_inclusive.value_serialize();
         let right = split.right_bound_exclusive.value_serialize();
         insert_batch.push(cdc_table_snapshot_split::ActiveModel {
@@ -122,7 +144,7 @@ pub(crate) async fn try_init_parallel_cdc_table_snapshot_splits(
             right: Set(right.clone()),
             is_backfill_finished: Set(0),
         });
-        splits.push(CdcTableSnapshotSplitRaw {
+        raw_splits.push(CdcTableSnapshotSplitRaw {
             split_id: split.split_id,
             left_bound_inclusive: left,
             right_bound_exclusive: right,
@@ -132,9 +154,6 @@ pub(crate) async fn try_init_parallel_cdc_table_snapshot_splits(
                 .exec(&txn)
                 .await?;
         }
-        if splits_num % sleep_split_interval == 0 {
-            tokio::time::sleep(Duration::from_millis(sleep_duration_millis)).await;
-        }
     }
     if !insert_batch.is_empty() {
         cdc_table_snapshot_split::Entity::insert_many(std::mem::take(&mut insert_batch))
@@ -142,7 +161,20 @@ pub(crate) async fn try_init_parallel_cdc_table_snapshot_splits(
             .await?;
     }
     txn.commit().await?;
-    Ok(splits)
+    Ok(raw_splits)
+}
+
+/// The CDC scan node of a fragment graph sent by the frontend, if it has parallelized backfill
+/// enabled.
+pub(crate) fn parallel_cdc_table_backfill_node_in_graph(
+    fragment_graph: &PbStreamFragmentGraph,
+) -> Option<&StreamCdcScanNode> {
+    fragment_graph.fragments.values().find_map(|fragment| {
+        is_parallelized_backfill_enabled_cdc_scan_fragment(
+            FragmentTypeMask::from(fragment.fragment_type_mask),
+            fragment.node.as_ref()?,
+        )
+    })
 }
 
 /// Returns some cdc scan node if the fragment is CDC scan and has parallelized backfill enabled.

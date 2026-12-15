@@ -15,12 +15,14 @@
 mod control;
 pub(crate) mod independent_job;
 mod recovery;
+mod selective;
 mod state;
 
 pub(super) use control::{
     CheckpointControl, CheckpointControlEvent, DatabaseCheckpointControl,
     DatabaseCheckpointControlMetrics,
 };
+pub use independent_job::snapshot_backfill_max_pending_barrier_num;
 pub(crate) use independent_job::{
     BatchRefreshJobCheckpointControl, BatchRefreshLogicalFragments, BatchRefreshRenderResult,
     CreatingStreamingJobControl, IndependentCheckpointJobControl,

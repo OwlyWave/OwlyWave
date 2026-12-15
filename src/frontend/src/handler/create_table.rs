@@ -39,7 +39,7 @@ use risingwave_common::util::value_encoding::DatumToProtoExt;
 use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::source::cdc::external::ExternalCdcTableType;
 use risingwave_connector::source::cdc::{
-    build_cdc_table_id, normalize_simple_postgres_quoted_table_name,
+    CDC_BACKFILL_ENABLE_KEY, build_cdc_table_id, normalize_simple_postgres_quoted_table_name,
 };
 use risingwave_connector::{AUTO_SCHEMA_CHANGE_KEY, WithOptionsSecResolved, WithPropertiesExt};
 use risingwave_pb::catalog::connection::Info as ConnectionInfo;
@@ -74,8 +74,9 @@ use crate::expr::{Expr, ExprImpl, ExprRewriter};
 use crate::handler::HandlerArgs;
 use crate::handler::cdc::{
     bind_cdc_pk_comparisons_externally, bind_cdc_table_schema, bind_cdc_table_schema_externally,
-    derive_with_options_for_cdc_table, not_null_check_for_cdc_table,
-    reject_pk_filtered_by_debezium_column_filter, sanity_check_for_table_on_cdc_source,
+    check_cdc_backfill_pk_ordering, derive_with_options_for_cdc_table,
+    not_null_check_for_cdc_table, reject_pk_filtered_by_debezium_column_filter,
+    sanity_check_for_table_on_cdc_source,
 };
 use crate::handler::create_source::{
     bind_connector_props, bind_create_source_or_table_with_connector, bind_source_watermark,
@@ -986,6 +987,25 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     ))
 }
 
+/// The connect properties of a CDC table, with the options of the table that the external table
+/// reader reads (`bypass_pk_order_validation`).
+fn derive_with_table_options_for_cdc_table(
+    source_with_properties: &WithOptionsSecResolved,
+    table_with_options: &WithOptions,
+    external_table_name: String,
+) -> Result<(WithOptionsSecResolved, String)> {
+    let (mut properties, external_table_name) =
+        derive_with_options_for_cdc_table(source_with_properties, external_table_name)?;
+    if let Some(value) = table_with_options.get("bypass_pk_order_validation") {
+        value
+            .to_ascii_lowercase()
+            .parse::<bool>()
+            .map_err(|_| anyhow::anyhow!("bypass_pk_order_validation must be true or false"))?;
+        properties.insert("bypass_pk_order_validation".into(), value.clone());
+    }
+    Ok((properties, external_table_name))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_create_table_plan(
     handler_args: HandlerArgs,
@@ -1108,8 +1128,9 @@ pub(super) async fn handle_create_table_plan(
             };
             check_cdc_source_select_privilege(session, &source)?;
             let (cdc_with_options, normalized_external_table_name) =
-                derive_with_options_for_cdc_table(
+                derive_with_table_options_for_cdc_table(
                     &source.with_properties,
+                    &handler_args.with_options,
                     cdc_table.external_table_name.clone(),
                 )?;
 
@@ -1147,6 +1168,16 @@ pub(super) async fn handle_create_table_plan(
             // corrupts downstream (UPDATE turns into a fresh INSERT, DELETE no-ops). Plain
             // (non-CDC) tables don't hit this check.
             reject_pk_filtered_by_debezium_column_filter(&pk_names, &cdc_with_options)?;
+
+            // The backfill (unless `snapshot = 'false'`) must read the upstream table in the order
+            // RisingWave compares the primary key.
+            let backfill_enabled = !handler_args
+                .with_options
+                .get(CDC_BACKFILL_ENABLE_KEY)
+                .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+            if backfill_enabled {
+                Box::pin(check_cdc_backfill_pk_ordering(&cdc_with_options, &pk_names)).await?;
+            }
 
             let context: OptimizerContextRef =
                 OptimizerContext::new(handler_args, explain_options).into();
@@ -1940,8 +1971,9 @@ pub async fn generate_stream_graph_for_replace_table(
                 get_source_and_resolved_table_name(session, cdc_table.clone(), table_name.clone())?;
 
             let (cdc_with_options, normalized_external_table_name) =
-                derive_with_options_for_cdc_table(
+                derive_with_table_options_for_cdc_table(
                     &source.with_properties,
+                    &handler_args.with_options,
                     cdc_table.external_table_name.clone(),
                 )?;
 
@@ -2171,6 +2203,58 @@ mod tests {
 
     use super::*;
     use crate::test_utils::{LocalFrontend, PROTO_FILE_DATA, create_proto_file};
+
+    #[test]
+    fn test_cdc_table_bypass_pk_order_validation_properties() {
+        for (connector, upstream_table) in [
+            ("postgres-cdc", "public.t"),
+            ("mysql-cdc", "db.t"),
+            ("sqlserver-cdc", "dbo.t"),
+        ] {
+            let source = WithOptionsSecResolved::new(
+                BTreeMap::from([
+                    ("connector".into(), connector.into()),
+                    ("database.name".into(), "db".into()),
+                ]),
+                Default::default(),
+            );
+            let (derived, _) = derive_with_table_options_for_cdc_table(
+                &source,
+                &WithOptions::default(),
+                upstream_table.into(),
+            )
+            .unwrap();
+            assert!(derived.get("bypass_pk_order_validation").is_none());
+            let mut table_options = WithOptions::default();
+            table_options.insert("bypass_pk_order_validation".into(), "true".into());
+            let (mut derived, _) = derive_with_table_options_for_cdc_table(
+                &source,
+                &table_options,
+                upstream_table.into(),
+            )
+            .unwrap();
+            assert_eq!(derived.get("bypass_pk_order_validation").unwrap(), "true");
+            // A table can explicitly override a source-level setting.
+            table_options.insert("bypass_pk_order_validation".into(), "false".into());
+            derived = derive_with_table_options_for_cdc_table(
+                &derived,
+                &table_options,
+                upstream_table.into(),
+            )
+            .unwrap()
+            .0;
+            assert_eq!(derived.get("bypass_pk_order_validation").unwrap(), "false");
+            table_options.insert("bypass_pk_order_validation".into(), "typo".into());
+            assert!(
+                derive_with_table_options_for_cdc_table(
+                    &source,
+                    &table_options,
+                    upstream_table.into()
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_cdc_relations_require_select_privilege_on_source() {

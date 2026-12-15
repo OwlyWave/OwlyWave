@@ -43,7 +43,8 @@ pub struct StreamingConfig {
     pub snapshot_backfill_finish_max_lagged_barriers: usize,
 
     /// The multiplier applied to `in_flight_barrier_nums` when limiting pending barriers in a
-    /// snapshot backfill partial graph. A value of 0 is treated as 1.
+    /// snapshot backfill partial graph. A value of 0 is treated as 1. The resulting limit must
+    /// be at least 2, so that queued catch-up barriers can still drain.
     #[serde(default = "default::streaming::snapshot_backfill_barrier_amplification_factor")]
     pub snapshot_backfill_barrier_amplification_factor: usize,
 
@@ -193,6 +194,15 @@ pub struct StreamingDeveloperConfig {
     #[serde(default = "default::developer::memory_controller_sequence_tls_lag")]
     pub memory_controller_sequence_tls_lag: u64,
 
+    /// A compute node writes a warning when its memory manager has stayed at its aggressive
+    /// policy for this many seconds: the memory is above the aggressive threshold although the
+    /// LRU watermark already evicts every cache entry but the latest ones, so it is held outside
+    /// the streaming caches. The warning gives the memory counters, the thresholds and the
+    /// memory of the streaming caches; it is repeated at growing intervals while the state lasts,
+    /// and a last line says how long it lasted. 0 disables the warning.
+    #[serde(default = "default::developer::memory_manager_exhausted_warn_threshold_secs")]
+    pub memory_manager_exhausted_warn_threshold_secs: u64,
+
     #[serde(default = "default::developer::stream_enable_arrangement_backfill")]
     /// Deprecated and ignored for new streaming jobs. Arrangement backfill is always used as the
     /// fallback backfill type.
@@ -270,6 +280,17 @@ pub struct StreamingDeveloperConfig {
     /// The interval in seconds to rebuild snapshot iterators during snapshot backfill.
     #[serde(default = "default::developer::stream_snapshot_iter_rebuild_interval_secs")]
     pub snapshot_iter_rebuild_interval_secs: u64,
+
+    /// The size in bytes of the upstream chunks buffered by a locality provider during its
+    /// backfill above which they are applied without waiting for the next barrier.
+    #[serde(default = "default::developer::stream_locality_provider_upstream_buffer_max_bytes")]
+    pub locality_provider_upstream_buffer_max_bytes: usize,
+
+    /// The number of barrier intervals during which a locality provider may emit the rows of its
+    /// backfill without having received a barrier. It then waits for the next barrier. `0`, the
+    /// default, means no bound.
+    #[serde(default = "default::developer::stream_locality_provider_wait_barrier_multiple_times")]
+    pub locality_provider_wait_barrier_multiple_times: u32,
 
     /// `IcebergListExecutor`: The interval in seconds for Iceberg source to list new files.
     #[serde(default = "default::developer::iceberg_list_interval_sec")]
@@ -362,6 +383,13 @@ pub struct StreamingDeveloperConfig {
     /// Set to 0 to disable the limit (unlimited concurrency).
     #[serde(default = "default::developer::max_concurrent_kv_log_store_historical_read")]
     pub max_concurrent_kv_log_store_historical_read: usize,
+
+    /// A compute node writes a warning when a barrier has not been collected by all its actors on
+    /// this node for this many seconds: the epoch, the actors that hold it and where they wait
+    /// (await tree). The warning is repeated at growing intervals while the barrier stays
+    /// uncollected, and a last line says how long the stall lasted. 0 disables the warning.
+    #[serde(default = "default::developer::barrier_stall_warn_threshold_secs")]
+    pub barrier_stall_warn_threshold_secs: u64,
 
     #[serde(default, flatten)]
     #[serde_prefix_all(skip)]

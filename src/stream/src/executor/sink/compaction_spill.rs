@@ -270,7 +270,7 @@ fn key_hash(row: impl Row, key_indices: &[usize]) -> u64 {
 /// Whether an update changes nothing, in which case the compaction drops it. Same test as
 /// `ChangeBuffer::into_records`.
 fn is_no_op_update(old_row: &OwnedRow, new_row: &OwnedRow) -> bool {
-    old_row == new_row
+    risingwave_common::row::identical(old_row, new_row)
 }
 
 async fn run_blocking<T: Send + 'static>(

@@ -60,7 +60,8 @@ message BarrierCompleteResponse {
     uint64 consumed_epoch = 3;
     // MV backfill snapshot read rows / Source backfilled rows
     uint64 consumed_rows = 4;
-    uint64 pending_epoch_lag = 5;
+    reserved 5;
+    reserved "pending_epoch_lag";
     // Buffered rows that are yet to be consumed (used by locality backfill to report precise progress)
     uint64 buffered_rows = 6;
     uint32 fragment_id = 7;
@@ -194,12 +195,20 @@ message StreamingControlStreamResponse {
     reserved "reset_request_id";
   }
 
+  // Selective barriers: the listed fragments hold input data and wait for a barrier to release
+  // it. Meta must deliver the next barrier to them and to their descendants.
+  message ReportPendingInputResponse {
+    uint64 partial_graph_id = 1;
+    repeated uint32 fragment_ids = 2;
+  }
+
   oneof response {
     InitResponse init = 1;
     BarrierCompleteResponse complete_barrier = 2;
     ShutdownResponse shutdown = 3;
     ReportPartialGraphFailureResponse report_partial_graph_failure = 4;
     ResetPartialGraphResponse reset_partial_graph = 5;
+    ReportPendingInputResponse report_pending_input = 6;
   }
 }
 

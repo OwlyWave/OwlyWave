@@ -217,8 +217,9 @@
                 │ └─StreamHashJoin { type: Inner, predicate: p_partkey = ps_partkey, output: [p_partkey, p_mfgr, ps_partkey, min(ps_supplycost), _row_id] }
                 │   ├─StreamExchange { dist: HashShard(p_partkey) }
                 │   │ └─StreamFilter { predicate: (p_size = 4:Int32) AND Like(p_type, '%TIN':Varchar) }
-                │   │   └─StreamRowIdGen { row_id_index: 12 }
-                │   │     └─StreamSourceScan { columns: [p_partkey, p_name, p_mfgr, p_brand, p_type, p_size, p_container, p_retailprice, p_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
+                │   │   └─StreamProject { exprs: [p_partkey, p_mfgr, p_type, p_size, _row_id] }
+                │   │     └─StreamRowIdGen { row_id_index: 12 }
+                │   │       └─StreamSourceScan { columns: [p_partkey, p_name, p_mfgr, p_brand, p_type, p_size, p_container, p_retailprice, p_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                 │   └─StreamProject { exprs: [ps_partkey, min(ps_supplycost)] }
                 │     └─StreamHashAgg [append_only] { group_key: [ps_partkey], aggs: [min(ps_supplycost), count] }
                 │       └─StreamExchange { dist: HashShard(ps_partkey) }
@@ -226,26 +227,26 @@
                 │           ├─StreamExchange { dist: HashShard(s_nationkey) }
                 │           │ └─StreamHashJoin [append_only] { type: Inner, predicate: ps_suppkey = s_suppkey, output: [ps_partkey, ps_supplycost, s_nationkey, _row_id, ps_suppkey, _row_id] }
                 │           │   ├─StreamExchange { dist: HashShard(ps_suppkey) }
-                │           │   │ └─StreamShare { id: 6 }
+                │           │   │ └─StreamShare { id: 7 }
                 │           │   │   └─StreamProject { exprs: [ps_partkey, ps_suppkey, ps_supplycost, _row_id] }
                 │           │   │     └─StreamRowIdGen { row_id_index: 8 }
                 │           │   │       └─StreamSourceScan { columns: [ps_partkey, ps_suppkey, ps_availqty, ps_supplycost, ps_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                 │           │   └─StreamExchange { dist: HashShard(s_suppkey) }
-                │           │     └─StreamShare { id: 10 }
+                │           │     └─StreamShare { id: 11 }
                 │           │       └─StreamProject { exprs: [s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment, _row_id] }
                 │           │         └─StreamRowIdGen { row_id_index: 10 }
                 │           │           └─StreamSourceScan { columns: [s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                 │           └─StreamExchange { dist: HashShard(n_nationkey) }
                 │             └─StreamHashJoin [append_only] { type: Inner, predicate: r_regionkey = n_regionkey, output: [n_nationkey, _row_id, r_regionkey, _row_id] }
                 │               ├─StreamExchange { dist: HashShard(r_regionkey) }
-                │               │ └─StreamFilter { predicate: (r_name = 'AFRICA':Varchar) }
-                │               │   └─StreamShare { id: 17 }
-                │               │     └─StreamProject { exprs: [r_regionkey, r_name, _row_id] }
-                │               │       └─StreamFilter { predicate: (r_name = 'AFRICA':Varchar) }
+                │               │ └─StreamShare { id: 19 }
+                │               │   └─StreamProject { exprs: [r_regionkey, _row_id] }
+                │               │     └─StreamFilter { predicate: (r_name = 'AFRICA':Varchar) }
+                │               │       └─StreamProject { exprs: [r_regionkey, r_name, _row_id] }
                 │               │         └─StreamRowIdGen { row_id_index: 6 }
                 │               │           └─StreamSourceScan { columns: [r_regionkey, r_name, r_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                 │               └─StreamExchange { dist: HashShard(n_regionkey) }
-                │                 └─StreamShare { id: 22 }
+                │                 └─StreamShare { id: 23 }
                 │                   └─StreamProject { exprs: [n_nationkey, n_name, n_regionkey, _row_id] }
                 │                     └─StreamRowIdGen { row_id_index: 7 }
                 │                       └─StreamSourceScan { columns: [n_nationkey, n_name, n_regionkey, n_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
@@ -256,25 +257,25 @@
                     │   ├─StreamExchange { dist: HashShard(n_nationkey) }
                     │   │ └─StreamHashJoin [append_only] { type: Inner, predicate: r_regionkey = n_regionkey, output: [n_nationkey, n_name, _row_id, r_regionkey, _row_id] }
                     │   │   ├─StreamExchange { dist: HashShard(r_regionkey) }
-                    │   │   │ └─StreamFilter { predicate: (r_name = 'AFRICA':Varchar) }
-                    │   │   │   └─StreamShare { id: 17 }
-                    │   │   │     └─StreamProject { exprs: [r_regionkey, r_name, _row_id] }
-                    │   │   │       └─StreamFilter { predicate: (r_name = 'AFRICA':Varchar) }
+                    │   │   │ └─StreamShare { id: 19 }
+                    │   │   │   └─StreamProject { exprs: [r_regionkey, _row_id] }
+                    │   │   │     └─StreamFilter { predicate: (r_name = 'AFRICA':Varchar) }
+                    │   │   │       └─StreamProject { exprs: [r_regionkey, r_name, _row_id] }
                     │   │   │         └─StreamRowIdGen { row_id_index: 6 }
                     │   │   │           └─StreamSourceScan { columns: [r_regionkey, r_name, r_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                     │   │   └─StreamExchange { dist: HashShard(n_regionkey) }
-                    │   │     └─StreamShare { id: 22 }
+                    │   │     └─StreamShare { id: 23 }
                     │   │       └─StreamProject { exprs: [n_nationkey, n_name, n_regionkey, _row_id] }
                     │   │         └─StreamRowIdGen { row_id_index: 7 }
                     │   │           └─StreamSourceScan { columns: [n_nationkey, n_name, n_regionkey, n_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                     │   └─StreamExchange { dist: HashShard(s_nationkey) }
-                    │     └─StreamShare { id: 10 }
+                    │     └─StreamShare { id: 11 }
                     │       └─StreamProject { exprs: [s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment, _row_id] }
                     │         └─StreamRowIdGen { row_id_index: 10 }
                     │           └─StreamSourceScan { columns: [s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                     └─StreamExchange { dist: HashShard(ps_suppkey) }
                       └─StreamFilter { predicate: IsNotNull(ps_partkey) }
-                        └─StreamShare { id: 6 }
+                        └─StreamShare { id: 7 }
                           └─StreamProject { exprs: [ps_partkey, ps_suppkey, ps_supplycost, _row_id] }
                             └─StreamRowIdGen { row_id_index: 8 }
                               └─StreamSourceScan { columns: [ps_partkey, ps_suppkey, ps_availqty, ps_supplycost, ps_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
@@ -528,10 +529,12 @@
                         │   ├─StreamExchange { dist: HashShard(s_suppkey) }
                         │   │ └─StreamHashJoin [append_only] { type: Inner, predicate: n_nationkey = s_nationkey, output: [n_name, s_suppkey, _row_id, n_nationkey, _row_id] }
                         │   │   ├─StreamExchange { dist: HashShard(n_nationkey) }
-                        │   │   │ └─StreamShare { id: 3 }
-                        │   │   │   └─StreamProject { exprs: [n_nationkey, n_name, _row_id] }
-                        │   │   │     └─StreamRowIdGen { row_id_index: 7 }
-                        │   │   │       └─StreamSourceScan { columns: [n_nationkey, n_name, n_regionkey, n_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
+                        │   │   │ └─StreamFilter { predicate: In(n_name, 'ROMANIA':Varchar, 'IRAN':Varchar) }
+                        │   │   │   └─StreamShare { id: 4 }
+                        │   │   │     └─StreamProject { exprs: [n_nationkey, n_name, _row_id] }
+                        │   │   │       └─StreamFilter { predicate: (In(n_name, 'ROMANIA':Varchar, 'IRAN':Varchar) OR In(n_name, 'IRAN':Varchar, 'ROMANIA':Varchar)) }
+                        │   │   │         └─StreamRowIdGen { row_id_index: 7 }
+                        │   │   │           └─StreamSourceScan { columns: [n_nationkey, n_name, n_regionkey, n_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                         │   │   └─StreamExchange { dist: HashShard(s_nationkey) }
                         │   │     └─StreamRowIdGen { row_id_index: 10 }
                         │   │       └─StreamSourceScan { columns: [s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
@@ -544,10 +547,12 @@
                             ├─StreamExchange { dist: HashShard(c_custkey) }
                             │ └─StreamHashJoin [append_only] { type: Inner, predicate: n_nationkey = c_nationkey, output: [n_name, c_custkey, _row_id, n_nationkey, _row_id] }
                             │   ├─StreamExchange { dist: HashShard(n_nationkey) }
-                            │   │ └─StreamShare { id: 3 }
-                            │   │   └─StreamProject { exprs: [n_nationkey, n_name, _row_id] }
-                            │   │     └─StreamRowIdGen { row_id_index: 7 }
-                            │   │       └─StreamSourceScan { columns: [n_nationkey, n_name, n_regionkey, n_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
+                            │   │ └─StreamFilter { predicate: In(n_name, 'IRAN':Varchar, 'ROMANIA':Varchar) }
+                            │   │   └─StreamShare { id: 4 }
+                            │   │     └─StreamProject { exprs: [n_nationkey, n_name, _row_id] }
+                            │   │       └─StreamFilter { predicate: (In(n_name, 'ROMANIA':Varchar, 'IRAN':Varchar) OR In(n_name, 'IRAN':Varchar, 'ROMANIA':Varchar)) }
+                            │   │         └─StreamRowIdGen { row_id_index: 7 }
+                            │   │           └─StreamSourceScan { columns: [n_nationkey, n_name, n_regionkey, n_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                             │   └─StreamExchange { dist: HashShard(c_nationkey) }
                             │     └─StreamRowIdGen { row_id_index: 11 }
                             │       └─StreamSourceScan { columns: [c_custkey, c_name, c_address, c_nationkey, c_phone, c_acctbal, c_mktsegment, c_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
@@ -1113,21 +1118,35 @@
             └─StreamProject { exprs: [p_brand, p_type, p_size, count(distinct ps_suppkey), Vnode(p_brand, p_type, p_size) as _vnode] }
               └─StreamHashAgg { group_key: [p_brand, p_type, p_size], aggs: [count(distinct ps_suppkey), count] }
                 └─StreamExchange { dist: HashShard(p_brand, p_type, p_size) }
-                  └─StreamHashJoin { type: LeftAnti, predicate: ps_suppkey = s_suppkey, output: [ps_suppkey, p_brand, p_type, p_size, _row_id, _row_id, ps_partkey] }
-                    ├─StreamExchange { dist: HashShard(ps_suppkey) }
-                    │ └─StreamHashJoin [append_only] { type: Inner, predicate: ps_partkey = p_partkey, output: [ps_suppkey, p_brand, p_type, p_size, _row_id, ps_partkey, _row_id] }
-                    │   ├─StreamExchange { dist: HashShard(ps_partkey) }
-                    │   │ └─StreamRowIdGen { row_id_index: 8 }
-                    │   │   └─StreamSourceScan { columns: [ps_partkey, ps_suppkey, ps_availqty, ps_supplycost, ps_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
-                    │   └─StreamExchange { dist: HashShard(p_partkey) }
-                    │     └─StreamFilter { predicate: (p_brand <> 'Brand#45':Varchar) AND Not(Like(p_type, 'SMALL PLATED%':Varchar)) AND In(p_size, 19:Int32, 17:Int32, 16:Int32, 23:Int32, 10:Int32, 4:Int32, 38:Int32, 11:Int32) }
-                    │       └─StreamRowIdGen { row_id_index: 12 }
-                    │         └─StreamSourceScan { columns: [p_partkey, p_name, p_mfgr, p_brand, p_type, p_size, p_container, p_retailprice, p_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
-                    └─StreamExchange { dist: HashShard(s_suppkey) }
-                      └─StreamProject { exprs: [s_suppkey, _row_id] }
-                        └─StreamFilter { predicate: Like(s_comment, '%Customer%Complaints%':Varchar) }
-                          └─StreamRowIdGen { row_id_index: 10 }
-                            └─StreamSourceScan { columns: [s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
+                  └─StreamProject { exprs: [ps_suppkey, p_brand, p_type, p_size, _row_id, _row_id, ps_partkey] }
+                    └─StreamDynamicFilter { predicate: ($expr1 > $expr2), output: [ps_suppkey, p_brand, p_type, p_size, $expr1, _row_id, _row_id, ps_partkey] }
+                      ├─StreamProject { exprs: [ps_suppkey, p_brand, p_type, p_size, Case(IsNull(ps_suppkey), 1:Int32, 2:Int32) as $expr1, _row_id, _row_id, ps_partkey] }
+                      │ └─StreamHashJoin { type: LeftAnti, predicate: ps_suppkey = s_suppkey, output: [ps_suppkey, p_brand, p_type, p_size, _row_id, _row_id, ps_partkey] }
+                      │   ├─StreamExchange { dist: HashShard(ps_suppkey) }
+                      │   │ └─StreamHashJoin [append_only] { type: Inner, predicate: ps_partkey = p_partkey, output: [ps_suppkey, p_brand, p_type, p_size, _row_id, ps_partkey, _row_id] }
+                      │   │   ├─StreamExchange { dist: HashShard(ps_partkey) }
+                      │   │   │ └─StreamRowIdGen { row_id_index: 8 }
+                      │   │   │   └─StreamSourceScan { columns: [ps_partkey, ps_suppkey, ps_availqty, ps_supplycost, ps_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
+                      │   │   └─StreamExchange { dist: HashShard(p_partkey) }
+                      │   │     └─StreamFilter { predicate: (p_brand <> 'Brand#45':Varchar) AND Not(Like(p_type, 'SMALL PLATED%':Varchar)) AND In(p_size, 19:Int32, 17:Int32, 16:Int32, 23:Int32, 10:Int32, 4:Int32, 38:Int32, 11:Int32) }
+                      │   │       └─StreamRowIdGen { row_id_index: 12 }
+                      │   │         └─StreamSourceScan { columns: [p_partkey, p_name, p_mfgr, p_brand, p_type, p_size, p_container, p_retailprice, p_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
+                      │   └─StreamExchange { dist: HashShard(s_suppkey) }
+                      │     └─StreamShare { id: 11 }
+                      │       └─StreamProject { exprs: [s_suppkey, _row_id] }
+                      │         └─StreamFilter { predicate: Like(s_comment, '%Customer%Complaints%':Varchar) }
+                      │           └─StreamRowIdGen { row_id_index: 10 }
+                      │             └─StreamSourceScan { columns: [s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
+                      └─StreamExchange { dist: Broadcast }
+                        └─StreamProject { exprs: [Case((sum0(count) = 0:Int64), 0:Int32, (sum0(count filter(IsNull(s_suppkey))) > 0:Int64), 2:Int32, 1:Int32) as $expr2] }
+                          └─StreamSimpleAgg [append_only] { aggs: [sum0(count), sum0(count filter(IsNull(s_suppkey))), count] }
+                            └─StreamExchange { dist: Single }
+                              └─StreamStatelessSimpleAgg { aggs: [count, count filter(IsNull(s_suppkey))] }
+                                └─StreamShare { id: 11 }
+                                  └─StreamProject { exprs: [s_suppkey, _row_id] }
+                                    └─StreamFilter { predicate: Like(s_comment, '%Customer%Complaints%':Varchar) }
+                                      └─StreamRowIdGen { row_id_index: 10 }
+                                        └─StreamSourceScan { columns: [s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
 - id: tpch_q17
   before:
   - create_tables
@@ -1151,13 +1170,13 @@
       );
   stream_plan: |-
     StreamMaterialize { columns: [avg_yearly], stream_key: [], pk_columns: [], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [(sum(sum(l_extendedprice)) / 7.0:Decimal) as $expr2] }
-      └─StreamSimpleAgg [append_only] { aggs: [sum(sum(l_extendedprice)), count] }
+    └─StreamProject { exprs: [(Case((sum0(count(l_extendedprice)) = 0:Int64), null:Decimal, sum(sum(l_extendedprice))) / 7.0:Decimal) as $expr2] }
+      └─StreamSimpleAgg [append_only] { aggs: [sum(sum(l_extendedprice)), sum0(count(l_extendedprice)), count] }
         └─StreamExchange { dist: Single }
-          └─StreamStatelessSimpleAgg { aggs: [sum(l_extendedprice)] }
+          └─StreamStatelessSimpleAgg { aggs: [sum(l_extendedprice), count(l_extendedprice)] }
             └─StreamProject { exprs: [l_extendedprice, _row_id, _row_id, l_partkey, p_partkey, p_partkey] }
               └─StreamFilter { predicate: (l_quantity < $expr1) }
-                └─StreamHashJoin { type: Inner, predicate: p_partkey IS NOT DISTINCT FROM p_partkey, output: all }
+                └─StreamHashJoin { type: Inner, predicate: p_partkey = p_partkey, output: all }
                   ├─StreamExchange { dist: HashShard(p_partkey) }
                   │ └─StreamShare { id: 9 }
                   │   └─StreamHashJoin [append_only] { type: Inner, predicate: l_partkey = p_partkey, output: [l_quantity, l_extendedprice, p_partkey, _row_id, l_partkey, _row_id] }
@@ -1170,9 +1189,9 @@
                   │       └─StreamFilter { predicate: (p_brand = 'Brand#13':Varchar) AND (p_container = 'JUMBO PKG':Varchar) }
                   │         └─StreamRowIdGen { row_id_index: 12 }
                   │           └─StreamSourceScan { columns: [p_partkey, p_name, p_mfgr, p_brand, p_type, p_size, p_container, p_retailprice, p_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
-                  └─StreamProject { exprs: [p_partkey, (0.2:Decimal * Case((count(l_quantity) = 0:Int32), null:Decimal, (sum(l_quantity) / count(l_quantity)::Decimal))) as $expr1] }
+                  └─StreamProject { exprs: [p_partkey, (0.2:Decimal * Case((count(l_quantity) = 0:Int32), null:Decimal, (Case((count(l_quantity) = 0:Int64), null:Decimal, sum(l_quantity)) / count(l_quantity)::Decimal))) as $expr1] }
                     └─StreamHashAgg { group_key: [p_partkey], aggs: [sum(l_quantity), count(l_quantity), count] }
-                      └─StreamHashJoin { type: LeftOuter, predicate: p_partkey IS NOT DISTINCT FROM l_partkey, output: [p_partkey, l_quantity, _row_id] }
+                      └─StreamHashJoin { type: LeftOuter, predicate: p_partkey = l_partkey, output: [p_partkey, l_quantity, _row_id] }
                         ├─StreamProject { exprs: [p_partkey] }
                         │ └─StreamAppendOnlyDedup { dedup_cols: [p_partkey] }
                         │   └─StreamExchange { dist: HashShard(p_partkey) }
@@ -1234,12 +1253,12 @@
     LIMIT 100;
   stream_plan: |-
     StreamMaterialize { columns: [c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, quantity], stream_key: [c_custkey, c_name, o_orderkey, o_totalprice, o_orderdate], pk_columns: [o_totalprice, o_orderdate, c_custkey, c_name, o_orderkey], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, sum(l_quantity)] }
+    └─StreamProject { exprs: [c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, $expr1] }
       └─StreamTopN { order: [o_totalprice DESC, o_orderdate ASC], limit: 100, offset: 0 }
         └─StreamExchange { dist: Single }
           └─StreamGroupTopN { order: [o_totalprice DESC, o_orderdate ASC], limit: 100, offset: 0, group_key: [_vnode] }
-            └─StreamProject { exprs: [c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, sum(l_quantity), Vnode(o_orderkey) as _vnode] }
-              └─StreamHashAgg { group_key: [c_custkey, c_name, o_orderkey, o_totalprice, o_orderdate], aggs: [sum(l_quantity), count] }
+            └─StreamProject { exprs: [c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, Case((count(l_quantity) = 0:Int64), null:Decimal, sum(l_quantity)) as $expr1, Vnode(o_orderkey) as _vnode] }
+              └─StreamHashAgg { group_key: [c_custkey, c_name, o_orderkey, o_totalprice, o_orderdate], aggs: [sum(l_quantity), count(l_quantity), count] }
                 └─StreamHashJoin { type: LeftSemi, predicate: o_orderkey = l_orderkey, output: all }
                   ├─StreamHashJoin [append_only] { type: Inner, predicate: o_orderkey = l_orderkey, output: [c_custkey, c_name, o_orderkey, o_totalprice, o_orderdate, l_quantity, _row_id, _row_id, _row_id] }
                   │ ├─StreamExchange { dist: HashShard(o_orderkey) }
@@ -1317,7 +1336,7 @@
                   │   └─StreamRowIdGen { row_id_index: 19 }
                   │     └─StreamSourceScan { columns: [l_orderkey, l_partkey, l_suppkey, l_linenumber, l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate, l_receiptdate, l_shipinstruct, l_shipmode, l_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
                   └─StreamExchange { dist: HashShard(p_partkey) }
-                    └─StreamFilter { predicate: (p_size >= 1:Int32) }
+                    └─StreamFilter { predicate: (((((p_brand = 'Brand#52':Varchar) AND In(p_container, 'SM CASE':Varchar, 'SM BOX':Varchar, 'SM PACK':Varchar, 'SM PKG':Varchar)) AND (p_size <= 5:Int32)) OR (((p_brand = 'Brand#24':Varchar) AND In(p_container, 'MED BAG':Varchar, 'MED BOX':Varchar, 'MED PKG':Varchar, 'MED PACK':Varchar)) AND (p_size <= 10:Int32))) OR (((p_brand = 'Brand#32':Varchar) AND In(p_container, 'LG CASE':Varchar, 'LG BOX':Varchar, 'LG PACK':Varchar, 'LG PKG':Varchar)) AND (p_size <= 15:Int32))) AND (p_size >= 1:Int32) }
                       └─StreamRowIdGen { row_id_index: 12 }
                         └─StreamSourceScan { columns: [p_partkey, p_name, p_mfgr, p_brand, p_type, p_size, p_container, p_retailprice, p_comment, _rw_kafka_timestamp, _rw_kafka_partition, _rw_kafka_offset, _row_id] }
 - id: tpch_q20
@@ -1497,12 +1516,12 @@
     LIMIT 1;
   stream_plan: |-
     StreamMaterialize { columns: [cntrycode, numcust, totacctbal], stream_key: [], pk_columns: [cntrycode], pk_conflict: NoCheck }
-    └─StreamProject { exprs: [$expr2, count, sum(c_acctbal)] }
+    └─StreamProject { exprs: [$expr2, count, $expr3] }
       └─StreamTopN { order: [$expr2 ASC], limit: 1, offset: 0 }
         └─StreamExchange { dist: Single }
           └─StreamGroupTopN { order: [$expr2 ASC], limit: 1, offset: 0, group_key: [_vnode] }
-            └─StreamProject { exprs: [$expr2, count, sum(c_acctbal), Vnode($expr2) as _vnode] }
-              └─StreamHashAgg { group_key: [$expr2], aggs: [count, sum(c_acctbal)] }
+            └─StreamProject { exprs: [$expr2, count, Case((count(c_acctbal) = 0:Int64), null:Decimal, sum(c_acctbal)) as $expr3, Vnode($expr2) as _vnode] }
+              └─StreamHashAgg { group_key: [$expr2], aggs: [count, sum(c_acctbal), count(c_acctbal)] }
                 └─StreamExchange { dist: HashShard($expr2) }
                   └─StreamProject { exprs: [Substr(c_phone, 1:Int32, 2:Int32) as $expr2, c_acctbal, _row_id, c_custkey] }
                     └─StreamDynamicFilter { predicate: (c_acctbal > $expr1), output: [c_phone, c_acctbal, _row_id, c_custkey] }

@@ -14,7 +14,7 @@
 
 use futures_async_stream::try_stream;
 use itertools::Itertools;
-use risingwave_common::array::{Array, DataChunk, I64Array};
+use risingwave_common::array::{Array, ArrayImpl, DataChunk, I64Array};
 use risingwave_common::catalog::{Field, Schema};
 use risingwave_common::types::DataType;
 use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
@@ -25,6 +25,9 @@ use crate::error::{BatchError, Result};
 
 pub struct ExpandExecutor {
     column_subsets: Vec<Vec<usize>>,
+    /// Fork: for each subset, an optional input column of type boolean: the copy of a row for
+    /// that subset is made only when the column is `TRUE` (empty: no subset has a condition).
+    conditions: Vec<Option<usize>>,
     child: BoxedExecutor,
     schema: Schema,
     identity: String,
@@ -57,7 +60,17 @@ impl ExpandExecutor {
             for (i, subsets) in self.column_subsets.iter().enumerate() {
                 let flags =
                     I64Array::from_iter(std::iter::repeat_n(i as i64, input.capacity())).into_ref();
-                let (mut columns, vis) = input.keep_columns(subsets).into_parts();
+                let (mut columns, mut vis) = input.keep_columns(subsets).into_parts();
+                // A conditional copy: the visible rows whose condition is `TRUE`.
+                if let Some(column) = self.conditions.get(i).copied().flatten() {
+                    let ArrayImpl::Bool(values) = &**input.column_at(column) else {
+                        panic!("the condition of a subset is not a boolean column");
+                    };
+                    vis &= values.to_bitmap();
+                    if vis.count_ones() == 0 {
+                        continue;
+                    }
+                }
                 columns.extend(input.columns().iter().cloned());
                 columns.push(flags);
                 let chunk = DataChunk::new(columns, vis);
@@ -73,6 +86,15 @@ impl ExpandExecutor {
     }
 
     pub fn new(input: BoxedExecutor, column_subsets: Vec<Vec<usize>>, chunk_size: usize) -> Self {
+        Self::new_with_conditions(input, column_subsets, vec![], chunk_size)
+    }
+
+    pub fn new_with_conditions(
+        input: BoxedExecutor,
+        column_subsets: Vec<Vec<usize>>,
+        conditions: Vec<Option<usize>>,
+        chunk_size: usize,
+    ) -> Self {
         let schema = {
             let mut fields = input.schema().clone().into_fields();
             fields.extend(fields.clone());
@@ -81,6 +103,7 @@ impl ExpandExecutor {
         };
         Self {
             column_subsets,
+            conditions,
             child: input,
             schema,
             identity: "ExpandExecutor".into(),
@@ -111,10 +134,17 @@ impl BoxedExecutorBuilder for ExpandExecutor {
             })
             .collect_vec();
 
+        let conditions = expand_node
+            .column_subsets
+            .iter()
+            .map(|subset| subset.condition_column.map(|column| column as usize))
+            .collect_vec();
+
         let [input]: [_; 1] = inputs.try_into().unwrap();
-        Ok(Box::new(Self::new(
+        Ok(Box::new(Self::new_with_conditions(
             input,
             column_subsets,
+            conditions,
             source.context().get_config().developer.chunk_size,
         )))
     }
@@ -162,6 +192,7 @@ mod tests {
         let column_subsets = vec![vec![0, 1], vec![1, 2]];
         let expand_executor = Box::new(ExpandExecutor {
             column_subsets,
+            conditions: vec![],
             child: Box::new(mock_executor),
             schema: expand_schema,
             identity: "ExpandExecutor".to_owned(),
@@ -175,6 +206,44 @@ mod tests {
              2 3 . 2 3 4 0
              . 2 3 1 2 3 1
              . 3 4 2 3 4 1",
+        );
+        assert_eq!(res, expected_chunk);
+    }
+
+    #[tokio::test]
+    async fn test_expand_executor_with_conditions() {
+        // Columns: a value, the condition of the first copy, the condition of the second copy.
+        let mut mock_executor = MockExecutor::new(Schema {
+            fields: vec![
+                Field::unnamed(DataType::Int32),
+                Field::unnamed(DataType::Boolean),
+                Field::unnamed(DataType::Boolean),
+            ],
+        });
+        mock_executor.add(DataChunk::from_pretty(
+            "i B B
+             1 t f
+             2 . t
+             3 t t
+             4 f f",
+        ));
+        let expand_executor = Box::new(ExpandExecutor::new_with_conditions(
+            Box::new(mock_executor),
+            vec![vec![0], vec![0]],
+            vec![Some(1), None],
+            CHUNK_SIZE,
+        ));
+        let mut stream = expand_executor.execute();
+        let res = stream.next().await.unwrap().unwrap();
+        // The first copy only for the rows whose condition is true, the second for every row.
+        let expected_chunk = DataChunk::from_pretty(
+            "i B B i B B I
+             1 . . 1 t f 0
+             3 . . 3 t t 0
+             1 . . 1 t f 1
+             2 . . 2 . t 1
+             3 . . 3 t t 1
+             4 . . 4 f f 1",
         );
         assert_eq!(res, expected_chunk);
     }

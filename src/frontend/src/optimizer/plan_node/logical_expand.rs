@@ -14,6 +14,7 @@
 
 use fixedbitset::FixedBitSet;
 use itertools::Itertools;
+use risingwave_common::types::DataType;
 
 use super::generic::GenericPlanRef;
 use super::utils::impl_distill_by_unit;
@@ -46,12 +47,32 @@ pub struct LogicalExpand {
 
 impl LogicalExpand {
     pub fn new(input: PlanRef, column_subsets: Vec<Vec<usize>>) -> Self {
+        Self::new_with_conditions(input, column_subsets, vec![])
+    }
+
+    /// Fork: an `Expand` whose copies of a subset are made only for the rows whose condition
+    /// column is `TRUE` (see `generic::Expand::conditions`).
+    pub fn new_with_conditions(
+        input: PlanRef,
+        column_subsets: Vec<Vec<usize>>,
+        conditions: Vec<Option<usize>>,
+    ) -> Self {
         for key in column_subsets.iter().flatten() {
             assert!(*key < input.schema().len());
         }
+        let conditions = if conditions.iter().any(Option::is_some) {
+            assert_eq!(conditions.len(), column_subsets.len());
+            for column in conditions.iter().flatten() {
+                assert_eq!(input.schema()[*column].data_type(), DataType::Boolean);
+            }
+            conditions
+        } else {
+            vec![]
+        };
 
         let core = generic::Expand {
             column_subsets,
+            conditions,
             input,
         };
         let base = PlanBase::new_logical_with_core(&core);
@@ -67,6 +88,15 @@ impl LogicalExpand {
         &self.core.column_subsets
     }
 
+    /// See `generic::Expand::conditions`.
+    pub fn conditions(&self) -> &Vec<Option<usize>> {
+        &self.core.conditions
+    }
+
+    pub fn has_conditions(&self) -> bool {
+        self.core.has_conditions()
+    }
+
     pub fn decompose(self) -> (PlanRef, Vec<Vec<usize>>) {
         self.core.decompose()
     }
@@ -78,7 +108,11 @@ impl PlanTreeNodeUnary<Logical> for LogicalExpand {
     }
 
     fn clone_with_input(&self, input: PlanRef) -> Self {
-        Self::new(input, self.column_subsets().clone())
+        Self::new_with_conditions(
+            input,
+            self.column_subsets().clone(),
+            self.conditions().clone(),
+        )
     }
 
     fn rewrite_with_input(
@@ -94,6 +128,17 @@ impl PlanTreeNodeUnary<Logical> for LogicalExpand {
                     .iter()
                     .filter_map(|i| input_col_change.try_map(*i))
                     .collect_vec()
+            })
+            .collect_vec();
+        let conditions = self
+            .conditions()
+            .iter()
+            .map(|condition| {
+                condition.map(|column| {
+                    input_col_change
+                        .try_map(column)
+                        .expect("the condition column of a subset is kept")
+                })
             })
             .collect_vec();
 
@@ -121,7 +166,7 @@ impl PlanTreeNodeUnary<Logical> for LogicalExpand {
         // map the flag column
         mapping.push(Some(2 * new_in_len));
 
-        let expand = Self::new(input, column_subsets);
+        let expand = Self::new_with_conditions(input, column_subsets, conditions);
         let output_col_num = expand.schema().len();
         (expand, ColIndexMapping::new(mapping, output_col_num))
     }
@@ -142,6 +187,10 @@ impl ColPrunable for LogicalExpand {
             } else {
                 assert_eq!(idx, input_len * 2);
             }
+        }
+        // The condition columns decide which copies are made.
+        for column in self.conditions().iter().flatten() {
+            input_required_cols.insert(*column);
         }
         let input_required_cols = input_required_cols.ones().collect_vec();
         let input_col_change =

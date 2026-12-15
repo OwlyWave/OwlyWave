@@ -50,8 +50,10 @@ pub struct Model {
     pub body: Option<String>,
     pub compressed_binary: Option<Vec<u8>>,
     pub kind: FunctionKind,
-    // To keep compatible with legacy code, this is not included in `options`.
+    // Keep these as dedicated columns rather than entries in `options`.
     pub always_retry_on_network_error: bool,
+    pub unsafe_skip_materializing_exprs: bool,
+    pub is_immutable: bool,
     pub options: Option<Property>,
 }
 
@@ -104,6 +106,11 @@ impl From<PbFunction> for ActiveModel {
         if let Some(b) = function.is_async {
             options.insert("async".to_string(), b.to_string());
         }
+        // Fork: in the options map rather than a column of its own, so that no schema migration
+        // is needed. Absent when false.
+        if function.unsafe_assume_injective {
+            options.insert("unsafe_assume_injective".to_string(), "true".to_string());
+        }
         Self {
             function_id: Set(function.id),
             name: Set(function.name),
@@ -118,6 +125,8 @@ impl From<PbFunction> for ActiveModel {
             compressed_binary: Set(function.compressed_binary),
             kind: Set(function.kind.unwrap().into()),
             always_retry_on_network_error: Set(function.always_retry_on_network_error),
+            unsafe_skip_materializing_exprs: Set(function.unsafe_skip_materializing_exprs),
+            is_immutable: Set(function.is_immutable),
             options: Set(Some(options.into())),
         }
     }

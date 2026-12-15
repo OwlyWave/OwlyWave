@@ -1,0 +1,103 @@
+# Tests for `streaming_share_table_scans`: the scans of the same table in one streaming job read
+# one shared scan of the union of their columns; each reader projects its columns and applies its
+# own filter. Only for a table whose stored size reaches `streaming_share_table_scans_min_mb`
+# (0 in most tests here: a planner test has no storage statistics unless it declares them).
+- id: setup
+  sql: |
+    set streaming_share_table_scans = true;
+    set streaming_share_table_scans_min_mb = 0;
+    create table t (id int primary key, k int, a int, b varchar, c int);
+    create table d (id int primary key, label varchar);
+  expected_outputs: []
+- id: setup_off
+  sql: |
+    create table t (id int primary key, k int, a int, b varchar, c int);
+    create table d (id int primary key, label varchar);
+  expected_outputs: []
+- name: self join with other columns
+  before: [setup]
+  sql: |
+    select t1.id, t1.a, t2.b from t t1 join t t2 on t1.k = t2.id;
+  expected_outputs:
+  - stream_plan
+  - stream_dist_plan
+- name: off - self join with other columns
+  before: [setup_off]
+  sql: |
+    select t1.id, t1.a, t2.b from t t1 join t t2 on t1.k = t2.id;
+  expected_outputs:
+  - stream_plan
+# The filter of one reader stays above the shared scan, for that reader only.
+- name: a filtered and an aggregated read
+  before: [setup]
+  sql: |
+    select t.id, t.b, g.total from t join (select k, sum(c) as total from t group by k) g on t.k = g.k where t.a > 10;
+  expected_outputs:
+  - stream_plan
+# A conjunct that every reader has stays in the shared scan.
+- name: common and own conjuncts
+  before: [setup]
+  sql: |
+    select x.id, y.b from (select * from t where c > 0 and a = 1) x join (select * from t where c > 0) y on x.k = y.k;
+  expected_outputs:
+  - stream_plan
+- name: three reads and another table
+  before: [setup]
+  sql: |
+    select t1.id, d.label, t2.a, t3.c from t t1 join d on t1.k = d.id left join t t2 on t1.k = t2.id left join t t3 on t1.a = t3.id;
+  expected_outputs:
+  - stream_plan
+# A read by a value of the primary key may be a range scan: it keeps its own scan.
+- name: no - a read by primary key
+  before: [setup]
+  sql: |
+    select t1.id, t2.b from t t1 join (select * from t where id = 7) t2 on t1.k = t2.k;
+  expected_outputs:
+  - stream_plan
+# The lookup side of a temporal join keeps its own scan.
+- name: no - temporal join
+  before: [setup]
+  sql: |
+    create table ao (id int, k int) append only;
+    select ao.id, t.b, t2.a from ao join t for system_time as of proctime() on ao.k = t.id join t t2 on ao.id = t2.id;
+  expected_outputs:
+  - stream_plan
+- name: no - one read
+  before: [setup]
+  sql: |
+    select t.id, d.label from t join d on t.k = d.id;
+  expected_outputs:
+  - stream_plan
+- id: setup_default_size
+  sql: |
+    set streaming_share_table_scans = true;
+    create table t (id int primary key, k int, a int, b varchar, c int);
+    create table d (id int primary key, label varchar);
+  expected_outputs: []
+# Not shared with the default threshold: the size of the table is unknown.
+- name: no - no storage statistics
+  before: [setup_default_size]
+  sql: |
+    select t1.id, t1.a, t2.b from t t1 join t t2 on t1.k = t2.id;
+  expected_outputs:
+  - stream_plan
+- name: a table over the size threshold
+  before: [setup_default_size]
+  sql: |
+    select t1.id, t1.a, t2.b from t t1 join t t2 on t1.k = t2.id;
+  table_row_counts:
+    t: 4000000
+  table_sizes:
+    t: 900000000
+  expected_outputs:
+  - stream_plan
+- name: no - a table under the size threshold
+  before: [setup_default_size]
+  sql: |
+    select t1.id, t1.a, t2.b from t t1 join t t2 on t1.k = t2.id;
+  table_row_counts:
+    t: 4000
+  table_sizes:
+    t: 900000
+  expected_outputs:
+  - stream_plan

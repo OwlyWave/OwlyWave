@@ -1,0 +1,100 @@
+# Tests for the variant on expressions of `PullUpCorrelatedPredicateAggRule` (`streaming_subquery_agg_left_join`,
+# `batch_subquery_agg_left_join`): a correlated aggregating subquery whose correlation compares an
+# inner expression with an expression of the outer row becomes a left join with the aggregation
+# grouped by the inner expression.
+- id: setup
+  sql: |
+    set batch_subquery_agg_left_join = true;
+    create table o (id int primary key, doc jsonb, arr jsonb, s varchar);
+    create table t (id int primary key, ref varchar, seen_at timestamp, amount int, txt varchar);
+  expected_outputs: []
+- id: setup_off
+  sql: |
+    set streaming_subquery_agg_left_join = false;
+    set batch_subquery_agg_left_join = false;
+    create table o (id int primary key, doc jsonb, arr jsonb, s varchar);
+    create table t (id int primary key, ref varchar, seen_at timestamp, amount int, txt varchar);
+  expected_outputs: []
+
+- name: off - the general unnesting reads the outer side again for its domain
+  before: [setup_off]
+  sql: |
+    select o.id, (select min(t.seen_at) from t where t.ref = (o.doc ->> 'ref')) as m from o;
+  expected_outputs:
+  - stream_plan
+
+- name: min of a jsonb field of the outer row
+  before: [setup]
+  sql: |
+    select o.id, (select min(t.seen_at) from t where t.ref = (o.doc ->> 'ref')) as m from o;
+  expected_outputs:
+  - stream_plan
+  - batch_plan
+
+- name: the real shape - a field of the elements of a jsonb array, under a CASE
+  before: [setup]
+  sql: |
+    select o.id, e.ord,
+      case when e.v -> 'meta' ->> 'kind' = 'deferred'
+           then (select min(t.seen_at) from t
+                 where t.ref = (e.v -> 'meta' ->> 'key'))
+      end as first_at
+    from o cross join jsonb_array_elements(o.arr) with ordinality as e(v, ord);
+  expected_outputs:
+  - stream_plan
+
+- name: count gets 0 for an outer row without match
+  before: [setup]
+  sql: |
+    select o.id, (select count(*) from t where t.ref = (o.doc ->> 'ref')) as n from o;
+  expected_outputs:
+  - stream_plan
+
+- name: an inner expression too, and an uncorrelated filter
+  before: [setup]
+  sql: |
+    select o.id, (select max(t.amount) from t where coalesce(t.ref, t.txt) = (o.doc ->> 'k') and t.amount > 0) as m from o;
+  expected_outputs:
+  - stream_plan
+
+- name: kept in the general way - an inner function outside the known infallible ones
+  before: [setup]
+  sql: |
+    select o.id, (select max(t.amount) from t where lower(t.txt) = (o.doc ->> 'k')) as m from o;
+  expected_outputs:
+  - stream_plan
+
+- name: two correlated expressions
+  before: [setup]
+  sql: |
+    select o.id, (select sum(t.amount) from t where t.ref = (o.doc ->> 'ref') and t.txt = o.s) as m from o;
+  expected_outputs:
+  - stream_plan
+
+- name: kept in the general way - a cast that may fail in the outer expression
+  before: [setup]
+  sql: |
+    select o.id, (select min(t.seen_at) from t where t.amount = (o.doc ->> 'n')::int) as m from o;
+  expected_outputs:
+  - stream_plan
+
+- name: kept in the general way - an aggregated expression that may fail
+  before: [setup]
+  sql: |
+    select o.id, (select min(100 / t.amount) from t where t.ref = (o.doc ->> 'ref')) as m from o;
+  expected_outputs:
+  - stream_plan
+
+- name: kept in the general way - an aggregate outside the list
+  before: [setup]
+  sql: |
+    select o.id, (select stddev_pop(t.amount) from t where t.ref = (o.doc ->> 'ref')) as m from o;
+  expected_outputs:
+  - stream_plan
+
+- name: kept in the general way - IS NOT DISTINCT FROM
+  before: [setup]
+  sql: |
+    select o.id, (select min(t.seen_at) from t where t.ref is not distinct from (o.doc ->> 'ref')) as m from o;
+  expected_outputs:
+  - stream_plan

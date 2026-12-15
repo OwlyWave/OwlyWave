@@ -110,6 +110,10 @@ pub struct MetaOpts {
     pub in_flight_barrier_nums: usize,
     /// The maximum number of lagged barriers when finishing snapshot backfill.
     pub snapshot_backfill_finish_max_lagged_barriers: usize,
+    /// Warn when the lag of a snapshot backfill job has not decreased for this long. 0 disables.
+    pub snapshot_backfill_lag_warn_threshold_secs: u64,
+    /// The longest interval between two such warnings about the same job.
+    pub snapshot_backfill_lag_warn_max_interval_secs: u64,
     /// The multiplier applied to the pending-barrier limit for snapshot backfill partial graphs.
     pub snapshot_backfill_barrier_amplification_factor: usize,
     /// After specified seconds of idle (no mview or flush), the process will be exited.
@@ -255,6 +259,9 @@ pub struct MetaOpts {
     /// l0 picker whether to select trivial move task
     pub enable_trivial_move: bool,
 
+    /// Deliver periodic barriers only to the fragments whose inputs may have changed.
+    pub enable_selective_barrier: bool,
+
     /// l0 multi level picker whether to check the overlap accuracy between sub levels
     pub enable_check_task_level_overlap: bool,
     pub enable_dropped_column_reclaim: bool,
@@ -338,6 +345,8 @@ impl MetaOpts {
             in_flight_barrier_nums: 40,
             snapshot_backfill_finish_max_lagged_barriers: 100,
             snapshot_backfill_barrier_amplification_factor: 1,
+            snapshot_backfill_lag_warn_threshold_secs: 300,
+            snapshot_backfill_lag_warn_max_interval_secs: 1800,
             max_idle_ms: 0,
             compaction_deterministic_test: false,
             default_parallelism: DefaultParallelism::Full,
@@ -404,6 +413,7 @@ impl MetaOpts {
             cached_traces_num: 1,
             cached_traces_memory_limit_bytes: usize::MAX,
             enable_trivial_move: true,
+            enable_selective_barrier: false,
             enable_check_task_level_overlap: true,
             enable_dropped_column_reclaim: false,
             object_store_config: ObjectStoreConfig::default(),

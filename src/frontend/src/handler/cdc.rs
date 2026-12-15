@@ -466,6 +466,20 @@ pub(crate) async fn bind_cdc_table_schema_externally(
     ))
 }
 
+/// Refuses a CDC table whose backfill could not read the upstream table in the order RisingWave
+/// compares its primary key, with the reason and the remedy, instead of letting its backfill
+/// retry forever.
+pub(crate) async fn check_cdc_backfill_pk_ordering(
+    cdc_with_options: &WithOptionsSecResolved,
+    pk_names: &[String],
+) -> Result<()> {
+    let (options, secret_refs) = cdc_with_options.clone().into_parts();
+    let config = ExternalTableConfig::try_from_btreemap(options, secret_refs)
+        .context("failed to extract external table config")?;
+    ExternalTableImpl::check_backfill_pk_ordering(&config, pk_names).await?;
+    Ok(())
+}
+
 pub(crate) async fn bind_cdc_pk_comparisons_externally(
     cdc_with_options: WithOptionsSecResolved,
     pk_names: &[String],

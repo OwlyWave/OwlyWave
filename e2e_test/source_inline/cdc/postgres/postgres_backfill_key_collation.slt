@@ -1,0 +1,145 @@
+# The backfill of a CDC table reads the upstream table in the order RisingWave compares its
+# primary key, the byte order of the UTF-8 text. A text key whose collation is not the byte order
+# (here en_US) is read with `COLLATE "C"`, which needs an index with that collation; without one
+# the table is refused. Rows are updated, deleted and inserted while the backfill runs (slowed
+# down by a rate limit): the result must be exact, with the backfill v1 and v2.
+# The keys `a_...`, `ab_...` and `B_...` are not in the same order in en_US and in bytes.
+
+control substitution on
+
+statement ok
+drop source if exists pg_key_collation_source cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_key_collation_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_key_collation_slot';
+    DROP PUBLICATION IF EXISTS pg_key_collation_pub;
+    DROP TABLE IF EXISTS public.key_coll_noidx, public.key_coll_v1, public.key_coll_v2, public.key_coll_c;
+    CREATE TABLE public.key_coll_noidx (id text COLLATE \"en_US.utf8\" PRIMARY KEY, v int);
+    CREATE TABLE public.key_coll_v1 (id text COLLATE \"en_US.utf8\" PRIMARY KEY, v int);
+    CREATE INDEX key_coll_v1_c ON public.key_coll_v1 (id COLLATE \"C\");
+    CREATE TABLE public.key_coll_v2 (id varchar(20) COLLATE \"en_US.utf8\", n int, v int, PRIMARY KEY (id, n));
+    CREATE INDEX key_coll_v2_c ON public.key_coll_v2 (id COLLATE \"C\", n);
+    CREATE TABLE public.key_coll_c (id text COLLATE \"C\" PRIMARY KEY, v int);
+    INSERT INTO public.key_coll_noidx SELECT 'a_' || g, g FROM generate_series(1, 10) g;
+    INSERT INTO public.key_coll_v1 SELECT p || lpad(g::text, 4, '0'), g FROM generate_series(1, 1000) g, unnest(array['a_', 'ab_', 'B_']) p;
+    INSERT INTO public.key_coll_v2 SELECT p || lpad(g::text, 4, '0'), g % 3, g FROM generate_series(1, 1000) g, unnest(array['a_', 'ab_', 'B_']) p;
+    INSERT INTO public.key_coll_c SELECT p || lpad(g::text, 4, '0'), g FROM generate_series(1, 1000) g, unnest(array['a_', 'ab_', 'B_']) p;
+    ANALYZE public.key_coll_v1, public.key_coll_v2, public.key_coll_c;
+    CREATE PUBLICATION pg_key_collation_pub FOR TABLE public.key_coll_noidx, public.key_coll_v1, public.key_coll_v2, public.key_coll_c;
+"
+
+statement ok
+create source pg_key_collation_source with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    slot.name = 'pg_key_collation_slot',
+    publication.name = 'pg_key_collation_pub',
+    publication.create.enable = 'false'
+);
+
+# en_US key without an index in byte order: refused, with the remedies.
+statement error requires a valid, ready, non-partial B-tree index
+create table key_coll_noidx (id varchar primary key, v int)
+from pg_key_collation_source table 'public.key_coll_noidx';
+
+statement error ALTER TABLE .*key_coll_noidx.* ALTER COLUMN <column> TYPE <type> COLLATE "C"
+create table key_coll_noidx (id varchar primary key, v int)
+from pg_key_collation_source table 'public.key_coll_noidx';
+
+# Without backfill nothing is read in key order: accepted.
+statement ok
+create table key_coll_noidx (id varchar primary key, v int)
+with (snapshot = 'false')
+from pg_key_collation_source table 'public.key_coll_noidx';
+
+statement ok
+drop table key_coll_noidx;
+
+statement ok
+set backfill_rate_limit = 300;
+
+statement ok
+set background_ddl = true;
+
+# Backfill v1 (one reader), en_US key with an index in byte order.
+statement ok
+create table key_coll_v1 (id varchar primary key, v int)
+from pg_key_collation_source table 'public.key_coll_v1';
+
+# Backfill v2 (parallel splits), en_US composite key with an index in byte order.
+statement ok
+create table key_coll_v2 (id varchar, n int, v int, primary key (id, n))
+with (backfill.parallelism = '2', backfill.num_rows_per_split = '300')
+from pg_key_collation_source table 'public.key_coll_v2';
+
+# Backfill v1, key with the "C" collation: no index needed.
+statement ok
+create table key_coll_c (id varchar primary key, v int)
+from pg_key_collation_source table 'public.key_coll_c';
+
+statement ok
+set background_ddl = false;
+
+statement ok
+set backfill_rate_limit = default;
+
+# Changes during the backfill (3000 rows per table at 300 rows/s: about 10 s).
+system ok
+sleep 3 && PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    UPDATE public.key_coll_v1 SET v = v + 10000;
+    DELETE FROM public.key_coll_v1 WHERE id LIKE 'ab\_%' AND right(id, 4)::int % 3 = 0;
+    INSERT INTO public.key_coll_v1 SELECT 'a_b' || g, 100000 + g FROM generate_series(1, 100) g;
+    UPDATE public.key_coll_v2 SET v = v + 10000;
+    DELETE FROM public.key_coll_v2 WHERE id LIKE 'ab\_%' AND right(id, 4)::int % 3 = 0;
+    INSERT INTO public.key_coll_v2 SELECT 'a_b' || g, 7, 100000 + g FROM generate_series(1, 100) g;
+    UPDATE public.key_coll_c SET v = v + 10000;
+    DELETE FROM public.key_coll_c WHERE id LIKE 'ab\_%' AND right(id, 4)::int % 3 = 0;
+    INSERT INTO public.key_coll_c SELECT 'a_b' || g, 100000 + g FROM generate_series(1, 100) g;
+"
+
+statement ok
+wait;
+
+# Expected (computed by Postgres): 3000 - 333 + 100 rows.
+query II retry 30 backoff 2s
+select count(*), sum(v) from key_coll_v1;
+----
+2767 38009717
+
+query II retry 30 backoff 2s
+select count(*), sum(v) from key_coll_v2;
+----
+2767 38009717
+
+query II retry 30 backoff 2s
+select count(*), sum(v) from key_coll_c;
+----
+2767 38009717
+
+statement ok
+drop source pg_key_collation_source cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_key_collation_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_key_collation_slot';
+    DROP PUBLICATION IF EXISTS pg_key_collation_pub;
+    DROP TABLE IF EXISTS public.key_coll_noidx, public.key_coll_v1, public.key_coll_v2, public.key_coll_c;
+"

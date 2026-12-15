@@ -1,0 +1,79 @@
+# The snapshot splits of a parallel CDC backfill are computed from the upstream table before the
+# job takes the creation permit: a slow computation does not block the other DDLs. Here the
+# computation waits for a lock held on the upstream table for 20 s; another table is created
+# meanwhile, within 10 s.
+
+control substitution on
+
+statement ok
+drop source if exists pg_split_lock_source cascade;
+
+statement ok
+drop table if exists split_lock_other;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_split_lock_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_split_lock_slot';
+    DROP PUBLICATION IF EXISTS pg_split_lock_pub;
+    DROP TABLE IF EXISTS public.split_lock_t;
+    CREATE TABLE public.split_lock_t (id int PRIMARY KEY, v int);
+    INSERT INTO public.split_lock_t SELECT g, g FROM generate_series(1, 1000) g;
+    ANALYZE public.split_lock_t;
+    CREATE PUBLICATION pg_split_lock_pub FOR TABLE public.split_lock_t;
+"
+
+statement ok
+create source pg_split_lock_source with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    slot.name = 'pg_split_lock_slot',
+    publication.name = 'pg_split_lock_pub',
+    publication.create.enable = 'false'
+);
+
+# Lock the upstream table for 20 s, in the background.
+system ok
+(PGDATABASE=${PGDATABASE:-postgres} psql -c "BEGIN; LOCK TABLE public.split_lock_t IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(20); COMMIT;" > /dev/null 2>&1 &) && sleep 1
+
+# The CDC table, in the background: its split computation waits for the lock.
+system ok
+(psql -h $SLT_HOST -p $SLT_PORT -d $SLT_DB -U root -v ON_ERROR_STOP=1 -c "create table split_lock_rw (id int primary key, v int) with (backfill.parallelism = '2', backfill.num_rows_per_split = '100', backfill.as_even_splits = 'false') from pg_split_lock_source table 'public.split_lock_t'" > /dev/null 2>&1 &) && sleep 3
+
+# Another streaming job is created meanwhile.
+system ok
+timeout 10 psql -h $SLT_HOST -p $SLT_PORT -d $SLT_DB -U root -v ON_ERROR_STOP=1 -c "create table split_lock_other (a int)"
+
+query I retry 30 backoff 2s
+select count(*) from split_lock_rw;
+----
+1000
+
+statement ok
+drop table split_lock_other;
+
+statement ok
+drop source pg_split_lock_source cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_split_lock_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_split_lock_slot';
+    DROP PUBLICATION IF EXISTS pg_split_lock_pub;
+    DROP TABLE IF EXISTS public.split_lock_t;
+"

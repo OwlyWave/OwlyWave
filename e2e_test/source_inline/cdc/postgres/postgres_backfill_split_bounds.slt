@@ -1,0 +1,179 @@
+# Parallel CDC backfill (v2) whose split bounds are estimated from the statistics of Postgres
+# (analyzed tables) or from a sample of the table (never analyzed): the splits must cover every
+# row exactly once for the key types the split column can have. Rows change during the backfill
+# of one of them.
+
+control substitution on
+
+statement ok
+drop source if exists pg_split_bounds_source cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_split_bounds_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_split_bounds_slot';
+    DROP PUBLICATION IF EXISTS pg_split_bounds_pub;
+    DROP TABLE IF EXISTS sb_int, sb_bigint, sb_numeric, sb_uuid, sb_text, sb_varchar, sb_ts, sb_composite, sb_never_analyzed, sb_empty;
+    CREATE TABLE sb_int (id int PRIMARY KEY, v int);
+    INSERT INTO sb_int SELECT g * 7 - 3000, g FROM generate_series(1, 2000) g;
+    CREATE TABLE sb_bigint (id bigint PRIMARY KEY, v int);
+    INSERT INTO sb_bigint SELECT (g::bigint * 2654435761) % 1000000007 - 500000000, g FROM generate_series(1, 2000) g;
+    CREATE TABLE sb_numeric (id numeric(20, 4) PRIMARY KEY, v int);
+    INSERT INTO sb_numeric SELECT g / 7.0 - 100, g FROM generate_series(1, 2000) g;
+    CREATE TABLE sb_uuid (id uuid PRIMARY KEY, v int);
+    INSERT INTO sb_uuid SELECT md5(g::text)::uuid, g FROM generate_series(1, 2000) g;
+    CREATE TABLE sb_text (id text COLLATE \"C\" PRIMARY KEY, v int);
+    INSERT INTO sb_text SELECT md5(g::text), g FROM generate_series(1, 2000) g;
+    CREATE TABLE sb_varchar (id varchar(40) COLLATE \"C\" PRIMARY KEY, v int);
+    INSERT INTO sb_varchar SELECT (array['a', 'B', 'ab', 'é'])[g % 4 + 1] || g, g FROM generate_series(1, 2000) g;
+    CREATE TABLE sb_ts (id timestamp PRIMARY KEY, v int);
+    INSERT INTO sb_ts SELECT timestamp '2020-01-01' + g * interval '37 minutes', g FROM generate_series(1, 2000) g;
+    CREATE TABLE sb_composite (tenant text COLLATE \"C\", n int, v int, PRIMARY KEY (tenant, n));
+    INSERT INTO sb_composite SELECT 'tenant_' || (g % 5), g, g FROM generate_series(1, 2000) g;
+    CREATE TABLE sb_never_analyzed (id text COLLATE \"C\" PRIMARY KEY, v int) WITH (autovacuum_enabled = false);
+    INSERT INTO sb_never_analyzed SELECT md5(g::text), g FROM generate_series(1, 2000) g;
+    CREATE TABLE sb_empty (id text COLLATE \"C\" PRIMARY KEY, v int);
+    ANALYZE sb_int, sb_bigint, sb_numeric, sb_uuid, sb_text, sb_varchar, sb_ts, sb_composite, sb_empty;
+    CREATE PUBLICATION pg_split_bounds_pub FOR TABLE sb_int, sb_bigint, sb_numeric, sb_uuid, sb_text, sb_varchar, sb_ts, sb_composite, sb_never_analyzed, sb_empty;
+"
+
+statement ok
+create source pg_split_bounds_source with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    slot.name = 'pg_split_bounds_slot',
+    publication.name = 'pg_split_bounds_pub',
+    publication.create.enable = 'false'
+);
+
+statement ok
+create table sb_int (id int primary key, v int)
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150', backfill.as_even_splits = 'false')
+from pg_split_bounds_source table 'public.sb_int';
+
+statement ok
+create table sb_bigint (id bigint primary key, v int)
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150', backfill.as_even_splits = 'false')
+from pg_split_bounds_source table 'public.sb_bigint';
+
+statement ok
+create table sb_numeric (id numeric primary key, v int)
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150')
+from pg_split_bounds_source table 'public.sb_numeric';
+
+statement ok
+create table sb_uuid (id varchar primary key, v int)
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150')
+from pg_split_bounds_source table 'public.sb_uuid';
+
+statement ok
+create table sb_text (id varchar primary key, v int)
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150')
+from pg_split_bounds_source table 'public.sb_text';
+
+statement ok
+create table sb_varchar (id varchar primary key, v int)
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150')
+from pg_split_bounds_source table 'public.sb_varchar';
+
+statement ok
+create table sb_ts (id timestamp primary key, v int)
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150')
+from pg_split_bounds_source table 'public.sb_ts';
+
+statement ok
+create table sb_composite (tenant varchar, n int, v int, primary key (tenant, n))
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150')
+from pg_split_bounds_source table 'public.sb_composite';
+
+statement ok
+create table sb_empty (id varchar primary key, v int)
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150')
+from pg_split_bounds_source table 'public.sb_empty';
+
+# Never analyzed: the bounds come from a sample. Rows change during its backfill.
+statement ok
+set backfill_rate_limit = 300;
+
+statement ok
+set background_ddl = true;
+
+statement ok
+create table sb_never_analyzed (id varchar primary key, v int)
+with (backfill.parallelism = '3', backfill.num_rows_per_split = '150')
+from pg_split_bounds_source table 'public.sb_never_analyzed';
+
+statement ok
+set background_ddl = false;
+
+statement ok
+set backfill_rate_limit = default;
+
+system ok
+sleep 2 && PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    UPDATE sb_never_analyzed SET v = v + 10000;
+    DELETE FROM sb_never_analyzed WHERE v % 7 = 0;
+    INSERT INTO sb_never_analyzed SELECT 'new_' || g, 100000 + g FROM generate_series(1, 50) g;
+"
+
+statement ok
+wait;
+
+query TII
+select 'int', count(*), sum(v) from sb_int
+union all select 'bigint', count(*), sum(v) from sb_bigint
+union all select 'numeric', count(*), sum(v) from sb_numeric
+union all select 'uuid', count(*), sum(v) from sb_uuid
+union all select 'text', count(*), sum(v) from sb_text
+union all select 'varchar', count(*), sum(v) from sb_varchar
+union all select 'timestamp', count(*), sum(v) from sb_ts
+union all select 'composite', count(*), sum(v) from sb_composite
+union all select 'empty', count(*), coalesce(sum(v), 0) from sb_empty
+order by 1;
+----
+bigint 2000 2001000
+composite 2000 2001000
+empty 0 0
+int 2000 2001000
+numeric 2000 2001000
+text 2000 2001000
+timestamp 2000 2001000
+uuid 2000 2001000
+varchar 2000 2001000
+
+query II retry 30 backoff 2s
+select count(*), sum(v) from sb_never_analyzed;
+----
+1764 23856132
+
+# The keys read are the keys of Postgres (no conversion lost a distinct key).
+query I
+select count(distinct id) from sb_uuid where id like '%-%-%-%-%';
+----
+2000
+
+statement ok
+drop source pg_split_bounds_source cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -v ON_ERROR_STOP=1 -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_split_bounds_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'pg_split_bounds_slot';
+    DROP PUBLICATION IF EXISTS pg_split_bounds_pub;
+    DROP TABLE IF EXISTS sb_int, sb_bigint, sb_numeric, sb_uuid, sb_text, sb_varchar, sb_ts, sb_composite, sb_never_analyzed, sb_empty;
+"

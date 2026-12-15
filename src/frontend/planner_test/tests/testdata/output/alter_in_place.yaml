@@ -138,7 +138,7 @@
       HashJoin@f1 HashJoinDegreeLeft: table 6502 kept in place
       HashJoin@f1 HashJoinRight: table 6503 kept in place
       HashJoin@f1 HashJoinDegreeRight: table 6504 kept in place
-      HashAgg@f0/0 HashAggState: table 6500 kept in place
+      HashAgg@f0/0/0 HashAggState: table 6500 kept in place
       Materialize@f0 Materialize: table 6 kept in place
 - name: filter change inside the fragment of a join, verbose output with the new graph
   sql: |
@@ -233,18 +233,16 @@
     Refused because:
       Materialize@f0: the output of the job changes (operator changed): changing the output signature is not supported yet
     Fragments:
-      f0: split from fragment 5000: part recomputed, part kept
-      f1: kept as fragment 5001
-    Fragments in place replaced: 5000
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
     Recomputed zone:
+      StreamScan@f1: unchanged, rebuilt for HashAgg@f0/0/0 (output not stored)
+      HashAgg@f0/0/0: operator changed
+      Project@f0/0: operator changed
       Materialize@f0: operator changed
     Low cuts:
-      Materialize@f0 input 0 reads producer state table 5500 (HashAggState)
-    NoShuffle insertions:
-      below f0 input 0
-    Reused state tables:
-      StreamScan@f1 StreamScan: table 5501 kept in place
-      HashAgg@f0/0 HashAggState: table 5500 kept in place
+      StreamScan@f1 backfills table 4
 - name: refused, temporal filter in the recomputed zone
   sql: |
     create table t (k int, ts timestamptz);

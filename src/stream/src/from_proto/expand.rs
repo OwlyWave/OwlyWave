@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use risingwave_pb::stream_plan::ExpandNode;
+use risingwave_pb::stream_plan::stream_node::PbStreamKind;
 
 use super::*;
 use crate::executor::ExpandExecutor;
@@ -41,6 +42,23 @@ impl ExecutorBuilder for ExpandExecutorBuilder {
                     .collect_vec()
             })
             .collect_vec();
-        Ok((params.info, ExpandExecutor::new(input, column_subsets)).into())
+        let conditions = if node
+            .column_subsets
+            .iter()
+            .any(|subset| subset.condition_column.is_some())
+        {
+            node.column_subsets
+                .iter()
+                .map(|subset| subset.condition_column.map(|column| column as usize))
+                .collect_vec()
+        } else {
+            vec![]
+        };
+        let upsert = matches!(input.stream_kind(), PbStreamKind::Upsert);
+        Ok((
+            params.info,
+            ExpandExecutor::new_with_conditions(input, column_subsets, conditions, upsert),
+        )
+            .into())
     }
 }

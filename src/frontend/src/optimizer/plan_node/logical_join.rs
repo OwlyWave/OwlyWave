@@ -18,6 +18,10 @@ use std::ops::Deref;
 use fixedbitset::FixedBitSet;
 use itertools::{EitherOrBoth, Itertools};
 use pretty_xmlish::{Pretty, XmlNode};
+// planner/correctness-fixes
+use risingwave_common::types::DataType;
+// planner/locality-backfill-rules
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_expr::bail;
 use risingwave_pb::expr::expr_node::PbType;
 use risingwave_pb::plan_common::{AsOfJoinDesc, JoinType, PbAsOfJoinInequalityType};
@@ -40,11 +44,12 @@ use crate::optimizer::plan_node::stream_asof_join::StreamAsOfJoin;
 use crate::optimizer::plan_node::utils::IndicesDisplay;
 use crate::optimizer::plan_node::{
     BatchHashJoin, BatchLookupJoin, BatchNestedLoopJoin, ColumnPruningContext, EqJoinPredicate,
-    LogicalFilter, LogicalScan, PredicatePushdownContext, RewriteStreamContext,
+    LogicalFilter, LogicalScan, PlanTreeNodeUnary, PredicatePushdownContext, RewriteStreamContext,
     StreamDynamicFilter, StreamFilter, StreamTableScan, StreamTemporalJoin, ToStreamContext,
 };
 use crate::optimizer::plan_visitor::LogicalCardinalityExt;
 use crate::optimizer::property::{Distribution, RequiredDist};
+use crate::optimizer::rule::with_stream_key_without_constants;
 use crate::utils::{ColIndexMapping, ColIndexMappingRewriteExt, Condition, ConditionDisplay};
 
 /// `LogicalJoin` combines two relations according to some condition.
@@ -504,6 +509,554 @@ impl LogicalJoin {
         self.core.decompose()
     }
 
+    /// Fork (`streaming_broadcast_small_join_side`): whether this join of a streaming job is a
+    /// cross join (its equalities between the sides all compare the same constant, see
+    /// `remove_constant_equalities`) whose small side may be copied to every actor, and which side
+    /// that is (`true` for the right side). Only the side whose unmatched rows the join does not
+    /// output may be copied: the right side of an inner, left outer, left semi or left anti join,
+    /// the left side of an inner, right outer, right semi or right anti join. Never a full outer
+    /// join. The side must be small (`is_small_join_side`).
+    fn broadcast_small_side(&self) -> Option<bool> {
+        let ctx = self.ctx();
+        let config = ctx.session_ctx().config();
+        if !config.streaming_broadcast_small_join_side()
+            || ctx.is_stream_prune_baseline()
+            || self.should_be_temporal_join()
+        {
+            return None;
+        }
+        let max_proven_rows = config.streaming_broadcast_small_join_side_max_proven_rows();
+        let max_estimated_rows = config.streaming_broadcast_small_join_side_max_estimated_rows();
+        drop(config);
+        let without_constants = crate::optimizer::rule::remove_constant_equalities(self)?;
+        if !without_constants.eq_indexes().is_empty() {
+            return None;
+        }
+        let small = |side: &PlanRef| {
+            crate::optimizer::rule::is_small_join_side(side, max_proven_rows, max_estimated_rows)
+        };
+        match self.join_type() {
+            JoinType::Inner => {
+                if small(&self.right()) {
+                    Some(true)
+                } else if small(&self.left()) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            JoinType::LeftOuter | JoinType::LeftSemi | JoinType::LeftAnti => {
+                small(&self.right()).then_some(true)
+            }
+            JoinType::RightOuter | JoinType::RightSemi | JoinType::RightAnti => {
+                small(&self.left()).then_some(false)
+            }
+            JoinType::FullOuter
+            | JoinType::AsofInner
+            | JoinType::AsofLeftOuter
+            | JoinType::Unspecified => None,
+        }
+    }
+
+    /// Fork (`streaming_allow_cross_join`): this join of a streaming job, which has no equality
+    /// between its sides and would be refused (it is neither a dynamic filter nor a temporal
+    /// join), with a constant column `1` appended to each side and joined on their equality: the
+    /// plan of the same join written `ON 1 = 1`. The equality is `TRUE` for every pair of rows, so
+    /// the join is the same for every join type; its other conditions are kept. Sends a notice:
+    /// the state of the join keeps both inputs, and it runs in one actor unless its small side is
+    /// copied to every actor (`streaming_broadcast_small_join_side`).
+    fn with_constant_join_key_for_stream(&self) -> Option<Self> {
+        self.with_constant_join_key_for_stream_unless(true)
+    }
+
+    /// See [`Self::with_constant_join_key_for_stream`]; with `keep_dynamic_filter` false, also a
+    /// join that looks like a dynamic filter before the rewrite of its inputs (see the end of
+    /// `logical_rewrite_for_stream`).
+    fn with_constant_join_key_for_stream_unless(&self, keep_dynamic_filter: bool) -> Option<Self> {
+        use crate::optimizer::plan_node::LogicalProject;
+
+        let ctx = self.ctx();
+        if !ctx.session_ctx().config().streaming_allow_cross_join()
+            || !self.eq_indexes().is_empty()
+            || self.should_be_temporal_join()
+            || matches!(
+                self.join_type(),
+                JoinType::AsofInner | JoinType::AsofLeftOuter | JoinType::Unspecified
+            )
+            || self
+                .on()
+                .conjunctions
+                .iter()
+                .any(|cond| cond.count_nows() > 0)
+            || (keep_dynamic_filter && self.dynamic_filter_candidate(self.on()).is_some())
+        {
+            return None;
+        }
+        let (left, right, on, join_type, output_indices) = self.clone().decompose();
+        let left_len = left.schema().len();
+        let right_len = right.schema().len();
+        // An uncorrelated semi or anti join (its condition reads no column of the side it tests):
+        // that side is replaced by a gate of at most one row, which tells whether it has rows.
+        if let Some(gated) = self.with_existence_gate_if_uncorrelated() {
+            gated.warn_cross_join(true);
+            return Some(gated);
+        }
+        let with_one = |side: PlanRef| -> PlanRef {
+            let mut exprs: Vec<ExprImpl> = (0..side.schema().len())
+                .map(|column| InputRef::new(column, side.schema()[column].data_type()).into())
+                .collect();
+            exprs.push(ExprImpl::literal_int(1));
+            LogicalProject::new(side, exprs).into()
+        };
+        let (mut on, output_indices) =
+            shift_for_appended_columns(on, output_indices, join_type, left_len, right_len);
+        on.conjunctions.push(
+            crate::expr::FunctionCall::new(
+                ExprType::Equal,
+                vec![
+                    InputRef::new(left_len, DataType::Int32).into(),
+                    InputRef::new(left_len + 1 + right_len, DataType::Int32).into(),
+                ],
+            )
+            .ok()?
+            .into(),
+        );
+        let keyed = Self::with_output_indices(
+            with_one(left),
+            with_one(right),
+            join_type,
+            on,
+            output_indices,
+        );
+        keyed.warn_cross_join(false);
+        Some(keyed)
+    }
+
+    /// Fork (`streaming_broadcast_small_join_side`): this semi or anti join of a streaming job with
+    /// an existence gate (see [`Self::with_existence_gate_if_uncorrelated`]) when its equalities
+    /// all compare the same constant on both sides (`WHERE EXISTS (SELECT 1 FROM t WHERE t.v =
+    /// o.one)` with `1 AS one` on the outer side and `t.v = 1` below), the rest of its condition
+    /// reads the outer side only, and the gate is copied to every actor. Planned as it is, such a
+    /// join is a hash join on the constant: every outer row goes to one actor, and its state holds
+    /// every row of `t`. A semi or anti join without any equality is the case of
+    /// `streaming_allow_cross_join` (see [`Self::with_constant_join_key_for_stream`]).
+    fn with_existence_gate_for_broadcast(&self) -> Option<Self> {
+        let ctx = self.ctx();
+        if !ctx
+            .session_ctx()
+            .config()
+            .streaming_broadcast_small_join_side()
+            || ctx.is_stream_prune_baseline()
+            || self.eq_indexes().is_empty()
+            || self.should_be_temporal_join()
+            || self
+                .on()
+                .conjunctions
+                .iter()
+                .any(|cond| cond.count_nows() > 0)
+        {
+            return None;
+        }
+        let gated = self.with_existence_gate_if_uncorrelated()?;
+        gated.broadcast_small_side().is_some().then_some(gated)
+    }
+
+    /// Fork (`streaming_exists_gate_dynamic_filter`): this left semi or anti join of a streaming
+    /// job as a left semi join on the count of the rows of its right side, planned as a dynamic
+    /// filter, when its condition reads no column of the right side (an uncorrelated `[NOT]
+    /// EXISTS`, possibly with its correlation fixed to the same constant on both sides, see
+    /// `remove_constant_equalities`):
+    ///
+    /// - the left side gets a constant column `1::bigint`, the right side is replaced by
+    ///   `count(*)` (an aggregation without group key: always one row);
+    /// - `EXISTS` keeps the left rows with `1 <= count`, `NOT EXISTS` those with `1 > count`
+    ///   (`count = 0`);
+    /// - the rest of the condition of a semi join, which reads the left side only, filters the
+    ///   left side first (a left row matches exactly when it holds and the right side has rows).
+    ///   An anti join keeps a row whose condition does not hold even when the right side has
+    ///   rows: it is rewritten only without other condition.
+    ///
+    /// The dynamic filter copies the count to every actor of the left side, which keeps its
+    /// distribution, and keeps the left rows in its state: when the count crosses 1 it emits
+    /// (or retracts) every row kept, as the join on a gate did, and other changes of the count
+    /// select no row.
+    fn with_dynamic_filter_gate_for_stream(&self) -> Option<Self> {
+        use crate::optimizer::plan_node::LogicalProject;
+        use crate::optimizer::plan_node::generic::{Agg, PlanAggCall};
+
+        let ctx = self.ctx();
+        if !ctx
+            .session_ctx()
+            .config()
+            .streaming_exists_gate_dynamic_filter()
+            || ctx.is_stream_prune_baseline()
+            || !matches!(self.join_type(), JoinType::LeftSemi | JoinType::LeftAnti)
+            || self.should_be_temporal_join()
+            || self
+                .on()
+                .conjunctions
+                .iter()
+                .any(|cond| cond.count_nows() > 0)
+        {
+            return None;
+        }
+        let without_constants;
+        let join = if self.eq_indexes().is_empty() {
+            self
+        } else {
+            without_constants = crate::optimizer::rule::remove_constant_equalities(self)?;
+            if !without_constants.eq_indexes().is_empty() {
+                return None;
+            }
+            &without_constants
+        };
+        let left_len = join.left().schema().len();
+        let right_len = join.right().schema().len();
+        let reads_right = join
+            .on()
+            .collect_input_refs(left_len + right_len)
+            .ones()
+            .any(|column| column >= left_len);
+        if reads_right {
+            return None;
+        }
+        let (left, right, on, join_type, output_indices) = join.clone().decompose();
+        let left = if on.always_true() {
+            left
+        } else if join_type == JoinType::LeftSemi {
+            LogicalFilter::create(left, on)
+        } else {
+            return None;
+        };
+        let mut exprs: Vec<ExprImpl> = (0..left_len)
+            .map(|column| InputRef::new(column, left.schema()[column].data_type()).into())
+            .collect();
+        exprs.push(ExprImpl::literal_bigint(1));
+        let left: PlanRef = LogicalProject::new(left, exprs).into();
+        let count: PlanRef =
+            Agg::new(vec![PlanAggCall::count_star()], Vec::new().into(), right).into();
+        let comparison = if join_type == JoinType::LeftSemi {
+            ExprType::LessThanOrEqual
+        } else {
+            ExprType::GreaterThan
+        };
+        let on = Condition::with_expr(
+            crate::expr::FunctionCall::new_unchecked(
+                comparison,
+                vec![
+                    InputRef::new(left_len, DataType::Int64).into(),
+                    InputRef::new(left_len + 1, DataType::Int64).into(),
+                ],
+                DataType::Boolean,
+            )
+            .into(),
+        );
+        // The output of a semi or anti join holds columns of its left side, at their index.
+        let gated = Self::with_output_indices(left, count, JoinType::LeftSemi, on, output_indices);
+        gated.dynamic_filter_candidate(gated.on())?;
+        Some(gated)
+    }
+
+    /// Fork (`streaming_allow_cross_join`): the notice sent when a join without equality is
+    /// planned on a constant key (`self`, the keyed join): its state and the actors it runs in.
+    fn warn_cross_join(&self, gated: bool) {
+        let join_type = self.join_type();
+        let how = match self.broadcast_small_side() {
+            Some(true) => "its right side, small, is copied to every actor",
+            Some(false) => "its left side, small, is copied to every actor",
+            None => {
+                "it runs in a single actor (no side may be copied to every actor with \
+                 streaming_broadcast_small_join_side)"
+            }
+        };
+        let message = if gated {
+            format!(
+                "The streaming job contains an uncorrelated {join_type:?} join (EXISTS or NOT \
+                 EXISTS without reference to the outer row), planned as a join on a constant key \
+                 with a one-row gate that tells whether the subquery has rows: its state keeps \
+                 the outer rows, and {how}."
+            )
+        } else {
+            format!(
+                "The streaming job contains a {join_type:?} join without equality between its \
+                 sides (a cross join), planned as a join on a constant key: its state keeps both \
+                 inputs, and {how}."
+            )
+        };
+        self.ctx().warn_to_user(message);
+    }
+
+    /// Fork (`streaming_allow_cross_join`, `streaming_broadcast_small_join_side`,
+    /// `batch_broadcast_cross_join`): this join with an existence gate (see
+    /// [`Self::with_existence_gate`]) when it is a semi or anti join without equality whose
+    /// condition reads no column of the side it tests, else `None`.
+    ///
+    /// The equalities whose operands hold the same non-`NULL` constant in every row of their sides
+    /// (see `remove_constant_equalities`) are `TRUE` for every pair of rows and are removed first:
+    /// `l.one = t.v` with `1 AS one` on the outer side and `t` filtered by `t.v = 1` (an `EXISTS`
+    /// whose correlation is fixed to a constant on both sides) is uncorrelated too. Any other
+    /// equality keeps the join as it is.
+    pub(crate) fn with_existence_gate_if_uncorrelated(&self) -> Option<Self> {
+        let tested_right = match self.join_type() {
+            JoinType::LeftSemi | JoinType::LeftAnti => true,
+            JoinType::RightSemi | JoinType::RightAnti => false,
+            _ => return None,
+        };
+        let without_constants;
+        let join = if self.eq_indexes().is_empty() {
+            self
+        } else {
+            without_constants = crate::optimizer::rule::remove_constant_equalities(self)?;
+            if !without_constants.eq_indexes().is_empty() {
+                return None;
+            }
+            &without_constants
+        };
+        let left_len = join.left().schema().len();
+        let right_len = join.right().schema().len();
+        let tested = if tested_right {
+            left_len..left_len + right_len
+        } else {
+            0..left_len
+        };
+        let uncorrelated = join
+            .on()
+            .collect_input_refs(left_len + right_len)
+            .ones()
+            .all(|column| !tested.contains(&column));
+        if !uncorrelated {
+            return None;
+        }
+        // A side of at most one row (a gate among others) is its own gate: none is added, which
+        // also keeps the rewrite from applying to its own result.
+        let tested_side = if tested_right {
+            join.right()
+        } else {
+            join.left()
+        };
+        if crate::optimizer::rule::row_bound::row_count_upper_bound(&tested_side)
+            .is_some_and(|rows| rows <= 1)
+        {
+            return None;
+        }
+        let (left, right, on, join_type, output_indices) = join.clone().decompose();
+        Some(Self::with_existence_gate(
+            left,
+            right,
+            on,
+            join_type,
+            output_indices,
+            tested_right,
+        ))
+    }
+
+    /// Fork (`streaming_allow_cross_join`): an uncorrelated semi or anti join, whose condition
+    /// reads no column of the side it tests (`WHERE [NOT] EXISTS (SELECT ... FROM t)`), joined
+    /// with a gate instead of that side: the gate is `SELECT 1 FROM (SELECT count(*) AS c FROM t)
+    /// WHERE c > 0`, one row when `t` has rows, none when it is empty. The other side gets a
+    /// constant column `1` and the join is on the equality of the two constants, with its
+    /// condition unchanged. The join keeps the same rows: a row of the other side has a match in
+    /// `t` (its condition holds and `t` has rows) exactly when it has one in the gate.
+    ///
+    /// The gate holds no row of `t` (the count is a value), changes only when `t` becomes empty or
+    /// non-empty (the projection of the constant drops the updates of the count, see
+    /// `Project::likely_produces_noop_updates`), and has at most one row and an empty stream key:
+    /// `streaming_broadcast_small_join_side` copies it to every actor and keys the join by the
+    /// other side alone. The join still keeps the rows of the other side, which it emits or
+    /// retracts when the gate changes.
+    fn with_existence_gate(
+        left: PlanRef,
+        right: PlanRef,
+        on: Condition,
+        join_type: JoinType,
+        output_indices: Vec<usize>,
+        tested_right: bool,
+    ) -> Self {
+        use crate::optimizer::plan_node::LogicalProject;
+        use crate::optimizer::plan_node::generic::{Agg, PlanAggCall};
+
+        let gate = |tested: PlanRef| -> PlanRef {
+            let count: PlanRef =
+                Agg::new(vec![PlanAggCall::count_star()], Vec::new().into(), tested).into();
+            let non_empty = LogicalFilter::create_with_expr(
+                count,
+                crate::expr::FunctionCall::new_unchecked(
+                    ExprType::GreaterThan,
+                    vec![
+                        InputRef::new(0, DataType::Int64).into(),
+                        ExprImpl::literal_bigint(0),
+                    ],
+                    DataType::Boolean,
+                )
+                .into(),
+            );
+            LogicalProject::new(non_empty, vec![ExprImpl::literal_int(1)]).into()
+        };
+        let with_one = |side: PlanRef| -> PlanRef {
+            let mut exprs: Vec<ExprImpl> = (0..side.schema().len())
+                .map(|column| InputRef::new(column, side.schema()[column].data_type()).into())
+                .collect();
+            exprs.push(ExprImpl::literal_int(1));
+            LogicalProject::new(side, exprs).into()
+        };
+        let left_len = left.schema().len();
+        let right_len = right.schema().len();
+        let (new_left, new_right, mut on) = if tested_right {
+            // The condition reads the left side only, whose columns keep their index.
+            (with_one(left), gate(right), on)
+        } else {
+            // The condition reads the right side only, whose columns move to after the gate.
+            let mut mapping = ColIndexMapping::new(
+                (0..left_len + right_len)
+                    .map(|column| (column >= left_len).then(|| column - left_len + 1))
+                    .collect(),
+                1 + right_len + 1,
+            );
+            (gate(left), with_one(right), on.rewrite_expr(&mut mapping))
+        };
+        let (gate_index, one_index) = if tested_right {
+            (left_len + 1, left_len)
+        } else {
+            (0, 1 + right_len)
+        };
+        on.conjunctions.push(
+            crate::expr::FunctionCall::new_unchecked(
+                ExprType::Equal,
+                vec![
+                    InputRef::new(one_index, DataType::Int32).into(),
+                    InputRef::new(gate_index, DataType::Int32).into(),
+                ],
+                DataType::Boolean,
+            )
+            .into(),
+        );
+        // The output of a semi or anti join holds the columns of its kept side, at their index.
+        Self::with_output_indices(new_left, new_right, join_type, on, output_indices)
+    }
+
+    /// Fork (`streaming_broadcast_small_join_side`): this cross join, whose inputs are rewritten
+    /// for streaming, joined on a salt instead of its equalities on a constant (see
+    /// [`generic::BroadcastSalt`]):
+    ///
+    /// - the large side gets a last column `rw_vnode(n, <its stream key>)::bigint`, with `n` the
+    ///   number of virtual nodes of the job (`streaming_max_parallelism`);
+    /// - the small side is copied `n` times (`ProjectSet` of `generate_series(0, n - 1)`) and gets
+    ///   the number of the copy, `0..n` (its `projected_row_id`, or the value of the series when
+    ///   that is the stream key of the `ProjectSet`), as its last column;
+    /// - the condition is the one of the join without its equalities on a constant (always `TRUE`)
+    ///   and with `salt = <number of the copy>`.
+    ///
+    /// `None` if the join is not a cross join any more, or the large side has an empty stream key
+    /// (at most one row: nothing to spread).
+    fn with_broadcast_salt(&self, small_side_is_right: bool) -> Option<Self> {
+        use crate::expr::{FunctionCall, TableFunction, TableFunctionType};
+        use crate::optimizer::plan_node::{LogicalProject, LogicalProjectSet};
+
+        let without_constants = crate::optimizer::rule::remove_constant_equalities(self)?;
+        if !without_constants.eq_indexes().is_empty() {
+            return None;
+        }
+        let (left, right, on, join_type, output_indices) = without_constants.decompose();
+        let left_len = left.schema().len();
+        let right_len = right.schema().len();
+        let (large, small) = if small_side_is_right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let large_key = large.stream_key()?.to_vec();
+        if large_key.is_empty() {
+            return None;
+        }
+        let copies = self
+            .ctx()
+            .session_ctx()
+            .config()
+            .streaming_max_parallelism();
+        let copies = i32::try_from(copies).ok()?;
+
+        // The large side and its salt.
+        let large_len = large.schema().len();
+        let mut salt_args = vec![ExprImpl::literal_int(copies)];
+        salt_args.extend(
+            large_key
+                .iter()
+                .map(|&column| InputRef::new(column, large.schema()[column].data_type()).into()),
+        );
+        let salt: ExprImpl = FunctionCall::new(ExprType::VnodeUser, salt_args)
+            .ok()?
+            .into();
+        let salt = salt.cast_implicit(&DataType::Int64).ok()?;
+        let mut exprs: Vec<ExprImpl> = (0..large_len)
+            .map(|column| InputRef::new(column, large.schema()[column].data_type()).into())
+            .collect();
+        exprs.push(salt);
+        let large_salted: PlanRef = LogicalProject::new(large, exprs).into();
+
+        // The copies of the small side, with the number of the copy last.
+        let small_len = small.schema().len();
+        let single_key = crate::optimizer::rule::has_single_stream_key(&small);
+        let mut select_list: Vec<ExprImpl> = (0..small_len)
+            .map(|column| InputRef::new(column, small.schema()[column].data_type()).into())
+            .collect();
+        let series = TableFunction::new(
+            TableFunctionType::GenerateSeries,
+            vec![
+                ExprImpl::literal_bigint(0),
+                ExprImpl::literal_bigint(i64::from(copies) - 1),
+            ],
+        )
+        .ok()?;
+        select_list.push(series.into());
+        let project_set: PlanRef = LogicalProjectSet::new(small.clone(), select_list).into();
+        // The first column of a `ProjectSet` is its `projected_row_id`, the last one the value of
+        // the series: both are the number of the copy. The one in the stream key of the
+        // `ProjectSet` is kept (the value with `streaming_project_set_element_key`).
+        let copy_column = if project_set
+            .stream_key()
+            .is_some_and(|key| key.contains(&(small_len + 1)))
+        {
+            small_len + 1
+        } else {
+            0
+        };
+        let mut exprs: Vec<ExprImpl> = (0..small_len)
+            .map(|column| InputRef::new(column + 1, small.schema()[column].data_type()).into())
+            .collect();
+        exprs.push(InputRef::new(copy_column, DataType::Int64).into());
+        let small_copied: PlanRef = LogicalProject::new(project_set, exprs).into();
+
+        let (mut on, output_indices) =
+            shift_for_appended_columns(on, output_indices, join_type, left_len, right_len);
+        let (salt_index, copy_index) = if small_side_is_right {
+            (left_len, left_len + 1 + right_len)
+        } else {
+            (left_len + 1 + right_len, left_len)
+        };
+        on.conjunctions.push(
+            FunctionCall::new(
+                ExprType::Equal,
+                vec![
+                    InputRef::new(salt_index, DataType::Int64).into(),
+                    InputRef::new(copy_index, DataType::Int64).into(),
+                ],
+            )
+            .ok()?
+            .into(),
+        );
+        let (new_left, new_right) = if small_side_is_right {
+            (large_salted, small_copied)
+        } else {
+            (small_copied, large_salted)
+        };
+        let mut core = generic::Join::new(new_left, new_right, on, join_type, output_indices);
+        core.broadcast_salt = Some(generic::BroadcastSalt {
+            small_side_is_right,
+            small_side_single_key: single_key,
+        });
+        Some(Self::with_core(core))
+    }
+
     fn dynamic_filter_candidate(&self, predicate: &Condition) -> Option<(usize, PbType)> {
         // Dynamic filter only supports `Inner`/`LeftSemi`.
         if !matches!(self.join_type(), JoinType::Inner | JoinType::LeftSemi) {
@@ -553,6 +1106,222 @@ impl LogicalJoin {
         self.right().as_logical_now().is_some()
             && self.dynamic_filter_candidate(self.on()).is_some()
     }
+
+    /// `locality_backfill_through_joins`: whether the output of this join has the locality of the
+    /// output `columns` once `logical_rewrite_for_stream` has enforced the locality of the join
+    /// key on its inputs (on the left input only for a temporal join, whose right side is looked
+    /// up and never drives the output).
+    ///
+    /// The inputs are distributed by the whole join key and deliver their rows vnode by vnode in
+    /// the order of the join key, so the join emits its rows in that order too: when the left rows
+    /// of a key value arrive, and when the right ones do. The consumer that asks for `columns`
+    /// keeps its state in the order of `columns`: the join gives it the same locality as a
+    /// locality provider when `columns` start with the join key, column by column in the order of
+    /// the key. Columns after the key only refine the groups inside a run of one key value. A
+    /// strict part of a multi-column key is not enough (the rows of one of its values are spread
+    /// over every vnode), nor are columns that only determine the key (a unique key of a side):
+    /// their groups are contiguous but arrive in the order of the join key, not in their own
+    /// order, and the consumer then writes its state at random (measured slower than with a
+    /// provider).
+    ///
+    /// A column gives a key column when it is that column, the key column of the other side (both
+    /// are equal on the matched rows), or a column of the same side equal to it (each determines
+    /// the other, e.g. made equal by a join below). A row whose side is padded with `NULL`s is
+    /// ordered by the columns of its other side alone: they must start with the key, or be absent
+    /// from `columns` (all the padded rows then fall into one group).
+    fn provides_join_key_locality(&self, columns: &[usize]) -> bool {
+        #[derive(Clone, Copy)]
+        enum Side {
+            Left(usize),
+            Right(usize),
+        }
+
+        let eq_indexes = self.eq_indexes();
+        if columns.is_empty() || eq_indexes.is_empty() {
+            return false;
+        }
+        let o2i = self.core.o2i_col_mapping();
+        let i2l = self.core.i2l_col_mapping();
+        let i2r = self.core.i2r_col_mapping();
+        let mut cols = vec![];
+        for &col in columns {
+            let Some(internal) = o2i.try_map(col) else {
+                return false;
+            };
+            if let Some(left_col) = i2l.try_map(internal) {
+                cols.push(Side::Left(left_col));
+            } else if let Some(right_col) = i2r.try_map(internal) {
+                cols.push(Side::Right(right_col));
+            } else {
+                return false;
+            }
+        }
+
+        // Whether two columns of one side are equal: the same column, two constant columns, or
+        // columns made equal below (see `columns_equal`). Two columns that only determine each
+        // other are not equal (a key and an injective function of it, two unique keys).
+        let equal_in = |side: &PlanRef| {
+            let len = side.schema().len();
+            let side = side.clone();
+            let fd = side.functional_dependency().clone();
+            move |a: usize, b: usize| {
+                let mut both = FixedBitSet::with_capacity(len);
+                both.insert(a);
+                both.insert(b);
+                a == b
+                    || fd.is_determined_by(&FixedBitSet::with_capacity(len), &both)
+                    || columns_equal(&side, a, b)
+            }
+        };
+        let left_equal = equal_in(&self.left());
+        let right_equal = equal_in(&self.right());
+        // Whether `cols` start with the join key, taking key columns from the allowed sides.
+        let starts_with_key = |cols: &[Side], use_left: bool, use_right: bool| {
+            cols.len() >= eq_indexes.len()
+                && eq_indexes
+                    .iter()
+                    .zip_eq_fast(&cols[..eq_indexes.len()])
+                    .all(|(&(l, r), col)| match *col {
+                        Side::Left(c) => use_left && left_equal(c, l),
+                        Side::Right(c) => use_right && right_equal(c, r),
+                    })
+        };
+        let left_only = cols
+            .iter()
+            .filter(|col| matches!(col, Side::Left(_)))
+            .copied()
+            .collect_vec();
+        let right_only = cols
+            .iter()
+            .filter(|col| matches!(col, Side::Right(_)))
+            .copied()
+            .collect_vec();
+        let matched_rows = starts_with_key(&cols, true, true);
+        // Rows whose right side is padded with `NULL`s, and those whose left side is.
+        let right_padded_rows = left_only.is_empty() || starts_with_key(&left_only, true, false);
+        let left_padded_rows = right_only.is_empty() || starts_with_key(&right_only, false, true);
+        match self.join_type() {
+            JoinType::Inner | JoinType::AsofInner => matched_rows,
+            JoinType::LeftOuter | JoinType::AsofLeftOuter => matched_rows && right_padded_rows,
+            JoinType::RightOuter => matched_rows && left_padded_rows,
+            JoinType::FullOuter => matched_rows && right_padded_rows && left_padded_rows,
+            JoinType::LeftSemi | JoinType::LeftAnti => starts_with_key(&cols, true, false),
+            JoinType::RightSemi | JoinType::RightAnti => starts_with_key(&cols, false, true),
+            JoinType::Unspecified => false,
+        }
+    }
+}
+
+// planner/locality-backfill-rules
+/// Whether two output columns of a logical plan hold the same value in every row: the same column
+/// through projections, shares, filters, top-n, dedup, over windows and the group key of an
+/// aggregation; an equality of a filter, or of the condition of an inner join between its sides;
+/// equal in every branch of a union.
+fn columns_equal(plan: &PlanRef, a: usize, b: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    let is_eq = |expr: &ExprImpl, a: usize, b: usize| {
+        expr.as_eq_cond().is_some_and(|(x, y)| {
+            (x.index() == a && y.index() == b) || (x.index() == b && y.index() == a)
+        })
+    };
+    if let Some(project) = plan.as_logical_project() {
+        let exprs = project.exprs();
+        return match (exprs[a].as_input_ref(), exprs[b].as_input_ref()) {
+            (Some(x), Some(y)) => columns_equal(&project.input(), x.index(), y.index()),
+            _ => false,
+        };
+    }
+    if let Some(filter) = plan.as_logical_filter() {
+        return filter
+            .predicate()
+            .conjunctions
+            .iter()
+            .any(|conjunct| is_eq(conjunct, a, b))
+            || columns_equal(&filter.input(), a, b);
+    }
+    if let Some(agg) = plan.as_logical_agg() {
+        let group_key: Vec<usize> = agg.group_key().indices().collect();
+        return match (group_key.get(a), group_key.get(b)) {
+            (Some(&x), Some(&y)) => columns_equal(&agg.input(), x, y),
+            _ => false,
+        };
+    }
+    if let Some(join) = plan.as_logical_join() {
+        let core = join.core();
+        let o2i = core.o2i_col_mapping();
+        let (Some(x), Some(y)) = (o2i.try_map(a), o2i.try_map(b)) else {
+            return false;
+        };
+        let (i2l, i2r) = (core.i2l_col_mapping(), core.i2r_col_mapping());
+        let inner = join.join_type() == JoinType::Inner;
+        let left_kept = matches!(
+            join.join_type(),
+            JoinType::Inner | JoinType::LeftOuter | JoinType::LeftSemi | JoinType::LeftAnti
+        );
+        let right_kept = matches!(
+            join.join_type(),
+            JoinType::Inner | JoinType::RightOuter | JoinType::RightSemi | JoinType::RightAnti
+        );
+        if inner && join.on().conjunctions.iter().any(|c| is_eq(c, x, y)) {
+            return true;
+        }
+        if left_kept && let (Some(l1), Some(l2)) = (i2l.try_map(x), i2l.try_map(y)) {
+            return columns_equal(&join.left(), l1, l2);
+        }
+        if right_kept && let (Some(r1), Some(r2)) = (i2r.try_map(x), i2r.try_map(y)) {
+            return columns_equal(&join.right(), r1, r2);
+        }
+        return false;
+    }
+    if plan.as_logical_union().is_some() {
+        return plan.inputs().iter().all(|input| columns_equal(input, a, b));
+    }
+    if plan.as_logical_share().is_some()
+        || plan.as_logical_top_n().is_some()
+        || plan.as_logical_limit().is_some()
+        || plan.as_logical_dedup().is_some()
+        || plan.as_logical_locality_provider().is_some()
+        || (plan.as_logical_over_window().is_some() && a.max(b) < plan.inputs()[0].schema().len())
+    {
+        return columns_equal(&plan.inputs()[0], a, b);
+    }
+    false
+}
+
+// planner/broadcast-small-join-side-and-cross-joins
+/// Fork: the condition and the output indices of a join once one column is appended to each of its
+/// sides (a column of the right side moves by one). The output of a semi or anti join only holds
+/// the columns of one side, at their index: it does not move.
+fn shift_for_appended_columns(
+    on: Condition,
+    output_indices: Vec<usize>,
+    join_type: JoinType,
+    left_len: usize,
+    right_len: usize,
+) -> (Condition, Vec<usize>) {
+    let shift = |column: usize| {
+        if column < left_len {
+            column
+        } else {
+            column + 1
+        }
+    };
+    let mut mapping = ColIndexMapping::new(
+        (0..left_len + right_len)
+            .map(|column| Some(shift(column)))
+            .collect(),
+        left_len + right_len + 2,
+    );
+    let on = on.rewrite_expr(&mut mapping);
+    let output_indices = match join_type {
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightSemi | JoinType::RightAnti => {
+            output_indices
+        }
+        _ => output_indices.into_iter().map(shift).collect(),
+    };
+    (on, output_indices)
 }
 
 impl PlanTreeNodeBinary<Logical> for LogicalJoin {
@@ -730,6 +1499,10 @@ impl ExprVisitable for LogicalJoin {
 /// 4. We then rewrite the `ExprImpl`, by replacing `InputRef` column indices with the equivalent in
 ///    the other side.
 ///
+/// Two equal values are not always indistinguishable: `1.0 = 1.00` for `numeric` but their texts
+/// differ, `-0.0 = 0.0` for floats, `'1 day' = '24 hours'` for intervals. The predicate must give
+/// the same result on both sides of the equalities, see [`respects_column_equality`].
+///
 /// # Arguments
 ///
 /// Suppose we derive a predicate from the left side to be pushed to the right side.
@@ -741,7 +1514,7 @@ fn derive_predicate_from_eq_condition(
     col_num: usize,
     expr_is_left: bool,
 ) -> Option<ExprImpl> {
-    if expr.is_impure() {
+    if expr.is_impure() || !respects_column_equality(expr) {
         return None;
     }
     let eq_indices = eq_condition
@@ -790,6 +1563,94 @@ fn derive_predicate_from_eq_condition(
         }
         .rewrite_expr(expr.clone()),
     )
+}
+
+/// Whether two equal values of this type are indistinguishable: any expression gives the same
+/// result for both. Integers, booleans, strings and byte strings (compared byte by byte), dates,
+/// times and timestamps (one representation per instant, the time zone of `timestamptz` only
+/// changes its text, the same way for both). Not `numeric` (`1.0 = 1.00`), floats (`-0.0 = 0.0`),
+/// `interval` (`'1 day' = '24 hours'`), `jsonb` (the numbers `1` and `1.0`), nor the composite
+/// types, whose fields may be of these types.
+fn equal_values_are_identical(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Int256
+            | DataType::Serial
+            | DataType::Varchar
+            | DataType::Bytea
+            | DataType::Date
+            | DataType::Time
+            | DataType::Timestamp
+            | DataType::Timestamptz
+    )
+}
+
+/// Whether the order of this type agrees with its equality, so that two equal values compare the
+/// same way with any value, though they may differ otherwise: `numeric`, floats (`NaN` equals
+/// `NaN` and is greater than any number) and `interval` (compared by their length).
+fn order_agrees_with_equality(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Decimal | DataType::Float32 | DataType::Float64 | DataType::Interval
+    )
+}
+
+/// Whether `expr` gives the same result for any two rows whose columns are pairwise equal, so that
+/// a predicate on one side of the equalities of a join holds on the other side too. A column of a
+/// type whose equal values are identical can be used in any way; any column can be tested for
+/// `NULL`; a column of a type whose order agrees with its equality can be compared with values
+/// that do not depend on any column. Anything else, such as `x::varchar = '1.0'` on a `numeric`,
+/// does not respect the equality. Shared with `TransitivePredicateRule`.
+pub(crate) fn respects_column_equality(expr: &ExprImpl) -> bool {
+    let ordered_column = |expr: &ExprImpl| {
+        expr.as_input_ref()
+            .is_some_and(|input_ref| order_agrees_with_equality(&input_ref.return_type()))
+    };
+    match expr {
+        ExprImpl::InputRef(input_ref) => equal_values_are_identical(&input_ref.return_type()),
+        ExprImpl::FunctionCall(call) => {
+            let inputs = call.inputs();
+            let compared = match call.func_type() {
+                ExprType::IsNull | ExprType::IsNotNull => {
+                    inputs.len() == 1 && inputs[0].as_input_ref().is_some()
+                }
+                ExprType::Equal
+                | ExprType::NotEqual
+                | ExprType::LessThan
+                | ExprType::LessThanOrEqual
+                | ExprType::GreaterThan
+                | ExprType::GreaterThanOrEqual
+                | ExprType::IsDistinctFrom
+                | ExprType::IsNotDistinctFrom => {
+                    inputs.len() == 2
+                        && ((ordered_column(&inputs[0]) && !inputs[1].has_input_ref())
+                            || (ordered_column(&inputs[1]) && !inputs[0].has_input_ref()))
+                }
+                ExprType::In => {
+                    !inputs.is_empty()
+                        && ordered_column(&inputs[0])
+                        && inputs[1..].iter().all(|input| !input.has_input_ref())
+                }
+                _ => false,
+            };
+            compared || inputs.iter().all(respects_column_equality)
+        }
+        _ => {
+            struct AllIdentical(bool);
+            impl ExprVisitor for AllIdentical {
+                fn visit_input_ref(&mut self, input_ref: &InputRef) {
+                    self.0 &= equal_values_are_identical(&input_ref.return_type());
+                }
+            }
+            let mut visitor = AllIdentical(true);
+            visitor.visit_expr(expr);
+            visitor.0
+        }
+    }
 }
 
 /// Rewrite the join predicate and all columns referred to the scan side need to rewrite.
@@ -850,14 +1711,27 @@ impl PredicatePushdown for LogicalJoin {
         predicate: Condition,
         ctx: &mut PredicatePushdownContext,
     ) -> PlanRef {
-        // rewrite output col referencing indices as internal cols
-        let mut predicate = {
-            let mut mapping = self.core.o2i_col_mapping();
-            predicate.rewrite_expr(&mut mapping)
-        };
-
         let left_col_num = self.left().schema().len();
         let right_col_num = self.right().schema().len();
+        // The internal columns of a right semi or anti join are its right columns alone, numbered
+        // from 0, while the functions below split a predicate over the left columns followed by
+        // the right ones: shift its columns after the left ones (and back at the end).
+        let right_only_offset = match self.join_type() {
+            JoinType::RightSemi | JoinType::RightAnti => left_col_num,
+            _ => 0,
+        };
+
+        // rewrite output col referencing indices as internal cols
+        let mut predicate = {
+            let mut mapping = ColIndexMapping::new(
+                self.output_indices()
+                    .iter()
+                    .map(|i| Some(i + right_only_offset))
+                    .collect(),
+                self.core.internal_column_num() + right_only_offset,
+            );
+            predicate.rewrite_expr(&mut mapping)
+        };
         let join_type = LogicalJoin::simplify_outer(&predicate, left_col_num, self.join_type());
 
         let push_down_temporal_predicate = self.temporal_join_on().is_none();
@@ -939,6 +1813,13 @@ impl PredicatePushdown for LogicalJoin {
             self.output_indices().clone(),
         );
 
+        if right_only_offset > 0 {
+            let mut mapping = ColIndexMapping::with_shift_offset(
+                left_col_num + right_col_num,
+                -(right_only_offset as isize),
+            );
+            predicate = predicate.rewrite_expr(&mut mapping);
+        }
         let mut mapping = self.core.i2o_col_mapping();
         predicate = predicate.rewrite_expr(&mut mapping);
         LogicalFilter::create(new_join.into(), predicate)
@@ -1636,14 +2517,74 @@ impl ToBatch for LogicalJoin {
             )
             .into())
         } else {
+            // `batch_broadcast_cross_join`: whether the left side is small enough to be copied
+            // to every task of the right side.
+            let broadcast_left = config.batch_broadcast_cross_join()
+                && crate::optimizer::rule::may_broadcast_side(&self.left());
             // Convert to Nested-loop Join for non-equal joins
-            Ok(BatchNestedLoopJoin::new(batch_join).into())
+            Ok(BatchNestedLoopJoin::new(batch_join)
+                .with_broadcast_left(broadcast_left)
+                .into())
         }
     }
 }
 
 impl ToStream for LogicalJoin {
     fn to_stream(
+        &self,
+        ctx: &mut ToStreamContext,
+    ) -> Result<crate::optimizer::plan_node::StreamPlanRef> {
+        // Fork: a long chain of joins converts its sides recursively, through the filters and
+        // projections between the joins: the conversion runs on a stack that grows as needed.
+        use risingwave_common::util::recursive::{Recurse, tracker};
+        tracker!().recurse(|_| self.to_stream_inner(ctx))
+    }
+
+    fn logical_rewrite_for_stream(
+        &self,
+        ctx: &mut RewriteStreamContext,
+    ) -> Result<(PlanRef, ColIndexMapping)> {
+        // Fork: as `to_stream`, on a stack that grows as needed.
+        use risingwave_common::util::recursive::{Recurse, tracker};
+        tracker!().recurse(|_| self.logical_rewrite_for_stream_inner(ctx))
+    }
+
+    fn try_better_locality(&self, columns: &[usize]) -> Option<PlanRef> {
+        if !self.temporal_filter_candidate() {
+            // `locality_backfill_through_joins`: like `LogicalAgg`, return the join itself without
+            // asking its inputs. `logical_rewrite_for_stream` enforces the locality of the join key
+            // on both inputs anyway; asking them now would miss the locality that the join gets
+            // from that enforcement, since its inputs do not have it yet at this moment.
+            if self
+                .ctx()
+                .session_ctx()
+                .config()
+                .locality_backfill_through_joins()
+                && self.provides_join_key_locality(columns)
+            {
+                return Some(self.clone().into());
+            }
+            return None;
+        }
+
+        // Temporal filter only outputs columns from left input, so mapping is safe.
+        let o2i_mapping = self.core.o2i_col_mapping();
+        let left_input_columns = columns
+            .iter()
+            .map(|&col| o2i_mapping.try_map(col))
+            .collect::<Option<Vec<usize>>>()?;
+        if let Some(better_left_plan) = self.left().try_better_locality(&left_input_columns) {
+            return Some(
+                self.clone_with_left_right(better_left_plan, self.right())
+                    .into(),
+            );
+        }
+        None
+    }
+}
+
+impl LogicalJoin {
+    fn to_stream_inner(
         &self,
         ctx: &mut ToStreamContext,
     ) -> Result<crate::optimizer::plan_node::StreamPlanRef> {
@@ -1695,50 +2636,103 @@ impl ToStream for LogicalJoin {
         }
     }
 
-    fn logical_rewrite_for_stream(
+    fn logical_rewrite_for_stream_inner(
         &self,
         ctx: &mut RewriteStreamContext,
     ) -> Result<(PlanRef, ColIndexMapping)> {
+        // Fork (`streaming_exists_gate_dynamic_filter`): an uncorrelated semi or anti join tests
+        // the count of its right side with a dynamic filter, which keeps the left distribution.
+        if let Some(gated) = self.with_dynamic_filter_gate_for_stream() {
+            return gated.logical_rewrite_for_stream(ctx);
+        }
+        // Fork (`streaming_allow_cross_join`): a join without equality is planned as the join on a
+        // constant key that users write by hand (`ON 1 = 1`).
+        if let Some(keyed) = self.with_constant_join_key_for_stream() {
+            return keyed.logical_rewrite_for_stream(ctx);
+        }
+        // Fork (`streaming_broadcast_small_join_side`): a semi or anti join whose equalities all
+        // compare the same constant on both sides tests a one-row gate, copied to every actor.
+        if let Some(gated) = self.with_existence_gate_for_broadcast() {
+            return gated.logical_rewrite_for_stream(ctx);
+        }
+        // Fork (`streaming_broadcast_small_join_side`): a cross join whose small side is copied
+        // to every actor joins on a salt, not on its equalities: no locality on them.
+        let broadcast_small_side_is_right = self.broadcast_small_side();
         let eq_indexes = self.eq_indexes();
-        let (logical_left, logical_right) = if eq_indexes.is_empty() {
-            (self.left(), self.right())
-        } else {
-            let lhs_join_key_idx = eq_indexes.iter().map(|(l, _)| *l).collect_vec();
-            if self.should_be_temporal_join() {
-                (
-                    try_enforce_locality_requirement(
-                        self.left(),
-                        &lhs_join_key_idx,
-                        ctx.locality_backfill_enabled(),
-                    ),
-                    self.right(),
-                )
+        let (logical_left, logical_right) =
+            if eq_indexes.is_empty() || broadcast_small_side_is_right.is_some() {
+                (self.left(), self.right())
             } else {
-                let rhs_join_key_idx = eq_indexes.iter().map(|(_, r)| *r).collect_vec();
-                (
-                    try_enforce_locality_requirement(
-                        self.left(),
-                        &lhs_join_key_idx,
-                        ctx.locality_backfill_enabled(),
-                    ),
-                    try_enforce_locality_requirement(
+                let lhs_join_key_idx = eq_indexes.iter().map(|(l, _)| *l).collect_vec();
+                if self.should_be_temporal_join() {
+                    (
+                        try_enforce_locality_requirement(
+                            self.left(),
+                            &lhs_join_key_idx,
+                            ctx.locality_backfill_enabled(),
+                        ),
                         self.right(),
-                        &rhs_join_key_idx,
-                        ctx.locality_backfill_enabled(),
-                    ),
-                )
-            }
-        };
+                    )
+                } else {
+                    let rhs_join_key_idx = eq_indexes.iter().map(|(_, r)| *r).collect_vec();
+                    (
+                        try_enforce_locality_requirement(
+                            self.left(),
+                            &lhs_join_key_idx,
+                            ctx.locality_backfill_enabled(),
+                        ),
+                        try_enforce_locality_requirement(
+                            self.right(),
+                            &rhs_join_key_idx,
+                            ctx.locality_backfill_enabled(),
+                        ),
+                    )
+                }
+            };
 
         let (left, left_col_change) = logical_left.logical_rewrite_for_stream(ctx)?;
         let left_len = left.schema().len();
         let (right, right_col_change) = logical_right.logical_rewrite_for_stream(ctx)?;
+        // Fork (`streaming_reduce_join_stream_key`): a side whose stream key, without the columns
+        // that hold a constant, is within its join columns is keyed without them: the join then
+        // keeps none of the key columns of that side in its own stream key.
+        let (left, right) = if !eq_indexes.is_empty()
+            && broadcast_small_side_is_right.is_none()
+            && !self.should_be_temporal_join()
+        {
+            let lhs: Vec<usize> = eq_indexes.iter().map(|(l, _)| *l).collect();
+            let rhs: Vec<usize> = eq_indexes.iter().map(|(_, r)| *r).collect();
+            (
+                with_stream_key_without_constants(left, &lhs),
+                with_stream_key_without_constants(right, &rhs),
+            )
+        } else {
+            (left, right)
+        };
         let (join, out_col_change) = self.rewrite_with_left_right(
             left.clone(),
             left_col_change,
             right.clone(),
             right_col_change,
         );
+
+        if let Some(small_side_is_right) = broadcast_small_side_is_right
+            && let Some(salted) = join.with_broadcast_salt(small_side_is_right)
+        {
+            // The columns of the stream key of the salted join that it does not output are
+            // added at the end of its output, which keeps the index of the other columns.
+            let key = salted.core.broadcast_salt_internal_key().unwrap();
+            let mut output_indices = salted.output_indices().clone();
+            for column in key {
+                if !output_indices.contains(&column) {
+                    output_indices.push(column);
+                }
+            }
+            return Ok((
+                salted.clone_with_output_indices(output_indices).into(),
+                out_col_change,
+            ));
+        }
 
         let mapping = ColIndexMapping::with_remaining_columns(
             join.output_indices(),
@@ -1806,6 +2800,22 @@ impl ToStream for LogicalJoin {
 
         let join_with_pk = join.clone_with_output_indices(new_output_indices);
 
+        // Fork (`streaming_allow_cross_join`): a join without equality that was kept as it is
+        // because it looked like a dynamic filter (a comparison with a one-column side of at most
+        // one row) may not be one any more once its inputs are rewritten: the stream key of its
+        // right side, now in its output or in the columns of that side (a side read through a
+        // shared scan, `streaming_share_union_scans`, keeps the key of the table), makes
+        // `to_stream` refuse it as a nested-loop join. It is planned on a constant key instead,
+        // as every other join without equality.
+        if join_with_pk.eq_indexes().is_empty()
+            && join_with_pk
+                .dynamic_filter_candidate(join_with_pk.on())
+                .is_none()
+            && let Some(keyed) = self.with_constant_join_key_for_stream_unless(false)
+        {
+            return keyed.logical_rewrite_for_stream(ctx);
+        }
+
         let plan = if join_with_pk.join_type() == JoinType::FullOuter {
             // ignore the all NULL to maintain the stream key's uniqueness, see https://github.com/risingwavelabs/risingwave/issues/8084 for more information
 
@@ -1845,27 +2855,6 @@ impl ToStream for LogicalJoin {
 
         // the added columns is at the end, so it will not change the exists column index
         Ok((plan, out_col_change))
-    }
-
-    fn try_better_locality(&self, columns: &[usize]) -> Option<PlanRef> {
-        // Only propagate locality for temporal-filter.
-        if !self.temporal_filter_candidate() {
-            return None;
-        }
-
-        // Temporal filter only outputs columns from left input, so mapping is safe.
-        let o2i_mapping = self.core.o2i_col_mapping();
-        let left_input_columns = columns
-            .iter()
-            .map(|&col| o2i_mapping.try_map(col))
-            .collect::<Option<Vec<usize>>>()?;
-        if let Some(better_left_plan) = self.left().try_better_locality(&left_input_columns) {
-            return Some(
-                self.clone_with_left_right(better_left_plan, self.right())
-                    .into(),
-            );
-        }
-        None
     }
 }
 
@@ -2026,6 +3015,79 @@ mod tests {
             assert_eq!(as_plan.schema().fields()[0], fields[offset]);
             assert_eq!(as_plan.schema().fields()[1], fields[offset + 1]);
             assert_eq!(as_plan.schema().fields()[2], fields[offset + 2]);
+        }
+    }
+
+    /// A filter above a right semi or anti join reads its right columns, its only output: it is
+    /// pushed into the right side, on the same column. A column whose index was below the number
+    /// of left columns used to be taken for a left column (here `v6 > 0` for `v3 > 0`).
+    #[tokio::test]
+    async fn test_predicate_pushdown_right_semi_anti_join() {
+        let ty = DataType::Int32;
+        let ctx = OptimizerContext::mock();
+        let fields: Vec<Field> = (1..7)
+            .map(|i| Field::with_name(ty.clone(), format!("v{}", i)))
+            .collect();
+        let left = LogicalValues::new(
+            vec![],
+            Schema {
+                fields: fields[0..3].to_vec(),
+            },
+            ctx.clone(),
+        );
+        let right = LogicalValues::new(
+            vec![],
+            Schema {
+                fields: fields[3..6].to_vec(),
+            },
+            ctx,
+        );
+        // v2 = v5
+        let on: ExprImpl = FunctionCall::new(
+            Type::Equal,
+            vec![
+                InputRef::new(1, ty.clone()).into(),
+                InputRef::new(4, ty.clone()).into(),
+            ],
+        )
+        .unwrap()
+        .into();
+        for join_type in [JoinType::RightSemi, JoinType::RightAnti] {
+            let join: PlanRef = LogicalJoin::new(
+                left.clone().into(),
+                right.clone().into(),
+                join_type,
+                Condition::with_expr(on.clone()),
+            )
+            .into();
+            // v6 > 0: the third output column of the join.
+            let predicate: ExprImpl = FunctionCall::new(
+                Type::GreaterThan,
+                vec![
+                    InputRef::new(2, ty.clone()).into(),
+                    ExprImpl::literal_int(0),
+                ],
+            )
+            .unwrap()
+            .into();
+            let plan = join.predicate_pushdown(
+                Condition::with_expr(predicate),
+                &mut PredicatePushdownContext::new(join.clone()),
+            );
+            let new_join = plan.as_logical_join().unwrap();
+            assert_eq!(new_join.join_type(), join_type);
+            assert_eq!(new_join.on().conjunctions.len(), 1, "{join_type:?}");
+            assert!(
+                new_join.left().as_logical_values().is_some(),
+                "{join_type:?}"
+            );
+            let right = new_join.right();
+            let filter = right.as_logical_filter().unwrap();
+            let pushed: ExprImpl = filter.predicate().clone().into();
+            let call = pushed.as_function_call().unwrap();
+            assert_eq!(call.func_type(), Type::GreaterThan);
+            assert_eq_input_ref!(&call.inputs()[0], 2);
+            assert_eq!(plan.schema().fields(), &fields[3..6]);
         }
     }
 

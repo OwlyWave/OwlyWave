@@ -417,19 +417,6 @@ impl InflightStreamingJobInfo {
         self.fragment_infos.values()
     }
 
-    pub fn snapshot_backfill_actor_ids(
-        fragment_infos: &HashMap<FragmentId, InflightFragmentInfo>,
-    ) -> impl Iterator<Item = ActorId> + '_ {
-        fragment_infos
-            .values()
-            .filter(|fragment| {
-                fragment
-                    .fragment_type_mask
-                    .contains(FragmentTypeFlag::SnapshotBackfillStreamScan)
-            })
-            .flat_map(|fragment| fragment.actors.keys().copied())
-    }
-
     pub fn tracking_progress_actor_ids(
         fragment_infos: &HashMap<FragmentId, InflightFragmentInfo>,
     ) -> Vec<(ActorId, BackfillUpstreamType)> {
@@ -470,6 +457,13 @@ impl InflightDatabaseInfo {
 
     pub fn contains_job(&self, job_id: JobId) -> bool {
         self.jobs.contains_key(&job_id)
+    }
+
+    /// Whether every streaming job of the database is created (no backfill in progress).
+    pub(super) fn all_jobs_created(&self) -> bool {
+        self.jobs
+            .values()
+            .all(|job| matches!(job.status, CreateStreamingJobStatus::Created))
     }
 
     pub(super) fn job_id_by_fragment(&self, fragment_id: FragmentId) -> Option<JobId> {

@@ -67,9 +67,30 @@ pub trait AggregateFunction: Send + Sync + 'static {
         }
     }
 
+    /// Whether `encode_state` keeps everything that `state` holds now: decoding the datum gives
+    /// a state that behaves like `state` whatever input follows. `row_count` is the number of
+    /// rows of the group that the function was given, inserted minus deleted (the function must
+    /// have been given every row of the group, without filter or deduplication).
+    ///
+    /// It defaults to `true`: a function normally encodes its whole state. The streaming hash
+    /// aggregation writes a group to its intermediate state table in the middle of an epoch,
+    /// after which the group may be evicted and decoded again, only when this holds for every
+    /// state of the group.
+    fn encodes_state_exactly(&self, _state: &AggregateState, _row_count: i64) -> bool {
+        true
+    }
+
     /// Decode the state from a datum in state table.
     fn decode_state(&self, datum: Datum) -> Result<AggregateState> {
         Ok(AggregateState::Datum(datum))
+    }
+
+    /// Returns the type of the datum produced by `encode_state`.
+    ///
+    /// It defaults to the return type, which is what the aggregate functions with a scalar state
+    /// encode. It is used by the batch hash aggregation to spill the states to disk.
+    fn encoded_state_type(&self) -> DataType {
+        self.return_type()
     }
 }
 
@@ -94,6 +115,22 @@ impl EstimateSize for AggregateState {
 pub trait AggStateDyn: Send + Sync + Debug + EstimateSize + Downcast {}
 
 impl_downcast!(AggStateDyn);
+
+/// Encoding of the custom state of an aggregate function defined with `#[aggregate]`, whose first
+/// argument is `&mut State`. The generated `encode_state`, `decode_state` and
+/// `encoded_state_type` call it, so that the batch hash aggregation can spill the state to disk.
+pub trait AggStateEncoding: Sized {
+    /// Returns the type of the encoded state. It defaults to the return type.
+    fn encoded_type(context: &crate::expr::Context) -> DataType {
+        context.return_type.clone()
+    }
+
+    /// Encodes the state into a datum of the type returned by `encoded_type`.
+    fn encode(&self, context: &crate::expr::Context) -> Result<Datum>;
+
+    /// Decodes the state from a datum returned by `encode`.
+    fn decode(datum: Datum, context: &crate::expr::Context) -> Result<Self>;
+}
 
 impl AggregateState {
     pub fn as_datum(&self) -> &Datum {

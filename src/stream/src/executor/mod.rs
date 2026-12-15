@@ -53,7 +53,8 @@ use risingwave_pb::stream_plan::throttle_mutation::ThrottleConfig;
 use risingwave_pb::stream_plan::update_mutation::{DispatcherUpdate, MergeUpdate};
 use risingwave_pb::stream_plan::{
     IcebergPkIndexCompactionContext, PbBarrier, PbBarrierMutation, PbDispatcher,
-    PbSinkSchemaChange, PbStreamMessageBatch, PbWatermark, SubscriptionUpstreamInfo,
+    PbSelectiveBarrierInfo, PbSinkSchemaChange, PbStreamMessageBatch, PbWatermark,
+    SubscriptionUpstreamInfo,
 };
 use smallvec::SmallVec;
 use tokio::sync::mpsc;
@@ -78,6 +79,7 @@ pub mod asof_join;
 mod backfill;
 mod barrier_recv;
 mod batch_query;
+mod cdc_filter_gate;
 mod chain;
 mod changelog;
 mod dedup;
@@ -144,6 +146,7 @@ pub use backfill::no_shuffle_backfill::*;
 pub use backfill::snapshot_backfill::*;
 pub use barrier_recv::BarrierRecvExecutor;
 pub use batch_query::BatchQueryExecutor;
+pub use cdc_filter_gate::CdcFilterGateExecutor;
 pub use chain::ChainExecutor;
 pub use changelog::{ChangeLogExecutor, ChangeLogMode};
 pub use dedup::AppendOnlyDedupExecutor;
@@ -407,6 +410,93 @@ pub struct BarrierInner<M> {
     /// Tracing context for the **current** epoch of this barrier.
     pub tracing_context: TracingContext,
     pub iceberg_pk_index_compaction: Option<IcebergPkIndexCompactionContext>,
+    /// Set only when the barrier is injected selectively. `None` means every fragment of the
+    /// partial graph receives the barrier, which is the default behavior.
+    pub selective: Option<Arc<SelectiveBarrierInfo>>,
+}
+
+/// Fragments that take part in a selectively injected barrier.
+/// See `docs/dev/src/design/selective-barriers.md`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectiveBarrierInfo {
+    /// Fragments that do not receive the barrier.
+    pub sleeping_fragments: HashSet<FragmentId>,
+    /// Fragments that receive the barrier but did not receive the previous one.
+    pub waking_fragments: HashSet<FragmentId>,
+    /// Fragments released by the barrier: they and their descendants receive the next barrier.
+    pub released_fragments: HashSet<FragmentId>,
+    /// Routes of shared CDC sources (design D1), only set on some barriers. Empty means that
+    /// sources keep their last routes.
+    pub cdc_routes: Vec<CdcRoute>,
+}
+
+/// The `CdcFilter` fragment that receives the rows of a table of a shared CDC source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdcRoute {
+    pub source_fragment: FragmentId,
+    pub fragment: FragmentId,
+    /// Value of `_rw_table_name` of the rows of the table.
+    pub table_name: String,
+}
+
+impl SelectiveBarrierInfo {
+    fn from_protobuf(pb: &PbSelectiveBarrierInfo) -> Self {
+        Self {
+            sleeping_fragments: pb
+                .sleeping_fragment_ids
+                .iter()
+                .map(|id| (*id).into())
+                .collect(),
+            waking_fragments: pb
+                .waking_fragment_ids
+                .iter()
+                .map(|id| (*id).into())
+                .collect(),
+            released_fragments: pb
+                .released_fragment_ids
+                .iter()
+                .map(|id| (*id).into())
+                .collect(),
+            cdc_routes: pb
+                .cdc_routes
+                .iter()
+                .map(|route| CdcRoute {
+                    source_fragment: route.source_fragment_id.into(),
+                    fragment: route.fragment_id.into(),
+                    table_name: route.table_name.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn to_protobuf(&self) -> PbSelectiveBarrierInfo {
+        PbSelectiveBarrierInfo {
+            sleeping_fragment_ids: self
+                .sleeping_fragments
+                .iter()
+                .map(|id| id.as_raw_id())
+                .collect(),
+            waking_fragment_ids: self
+                .waking_fragments
+                .iter()
+                .map(|id| id.as_raw_id())
+                .collect(),
+            released_fragment_ids: self
+                .released_fragments
+                .iter()
+                .map(|id| id.as_raw_id())
+                .collect(),
+            cdc_routes: self
+                .cdc_routes
+                .iter()
+                .map(|route| risingwave_pb::stream_plan::PbCdcRoute {
+                    source_fragment_id: route.source_fragment.as_raw_id(),
+                    fragment_id: route.fragment.as_raw_id(),
+                    table_name: route.table_name.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 pub type BarrierMutationType = Option<Arc<Mutation>>;
@@ -422,6 +512,7 @@ impl<M: Default> BarrierInner<M> {
             tracing_context: TracingContext::none(),
             mutation: Default::default(),
             iceberg_pk_index_compaction: None,
+            selective: None,
         }
     }
 
@@ -432,6 +523,7 @@ impl<M: Default> BarrierInner<M> {
             tracing_context: TracingContext::none(),
             mutation: Default::default(),
             iceberg_pk_index_compaction: None,
+            selective: None,
         }
     }
 }
@@ -444,6 +536,7 @@ impl Barrier {
             kind: self.kind,
             tracing_context: self.tracing_context,
             iceberg_pk_index_compaction: self.iceberg_pk_index_compaction,
+            selective: self.selective,
         }
     }
 
@@ -569,8 +662,12 @@ impl Barrier {
         match mutation {
             // Add is for mv, index and sink creation.
             Mutation::Add(AddMutation { adds, .. }) => adds.get(&upstream_actor_id).is_some(),
-            Mutation::Update(_)
-            | Mutation::Stop(_)
+            // Snapshot backfill installs its delayed upstream dispatcher with an update mutation.
+            Mutation::Update(UpdateMutation {
+                actor_new_dispatchers,
+                ..
+            }) => actor_new_dispatchers.contains_key(&upstream_actor_id),
+            Mutation::Stop(_)
             | Mutation::Pause
             | Mutation::Resume
             | Mutation::SourceChangeSplit(_)
@@ -748,6 +845,44 @@ impl Barrier {
                 },
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::util::epoch::test_epoch;
+
+    use super::*;
+
+    #[test]
+    fn test_has_more_downstream_fragments_for_new_dispatcher() {
+        let actor_id = ActorId::new(1);
+        let other_actor_id = ActorId::new(2);
+
+        let add_barrier =
+            Barrier::new_test_barrier(test_epoch(1)).with_mutation(Mutation::Add(AddMutation {
+                adds: HashMap::from([(actor_id, vec![PbDispatcher::default()])]),
+                ..Default::default()
+            }));
+        assert!(add_barrier.has_more_downstream_fragments(actor_id));
+        assert!(!add_barrier.has_more_downstream_fragments(other_actor_id));
+
+        let update_barrier = Barrier::new_test_barrier(test_epoch(2)).with_mutation(
+            Mutation::Update(UpdateMutation {
+                actor_new_dispatchers: HashMap::from([(actor_id, vec![PbDispatcher::default()])]),
+                ..Default::default()
+            }),
+        );
+        assert!(update_barrier.has_more_downstream_fragments(actor_id));
+        assert!(!update_barrier.has_more_downstream_fragments(other_actor_id));
+
+        let dispatcher_update_barrier = Barrier::new_test_barrier(test_epoch(3)).with_mutation(
+            Mutation::Update(UpdateMutation {
+                dispatchers: HashMap::from([(actor_id, vec![DispatcherUpdate::default()])]),
+                ..Default::default()
+            }),
+        );
+        assert!(!dispatcher_update_barrier.has_more_downstream_fragments(actor_id));
     }
 }
 
@@ -1184,6 +1319,7 @@ impl<M> BarrierInner<M> {
             kind,
             tracing_context,
             iceberg_pk_index_compaction,
+            selective,
         } = self;
 
         PbBarrier {
@@ -1197,6 +1333,7 @@ impl<M> BarrierInner<M> {
             tracing_context: tracing_context.to_protobuf(),
             kind: *kind as _,
             iceberg_pk_index_compaction: *iceberg_pk_index_compaction,
+            selective: selective.as_ref().map(|info| info.to_protobuf()),
         }
     }
 
@@ -1214,6 +1351,10 @@ impl<M> BarrierInner<M> {
             )?,
             tracing_context: TracingContext::from_protobuf(&prost.tracing_context),
             iceberg_pk_index_compaction: prost.iceberg_pk_index_compaction,
+            selective: prost
+                .selective
+                .as_ref()
+                .map(|info| Arc::new(SelectiveBarrierInfo::from_protobuf(info))),
         })
     }
 
@@ -1224,11 +1365,35 @@ impl<M> BarrierInner<M> {
             kind: self.kind,
             tracing_context: self.tracing_context,
             iceberg_pk_index_compaction: self.iceberg_pk_index_compaction,
+            selective: self.selective,
         }
     }
 
     pub fn iceberg_pk_index_compaction(&self) -> Option<&IcebergPkIndexCompactionContext> {
         self.iceberg_pk_index_compaction.as_ref()
+    }
+
+    /// Whether the given fragment does not receive this barrier (selective injection).
+    pub fn is_fragment_sleeping(&self, fragment_id: FragmentId) -> bool {
+        self.selective
+            .as_ref()
+            .is_some_and(|info| info.sleeping_fragments.contains(&fragment_id))
+    }
+
+    /// Whether the given fragment is released by this selective barrier, i.e. it and its
+    /// descendants also receive the next barrier. Always true when the barrier is not selective.
+    pub fn is_fragment_released(&self, fragment_id: FragmentId) -> bool {
+        self.selective
+            .as_ref()
+            .is_none_or(|info| info.released_fragments.contains(&fragment_id))
+    }
+
+    /// Whether the given fragment receives this barrier after having slept during the previous
+    /// epochs. Its actors may then observe `prev` newer than their last sealed epoch.
+    pub fn is_fragment_waking(&self, fragment_id: FragmentId) -> bool {
+        self.selective
+            .as_ref()
+            .is_some_and(|info| info.waking_fragments.contains(&fragment_id))
     }
 }
 
@@ -1761,17 +1926,65 @@ pub(crate) struct DispatchBarrierBuffer {
     barrier_rx: mpsc::UnboundedReceiver<Barrier>,
     recv_state: BarrierReceiverState,
     curr_upstream_fragment_id: FragmentId,
+    /// A barrier received from the upstream ahead of barriers that exempt it (selective barrier
+    /// injection). It is returned once the exempted barriers before it have been forwarded.
+    pending_upstream_barrier: Option<DispatcherBarrier>,
     actor_id: ActorId,
     // read-only context for building new inputs
     build_input_ctx: Arc<BuildInputContext>,
 }
 
 struct BuildInputContext {
-    pub actor_id: ActorId,
-    pub local_barrier_manager: LocalBarrierManager,
-    pub metrics: Arc<StreamingMetrics>,
-    pub fragment_id: FragmentId,
-    pub actor_config: Arc<StreamingConfig>,
+    actor_id: ActorId,
+    local_barrier_manager: LocalBarrierManager,
+    metrics: Arc<StreamingMetrics>,
+    fragment_id: FragmentId,
+    actor_config: Arc<StreamingConfig>,
+}
+
+impl BuildInputContext {
+    fn new(
+        actor_id: ActorId,
+        local_barrier_manager: LocalBarrierManager,
+        metrics: Arc<StreamingMetrics>,
+        fragment_id: FragmentId,
+        actor_config: Arc<StreamingConfig>,
+    ) -> Self {
+        Self {
+            actor_id,
+            local_barrier_manager,
+            metrics,
+            fragment_id,
+            actor_config,
+        }
+    }
+
+    async fn build_new_inputs(
+        self: Arc<Self>,
+        barrier: Barrier,
+        upstream_fragment_id: FragmentId,
+        added_upstream_actors: Vec<risingwave_pb::common::ActorInfo>,
+    ) -> StreamExecutorResult<Vec<BoxedActorInput>> {
+        try_join_all(added_upstream_actors.iter().map(|upstream_actor| async {
+            let mut new_input = new_input(
+                &self.local_barrier_manager,
+                self.metrics.clone(),
+                self.actor_id,
+                self.fragment_id,
+                upstream_actor,
+                upstream_fragment_id,
+                self.actor_config.clone(),
+            )
+            .await?;
+
+            // The new input must start at the barrier that installs it.
+            let first_barrier = expect_first_barrier(&mut new_input).await?;
+            assert_equal_dispatcher_barrier(&barrier, &first_barrier);
+
+            StreamExecutorResult::Ok(new_input)
+        }))
+        .await
+    }
 }
 
 type BoxedNewInputsFuture =
@@ -1797,14 +2010,15 @@ impl DispatchBarrierBuffer {
             barrier_rx,
             recv_state: BarrierReceiverState::ReceivingBarrier,
             curr_upstream_fragment_id,
+            pending_upstream_barrier: None,
             actor_id,
-            build_input_ctx: Arc::new(BuildInputContext {
+            build_input_ctx: Arc::new(BuildInputContext::new(
                 actor_id,
                 local_barrier_manager,
                 metrics,
                 fragment_id,
                 actor_config,
-            }),
+            )),
         }
     }
 
@@ -1830,19 +2044,45 @@ impl DispatchBarrierBuffer {
             tokio::time::interval_at(start_time + interval_duration, interval_duration);
 
         loop {
+            // With selective barriers, the upstream fragment may sleep during this epoch: it sends
+            // neither data nor barrier, so the barrier is forwarded without waiting for it.
+            if let Some(barrier) = self.front_barrier_with_sleeping_upstream() {
+                return Ok(DispatcherMessage::Barrier(barrier));
+            }
+            if self.pending_upstream_barrier.is_some() {
+                // The upstream slept during earlier epochs and its next barrier arrived before
+                // this actor fetched the barriers of these epochs from `barrier_rx`: forward the
+                // exempted barriers first (check above), then the barrier of the upstream.
+                if self.buffer.is_empty() {
+                    self.try_fetch_barrier_rx(false).await?;
+                    continue;
+                }
+                return Ok(DispatcherMessage::Barrier(
+                    self.pending_upstream_barrier.take().unwrap(),
+                ));
+            }
             tokio::select! {
                 biased;
                 msg = stream.try_next() => {
                     metrics
                         .actor_input_buffer_blocking_duration_ns
                         .inc_by(start_time.elapsed().as_nanos() as u64);
-                    return msg?.ok_or_else(
+                    let msg = msg?.ok_or_else(
                         || StreamExecutorError::channel_closed("upstream executor closed unexpectedly")
-                    );
+                    )?;
+                    if let DispatcherMessage::Barrier(barrier) = msg {
+                        // Barriers that exempt the upstream may still be in `barrier_rx`: they
+                        // precede this one.
+                        self.pending_upstream_barrier = Some(barrier);
+                        continue;
+                    }
+                    return Ok(msg);
                 }
 
-                e = self.continuously_fetch_barrier_rx() => {
-                    return Err(e);
+                res = self.try_fetch_barrier_rx(true) => {
+                    // A new barrier may exempt the upstream: check again at the top of the loop.
+                    res?;
+                    continue;
                 }
 
                 _ = interval.tick() => {
@@ -1867,12 +2107,18 @@ impl DispatchBarrierBuffer {
         Ok((recv_barrier, inputs))
     }
 
-    async fn continuously_fetch_barrier_rx(&mut self) -> StreamExecutorError {
-        loop {
-            if let Err(e) = self.try_fetch_barrier_rx(true).await {
-                return e;
-            }
+    /// Returns the barrier at the front of the buffer if the current upstream fragment does not
+    /// receive it (selective barrier injection), so that it can be forwarded without waiting for
+    /// the upstream.
+    fn front_barrier_with_sleeping_upstream(&self) -> Option<DispatcherBarrier> {
+        let (barrier, inputs) = self.buffer.front()?;
+        if !barrier.is_fragment_sleeping(self.curr_upstream_fragment_id) {
+            return None;
         }
+        // Barriers that change the upstream set carry a mutation and are always delivered to
+        // every fragment, so they never exempt an upstream.
+        debug_assert!(inputs.is_none() && barrier.mutation.is_none());
+        Some(barrier.clone().into_dispatcher())
     }
 
     async fn try_fetch_barrier_rx(&mut self, pending_on_end: bool) -> StreamExecutorResult<()> {
@@ -1916,29 +2162,9 @@ impl DispatchBarrierBuffer {
             let ctx = self.build_input_ctx.clone();
             let added_upstream_actors = update.added_upstream_actors.clone();
             let barrier = barrier.clone();
-            let fut = async move {
-                try_join_all(added_upstream_actors.iter().map(|upstream_actor| async {
-                    let mut new_input = new_input(
-                        &ctx.local_barrier_manager,
-                        ctx.metrics.clone(),
-                        ctx.actor_id,
-                        ctx.fragment_id,
-                        upstream_actor,
-                        upstream_fragment_id,
-                        ctx.actor_config.clone(),
-                    )
-                    .await?;
-
-                    // Poll the first barrier from the new upstreams. It must be the same as the one we polled from
-                    // original upstreams.
-                    let first_barrier = expect_first_barrier(&mut new_input).await?;
-                    assert_equal_dispatcher_barrier(&barrier, &first_barrier);
-
-                    StreamExecutorResult::Ok(new_input)
-                }))
-                .await
-            }
-            .boxed();
+            let fut = ctx
+                .build_new_inputs(barrier, upstream_fragment_id, added_upstream_actors)
+                .boxed();
 
             Some(fut)
         } else {

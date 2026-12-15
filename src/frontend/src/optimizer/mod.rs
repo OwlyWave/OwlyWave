@@ -25,6 +25,11 @@ pub use plan_node::{Explain, LogicalPlanRef, PlanRef};
 
 pub mod property;
 
+// Batch spool (`batch_share_identical_subplans`).
+mod batch_share_subplans;
+// Batch scans whose order no operator uses (`batch_scan_max_open_vnode_iterators`,
+// `batch_scan_adaptive_vnode_iterators`).
+mod batch_scan_order;
 mod delta_join_solver;
 mod heuristic_optimizer;
 mod plan_rewriter;
@@ -39,11 +44,16 @@ pub use plan_visitor::{
 use risingwave_pb::plan_common::source_refresh_mode::RefreshMode;
 
 pub mod backfill_order_strategy;
+// Cardinality feedback of batch queries (`batch_cardinality_feedback`).
+pub mod cardinality_feedback;
+// Cardinality feedback learning of batch queries (`batch_cardinality_feedback_learning`).
+pub mod cardinality_learning;
 mod logical_optimization;
 mod optimizer_context;
 pub mod plan_expr_rewriter;
 mod plan_expr_visitor;
 mod rule;
+pub mod selectivity_estimator;
 pub mod variant_key;
 
 use std::collections::{BTreeMap, HashMap};
@@ -66,6 +76,8 @@ use risingwave_common::util::column_index_mapping::ColIndexMapping;
 use risingwave_common::util::iter_util::ZipEqDebug;
 use risingwave_connector::WithPropertiesExt;
 use risingwave_connector::sink::catalog::SinkFormatDesc;
+// Nullability of the columns of a logical plan, for the planning of `NOT IN`.
+pub(crate) use rule::is_never_null;
 
 use self::heuristic_optimizer::ApplyOrder;
 use self::plan_node::generic::{self, PhysicalPlanRef};
@@ -300,7 +312,8 @@ fn rewrite_logical_plan_for_stream(
     locality_backfill_enabled: bool,
 ) -> Result<(LogicalPlanRef, ColIndexMapping)> {
     let (plan, out_col_change) = plan.logical_rewrite_for_stream(
-        &mut RewriteStreamContext::new_with_backfill_type(backfill_type, locality_backfill_enabled),
+        &mut RewriteStreamContext::new_with_backfill_type(backfill_type, locality_backfill_enabled)
+            .with_root(plan.id()),
     )?;
     if out_col_change.is_injective() {
         Ok((plan, out_col_change))
@@ -462,6 +475,19 @@ impl BatchOptimizedLogicalPlanRoot {
             ApplyOrder::BottomUp,
         ))?;
 
+        // Rule `BatchLimitDistinctRule` (`batch_limit_distinct`): a limit over a distinct reads the
+        // distinct values with an operator that stops after `limit + offset` values, also put into
+        // the branches of a `UNION ALL` below the distinct. On the physical plan before its
+        // distribution, which then splits the operator in two phases where its input is
+        // distributed.
+        if ctx.session_ctx().config().batch_limit_distinct() {
+            plan = plan.optimize_by_rules(&OptimizationStage::<Batch>::new(
+                "Limit Distinct",
+                vec![BatchLimitDistinctRule::create()],
+                ApplyOrder::TopDown,
+            ))?;
+        }
+
         // Inline session timezone
         plan = inline_session_timezone_in_exprs(ctx.clone(), plan)?;
 
@@ -584,6 +610,33 @@ impl BatchPlanRoot {
             ApplyOrder::BottomUp,
         ))?;
 
+        // Batch spool (`batch_share_identical_subplans`): compute once per task the identical
+        // sub-plans of a stage. Last, on the final distribution of the plan.
+        let plan = if plan
+            .ctx()
+            .session_ctx()
+            .config()
+            .batch_share_identical_subplans()
+        {
+            batch_share_subplans::share_identical_batch_subplans(plan)
+        } else {
+            plan
+        };
+
+        // `batch_scan_max_open_vnode_iterators`, `batch_scan_adaptive_vnode_iterators`: the scans
+        // whose order no operator uses may read their vnodes in any order, a few at a time.
+        let read_vnodes_unordered = {
+            let ctx = plan.ctx();
+            let config = ctx.session_ctx().config();
+            config.batch_scan_max_open_vnode_iterators() > 0
+                || config.batch_scan_adaptive_vnode_iterators()
+        };
+        let plan = if read_vnodes_unordered {
+            batch_scan_order::mark_scans_with_unused_order(plan)
+        } else {
+            plan
+        };
+
         Ok(plan)
     }
 
@@ -623,6 +676,33 @@ impl BatchPlanRoot {
             vec![BatchPushLimitToScanRule::create()],
             ApplyOrder::BottomUp,
         ))?;
+
+        // Batch spool (`batch_share_identical_subplans`): compute once per task the identical
+        // sub-plans of a stage. Last, on the final distribution of the plan.
+        let plan = if plan
+            .ctx()
+            .session_ctx()
+            .config()
+            .batch_share_identical_subplans()
+        {
+            batch_share_subplans::share_identical_batch_subplans(plan)
+        } else {
+            plan
+        };
+
+        // `batch_scan_max_open_vnode_iterators`, `batch_scan_adaptive_vnode_iterators`: the scans
+        // whose order no operator uses may read their vnodes in any order, a few at a time.
+        let read_vnodes_unordered = {
+            let ctx = plan.ctx();
+            let config = ctx.session_ctx().config();
+            config.batch_scan_max_open_vnode_iterators() > 0
+                || config.batch_scan_adaptive_vnode_iterators()
+        };
+        let plan = if read_vnodes_unordered {
+            batch_scan_order::mark_scans_with_unused_order(plan)
+        } else {
+            plan
+        };
 
         Ok(plan)
     }
@@ -826,6 +906,95 @@ impl LogicalPlanRoot {
                     ctx.trace(plan.explain_to_string());
                 }
 
+                // Fork: the unique keys of the output, for the catalog of a materialized view.
+                let proven_keys = if ctx.session_ctx().config().streaming_extended_unique_keys() {
+                    proven_unique_keys(&optimized_plan.plan)
+                        .into_iter()
+                        .filter_map(|key| {
+                            key.into_iter()
+                                .map(|column| out_col_change.try_map(column))
+                                .collect::<Option<Vec<_>>>()
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                ctx.set_proven_unique_keys(proven_keys);
+
+                // Fork: the functional dependencies of the output, for the same catalog. The
+                // determining columns must all be output; the determined ones that are.
+                let proven_fds = if ctx
+                    .session_ctx()
+                    .config()
+                    .streaming_mv_functional_dependencies()
+                {
+                    optimized_plan
+                        .plan
+                        .functional_dependency()
+                        .as_dependencies()
+                        .iter()
+                        .filter_map(|dependency| {
+                            let from = dependency
+                                .from()
+                                .ones()
+                                .map(|column| out_col_change.try_map(column))
+                                .collect::<Option<Vec<_>>>()?;
+                            let to: Vec<usize> = dependency
+                                .to()
+                                .ones()
+                                .filter(|column| !dependency.from().contains(*column))
+                                .filter_map(|column| out_col_change.try_map(column))
+                                .collect();
+                            (!to.is_empty()).then_some((from, to))
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                ctx.set_proven_functional_dependencies(proven_fds);
+
+                // Fork: the columns of the output that are never `NULL`, for the same catalog.
+                let proven_non_null = if ctx
+                    .session_ctx()
+                    .config()
+                    .streaming_mv_functional_dependencies()
+                {
+                    proven_non_null_columns(&optimized_plan.plan)
+                        .into_iter()
+                        .filter_map(|column| out_col_change.try_map(column))
+                        .collect()
+                } else {
+                    vec![]
+                };
+                ctx.set_proven_non_null_columns(proven_non_null);
+
+                // Fork: the inclusions between the rows of the output and those of the relations
+                // that the plan scans, for the same catalog. Not with `EMIT ON WINDOW CLOSE` or
+                // for a view refreshed periodically (`refresh.interval.sec`), whose rows are
+                // output later than the epoch of their inputs.
+                let proven_inclusions = if ctx
+                    .session_ctx()
+                    .config()
+                    .streaming_reduce_covered_outer_joins()
+                    && !emit_on_window_close
+                    && matches!(ctx.with_options().refresh_interval_sec(), Ok(None))
+                {
+                    proven_inclusions(&optimized_plan.plan)
+                        .into_iter()
+                        .filter_map(|mut inclusion| {
+                            inclusion.columns = inclusion
+                                .columns
+                                .into_iter()
+                                .filter_map(|(k, c)| Some((k, out_col_change.try_map(c)?)))
+                                .collect();
+                            (!inclusion.columns.is_empty()).then_some(inclusion)
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                ctx.set_proven_inclusions(proven_inclusions);
+
                 optimized_plan.required_dist =
                     out_col_change.rewrite_required_distribution(&optimized_plan.required_dist);
                 optimized_plan.required_order = out_col_change
@@ -833,13 +1002,175 @@ impl LogicalPlanRoot {
                     .unwrap();
                 optimized_plan.out_fields =
                     out_col_change.rewrite_bitset(&optimized_plan.out_fields);
-                let mut plan = plan.to_stream_with_dist_required(
-                    &optimized_plan.required_dist,
-                    &mut ToStreamContext::new_with_backfill_type(
-                        emit_on_window_close,
-                        backfill_type,
-                    ),
-                )?;
+
+                // planner/stream-key-reduction
+                // Fork (`streaming_reduce_stream_key`): the plan of a materialized view is keyed
+                // by visible columns that determine its stream key message by message, and no
+                // longer outputs its hidden columns. Only when nothing is required of the hidden
+                // columns.
+                let reduce_key = ctx.reduce_mv_stream_key()
+                    && reduce_stream_key_enabled(&ctx)
+                    && matches!(optimized_plan.required_dist, RequiredDist::Any)
+                    && optimized_plan
+                        .required_order
+                        .column_orders
+                        .iter()
+                        .all(|order| optimized_plan.out_fields.contains(order.column_index));
+                let mut reduced = None;
+                if reduce_key {
+                    // The key of the view without the plan reductions, as visible columns.
+                    let preferred: Option<Vec<usize>> = ctx.preferred_mv_key().and_then(|names| {
+                        names
+                            .iter()
+                            .map(|name| {
+                                optimized_plan
+                                    .out_fields
+                                    .ones()
+                                    .zip_eq_debug(&optimized_plan.out_names)
+                                    .find(|(_, out_name)| *out_name == name)
+                                    .map(|(column, _)| column)
+                            })
+                            .collect()
+                    });
+                    reduced =
+                        reduce_top_stream_key(&plan, &optimized_plan.out_fields, preferred, &[]);
+                }
+                let to_stream = |plan: &LogicalPlanRef| {
+                    plan.to_stream_with_dist_required(
+                        &optimized_plan.required_dist,
+                        &mut ToStreamContext::new_with_backfill_type(
+                            emit_on_window_close,
+                            backfill_type,
+                        ),
+                    )
+                };
+                // Whether a materialized view over the plan shuffles its rows: they are not
+                // distributed by columns of its stream key.
+                let needs_exchange = |plan: &StreamPlanRef| match plan.distribution() {
+                    Distribution::Single => false,
+                    distribution => !distribution.dist_column_indices_opt().is_some_and(|dist| {
+                        plan.stream_key()
+                            .is_some_and(|key| dist.iter().all(|column| key.contains(column)))
+                    }),
+                };
+                let mut stream_plan = to_stream(reduced.as_ref().map_or(&plan, |r| &r.plan))?;
+                // A reduced key that was not asked for must not cost the view an exchange that
+                // it did not need: the columns that the rows are distributed by are added to it
+                // (a superset of a stream key is one), kept as hidden columns if they were, and
+                // the key is left as it was if it is not narrower then.
+                // `streaming_reduce_stream_key_with_exchange` accepts that exchange instead.
+                if reduced.as_ref().is_some_and(|r| !r.preferred)
+                    && !ctx
+                        .session_ctx()
+                        .config()
+                        .streaming_reduce_stream_key_with_exchange()
+                    && needs_exchange(&stream_plan)
+                {
+                    let unreduced = to_stream(&plan)?;
+                    // planner/join-stream-key-constant-side
+                    // Rows distributed by columns that all hold a constant are on one virtual
+                    // node: the exchange by the reduced key is then worth its cost.
+                    // Only with `streaming_mv_distribution_guard`, which accepts an exchange for
+                    // that reason.
+                    let constant_dist =
+                        ctx.session_ctx().config().streaming_mv_distribution_guard()
+                            && unreduced
+                                .distribution()
+                                .dist_column_indices_opt()
+                                .is_some_and(|dist| {
+                                    let constants = message_constant_columns(&plan);
+                                    !dist.is_empty() && dist.iter().all(|c| constants.contains(c))
+                                    // planner/join-stream-key-constant-side
+                                });
+                    // planner/join-stream-key-constant-side
+                    if !needs_exchange(&unreduced) && !constant_dist {
+                        // planner/stream-key-reduction
+                        let dist: Vec<usize> = unreduced
+                            .distribution()
+                            .dist_column_indices_opt()
+                            .map(|dist| dist.to_vec())
+                            .unwrap_or_default();
+                        reduced =
+                            reduce_top_stream_key(&plan, &optimized_plan.out_fields, None, &dist);
+                        stream_plan = match &reduced {
+                            Some(r) => to_stream(&r.plan)?,
+                            None => unreduced.clone(),
+                        };
+                        if reduced.is_some() && needs_exchange(&stream_plan) {
+                            reduced = None;
+                            stream_plan = unreduced;
+                        }
+                    }
+                }
+                // The preferred key is used whatever the exchange (the operator that gave that key
+                // to the view was below one), except when it brings nothing: neither a narrower
+                // key nor fewer columns.
+                if reduced.as_ref().is_some_and(|r| r.preferred && !r.gain)
+                    && needs_exchange(&stream_plan)
+                {
+                    let unreduced = to_stream(&plan)?;
+                    if !needs_exchange(&unreduced) {
+                        reduced = None;
+                        stream_plan = unreduced;
+                    }
+                }
+                if let Some(reduced) = reduced {
+                    let mapping = ColIndexMapping::new(
+                        reduced.column_of.clone(),
+                        reduced.plan.schema().len(),
+                    );
+                    optimized_plan.required_order = mapping
+                        .rewrite_required_order(&optimized_plan.required_order)
+                        .expect("the order columns are visible");
+                    optimized_plan.out_fields = reduced.out_fields.clone();
+                    // What was recorded for the catalog refers to the columns of the plan.
+                    let map_all = |columns: Vec<usize>| -> Option<Vec<usize>> {
+                        columns.into_iter().map(|c| mapping.try_map(c)).collect()
+                    };
+                    ctx.set_proven_unique_keys(
+                        ctx.proven_unique_keys()
+                            .into_iter()
+                            .filter_map(&map_all)
+                            .collect(),
+                    );
+                    ctx.set_proven_functional_dependencies(
+                        ctx.proven_functional_dependencies()
+                            .into_iter()
+                            .filter_map(|(from, to)| {
+                                let to: Vec<usize> =
+                                    to.into_iter().filter_map(|c| mapping.try_map(c)).collect();
+                                (!to.is_empty()).then_some(())?;
+                                Some((map_all(from)?, to))
+                            })
+                            .collect(),
+                    );
+                    ctx.set_proven_non_null_columns(
+                        ctx.proven_non_null_columns()
+                            .into_iter()
+                            .filter_map(|c| mapping.try_map(c))
+                            .collect(),
+                    );
+                    // planner/covered-outer-joins
+                    ctx.set_proven_inclusions(
+                        ctx.proven_inclusions()
+                            .into_iter()
+                            .filter_map(|mut inclusion| {
+                                inclusion.columns = inclusion
+                                    .columns
+                                    .into_iter()
+                                    .filter_map(|(k, c)| Some((k, mapping.try_map(c)?)))
+                                    .collect();
+                                (!inclusion.columns.is_empty()).then_some(inclusion)
+                            })
+                            .collect(),
+                    );
+                    // planner/stream-key-reduction
+                    if explain_trace {
+                        ctx.trace("Reduce Stream Key:");
+                        ctx.trace(reduced.plan.explain_to_string());
+                    }
+                }
+                let mut plan = stream_plan;
                 plan = stream_enforce_eowc_requirement(ctx.clone(), plan, emit_on_window_close)?;
                 optimized_plan.into_phase(plan)
             }
@@ -1068,6 +1399,7 @@ impl LogicalPlanRoot {
                 all: true,
                 inputs: union_inputs,
                 source_col: None,
+                extra_stream_key: vec![],
             },
             dist,
         )
@@ -1187,8 +1519,14 @@ impl LogicalPlanRoot {
         backfill_type: BackfillType,
     ) -> Result<StreamMaterialize> {
         let cardinality = self.compute_cardinality();
-        let stream_plan = self.gen_optimized_stream_plan(emit_on_window_close, backfill_type)?;
-        StreamMaterialize::create(
+        // Fork (`streaming_reduce_stream_key`): only the stream key of a materialized view is
+        // reduced.
+        self.plan.ctx().set_reduce_mv_stream_key(true);
+        let stream_plan = self.gen_optimized_stream_plan(emit_on_window_close, backfill_type);
+        let stream_plan = stream_plan?;
+        let ctx = stream_plan.plan.ctx();
+        ctx.set_reduce_mv_stream_key(false);
+        let materialize = StreamMaterialize::create(
             stream_plan,
             mv_name,
             database_id,
@@ -1197,7 +1535,14 @@ impl LogicalPlanRoot {
             TableType::MaterializedView,
             cardinality,
             None,
-        )
+        )?;
+        // Fork: the unique keys proven for the rows of the view (`streaming_extended_unique_keys`).
+        let materialize = materialize.with_proven_unique_keys(&ctx.proven_unique_keys());
+        let materialize =
+            materialize.with_proven_functional_dependencies(&ctx.proven_functional_dependencies());
+        let materialize = materialize.with_proven_non_null_columns(&ctx.proven_non_null_columns());
+        let materialize = materialize.with_proven_inclusions(&ctx.proven_inclusions());
+        Ok(materialize)
     }
 
     /// Optimize and generate a create index plan.

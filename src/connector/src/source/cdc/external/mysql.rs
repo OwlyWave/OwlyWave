@@ -1128,6 +1128,7 @@ mod tests {
             ssl_mode: Default::default(),
             ssl_root_cert: None,
             encrypt: "false".to_owned(),
+            bypass_pk_order_validation: false,
         };
 
         let table = MySqlExternalTable::connect(config).await.unwrap();

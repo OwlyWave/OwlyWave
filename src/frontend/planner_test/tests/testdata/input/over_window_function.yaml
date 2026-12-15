@@ -85,6 +85,7 @@
 # Aggregate
 - id: aggregate with empty over clause
   sql: |
+    set streaming_allow_cross_join = false;
     create table t(x int);
     select sum(x) over() from t;
     -- should be optimized to Agg+Join

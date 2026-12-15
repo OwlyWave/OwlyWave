@@ -31,6 +31,7 @@ use risingwave_common::util::resource_util;
 use risingwave_common::util::tokio_util::sync::CancellationToken;
 use risingwave_common::{GIT_SHA, RW_VERSION};
 use risingwave_common_heap_profiling::HeapProfiler;
+use risingwave_meta::barrier::snapshot_backfill_max_pending_barrier_num;
 use risingwave_meta::*;
 use risingwave_meta_service::*;
 pub use rpc::{ElectionClient, ElectionMember};
@@ -392,6 +393,14 @@ pub fn start(
                     .parallelism_control_trigger_first_delay_sec,
                 in_flight_barrier_nums,
                 snapshot_backfill_finish_max_lagged_barriers,
+                snapshot_backfill_lag_warn_threshold_secs: config
+                    .meta
+                    .developer
+                    .snapshot_backfill_lag_warn_threshold_secs,
+                snapshot_backfill_lag_warn_max_interval_secs: config
+                    .meta
+                    .developer
+                    .snapshot_backfill_lag_warn_max_interval_secs,
                 snapshot_backfill_barrier_amplification_factor,
                 max_idle_ms,
                 compaction_deterministic_test: config.meta.enable_compaction_deterministic,
@@ -536,6 +545,7 @@ pub fn start(
                     .developer
                     .cached_traces_memory_limit_bytes,
                 enable_trivial_move: config.meta.developer.enable_trivial_move,
+                enable_selective_barrier: config.meta.developer.enable_selective_barrier,
                 enable_check_task_level_overlap: config
                     .meta
                     .developer
@@ -655,6 +665,21 @@ fn validate_config(config: &RwConfig) {
 
     if config.meta.iceberg_compaction_config_refresh_interval_sec == 0 {
         let error_msg = "`iceberg_compaction_config_refresh_interval_sec` must be greater than 0";
+        tracing::error!(error_msg);
+        panic!("{}", error_msg);
+    }
+
+    // A snapshot backfill partial graph drains its queued catch-up barriers only when a new
+    // upstream barrier arrives, and that barrier is queued first, so the queue shrinks by at
+    // most `limit - 1` per upstream barrier. A limit of 1 could never empty the queue.
+    if snapshot_backfill_max_pending_barrier_num(
+        config.streaming.in_flight_barrier_nums,
+        config
+            .streaming
+            .snapshot_backfill_barrier_amplification_factor,
+    ) < 2
+    {
+        let error_msg = "`in_flight_barrier_nums` times `snapshot_backfill_barrier_amplification_factor` must be at least 2";
         tracing::error!(error_msg);
         panic!("{}", error_msg);
     }
