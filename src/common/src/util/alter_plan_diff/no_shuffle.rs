@@ -91,6 +91,41 @@ fn node_at_mut<'a>(node: &'a mut StreamNode, path: &[u32]) -> Option<&'a mut Str
     }
 }
 
+/// Allocates local operator ids unused in a fragment graph, for the exchanges and nodes that
+/// the alteration adds. The fragmenter of the frontend allocates the ids of the nodes it adds
+/// downwards from `u32::MAX - 1`, so "the largest id plus one" can overflow the 32 bits that
+/// the compute node accepts: the allocator takes the smallest unused ids instead.
+pub(super) struct OperatorIdAllocator {
+    used: HashSet<u64>,
+    next: u64,
+}
+
+impl OperatorIdAllocator {
+    pub(super) fn new(graph: &PbStreamFragmentGraph) -> Self {
+        let mut used = HashSet::new();
+        for fragment in graph.fragments.values() {
+            if let Some(node) = fragment.node.as_ref() {
+                visit_stream_node(node, |n| {
+                    used.insert(n.operator_id.as_raw_id());
+                });
+            }
+        }
+        for edge in &graph.edges {
+            used.insert(edge.link_id);
+        }
+        Self { used, next: 1 }
+    }
+
+    pub(super) fn next(&mut self) -> u64 {
+        while self.used.contains(&self.next) {
+            self.next += 1;
+        }
+        let id = self.next;
+        self.used.insert(id);
+        id
+    }
+}
+
 impl AlterPlanDiff {
     /// Inserts the `NoShuffle` exchanges of [`Self::no_shuffle_insertions`] into `graph`, which
     /// must be the new fragment graph from which the diff was computed. The subtree below each
@@ -100,23 +135,13 @@ impl AlterPlanDiff {
         &self,
         graph: &mut PbStreamFragmentGraph,
     ) -> Result<Vec<(NoShuffleInsertion, u32)>, PlanGraphError> {
-        let mut next_fragment_id = graph
+        let first_new_fragment_id = graph
             .fragments
             .keys()
             .map(|id| id.as_raw_id() + 1)
             .max()
             .unwrap_or(0);
-        let mut next_operator_id = 0u64;
-        for fragment in graph.fragments.values() {
-            if let Some(node) = fragment.node.as_ref() {
-                visit_stream_node(node, |n| {
-                    next_operator_id = next_operator_id.max(n.operator_id.as_raw_id() + 1)
-                });
-            }
-        }
-        for edge in &graph.edges {
-            next_operator_id = next_operator_id.max(edge.link_id + 1);
-        }
+        let mut operator_ids = OperatorIdAllocator::new(graph);
 
         // Process shallow insertions first. An insertion below an earlier one is then found in
         // the fragment that the earlier one created, at a shorter path.
@@ -132,7 +157,8 @@ impl AlterPlanDiff {
         let mut moved: Vec<(u32, Vec<u32>, u32)> = Vec::new();
         let mut result = Vec::with_capacity(insertions.len());
 
-        for insertion in insertions {
+        for (index, insertion) in insertions.into_iter().enumerate() {
+            let new_fragment_id = first_new_fragment_id + index as u32;
             // Locate the consumer, following the subtrees moved by earlier insertions.
             // The deepest moved subtree that contains the consumer holds it.
             let original_path = &insertion.consumer_path;
@@ -169,8 +195,7 @@ impl AlterPlanDiff {
                     PlanGraphError(format!("no input {} at {path:?}", insertion.input))
                 })?;
 
-            let operator_id = next_operator_id;
-            next_operator_id += 1;
+            let operator_id = operator_ids.next();
             let strategy = DispatchStrategy {
                 r#type: DispatcherType::NoShuffle as i32,
                 dist_key_indices: vec![],
@@ -198,8 +223,6 @@ impl AlterPlanDiff {
             let only_in_child = mask_of(child_flags.difference(&parent_flags).copied());
             fragment.fragment_type_mask = original_mask & !only_in_child;
 
-            let new_fragment_id = next_fragment_id;
-            next_fragment_id += 1;
             graph.fragments.insert(
                 FragmentId::new(new_fragment_id),
                 StreamFragment {

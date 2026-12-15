@@ -9,6 +9,9 @@
 # - `before_catalog_commit`: both barriers are committed in Hummock, the catalog is not: the
 #   recovery rolls the switch-over forward.
 #
+# A rollback drops the shadow in the recovery itself: the meta service reports that no shadow is
+# left, whether the statement is still waiting or not, and the next alteration can start at once.
+#
 # Acceptance criterion: after each crash, every view holds what dropping and recreating the whole
 # downstream would give (old definition after a rollback, new one after a roll forward),
 # multiplicities included, before and after new writes.
@@ -58,7 +61,7 @@ set alter_in_place = true;
 statement ok
 set alter_in_place_test_failure = 'before_install';
 
-statement error rolled back
+statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
 alter materialized view sr_mv_join as
 select sr_t1.k, sr_t1.a, s.b from sr_t1 join (select k, b from sr_t2 where b > 300) s on sr_t1.k = s.k;
 
@@ -104,7 +107,7 @@ t t
 statement ok
 set alter_in_place_test_failure = 'between_barriers';
 
-statement error rolled back
+statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
 alter materialized view sr_mv_join as
 select sr_t1.k, sr_t1.a, s.b from sr_t1 join (select k, b from sr_t2 where b > 300) s on sr_t1.k = s.k;
 
@@ -310,7 +313,7 @@ create materialized view sr_old_filter_down as select k % 10 as g, count(*) as n
 statement ok
 set alter_in_place_test_failure = 'between_barriers';
 
-statement error rolled back
+statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
 alter materialized view sr_mv_filter as select k, a from sr_t4 where a > 300;
 
 statement ok
@@ -442,7 +445,7 @@ create materialized view sr_mv_gen_down as select k, count(*) as n, sum(b) as sb
 statement ok
 set alter_in_place_test_failure = 'between_barriers';
 
-statement error rolled back
+statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
 alter materialized view sr_mv_gen as select k, b from sr_tg where b % 3 = 1;
 
 # 7. Rolled forward while rows keep coming.

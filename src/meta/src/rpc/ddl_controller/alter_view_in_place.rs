@@ -227,19 +227,20 @@ impl DdlController {
 
         // The intents, persisted before the first barrier. Any failure rolls back the ones
         // persisted so far.
-        let switches: Vec<(JobId, JobId, FragmentId)> = planned
+        let switches: Vec<(JobId, JobId, FragmentId, FragmentId)> = planned
             .iter()
             .map(|p| {
                 (
                     p.switch.view_job_id,
                     p.switch.shadow_job_id,
                     p.catalog_switch.staging_fragment,
+                    p.catalog_switch.producer_fragment,
                 )
             })
             .collect();
         for (i, p) in planned.iter().enumerate() {
             if let Err(e) = catalog.begin_alter_in_place_switch(&p.catalog_switch).await {
-                for &(_, shadow_job_id, staging_fragment) in &switches[..i] {
+                for &(_, shadow_job_id, staging_fragment, _) in &switches[..i] {
                     catalog
                         .abort_alter_in_place_switch(shadow_job_id, staging_fragment)
                         .await?;
@@ -268,7 +269,7 @@ impl DdlController {
             // No barrier ran and none will: roll back at once.
             Err((false, e)) => {
                 let mut all_aborted = true;
-                for &(_, shadow_job_id, staging_fragment) in &switches {
+                for &(_, shadow_job_id, staging_fragment, _) in &switches {
                     all_aborted &= catalog
                         .abort_alter_in_place_switch(shadow_job_id, staging_fragment)
                         .await?;
@@ -304,7 +305,7 @@ impl DdlController {
                     _ => {}
                 }
                 let mut version = None;
-                for (i, &(_, shadow_job_id, staging_fragment)) in switches.iter().enumerate() {
+                for (i, &(_, shadow_job_id, staging_fragment, _)) in switches.iter().enumerate() {
                     match commit_alter_in_place_switch(
                         catalog,
                         &self.stream_manager.hummock_manager,
@@ -371,17 +372,20 @@ impl DdlController {
     /// all rolled forward or all rolled back; `recover` asks for a recovery at once.
     async fn alter_in_place_switches_outcome(
         &self,
-        switches: &[(JobId, JobId, FragmentId)],
+        switches: &[(JobId, JobId, FragmentId, FragmentId)],
         recover: bool,
     ) -> MetaResult<NotificationVersion> {
         let mut forward = None;
         let mut back = None;
-        for (i, &(view_job_id, shadow_job_id, staging_fragment)) in switches.iter().enumerate() {
+        for (i, &(view_job_id, shadow_job_id, staging_fragment, producer_fragment)) in
+            switches.iter().enumerate()
+        {
             match self
                 .alter_in_place_switch_outcome(
                     view_job_id,
                     shadow_job_id,
                     staging_fragment,
+                    producer_fragment,
                     recover && i == 0,
                 )
                 .await

@@ -540,6 +540,10 @@ message AlterMaterializedViewInPlace {
   // For tests: simulate a crash at a point of the switch-over (`alter_in_place_test_failure`).
   // Honored by debug builds only, refused otherwise.
   string test_failure = 4;
+  // Dry run, before the shadow job is built (`shadow_job_id` is unset): plan the switch-over
+  // against the shadow job as it would be deployed and check the fragments downstream, without
+  // changing anything. Refused with the reason the switch-over would be refused.
+  bool dry_run = 5;
 }
 
 // Fork (alter a view in place): one materialized view of an `AlterViewInPlaceRequest`.

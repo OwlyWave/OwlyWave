@@ -79,6 +79,21 @@ impl CatalogReader {
 /// It will only send rpc to meta and get the catalog version as response.
 /// Then it will wait for the local catalog to be synced to the version, which is performed by
 /// [observer](`crate::observer::FrontendObserverNode`).
+/// Fork: a step of an in-place `ALTER MATERIALIZED VIEW` sent to the meta service.
+#[derive(Debug, Clone)]
+pub enum AlterInPlaceStep {
+    /// Before building the shadow job: check that the switch-over would be accepted.
+    DryRun,
+    /// The new plan is the plan in place: only the definition and dependencies change.
+    DefinitionOnly,
+    /// Switch the view to its shadow job. `test_failure` simulates a crash during the
+    /// switch-over (`alter_in_place_test_failure`).
+    Switch {
+        shadow_job_id: JobId,
+        test_failure: String,
+    },
+}
+
 #[async_trait::async_trait]
 pub trait CatalogWriter: Send + Sync {
     async fn create_database(
@@ -115,18 +130,15 @@ pub trait CatalogWriter: Send + Sync {
         graph: StreamFragmentGraph,
     ) -> Result<()>;
 
-    /// Fork: switches the materialized view `table` (its new catalog) to the shadow job of an
-    /// in-place alteration, built from `graph`. Refused with nothing changed when the
-    /// switch-over cannot be done safely. Without shadow job, the plan `graph` is the plan in
-    /// place and only the definition and dependencies of the view change. `test_failure`
-    /// simulates a crash during the switch-over (`alter_in_place_test_failure`).
+    /// Fork: a step of an in-place alteration of the materialized view `table` (its new
+    /// catalog) to the new plan `graph` ([`AlterInPlaceStep`]). Refused with nothing changed
+    /// when it cannot be done safely.
     async fn alter_materialized_view_in_place(
         &self,
         table: PbTable,
         graph: StreamFragmentGraph,
-        shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
-        test_failure: String,
+        step: AlterInPlaceStep,
     ) -> Result<()>;
 
     /// Fork: gives the simple view `view` its new query and columns, and switches every
@@ -449,10 +461,17 @@ impl CatalogWriter for CatalogWriterImpl {
         &self,
         table: PbTable,
         graph: StreamFragmentGraph,
-        shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
-        test_failure: String,
+        step: AlterInPlaceStep,
     ) -> Result<()> {
+        let (shadow_job_id, definition_only, dry_run, test_failure) = match step {
+            AlterInPlaceStep::DryRun => (None, false, true, String::new()),
+            AlterInPlaceStep::DefinitionOnly => (None, true, false, String::new()),
+            AlterInPlaceStep::Switch {
+                shadow_job_id,
+                test_failure,
+            } => (Some(shadow_job_id), false, false, test_failure),
+        };
         let version = self
             .meta_client
             .replace_job(
@@ -462,8 +481,9 @@ impl CatalogWriter for CatalogWriterImpl {
                     alter_in_place: Some(AlterMaterializedViewInPlace {
                         shadow_job_id: shadow_job_id.unwrap_or_default(),
                         dependencies: dependencies.into_iter().collect(),
-                        definition_only: shadow_job_id.is_none(),
+                        definition_only,
                         test_failure,
+                        dry_run,
                     }),
                 }),
             )

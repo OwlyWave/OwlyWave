@@ -22,7 +22,7 @@
 //! Hummock ([`alter_in_place_switch_outcome`]): once the epoch opened by the first barrier is
 //! committed, the tables of the old shape lag behind and only the new shape is consistent, so the
 //! switch-over is rolled forward; before, every table of the old shape is committed up to the
-//! recovered epoch, so it is rolled back.
+//! recovered epoch, so it is rolled back, and the shadow job is dropped by the same recovery.
 
 use std::collections::HashSet;
 
@@ -251,6 +251,15 @@ async fn store_staging_node<C: ConnectionTrait>(
     .exec(db)
     .await?;
     Ok(())
+}
+
+/// Whether other objects depend on the object `oid`.
+async fn has_dependents<C: ConnectionTrait>(db: &C, oid: ObjectId) -> MetaResult<bool> {
+    Ok(ObjectDependency::find()
+        .filter(object_dependency::Column::Oid.eq(oid))
+        .count(db)
+        .await?
+        > 0)
 }
 
 /// A switch-over in progress: the shadow job and its staging fragment, which holds the intent.
@@ -612,6 +621,69 @@ impl CatalogController {
         Ok(true)
     }
 
+    /// Rolls back, during a recovery, a switch-over found in progress: removes its intent and
+    /// marks its shadow job as `Initial`, in one transaction, so that the cleaning of dirty jobs
+    /// that follows in the same recovery drops it, with its tables in Hummock, before the
+    /// recovery loads the catalog. The rollback loses what the shadow had caught up anyway, and
+    /// a leftover shadow would block the next alteration of the view.
+    ///
+    /// A shadow job that other objects depend on is kept (the switch-over refuses such a shadow,
+    /// so this does not happen unless they were created after the intent).
+    async fn roll_back_alter_in_place_switch_in_recovery(
+        &self,
+        shadow_job_id: JobId,
+        staging_fragment: FragmentId,
+    ) -> MetaResult<()> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let Some(mut node) = load_staging_node(&txn, shadow_job_id, staging_fragment).await? else {
+            return Ok(());
+        };
+        match node.node_body.as_mut() {
+            Some(PbNodeBody::Materialize(m)) if m.alter_in_place_switch_intent.is_some() => {
+                m.alter_in_place_switch_intent = None;
+            }
+            _ => return Ok(()),
+        }
+        store_staging_node(&txn, staging_fragment, &node).await?;
+        if has_dependents(&txn, shadow_job_id.as_object_id()).await? {
+            tracing::warn!(
+                %shadow_job_id,
+                "the shadow of a rolled back in-place alteration has dependents: it is kept"
+            );
+        } else {
+            StreamingJob::update(streaming_job::ActiveModel {
+                job_id: Set(shadow_job_id),
+                job_status: Set(JobStatus::Initial),
+                ..Default::default()
+            })
+            .exec(&txn)
+            .await?;
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
+    /// Whether other objects depend on the object `oid`.
+    pub async fn alter_in_place_has_dependents(&self, oid: ObjectId) -> MetaResult<bool> {
+        let inner = self.inner.read().await;
+        has_dependents(&inner.db, oid).await
+    }
+
+    /// The job of the fragment `fragment_id`, if it exists.
+    pub async fn alter_in_place_fragment_job(
+        &self,
+        fragment_id: FragmentId,
+    ) -> MetaResult<Option<JobId>> {
+        let inner = self.inner.read().await;
+        Ok(Fragment::find_by_id(fragment_id)
+            .select_only()
+            .column(fragment::Column::JobId)
+            .into_tuple()
+            .one(&inner.db)
+            .await?)
+    }
+
     /// The switch-overs in progress (shadow jobs whose staging fragment holds an intent), in
     /// one database or in all.
     pub async fn list_alter_in_place_switches(
@@ -686,8 +758,11 @@ impl CatalogController {
                     .await?;
                 }
                 AlterInPlaceSwitchOutcome::RollBack => {
-                    self.abort_alter_in_place_switch(switch.shadow_job_id, switch.staging_fragment)
-                        .await?;
+                    self.roll_back_alter_in_place_switch_in_recovery(
+                        switch.shadow_job_id,
+                        switch.staging_fragment,
+                    )
+                    .await?;
                 }
             }
         }

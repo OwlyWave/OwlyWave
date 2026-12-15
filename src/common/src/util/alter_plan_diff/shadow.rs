@@ -47,6 +47,7 @@ use risingwave_pb::stream_plan::{
 };
 
 use super::graph::{OpIdx, PlanGraph};
+use super::no_shuffle::OperatorIdAllocator;
 use super::propagate::zone_refusal;
 use super::{AlterPlanDiff, HighCut, LowCut, LowCutSource, NoShuffleInsertion, OperatorPos};
 use crate::catalog::{FragmentTypeFlag, FragmentTypeMask};
@@ -146,7 +147,8 @@ pub struct ShadowPlan {
     pub insertions: Vec<(NoShuffleInsertion, u32)>,
     /// Edges of the new plan (ids after insertions) from a shadow fragment to a kept fragment
     /// other than the high cut (a rebuilt operator also read by kept operators): they are not
-    /// part of the shadow.
+    /// part of the shadow. The switch-over keeps the fragment in place of the rebuilt operator
+    /// running for these kept fragments.
     pub dropped_edges: Vec<(u32, u32)>,
 }
 
@@ -366,14 +368,7 @@ impl AlterPlanDiff {
             .map(|id| id.as_raw_id() + 1)
             .max()
             .unwrap_or(0);
-        let mut next_operator_id = graph.edges.iter().map(|e| e.link_id + 1).max().unwrap_or(0);
-        for fragment in graph.fragments.values() {
-            if let Some(node) = fragment.node.as_ref() {
-                visit_stream_node(node, |n| {
-                    next_operator_id = next_operator_id.max(n.operator_id.as_raw_id() + 1)
-                });
-            }
-        }
+        let mut operator_ids = OperatorIdAllocator::new(&graph);
         let plan = PlanGraph::from_fragment_graph(&graph, Some(options.job_table))
             .map_err(|e| refuse!("{}", e.0))?;
         let by_pos: HashMap<&OperatorPos, OpIdx> = plan
@@ -543,8 +538,8 @@ impl AlterPlanDiff {
 
         // The staging fragment: `Materialize` of the staging table over an exchange that
         // distributes the stream of the high cut like the stored copy.
-        let exchange_id = next_operator_id;
-        let materialize_id = next_operator_id + 1;
+        let exchange_id = operator_ids.next();
+        let materialize_id = operator_ids.next();
 
         let singleton = staging_table.distribution_key.is_empty();
         let strategy = DispatchStrategy {

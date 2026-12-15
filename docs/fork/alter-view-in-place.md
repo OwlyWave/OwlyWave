@@ -924,6 +924,7 @@ Les décisions déjà prises sont en section 1.
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | fait le 2026-12-14 : audit, compaction du sink avec débordement (réglage désactivé par défaut), MaterializedExprs borné ; tests unitaires locaux verts (voir 14.5). La moitié reprise (crash pendant la bascule) vient après le lot 3 |
 | 3. Bascule | `work/alter-view-in-place-switch`, puis `work/alter-view-in-place-intra-fragment` | tranche verticale faite le 2026-12-14 : bascule en deux barrières quand la coupe haute est une arête hash entre fragments. Complétée le 2026-12-15 : coupe à l'intérieur d'un fragment ou sur une arête `NoShuffle` (fragment du consommateur reconstruit), mise à jour de la seule définition quand le plan ne change pas ; tests unitaires et SLT locaux verts (voir plus bas) ; suites complètes à passer sur `check/**` |
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery` | fait le 2026-12-15 : intention persistée avant `B`, avancée ou retour en arrière à la reprise selon les époques committées dans Hummock (voir plus bas) |
+| Jalon 1 : refus avant l'ombre, ombre résiduelle, reconstruits sous une coupe basse | `work/alter-view-in-place-milestone-one` | fait le 2026-12-15 : essai à blanc de la bascule avant l'ombre, ombre supprimée par le meta après tout échec ou retour en arrière, fragments `RebuiltBelowLowCut` adoptés et `dropped_edges` acceptés (voir « Jalon 1 » plus bas) |
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs` | fait le 2026-12-15 pour les vues simples lues par des MV indépendantes : `ALTER VIEW … AS` et `CREATE OR REPLACE VIEW`, bascule atomique de plusieurs jobs, intention étendue ; les chaînes de MV à basculer sont refusées (voir plus bas) |
 | 6 à 8 | | à faire |
 
@@ -1137,7 +1138,8 @@ commande `AlterInPlaceSwitch` dans [state.rs](../../src/meta/src/barrier/checkpo
 - **Refus de cette version** (raison renvoyée à l'utilisateur) : coupe haute sur une arête
   `NoShuffle` (dont toute coupe à l'intérieur d'un fragment, par exemple entre un agrégat et
   la projection que le planner du fork met au-dessus, ou un filtre dans le fragment du
-  `Materialize`) et fragment `Split`, levés depuis (« Lot 3, suite » ci-dessous) ; fragments `RebuiltBelowLowCut` ; `dropped_edges` ;
+  `Materialize`) et fragment `Split`, levés depuis (« Lot 3, suite » ci-dessous) ; fragments
+  `RebuiltBelowLowCut` et `dropped_edges`, levés depuis (« Jalon 1 » plus bas) ;
   fragment gardé qui alimente un fragment remplacé ; fragment remplacé qui alimente autre
   chose que le consommateur ; projection ou conversion sur l'arête producteur → staging ;
   copie stockée et staging non fusionnables ; flux en pause ; ombre avec abonnés.
@@ -1231,15 +1233,14 @@ Limites connues et suites :
   autres) : à la reprise, il est recalculé comme pour tout fragment, sans contrainte avec le
   producteur puisque l'arête est hash.
 
-Ce qui reste pour le jalon 1 :
+Ce qui restait pour le jalon 1 (traité depuis, voir « Jalon 1 » après le lot 4b) :
 
-- Fragments `RebuiltBelowLowCut` et `dropped_edges` (rebrancher ou garder les reconstruits) :
-  toujours refusés proprement.
+- Fragments `RebuiltBelowLowCut` et `dropped_edges` : adoptés, et gardés en double quand ils
+  alimentent aussi des fragments gardés.
 - Annulation pendant la bascule elle-même : traitée par le lot 4b (la bascule se termine ou
   est défaite par une reprise, voir plus bas).
-- Vérifier, avant de construire l'ombre, les refus structurels de la bascule (aujourd'hui
-  calculés par le meta après le rattrapage de l'ombre, qui est alors supprimée).
-- Passer les suites complètes et clippy sur `check/**`.
+- Vérifier, avant de construire l'ombre, les refus structurels de la bascule : essai à blanc.
+- Passer les suites complètes et clippy sur `check/**` : reste à faire.
 
 **Lot 4b, reprise pendant la bascule** (2026-12-15 ;
 [alter_in_place.rs (catalogue)](../../src/meta/src/controller/alter_in_place.rs),
@@ -1313,11 +1314,10 @@ Ce qui reste pour le jalon 1 :
 
 - **Annulation.** Le contrôleur DDL exécute la bascule dans une tâche à part : un `Ctrl-C`
   pendant les deux barrières n'interrompt rien, la bascule se termine (avancée) ou est défaite
-  par une reprise. Côté frontend, l'instruction annulée ne supprime pas l'ombre après un retour
-  en arrière : il faut la supprimer à la main (`DROP MATERIALIZED VIEW <vue>__alter_in_place_shadow`).
-  Après un redémarrage du meta pendant la bascule, l'instruction échoue (connexion perdue) ; si
-  la reprise a avancé, la suppression de l'ombre échoue et le message invite à vérifier la
-  définition par `SHOW CREATE MATERIALIZED VIEW`.
+  par une reprise. Après un retour en arrière, l'ombre est supprimée par le meta (voir
+  « Jalon 1 »), même si l'instruction a été annulée ou si le meta a redémarré. Après un
+  redémarrage du meta pendant la bascule, l'instruction échoue (connexion perdue) et le message
+  invite à vérifier la définition par `SHOW CREATE MATERIALIZED VIEW`.
 - **Injection de pannes pour les tests.** Variable de session `alter_in_place_test_failure`
   (transmise au meta dans `AlterMaterializedViewInPlace.test_failure`, honorée par les seules
   constructions de débogage, refusée sinon) : `before_install` (intention écrite puis reprise
@@ -1356,9 +1356,131 @@ Limites et suites du lot 4b :
 - Les reprises sont simulées dans le même processus meta (reprise ad hoc), sauf le test manuel
   de redémarrage complet avec `hang_before_catalog_commit`. Un test de simulation (madsim) qui
   tue le meta ou un nœud de calcul aux mêmes points reste à écrire.
-- Après un retour en arrière, l'ombre reste en place si l'instruction a été annulée ou si le
-  meta a redémarré ; une nouvelle modification de la vue est refusée tant qu'elle existe.
+- ~~Après un retour en arrière, l'ombre reste en place si l'instruction a été annulée ou si le
+  meta a redémarré~~ : levé au jalon 1, la reprise qui défait la bascule supprime l'ombre.
 - Le retour en arrière perd le rattrapage de l'ombre ; il faut relancer l'`ALTER`.
+
+**Jalon 1 : refus avant l'ombre, ombre résiduelle, fragments reconstruits sous une coupe basse**
+(2026-12-15 ; [switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs),
+[alter_in_place.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_in_place.rs),
+[alter_in_place.rs (catalogue)](../../src/meta/src/controller/alter_in_place.rs),
+[alter_mv_in_place.rs](../../src/frontend/src/handler/alter_mv_in_place.rs)) :
+
+- **Refus avant l'ombre (essai à blanc).** Avant de créer l'ombre, le frontend appelle le même
+  RPC avec le nouveau champ `dry_run = 5` de `AlterMaterializedViewInPlace` (sans ombre). Le
+  meta, sous le verrou de reschedule en lecture, relit les fragments de la vue et appelle
+  `AlterPlanDiff::check_switch` : diff, ombre, puis **déploiement simulé** de l'ombre
+  (`simulate_deployment`, l'ancien `deploy_for_test`, avec des identifiants au-delà de `2^30`)
+  et `plan_switch` contre ce job simulé, donc exactement les refus de forme de la bascule. Puis
+  les mêmes vérifications contre le catalogue que la bascule, mises en commun : fragment de la
+  table de la vue gardé ou reconstruit, parcours de l'aval (jobs en création, `downstream_refusal`),
+  arêtes du fragment reconstruit. En cas de refus, l'instruction échoue aussitôt avec la raison
+  (« Nothing was built ») et rien n'est créé. L'essai est indicatif : la bascule refait tout sous
+  le verrou d'écriture, le catalogue ayant pu changer pendant le rattrapage. Pas d'essai avec
+  `alter_in_place_keep_shadow` (pas de bascule). Ce que l'essai ne voit pas : une pause du flux
+  (état passager du gestionnaire de barrières, toujours vérifié à l'injection de `B`), des
+  abonnés ou dépendants créés ensuite sur l'ombre, un écart entre le déploiement simulé et le
+  vrai (par exemple des dispatchers que le meta change) : ces cas restent refusés à la bascule,
+  après le rattrapage.
+- **Ombre résiduelle : supprimée par le meta.** Choix retenu : c'est le meta, qui exécute la
+  bascule dans une tâche à part, qui supprime l'ombre, et non le frontend (qui peut avoir été
+  annulé) ni une nouvelle modification (qui ne sait pas distinguer une ombre résiduelle d'une
+  ombre gardée pour inspection, ou d'une ombre dont l'instruction est entre la création et la
+  bascule).
+  - **Reprise qui défait la bascule** : dans la même transaction que l'effacement de
+    l'intention, le job d'ombre passe au statut `Initial`. Le nettoyage des jobs sales, qui suit
+    dans la même reprise (`clean_dirty_creating_jobs`, reprise globale comme reprise d'une base),
+    supprime alors le job, ses tables internes et ses tables Hummock, avant le chargement du
+    catalogue, par le chemin d'upstream. Une ombre dont d'autres objets dépendent est gardée
+    (journal d'avertissement) ; la bascule refuse d'ailleurs désormais une ombre qui a des
+    dépendants, car l'avancée supprime aussi l'objet de l'ombre.
+  - **Échec sans reprise** (refus du meta, ou aucune barrière injectée) : après l'échec, une fois
+    le verrou de reschedule relâché, le meta supprime l'ombre par le chemin normal (`drop_object`,
+    `Restrict`), si c'est bien l'ombre de la vue (nom, schéma, base), qu'elle est `Created` et
+    qu'aucune intention n'est en cours pour elle. Le message d'erreur le dit (« The shadow … was
+    dropped » ou « No shadow of the in-place alteration is left »).
+  - **Intention non tranchée** (une reprise a échoué) : le meta refuse de supprimer la vue ou son
+    ombre (`refuse_drop_during_alter_in_place_switch`, appelé par `drop_object` pour les tables) :
+    la prochaine reprise doit trouver les deux.
+  - Le frontend tente encore la suppression après un échec, sans effet si le meta l'a déjà faite :
+    elle couvre un meta qui a redémarré avant d'écrire l'intention (ombre `Created` sans
+    intention).
+  - Le statement suit l'issue d'une reprise par le producteur de la coupe haute (fragment passé à
+    la vue : avancée ; disparu ou resté dans l'ombre : retour en arrière), et non plus par
+    l'existence de l'ombre, que le retour en arrière supprime maintenant.
+  - Reste à la main : une ombre gardée par `alter_in_place_keep_shadow`, et une ombre `Created`
+    laissée par un frontend coupé entre la fin du rattrapage et l'appel de bascule (fenêtre de
+    quelques millisecondes) ; la nouvelle modification le dit toujours (« drop the shadow »).
+- **Fragments `RebuiltBelowLowCut` et `dropped_edges` : adoptés.** Un fragment reconstruit sous
+  une coupe basse sur une table interne calcule, dans l'ombre, les mêmes opérateurs que son
+  fragment en place (son *homologue*), depuis les mêmes entrées. La vue adopte **tous** les
+  fragments de l'ombre sauf le staging. L'homologue en place est :
+  - **remplacé** s'il n'alimente que des fragments remplacés (point fixe du haut vers le bas :
+    le scan sous un agrégat reconstruit est remplacé dès que l'agrégat l'est). C'est le cas de
+    l'exemple 5.3 dans un job : l'agrégat des ventes et son scan, qui n'alimentaient que l'ancienne
+    jointure, sont arrêtés et leurs tables supprimées ; les copies de l'ombre continuent ;
+  - **gardé en double** s'il alimente aussi un fragment gardé (les `dropped_edges` du nouveau
+    plan) : il continue pour ce fragment, la copie adoptée alimente les fragments adoptés. Ses
+    arêtes vers les fragments remplacés disparaissent avec eux (`dropped_actors` de la mutation,
+    suppression en cascade dans `fragment_relation`), y compris vers le sous-arbre retiré d'un
+    consommateur reconstruit.
+
+  Pourquoi c'est exact : chaque chaîne de fragments est cohérente avec son propre producteur.
+  Les fragments adoptés ont été calculés par l'ombre depuis la copie qu'ils lisent ; les
+  fragments gardés n'ont jamais cessé de lire l'homologue. Seule la coupe haute mélange les deux
+  mondes, et c'est le rôle de la réconciliation. **L'option écartée** consistait à rebrancher les
+  fragments adoptés sur l'homologue en place (ou les fragments gardés sur la copie) : les deux
+  producteurs donnent la même relation à chaque époque mais pas forcément le même changelog, et
+  pour un opérateur sensible à l'ordre (TopN avec ex aequo, `string_agg` ou `array_agg` sans
+  `ORDER BY`, fenêtre avec ex aequo), pas la même relation non plus : le consommateur rebranché
+  recevrait des retraits de lignes qu'il n'a jamais vues. Le double coûte un calcul et un état de
+  plus ; après la bascule, la vue a des fragments en double, ce qui rend l'appariement d'une
+  modification suivante ambigu sur eux (recalcul plus large ou refus, jamais un résultat faux) et
+  fait refuser l'`ALTER` d'upstream (« different number of fragments »).
+- **Homologues d'un fragment `Split`.** Un fragment en place dont toutes les parties sont dans
+  l'ombre (par exemple une CTE lue par deux jointures, dont l'une est reconstruite) est traité
+  comme un homologue : remplacé par le point fixe s'il n'alimente que des fragments remplacés ou
+  le consommateur par l'arête de coupe retirée, gardé en double sinon. Avant ce changement,
+  l'essai à blanc refusait ce cas (« replaced fragment … feeds fragment … »).
+- **Identifiants d'opérateurs de l'ombre.** Le fragmenteur alloue les identifiants d'opérateurs
+  vers le bas depuis `u32::MAX - 1` ; l'ombre en ajoutait au-delà, et le nœud de calcul paniquait
+  (« oversized operator id 4294967296 »). Les échanges `NoShuffle` insérés et le staging
+  prennent maintenant les plus petits identifiants libres du graphe (`OperatorIdAllocator`).
+- **Version de notification de l'essai à blanc.** L'essai à blanc ne change rien et rend
+  `IGNORED_NOTIFICATION_VERSION`. Rendre la version courante du meta bloquait le frontend : cette
+  version peut être celle d'une notification de placement (serving mapping) que le catalogue du
+  frontend n'atteint jamais, et l'instruction attendait sans fin (le blocage de `shadow.slt`).
+  `statement_timeout` n'interrompt pas cette attente.
+- **Tests.** Unitaires (`cargo test -p risingwave_common --lib alter_plan_diff`, 35 tests) :
+  - adoption des reconstruits de l'exemple 5.3 (agrégat et scan remplacés) ;
+  - agrégat partagé avec une jointure gardée (homologues gardés en double) ;
+  - fragment `Split` gardé en double ;
+  - essai à blanc identique à la bascule sur cinq formes, et refus identique pour un `Changelog` ;
+  - identifiants d'opérateurs de l'ombre sur 32 bits.
+
+  Contrôleur du meta : les 3 tests de `controller::alter_in_place` passent.
+
+  SLT, en local :
+  - refus par l'essai à blanc dans `shadow.slt` et `switch.slt` : l'erreur doit contenir
+    « Nothing was built », puis on vérifie qu'aucune ombre n'existe (pas de limite de débit nulle
+    ni de `statement_timeout`) ;
+  - `switch_recovery.slt` vérifie que chaque retour en arrière annonce « No shadow … is left » ;
+  - nouvelles formes dans `switch.slt`, chacune avec une vue en aval, comparées à une vue
+    recréée avant et après de nouvelles écritures :
+    - `sw_mv_rb` : jointure sur une agrégation, l'`ALTER` ajoute une condition sur le total
+      (agrégat et scan reconstruits sous une coupe basse, remplacés) ;
+    - `sw_mv_dup` : CTE partagée par une jointure interne et une jointure externe (homologues
+      gardés en double).
+
+  Les trois fichiers passent (`switch.slt` 119 s, `shadow.slt` 31 s, `switch_recovery.slt`
+  92 s).
+
+  Redémarrage complet bloqué après l'intention (`hang_before_install`, nouvelle valeur de
+  `alter_in_place_test_failure`), profil local avec état sur disque : le démarrage du meta défait
+  la bascule (`outcome=RollBack`, époques de la vue et du staging égales) et supprime l'ombre
+  (0 ombre restante). La définition est inchangée. La vue et l'aval égalent les vues recréées
+  après de nouvelles écritures, et une nouvelle modification en place passe aussitôt, sans écart
+  non plus.
 
 **Lot 5, entre jobs et vues simples** (2026-12-15 ;
 [alter_view_in_place.rs (frontend)](../../src/frontend/src/handler/alter_view_in_place.rs),
