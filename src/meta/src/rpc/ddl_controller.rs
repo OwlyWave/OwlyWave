@@ -205,6 +205,8 @@ pub enum DdlCommand {
         /// `None` when only the definition changes: the plan is the same.
         shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
+        /// For tests: a simulated crash during the switch-over, empty for none.
+        test_failure: String,
     },
 }
 
@@ -571,12 +573,14 @@ impl DdlController {
                     fragment_graph,
                     shadow_job_id,
                     dependencies,
+                    test_failure,
                 } => {
                     Box::pin(ctrl.alter_materialized_view_in_place(
                         view,
                         fragment_graph,
                         shadow_job_id,
                         dependencies,
+                        test_failure,
                     ))
                     .await
                 }

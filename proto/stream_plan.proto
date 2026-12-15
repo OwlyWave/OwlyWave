@@ -526,6 +526,41 @@ message MaterializeNode {
 
   // Whether the table can clean itself by TTL watermark, i.e., is defined with `WATERMARK ... WITH TTL`.
   bool cleaned_by_ttl_watermark = 7;
+
+  // Fork (alter a view in place): set by the meta service, in its catalog only, on the staging
+  // fragment of a shadow job whose switch-over is in progress. Executors ignore it.
+  AlterInPlaceSwitchIntent alter_in_place_switch_intent = 300;
+}
+
+// Fork (alter a view in place): the catalog commit of a switch-over, persisted before its first
+// barrier so that a recovery can finish it (or roll it back) whatever the point of the crash.
+message AlterInPlaceSwitchIntent {
+  // The view; the shadow job is the job of the fragment that holds the intent.
+  uint32 view_job_id = 1;
+  // The new `CREATE MATERIALIZED VIEW` statement of the view.
+  string definition = 2;
+  // Objects the new definition depends on.
+  repeated uint32 dependencies = 3;
+  repeated uint32 adopted_fragments = 4;
+  repeated uint32 adopted_table_ids = 5;
+  repeated uint32 replaced_fragments = 6;
+  uint32 staging_fragment = 7;
+  // Internal tables of the replaced fragments and of the removed subtree of a rebuilt consumer,
+  // and the staging table.
+  repeated uint32 dropped_table_ids = 8;
+  uint32 producer_fragment = 9;
+  uint32 consumer_fragment = 10;
+  optional uint32 old_producer_fragment = 11;
+  message RebuiltConsumer {
+    // The new root node of the consumer fragment, an encoded `StreamNode`.
+    bytes node = 1;
+    repeated uint32 state_table_ids = 2;
+    uint32 fragment_type_mask = 3;
+    repeated uint32 removed_upstream_fragments = 4;
+  }
+  optional RebuiltConsumer rebuilt_consumer = 12;
+  // Edge from the producer to the consumer.
+  DispatchStrategy high_cut_strategy = 13;
 }
 
 message AggCallState {

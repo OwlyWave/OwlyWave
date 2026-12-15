@@ -537,6 +537,9 @@ message AlterMaterializedViewInPlace {
   // The new definition has the same plan as the view in place: only its definition and
   // dependencies change, without shadow job (`shadow_job_id` is unset) and without barrier.
   bool definition_only = 3;
+  // For tests: simulate a crash at a point of the switch-over (`alter_in_place_test_failure`).
+  // Honored by debug builds only, refused otherwise.
+  string test_failure = 4;
 }
 
 message ReplaceJobPlanRequest {

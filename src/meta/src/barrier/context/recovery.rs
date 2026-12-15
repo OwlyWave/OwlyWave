@@ -858,6 +858,14 @@ impl GlobalBarrierWorkerContextImpl {
         {
             {
                 {
+                    // Fork: a switch-over of an in-place alteration interrupted by the failure is
+                    // rolled forward or back before anything reads the catalog.
+                    self.metadata_manager
+                        .catalog_controller
+                        .resolve_alter_in_place_switches(&self.hummock_manager, None)
+                        .await
+                        .context("resolve the switch-overs of in-place alterations")?;
+
                     self.clean_dirty_streaming_jobs(None)
                         .await
                         .context("clean dirty streaming jobs")?;
@@ -1034,6 +1042,14 @@ impl GlobalBarrierWorkerContextImpl {
         &self,
         database_id: DatabaseId,
     ) -> MetaResult<DatabaseRuntimeInfoSnapshot> {
+        // Fork: a switch-over of an in-place alteration interrupted by the failure is rolled
+        // forward or back before anything reads the catalog.
+        self.metadata_manager
+            .catalog_controller
+            .resolve_alter_in_place_switches(&self.hummock_manager, Some(database_id))
+            .await
+            .context("resolve the switch-overs of in-place alterations")?;
+
         self.clean_dirty_streaming_jobs(Some(database_id))
             .await
             .context("clean dirty streaming jobs")?;

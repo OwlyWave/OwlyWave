@@ -639,6 +639,8 @@ pub struct AlterInPlaceSwitchPlan {
     pub high_cut_strategy: risingwave_pb::stream_plan::DispatchStrategy,
     /// Context of the view, for the actors of the reconcile fragment.
     pub ctx: crate::model::StreamContext,
+    /// For tests: the finish step fails its barrier, as a crash between the two barriers would.
+    pub fail_finish_for_test: bool,
 }
 
 /// Fork: the consumer fragment of a switch-over, rebuilt with new actors placed like the old

@@ -247,7 +247,7 @@ pub async fn handle_alter_mv_in_place(
         }
         session
             .catalog_writer()?
-            .alter_materialized_view_in_place(table, graph, None, dependencies)
+            .alter_materialized_view_in_place(table, graph, None, dependencies, String::new())
             .await
             .map_err(|e| {
                 not_supported(
@@ -357,12 +357,14 @@ pub async fn handle_alter_mv_in_place(
         ErrorCode::InternalError(format!("shadow \"{shadow_name}\" not found after creation"))
     })?;
     let catalog_writer = session.catalog_writer()?;
+    let test_failure = session.config().alter_in_place_test_failure();
     let switched = execute_with_long_running_notification(
         catalog_writer.alter_materialized_view_in_place(
             table,
             graph,
             Some(shadow.id.as_job_id()),
             view_dependencies,
+            test_failure,
         ),
         &session,
         "ALTER MATERIALIZED VIEW (in place, switch-over)",
@@ -370,6 +372,9 @@ pub async fn handle_alter_mv_in_place(
     )
     .await;
     if let Err(e) = switched {
+        // A refused or rolled back switch-over leaves the view unchanged and the shadow in
+        // place. If the meta service could not be reached until the end (it restarted), the
+        // switch-over may have been finished by its recovery: the shadow is then gone.
         if let Err(drop_err) = catalog_writer
             .drop_materialized_view(shadow.id, false)
             .await
@@ -379,6 +384,15 @@ pub async fn handle_alter_mv_in_place(
                 shadow = %shadow_name,
                 "failed to drop the shadow after a refused switch-over"
             );
+            return Err(not_supported(
+                "switching to the new definition in place",
+                format!(
+                    "{e}\nThe shadow \"{shadow_name}\" could not be dropped ({drop_err}). If it \
+                     no longer exists, the switch-over was finished by a recovery: check the \
+                     definition of \"{}\" with SHOW CREATE MATERIALIZED VIEW.",
+                    original.name
+                ),
+            ));
         }
         return Err(not_supported(
             "switching to the new definition in place",
