@@ -562,51 +562,6 @@ pub struct SessionConfig {
     /// - `DELETE` will only include key columns and pad the rest with NULL, instead of emitting complete rows.
     #[parameter(default = false)]
     upsert_dml: bool,
-
-    /// Alter materialized views in place, recomputing only the fragments that the new
-    /// definition modifies. Experimental and not complete yet: when enabled,
-    /// `ALTER MATERIALIZED VIEW ... AS` builds the recomputed fragments next to the running
-    /// ones (the shadow) and waits until they catch up, then drops them and reports that the
-    /// switch-over is not implemented yet; the view is not changed.
-    /// Defaults to false, which keeps the upstream behavior.
-    #[parameter(default = false)]
-    alter_in_place: bool,
-
-    /// For tests of `alter_in_place`: keep the shadow of an in-place alteration instead of
-    /// dropping it once it has caught up, as a materialized view named
-    /// `<view>__alter_in_place_shadow` that holds the staging table. With `background_ddl`, the
-    /// alteration then returns as soon as the shadow is created. Defaults to false.
-    #[parameter(default = false)]
-    alter_in_place_keep_shadow: bool,
-
-    /// For tests of `alter_in_place`: simulate a crash of the meta service at a point of the
-    /// switch-over, followed by a recovery. One of `before_install` (the intent is persisted,
-    /// no barrier runs), `between_barriers` (the second barrier fails), `before_catalog_commit`
-    /// (both barriers are committed, the catalog is not), or `hang_before_catalog_commit` (same
-    /// point, then the statement never returns, for a test that restarts the cluster). Honored
-    /// by debug builds of the meta service only. Defaults to empty: no failure.
-    #[parameter(default = "", check_hook = check_alter_in_place_test_failure)]
-    alter_in_place_test_failure: String,
-}
-
-/// Values of the session variable `alter_in_place_test_failure`, the empty string included.
-pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 5] = [
-    "",
-    "before_install",
-    "between_barriers",
-    "before_catalog_commit",
-    "hang_before_catalog_commit",
-];
-
-fn check_alter_in_place_test_failure(val: &str) -> Result<(), String> {
-    if ALTER_IN_PLACE_TEST_FAILURES.contains(&val) {
-        Ok(())
-    } else {
-        Err(format!(
-            "expected one of {:?}",
-            &ALTER_IN_PLACE_TEST_FAILURES[1..]
-        ))
-    }
 }
 
 fn check_iceberg_engine_connection(val: &str) -> Result<(), String> {

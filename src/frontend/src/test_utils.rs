@@ -262,19 +262,6 @@ pub struct MockCatalogWriter {
     table_id_to_schema_id: RwLock<HashMap<u32, SchemaId>>,
     schema_id_to_database_id: RwLock<HashMap<SchemaId, DatabaseId>>,
     hummock_snapshot_manager: HummockSnapshotManagerRef,
-    job_fragments: MockJobFragments,
-}
-
-/// Fragments of the materialized views created through the mock catalog writer, as the meta
-/// service would deploy them. Shared with [`MockFrontendMetaClient`] to serve
-/// `list_table_fragments` (used by `EXPLAIN ALTER MATERIALIZED VIEW`).
-pub type MockJobFragments = Arc<RwLock<HashMap<JobId, TableFragmentInfo>>>;
-
-/// Simulates the deployment of a materialized view graph by the meta service. Global fragment
-/// ids are `1000 * job id + local id`, internal table ids `1000 * job id + 500 + local id`.
-fn mock_deploy_job(graph: &StreamFragmentGraph, table: &PbTable) -> TableFragmentInfo {
-    let base = table.id.as_raw_id() * 1000;
-    risingwave_common::util::alter_plan_diff::deploy_for_test(graph, Some(table), base, base + 500)
 }
 
 #[async_trait::async_trait]
@@ -325,7 +312,7 @@ impl CatalogWriter for MockCatalogWriter {
     async fn create_materialized_view(
         &self,
         mut table: PbTable,
-        graph: StreamFragmentGraph,
+        _graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
         _resource_type: streaming_job_resource_type::ResourceType,
         _if_not_exists: bool,
@@ -334,9 +321,6 @@ impl CatalogWriter for MockCatalogWriter {
         table.id = self.gen_id();
         table.stream_job_status = PbStreamJobStatus::Created as _;
         table.maybe_vnode_count = VnodeCount::for_test().to_protobuf();
-        self.job_fragments
-            .write()
-            .insert(table.id.as_job_id(), mock_deploy_job(&graph, &table));
         self.catalog.write().create_table(&table);
         self.add_table_or_source_id(table.id.as_raw_id(), table.schema_id, table.database_id);
         self.insert_object_dependencies(table.id.as_object_id(), dependencies);
@@ -344,27 +328,13 @@ impl CatalogWriter for MockCatalogWriter {
         Ok(())
     }
 
-    async fn alter_materialized_view_in_place(
-        &self,
-        _table: PbTable,
-        _graph: StreamFragmentGraph,
-        _shadow_job_id: Option<JobId>,
-        _dependencies: HashSet<ObjectId>,
-        _test_failure: String,
-    ) -> Result<()> {
-        unreachable!()
-    }
-
     async fn replace_materialized_view(
         &self,
         mut table: PbTable,
-        graph: StreamFragmentGraph,
+        _graph: StreamFragmentGraph,
     ) -> Result<()> {
         table.stream_job_status = PbStreamJobStatus::Created as _;
         assert_eq!(table.vnode_count(), VirtualNode::COUNT_FOR_TEST);
-        self.job_fragments
-            .write()
-            .insert(table.id.as_job_id(), mock_deploy_job(&graph, &table));
         self.catalog.write().update_table(&table);
         Ok(())
     }
@@ -902,7 +872,6 @@ impl MockCatalogWriter {
     pub fn new(
         catalog: Arc<RwLock<Catalog>>,
         hummock_snapshot_manager: HummockSnapshotManagerRef,
-        job_fragments: MockJobFragments,
     ) -> Self {
         catalog.write().create_database(&PbDatabase {
             id: 0.into(),
@@ -940,7 +909,6 @@ impl MockCatalogWriter {
             table_id_to_schema_id: Default::default(),
             schema_id_to_database_id: RwLock::new(map),
             hummock_snapshot_manager,
-            job_fragments,
         }
     }
 
@@ -1237,16 +1205,7 @@ impl MockUserInfoWriter {
     }
 }
 
-#[derive(Default)]
-pub struct MockFrontendMetaClient {
-    job_fragments: MockJobFragments,
-}
-
-impl MockFrontendMetaClient {
-    pub fn new(job_fragments: MockJobFragments) -> Self {
-        Self { job_fragments }
-    }
-}
+pub struct MockFrontendMetaClient {}
 
 #[async_trait::async_trait]
 impl FrontendMetaClient for MockFrontendMetaClient {
@@ -1262,13 +1221,9 @@ impl FrontendMetaClient for MockFrontendMetaClient {
 
     async fn list_table_fragments(
         &self,
-        table_ids: &[JobId],
+        _table_ids: &[JobId],
     ) -> RpcResult<HashMap<JobId, TableFragmentInfo>> {
-        let job_fragments = self.job_fragments.read();
-        Ok(table_ids
-            .iter()
-            .filter_map(|id| job_fragments.get(id).map(|info| (*id, info.clone())))
-            .collect())
+        Ok(HashMap::default())
     }
 
     async fn list_streaming_job_states(&self) -> RpcResult<Vec<StreamingJobState>> {

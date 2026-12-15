@@ -15,7 +15,6 @@
 pub use self::prost::*;
 
 pub mod addr;
-pub mod alter_plan_diff;
 pub mod batch_spill_config;
 pub mod chunk_coalesce;
 pub mod column_index_mapping;

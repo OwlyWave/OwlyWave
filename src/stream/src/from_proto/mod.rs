@@ -57,7 +57,6 @@ mod now;
 mod over_window;
 mod project;
 mod project_set;
-mod reconcile;
 mod row_id_gen;
 mod simple_agg;
 mod sink;

@@ -136,7 +136,6 @@ impl DdlServiceImpl {
             }
             replace_job_plan::ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView {
                 table,
-                ..
             }) => StreamingJob::MaterializedView(table.unwrap()),
             replace_job_plan::ReplaceJob::ReplaceSink(_) => unreachable!("use replace sink path"),
         };
@@ -895,21 +894,6 @@ impl DdlService for DdlServiceImpl {
                     since_timestamp_epoch: None,
                 }
             }
-            // Fork: switch-over of an in-place alteration to its shadow job.
-            Some(replace_job_plan::ReplaceJob::ReplaceMaterializedView(
-                ReplaceMaterializedView {
-                    table,
-                    alter_in_place: Some(alter_in_place),
-                },
-            )) => DdlCommand::AlterMaterializedViewInPlace {
-                view: table.ok_or_else(|| Status::invalid_argument("missing table"))?,
-                fragment_graph: fragment_graph
-                    .ok_or_else(|| Status::invalid_argument("missing fragment graph"))?,
-                shadow_job_id: (!alter_in_place.definition_only)
-                    .then_some(alter_in_place.shadow_job_id),
-                dependencies: alter_in_place.dependencies.into_iter().collect(),
-                test_failure: alter_in_place.test_failure,
-            },
             replace_job => {
                 DdlCommand::ReplaceStreamJob(Self::extract_replace_table_info(ReplaceJobPlan {
                     fragment_graph,

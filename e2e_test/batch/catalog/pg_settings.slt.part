@@ -19,9 +19,6 @@ postmaster max_concurrent_creating_streaming_jobs
 postmaster pause_on_next_bootstrap
 postmaster per_database_isolation
 postmaster time_travel_retention_ms
-user alter_in_place
-user alter_in_place_keep_shadow
-user alter_in_place_test_failure
 user application_name
 user auto_locality_backfill_min_size
 user backfill_rate_limit
@@ -118,7 +115,7 @@ SELECT * FROM pg_catalog.pg_settings where name='dummy';
 query TT
 SELECT min(name) name, context FROM pg_catalog.pg_settings GROUP BY context;
 ----
-alter_in_place	user
+application_name	user
 backup_storage_directory	postmaster
 block_size_kb	internal
 

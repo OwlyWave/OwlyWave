@@ -198,16 +198,6 @@ pub enum DdlCommand {
     AlterDatabaseParam(DatabaseId, AlterDatabaseParam),
     AlterDatabaseResourceGroup(DatabaseId, Option<String>, bool),
     AlterStreamingJobConfig(JobId, HashMap<String, String>, Vec<String>),
-    /// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW` to its shadow job.
-    AlterMaterializedViewInPlace {
-        view: PbTable,
-        fragment_graph: StreamFragmentGraphProto,
-        /// `None` when only the definition changes: the plan is the same.
-        shadow_job_id: Option<JobId>,
-        dependencies: HashSet<ObjectId>,
-        /// For tests: a simulated crash during the switch-over, empty for none.
-        test_failure: String,
-    },
 }
 
 impl DdlCommand {
@@ -248,7 +238,6 @@ impl DdlCommand {
             DdlCommand::AlterDatabaseParam(id, _) => Right(id.as_object_id()),
             DdlCommand::AlterDatabaseResourceGroup(id, _, _) => Right(id.as_object_id()),
             DdlCommand::AlterStreamingJobConfig(job_id, _, _) => Right(job_id.as_object_id()),
-            DdlCommand::AlterMaterializedViewInPlace { view, .. } => Left(view.name.clone()),
         }
     }
 
@@ -282,7 +271,6 @@ impl DdlCommand {
             DdlCommand::CreateStreamingJob { .. }
             | DdlCommand::CreateNonSharedSource(_, _)
             | DdlCommand::ReplaceStreamJob(_)
-            | DdlCommand::AlterMaterializedViewInPlace { .. }
             | DdlCommand::AlterNonSharedSource(_)
             | DdlCommand::ResetSource(_)
             | DdlCommand::CreateSubscription(_) => false,
@@ -567,22 +555,6 @@ impl DdlController {
                 DdlCommand::AlterStreamingJobConfig(job_id, entries_to_add, keys_to_remove) => {
                     ctrl.alter_streaming_job_config(job_id, entries_to_add, keys_to_remove)
                         .await
-                }
-                DdlCommand::AlterMaterializedViewInPlace {
-                    view,
-                    fragment_graph,
-                    shadow_job_id,
-                    dependencies,
-                    test_failure,
-                } => {
-                    Box::pin(ctrl.alter_materialized_view_in_place(
-                        view,
-                        fragment_graph,
-                        shadow_job_id,
-                        dependencies,
-                        test_failure,
-                    ))
-                    .await
                 }
             }
         })
@@ -2685,6 +2657,3 @@ mod tests {
         ));
     }
 }
-
-/// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW`.
-mod alter_in_place;

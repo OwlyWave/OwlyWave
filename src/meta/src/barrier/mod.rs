@@ -53,8 +53,7 @@ use risingwave_common::id::JobId;
 use risingwave_pb::ddl_service::PbBackfillType;
 
 pub use self::command::{
-    AlterInPlaceRebuiltConsumer, AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep, BarrierKind,
-    BatchRefreshInfo, Command, CreateStreamingJobCommandInfo, CreateStreamingJobType,
+    BarrierKind, BatchRefreshInfo, Command, CreateStreamingJobCommandInfo, CreateStreamingJobType,
     ReplaceStreamJobPlan, Reschedule, ReschedulePlan, ResumeBackfillTarget, SinceEpochInfo,
     SnapshotBackfillInfo,
 };

@@ -45,9 +45,7 @@ use crate::barrier::checkpoint::recovery::{
     DatabaseRecoveringState, DatabaseStatusAction, EnterInitializing, EnterRunning,
     RecoveringStateAction,
 };
-use crate::barrier::checkpoint::state::{
-    AlterInPlaceSwitchRefusal, ApplyCommandInfo, BarrierWorkerState,
-};
+use crate::barrier::checkpoint::state::{ApplyCommandInfo, BarrierWorkerState};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompleteBarrierTask};
 use crate::barrier::info::{InflightDatabaseInfo, SharedActorInfos};
 use crate::barrier::notifier::Notifier;
@@ -339,8 +337,7 @@ impl CheckpointControl {
                     | Command::LoadFinish { .. }
                     | Command::ResetSource { .. }
                     | Command::ResumeBackfill { .. }
-                    | Command::InjectSourceOffsets { .. }
-                    | Command::AlterInPlaceSwitch(_) => {
+                    | Command::InjectSourceOffsets { .. } => {
                         if cfg!(debug_assertions) {
                             panic!(
                                 "new database graph info can only be created for normal creating streaming job, but get command: {} {:?}",
@@ -1304,31 +1301,6 @@ impl DatabaseCheckpointControl {
                 );
             }
             return Ok(());
-        }
-
-        // Fork: the switch-over of an in-place alteration is refused, without recovery, when
-        // the fragments it expects are not in place or when the stream is paused (the reconcile
-        // fragment would not merge before the finish step drops it). A finish step that cannot
-        // run once the install step has run fails the barrier instead: the recovery then
-        // resolves the switch-over from what Hummock committed.
-        if let Some(Command::AlterInPlaceSwitch(step)) = &command
-            && let Err(refusal) = self.check_alter_in_place_switch(step)
-        {
-            match refusal {
-                AlterInPlaceSwitchRefusal::Refused(reason) => {
-                    warn!(%reason, "reject the switch-over of an in-place alteration");
-                    if let Some(notifier) = notifier_start {
-                        notifier.notify_start_failed(anyhow!(reason).into());
-                    }
-                    return Ok(());
-                }
-                AlterInPlaceSwitchRefusal::Failed(reason) => {
-                    warn!(%reason, "fail the switch-over of an in-place alteration");
-                    return Err(anyhow!(reason)
-                        .context("switch-over of an in-place alteration")
-                        .into());
-                }
-            }
         }
 
         let barrier_info = self

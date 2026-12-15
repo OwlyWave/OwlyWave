@@ -32,9 +32,9 @@ use risingwave_pb::ddl_service::replace_job_plan::{
     ReplaceJob, ReplaceMaterializedView, ReplaceSink, ReplaceSource, ReplaceTable,
 };
 use risingwave_pb::ddl_service::{
-    AlterMaterializedViewInPlace, PbTableJobType, StreamingJobResourceType, TableJobType,
-    WaitVersion, alter_name_request, alter_owner_request, alter_set_schema_request,
-    alter_swap_rename_request, create_connection_request, streaming_job_resource_type,
+    PbTableJobType, StreamingJobResourceType, TableJobType, WaitVersion, alter_name_request,
+    alter_owner_request, alter_set_schema_request, alter_swap_rename_request,
+    create_connection_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::PbTableParallelism;
 use risingwave_pb::stream_plan::StreamFragmentGraph;
@@ -103,20 +103,6 @@ pub trait CatalogWriter: Send + Sync {
         &self,
         table: PbTable,
         graph: StreamFragmentGraph,
-    ) -> Result<()>;
-
-    /// Fork: switches the materialized view `table` (its new catalog) to the shadow job of an
-    /// in-place alteration, built from `graph`. Refused with nothing changed when the
-    /// switch-over cannot be done safely. Without shadow job, the plan `graph` is the plan in
-    /// place and only the definition and dependencies of the view change. `test_failure`
-    /// simulates a crash during the switch-over (`alter_in_place_test_failure`).
-    async fn alter_materialized_view_in_place(
-        &self,
-        table: PbTable,
-        graph: StreamFragmentGraph,
-        shadow_job_id: Option<JobId>,
-        dependencies: HashSet<ObjectId>,
-        test_failure: String,
     ) -> Result<()>;
 
     async fn create_table(
@@ -414,37 +400,7 @@ impl CatalogWriter for CatalogWriterImpl {
             .meta_client
             .replace_job(
                 graph,
-                ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView {
-                    table: Some(table),
-                    alter_in_place: None,
-                }),
-            )
-            .await?;
-
-        self.wait_version(version).await
-    }
-
-    async fn alter_materialized_view_in_place(
-        &self,
-        table: PbTable,
-        graph: StreamFragmentGraph,
-        shadow_job_id: Option<JobId>,
-        dependencies: HashSet<ObjectId>,
-        test_failure: String,
-    ) -> Result<()> {
-        let version = self
-            .meta_client
-            .replace_job(
-                graph,
-                ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView {
-                    table: Some(table),
-                    alter_in_place: Some(AlterMaterializedViewInPlace {
-                        shadow_job_id: shadow_job_id.unwrap_or_default(),
-                        dependencies: dependencies.into_iter().collect(),
-                        definition_only: shadow_job_id.is_none(),
-                        test_failure,
-                    }),
-                }),
+                ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView { table: Some(table) }),
             )
             .await?;
 

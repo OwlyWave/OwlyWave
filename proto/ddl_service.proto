@@ -505,9 +505,6 @@ message ReplaceJobPlan {
 
   message ReplaceMaterializedView {
     catalog.Table table = 1;
-    // Fork (alter a view in place): when set, the meta service does not replace every fragment
-    // of the view. It switches the view to the fragments recomputed by its shadow job instead.
-    AlterMaterializedViewInPlace alter_in_place = 300;
   }
 
   message ReplaceSink {
@@ -524,22 +521,6 @@ message ReplaceJobPlan {
     ReplaceMaterializedView replace_materialized_view = 5;
     ReplaceSink replace_sink = 6;
   }
-}
-
-// Fork (alter a view in place): the switch-over of `ALTER MATERIALIZED VIEW ... AS` with
-// `alter_in_place`. The fragment graph of the `ReplaceJobPlan` is the new plan of the view, from
-// which the meta service computes the impact plan again on its own view of the fragments.
-message AlterMaterializedViewInPlace {
-  // The shadow job that recomputed the modified fragments and wrote the staging table.
-  uint32 shadow_job_id = 1;
-  // The objects that the new definition depends on.
-  repeated uint32 dependencies = 2;
-  // The new definition has the same plan as the view in place: only its definition and
-  // dependencies change, without shadow job (`shadow_job_id` is unset) and without barrier.
-  bool definition_only = 3;
-  // For tests: simulate a crash at a point of the switch-over (`alter_in_place_test_failure`).
-  // Honored by debug builds only, refused otherwise.
-  string test_failure = 4;
 }
 
 message ReplaceJobPlanRequest {

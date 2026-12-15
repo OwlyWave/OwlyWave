@@ -34,9 +34,9 @@ use risingwave_pb::id::SubscriberId;
 use risingwave_pb::meta::PbFragmentWorkerSlotMapping;
 use risingwave_pb::meta::subscribe_response::Operation;
 use risingwave_pb::source::PbCdcTableSnapshotSplits;
+use risingwave_pb::stream_plan::PbUpstreamSinkInfo;
 use risingwave_pb::stream_plan::barrier_mutation::Mutation;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
-use risingwave_pb::stream_plan::{PbStreamNode, PbUpstreamSinkInfo};
 use risingwave_pb::stream_service::BarrierCompleteResponse;
 use tracing::{info, warn};
 
@@ -978,93 +978,6 @@ impl InflightDatabaseInfo {
             }
             shared_actor_writer.finish();
         }
-    }
-
-    /// Fork: moves running fragments, with their actors, to another job (switch-over of an
-    /// in-place `ALTER MATERIALIZED VIEW`). A job left without fragment stays registered until
-    /// `post_apply_remove_fragments` removes its last fragment.
-    pub(crate) fn pre_apply_move_fragments_to_job(
-        &mut self,
-        fragment_ids: impl IntoIterator<Item = FragmentId>,
-        to_job_id: JobId,
-    ) {
-        let shared_infos = self.shared_actor_infos.clone();
-        let mut shared_actor_writer = shared_infos.start_writer(self.database_id);
-        for fragment_id in fragment_ids {
-            let from_job_id = self.fragment_location[&fragment_id];
-            let info = self
-                .jobs
-                .get_mut(&from_job_id)
-                .expect("should exist")
-                .fragment_infos
-                .remove(&fragment_id)
-                .expect("should exist");
-            shared_actor_writer.upsert([(&info, to_job_id)]);
-            self.jobs
-                .get_mut(&to_job_id)
-                .expect("should exist")
-                .fragment_infos
-                .try_insert(fragment_id, info)
-                .expect("non duplicate");
-            self.fragment_location.insert(fragment_id, to_job_id);
-        }
-        shared_actor_writer.finish();
-    }
-
-    /// Fork: gives a running fragment a new node and new actors (switch-over of an in-place
-    /// `ALTER MATERIALIZED VIEW`). The old actors still collect the barrier and the state
-    /// tables are unchanged until `post_apply_rebuild_fragment`.
-    pub(crate) fn pre_apply_rebuild_fragment(
-        &mut self,
-        fragment_id: FragmentId,
-        node: PbStreamNode,
-        new_actors: HashMap<ActorId, InflightActorInfo>,
-    ) {
-        let (info, _) = self.fragment_mut(fragment_id);
-        info.nodes = node;
-        for (actor_id, actor) in new_actors {
-            info.actors
-                .try_insert(actor_id, actor)
-                .expect("non-duplicate");
-        }
-    }
-
-    /// Fork: removes the old actors of a fragment rebuilt by `pre_apply_rebuild_fragment`, and
-    /// sets its state tables and type.
-    pub(crate) fn post_apply_rebuild_fragment(
-        &mut self,
-        fragment_id: FragmentId,
-        old_actors: &[ActorId],
-        state_table_ids: HashSet<TableId>,
-        fragment_type_mask: FragmentTypeMask,
-    ) {
-        let shared_infos = self.shared_actor_infos.clone();
-        let mut shared_actor_writer = shared_infos.start_writer(self.database_id);
-        let (info, job_id) = self.fragment_mut(fragment_id);
-        for actor_id in old_actors {
-            assert!(info.actors.remove(actor_id).is_some());
-        }
-        info.state_table_ids = state_table_ids;
-        info.fragment_type_mask = fragment_type_mask;
-        shared_actor_writer.upsert([(&*info, job_id)]);
-        shared_actor_writer.finish();
-    }
-
-    /// Fork: the job of a running fragment, and whether the job is created.
-    pub(crate) fn fragment_job_status(&self, fragment_id: FragmentId) -> Option<(JobId, bool)> {
-        let job_id = *self.fragment_location.get(&fragment_id)?;
-        let job = self.jobs.get(&job_id)?;
-        Some((
-            job_id,
-            matches!(job.status, CreateStreamingJobStatus::Created),
-        ))
-    }
-
-    /// Fork: ids of the running fragments of a job.
-    pub(crate) fn job_fragment_ids(&self, job_id: JobId) -> Option<HashSet<FragmentId>> {
-        self.jobs
-            .get(&job_id)
-            .map(|job| job.fragment_infos.keys().copied().collect())
     }
 
     /// Pre-apply reschedule: update actors, vnode bitmaps, and splits.

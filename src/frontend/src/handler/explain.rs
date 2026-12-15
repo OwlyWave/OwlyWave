@@ -20,11 +20,10 @@ use risingwave_batch::worker_manager::worker_node_manager::WorkerNodeSelector;
 use risingwave_common::bail_not_implemented;
 use risingwave_common::types::Fields;
 use risingwave_sqlparser::ast::{
-    AlterViewOperation, ExplainFormat, ExplainOptions, ExplainType, FetchCursorStatement, Statement,
+    ExplainFormat, ExplainOptions, ExplainType, FetchCursorStatement, Statement,
 };
 use thiserror_ext::AsReport;
 
-use super::alter_mv_in_place::handle_explain_alter_mv;
 use super::create_index::{gen_create_index_plan, resolve_index_schema};
 use super::create_mv::explain_create_mv_plan;
 use super::create_sink::gen_sink_plan;
@@ -436,18 +435,6 @@ pub async fn handle_explain(
     options: ExplainOptions,
     analyze: bool,
 ) -> Result<RwPgResponse> {
-    // `EXPLAIN ALTER MATERIALIZED VIEW ... AS ...` prints the impact plan of altering the view
-    // in place. Kept first in the function so that it stays apart from the other additions of
-    // the fork to this function.
-    if !analyze
-        && let Statement::AlterView {
-            name,
-            materialized: true,
-            operation: AlterViewOperation::AsQuery { query },
-        } = stmt
-    {
-        return Box::pin(handle_explain_alter_mv(handler_args, name, query, options)).await;
-    }
     if analyze {
         // NOTE(kwannoel): This path is for explain analyze on stream and batch queries.
         // For existing stream jobs, see the handler module `explain_analyze` instead.

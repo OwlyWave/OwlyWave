@@ -416,33 +416,6 @@ message CompactionResolverNode {
   uint64 compaction_task_id = 6;
 }
 
-// One side of a `ReconcileNode`: a stored copy of a flow, read at a committed snapshot.
-message ReconcileSide {
-  // The table holding the copy. Both sides of a reconcile node must have the same primary key
-  // (types and orders) and the same distribution.
-  plan_common.StorageTableDesc table_desc = 1;
-  // Ids of the columns read from the table, in read order. Must include every primary key column.
-  repeated int32 column_ids = 2;
-  // Positions, in the read columns, of the columns emitted by the node (the columns the consumer
-  // of the edge reads). Both sides must produce the same output types.
-  repeated uint32 output_indices = 3;
-}
-
-// Fork (alter a view in place): placed on the edge of a high cut. When its actor is newly added,
-// it merges, vnode by vnode, the old stored copy of the flow and the new version written by the
-// shadow, both read at the committed snapshot of the epoch before its first barrier, and emits
-// the changelog that turns the old copy into the new one. It then passes its input through.
-message ReconcileNode {
-  // The old stored copy of the flow (MV table, join side, agg result...).
-  ReconcileSide old_copy = 1;
-  // The new version of the flow (the staging table built by the shadow).
-  ReconcileSide new_copy = 2;
-  // Set by the switch-over, which creates the actor with an `Update` barrier: merge at the first
-  // barrier whatever its mutation. The meta service never persists a node with this flag: the
-  // fragment of the node is removed by the barrier that ends the switch-over.
-  bool merge_at_first_barrier = 3;
-}
-
 message ProjectNode {
   repeated expr.ExprNode select_list = 1;
   // this two field is expressing a list of usize pair, which means when project receives a
@@ -526,41 +499,6 @@ message MaterializeNode {
 
   // Whether the table can clean itself by TTL watermark, i.e., is defined with `WATERMARK ... WITH TTL`.
   bool cleaned_by_ttl_watermark = 7;
-
-  // Fork (alter a view in place): set by the meta service, in its catalog only, on the staging
-  // fragment of a shadow job whose switch-over is in progress. Executors ignore it.
-  AlterInPlaceSwitchIntent alter_in_place_switch_intent = 300;
-}
-
-// Fork (alter a view in place): the catalog commit of a switch-over, persisted before its first
-// barrier so that a recovery can finish it (or roll it back) whatever the point of the crash.
-message AlterInPlaceSwitchIntent {
-  // The view; the shadow job is the job of the fragment that holds the intent.
-  uint32 view_job_id = 1;
-  // The new `CREATE MATERIALIZED VIEW` statement of the view.
-  string definition = 2;
-  // Objects the new definition depends on.
-  repeated uint32 dependencies = 3;
-  repeated uint32 adopted_fragments = 4;
-  repeated uint32 adopted_table_ids = 5;
-  repeated uint32 replaced_fragments = 6;
-  uint32 staging_fragment = 7;
-  // Internal tables of the replaced fragments and of the removed subtree of a rebuilt consumer,
-  // and the staging table.
-  repeated uint32 dropped_table_ids = 8;
-  uint32 producer_fragment = 9;
-  uint32 consumer_fragment = 10;
-  optional uint32 old_producer_fragment = 11;
-  message RebuiltConsumer {
-    // The new root node of the consumer fragment, an encoded `StreamNode`.
-    bytes node = 1;
-    repeated uint32 state_table_ids = 2;
-    uint32 fragment_type_mask = 3;
-    repeated uint32 removed_upstream_fragments = 4;
-  }
-  optional RebuiltConsumer rebuilt_consumer = 12;
-  // Edge from the producer to the consumer.
-  DispatchStrategy high_cut_strategy = 13;
 }
 
 message AggCallState {
@@ -1302,8 +1240,6 @@ message StreamNode {
     IcebergWithPkIndexWriterNode iceberg_with_pk_index_writer = 156;
     IcebergWithPkIndexPositionDeleteMergerNode iceberg_with_pk_index_position_delete_merger = 157;
     CompactionResolverNode compaction_resolver = 159;
-    // Fork: numbers from 300 up are kept for fork nodes, away from upstream's next numbers.
-    ReconcileNode reconcile = 300;
   }
   // The id for the operator. This is local per mview.
   // TODO: should better be a uint32.

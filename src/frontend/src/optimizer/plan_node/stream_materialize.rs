@@ -736,7 +736,6 @@ impl StreamNode for StreamMaterialize {
             staging_table: staging_table_prost,
             // Pass refresh progress table catalog if available for refreshable tables
             refresh_progress_table: refresh_progress_table_prost,
-            alter_in_place_switch_intent: None,
 
             column_orders: self
                 .table()
