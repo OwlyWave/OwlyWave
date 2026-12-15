@@ -938,6 +938,14 @@ attendu du contrôle final de la reconstruction ; « Fork Validation » 49386680
 clippy sans erreur, 206 tests du planner, 20 tests de l'appariement et de l'ombre, 43 tests
 de la réconciliation, de la compaction avec débordement et des sinks.
 
+**Non-régression vérifiée le 2026-12-15, troisième passe** (lots 0 à 4 dont la bascule,
+variables désactivées) : « Fork Branches Check » 49420728197 (branche seule sur le tag) vert,
+avec le même échec attendu du contrôle final de la reconstruction ; « Fork Validation »
+49425977926 (`integration/v3.1.2-planner` + la branche) entièrement vert (17 jobs). En local
+sur le même arbre : compilation sans avertissement, test `alter_in_place` du planner, 25 tests
+de l'appariement, de l'ombre et de la bascule, 49 tests de la réconciliation, de la compaction
+avec débordement et des sinks. La bascule n'a demandé aucune colle d'intégration nouvelle.
+
 Le commit de fusion de la validation ajoute la ligne `NodeBody::Reconcile(_) => false` des
 barrières sélectives (section 14.1) et régénère la sortie attendue de `alter_in_place.yaml`.
 Avec les règles du planner du fork, une projection s'ajoute au-dessus d'un agrégat : un
