@@ -1750,6 +1750,11 @@ Limites et suites du lot 5 :
   MV et MV en aval égales, multiplicités comprises, à des MV recréées avec la définition en
   vigueur, avant et après de nouvelles écritures ; aucune ombre restante ; acteurs des MV en aval
   inchangés du début à la fin.
+- **Résultats locaux (2026-12-16).** 38 tests `alter_plan_diff`, 4 tests `alter_in_place` du
+  meta, 17 tests `reconcile` ; sur un nœud, `successive.slt` 291 s, `views.slt` 118 s,
+  `views_more.slt` 122 s, `switch.slt` 119 s, `shadow.slt` 33 s, `switch_recovery.slt` 93 s, tous
+  verts ; clippy sans avertissement (`--tests -D warnings`) sur common, meta, frontend et stream
+  (hors lints déjà en échec ailleurs).
 - **Point ouvert.** Quand la coupe retombe sur un échange marqué, le fragment du consommateur est
   reconstruit (le nouveau plan y voit un `NoShuffle`), alors que rebrancher l'échange hash déjà en
   place suffirait et éviterait de recréer ses acteurs.
