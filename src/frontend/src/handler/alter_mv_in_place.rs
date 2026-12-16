@@ -226,6 +226,18 @@ pub async fn handle_alter_mv_in_place(
     }
     check_no_alter_in_place_in_progress(session.as_ref(), &original)?;
     let plan_text = || diff.explain_lines().join("\n");
+    if diff.changes_output() {
+        // The output signature changes: the view cannot keep its identifier, it is replaced
+        // by a new materialized view under its name.
+        return super::alter_mv_output_signature::handle_alter_mv_by_replacement(
+            session,
+            original,
+            name,
+            new_query,
+            plan_text(),
+        )
+        .await;
+    }
     if !diff.is_supported() {
         return Err(not_supported(
             "altering this materialized view in place",

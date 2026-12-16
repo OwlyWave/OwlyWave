@@ -1,0 +1,434 @@
+# Changing the output signature of a materialized view in place (`alter_in_place`, lot 6 of
+# docs/fork/alter-view-in-place.md, section 8): columns added, a type or the primary key changed.
+# The view keeps its name and gets a new identifier: a new materialized view is built under a
+# temporary name, with a shadow of each index, then one catalog transaction gives them the names,
+# privileges, owner and comments of the objects they replace, and the simple views that read the
+# view read the new one. Each result must equal a view created from scratch with the new
+# definition, multiplicities included, before and after new writes.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table os_t (k int, a int, b int);
+
+statement ok
+insert into os_t select x % 20, x, x % 7 from generate_series(1, 400) t(x);
+
+statement ok
+create materialized view os_mv as select k, sum(a) as sa from os_t group by k;
+
+statement ok
+comment on table os_mv is 'sums per key';
+
+statement ok
+comment on column os_mv.sa is 'sum of a';
+
+statement ok
+create user os_reader;
+
+statement ok
+grant select on materialized view os_mv to os_reader;
+
+statement ok
+create view os_v as select k, sa from os_mv;
+
+statement ok
+create index os_idx on os_mv(sa);
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select id || ' ' || owner from rw_materialized_views where name = 'os_mv'" > /tmp/rw_os_mv_before.txt
+
+statement ok
+set alter_in_place = true;
+
+######## Added column: same name, new identifier, comments, privileges, view and index kept.
+
+statement ok
+alter materialized view os_mv as select k, sum(a) as sa, count(*) as n from os_t group by k;
+
+# A new identifier, the same owner.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select id || ' ' || owner from rw_materialized_views where name = 'os_mv'" > /tmp/rw_os_mv_after.txt && test "$(cut -d' ' -f1 /tmp/rw_os_mv_before.txt)" != "$(cut -d' ' -f1 /tmp/rw_os_mv_after.txt)" && test "$(cut -d' ' -f2 /tmp/rw_os_mv_before.txt)" = "$(cut -d' ' -f2 /tmp/rw_os_mv_after.txt)"
+
+# The jobs in place are gone: no fragment of the old identifier, no shadow left.
+skipif madsim
+system ok
+test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $(cut -d' ' -f1 /tmp/rw_os_mv_before.txt)")" = 0
+
+query T
+select name from rw_materialized_views where name like 'os_%' order by name;
+----
+os_mv
+
+query T
+select name from rw_indexes where name like 'os_%' order by name;
+----
+os_idx
+
+query I
+select count(*) from rw_internal_tables where name like '%alter_in_place_shadow%';
+----
+0
+
+query TT
+show create materialized view os_mv;
+----
+public.os_mv CREATE MATERIALIZED VIEW os_mv AS SELECT k, sum(a) AS sa, count(*) AS n FROM os_t GROUP BY k
+
+query TTTT
+show columns from os_mv;
+----
+k integer false NULL
+sa bigint false sum of a
+n bigint false NULL
+_rw_timestamp timestamp with time zone true NULL
+
+# The description of the view (`rw_description` lists tables only).
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "describe os_mv" | grep '^table description' | grep -q 'sums per key'
+
+query T
+select has_table_privilege('os_reader', 'os_mv', 'SELECT');
+----
+t
+
+query TTTTT
+show indexes from os_mv;
+----
+os_idx os_mv sa ASC, k ASC n sa
+
+query TT
+show create index os_idx;
+----
+public.os_idx CREATE INDEX os_idx ON os_mv(sa)
+
+statement ok
+create materialized view os_fresh as select k, sum(a) as sa, count(*) as n from os_t group by k;
+
+query I
+select count(*) from
+  (select k, sa, n, count(*) as c from os_mv group by k, sa, n) x
+  full join (select k, sa, n, count(*) as c from os_fresh group by k, sa, n) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+# The simple view reads the new view.
+query III
+select count(*), sum(k), sum(sa) from os_v;
+----
+20 190 80200
+
+# The index serves the new view.
+query II
+select k, sa from os_mv where sa = 4180;
+----
+19 4180
+
+# New writes.
+statement ok
+insert into os_t select x % 25, x, x % 5 from generate_series(401, 600) t(x);
+
+statement ok
+delete from os_t where a % 11 = 0;
+
+statement ok
+update os_t set a = a + 1 where a % 13 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, count(*) as c from os_mv group by k, sa, n) x
+  full join (select k, sa, n, count(*) as c from os_fresh group by k, sa, n) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query I
+select count(*) from os_v x full join os_fresh y on x.k = y.k and x.sa = y.sa where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view os_fresh;
+
+######## Changed type: refused while the simple view would change, then done once it is dropped.
+
+statement error the view "os_v" reads "os_mv" and would no longer have the same columns
+alter materialized view os_mv as select k, sum(a)::numeric as sa, count(*) as n from os_t group by k;
+
+query T
+select name from rw_materialized_views where name like 'os_%' order by name;
+----
+os_mv
+
+query TT
+show create materialized view os_mv;
+----
+public.os_mv CREATE MATERIALIZED VIEW os_mv AS SELECT k, sum(a) AS sa, count(*) AS n FROM os_t GROUP BY k
+
+statement ok
+drop view os_v;
+
+statement ok
+alter materialized view os_mv as select k, sum(a)::numeric as sa, count(*) as n from os_t group by k;
+
+query TTTT
+show columns from os_mv;
+----
+k integer false NULL
+sa numeric false sum of a
+n bigint false NULL
+_rw_timestamp timestamp with time zone true NULL
+
+statement ok
+create materialized view os_fresh as select k, sum(a)::numeric as sa, count(*) as n from os_t group by k;
+
+query I
+select count(*) from
+  (select k, sa, n, count(*) as c from os_mv group by k, sa, n) x
+  full join (select k, sa, n, count(*) as c from os_fresh group by k, sa, n) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query T
+select name from rw_indexes where name like 'os_%' order by name;
+----
+os_idx
+
+statement ok
+drop materialized view os_fresh;
+
+######## Changed primary key: one row per (k, b) instead of one per k.
+
+statement ok
+alter materialized view os_mv as select k, b, sum(a) as sa, count(*) as n from os_t group by k, b;
+
+statement ok
+create materialized view os_fresh as select k, b, sum(a) as sa, count(*) as n from os_t group by k, b;
+
+query I
+select count(*) from
+  (select k, b, sa, n, count(*) as c from os_mv group by k, b, sa, n) x
+  full join (select k, b, sa, n, count(*) as c from os_fresh group by k, b, sa, n) y
+  on x.k = y.k and x.b = y.b and x.sa = y.sa and x.n = y.n and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+statement ok
+insert into os_t select x % 30, x, x % 3 from generate_series(601, 700) t(x);
+
+statement ok
+delete from os_t where a % 17 = 0;
+
+query I
+select count(*) from
+  (select k, b, sa, n, count(*) as c from os_mv group by k, b, sa, n) x
+  full join (select k, b, sa, n, count(*) as c from os_fresh group by k, b, sa, n) y
+  on x.k = y.k and x.b = y.b and x.sa = y.sa and x.n = y.n and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query T
+select has_table_privilege('os_reader', 'os_mv', 'SELECT');
+----
+t
+
+statement ok
+drop materialized view os_fresh;
+
+######## Refusals: nothing changes and no shadow is left.
+
+statement ok
+create materialized view os_down as select count(*) as c from os_mv;
+
+statement error is read by materialized view "os_down"
+alter materialized view os_mv as select k, sum(a) as sa from os_t group by k;
+
+statement ok
+drop materialized view os_down;
+
+statement ok
+create subscription os_sub from os_mv with (retention = '1D');
+
+statement error is read by subscription "os_sub"
+alter materialized view os_mv as select k, sum(a) as sa from os_t group by k;
+
+statement ok
+drop subscription os_sub;
+
+statement ok
+set alter_in_place_keep_shadow = true;
+
+statement error there is no shadow to keep
+alter materialized view os_mv as select k, sum(a) as sa from os_t group by k;
+
+statement ok
+set alter_in_place_keep_shadow = false;
+
+# An index that the new definition cannot carry.
+statement error the index "os_idx" cannot be built on the new definition
+alter materialized view os_mv as select k, b, count(*) as n from os_t group by k, b;
+
+query T
+select name from rw_materialized_views where name like 'os_%' order by name;
+----
+os_mv
+
+query TT
+show create materialized view os_mv;
+----
+public.os_mv CREATE MATERIALIZED VIEW os_mv AS SELECT k, b, sum(a) AS sa, count(*) AS n FROM os_t GROUP BY k, b
+
+######## Crash safety.
+
+# A crash before the catalog commit: the shadows are dropped, nothing changed.
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement error simulated crash before the catalog commit
+alter materialized view os_mv as select k, sum(a) as sa from os_t group by k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+query T
+select name from rw_materialized_views where name like 'os_%' union all select name from rw_indexes where name like 'os_%' order by name;
+----
+os_idx
+os_mv
+
+query TT
+show create materialized view os_mv;
+----
+public.os_mv CREATE MATERIALIZED VIEW os_mv AS SELECT k, b, sum(a) AS sa, count(*) AS n FROM os_t GROUP BY k, b
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select id || ' ' || owner from rw_materialized_views where name = 'os_mv'" > /tmp/rw_os_mv_before.txt
+
+# A crash after the catalog commit, before the jobs in place are stopped: the recovery loads the
+# new catalog and never brings them back.
+statement ok
+set alter_in_place_test_failure = 'after_catalog_commit';
+
+statement ok
+alter materialized view os_mv as select k, sum(a) as sa, max(b) as mb from os_t group by k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+skipif madsim
+system ok
+test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $(cut -d' ' -f1 /tmp/rw_os_mv_before.txt)")" = 0
+
+skipif madsim
+system ok
+test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id = $(cut -d' ' -f1 /tmp/rw_os_mv_before.txt)")" = 0
+
+statement ok
+insert into os_t select x % 20, x, x % 9 from generate_series(701, 800) t(x);
+
+statement ok
+create materialized view os_fresh as select k, sum(a) as sa, max(b) as mb from os_t group by k;
+
+query I
+select count(*) from
+  (select k, sa, mb, count(*) as c from os_mv group by k, sa, mb) x
+  full join (select k, sa, mb, count(*) as c from os_fresh group by k, sa, mb) y
+  on x.k = y.k and x.sa = y.sa and x.mb = y.mb and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query T
+select name from rw_materialized_views where name like 'os_%' union all select name from rw_indexes where name like 'os_%' order by name;
+----
+os_fresh
+os_idx
+os_mv
+
+statement ok
+drop materialized view os_fresh;
+
+######## Concurrent inserts: a generator writes during the build of the new view and the swap.
+
+statement ok
+create table os_tg (k int, b int) with (
+  connector = 'datagen',
+  fields.k.kind = 'random',
+  fields.k.min = '0',
+  fields.k.max = '19',
+  fields.k.seed = '3',
+  fields.b.kind = 'sequence',
+  fields.b.start = '1',
+  fields.b.end = '1000000',
+  datagen.rows.per.second = '300'
+);
+
+statement ok
+create materialized view os_gen as select k, count(*) as n from os_tg group by k;
+
+statement ok
+set backfill_rate_limit = 300;
+
+statement ok
+alter materialized view os_gen as select k, count(*) as n, sum(b) as sb from os_tg where b % 2 = 0 group by k;
+
+statement ok
+set backfill_rate_limit = default;
+
+statement ok
+alter table os_tg set source_rate_limit = 0;
+
+statement ok
+flush;
+
+statement ok
+create materialized view os_fresh_gen as select k, count(*) as n, sum(b) as sb from os_tg where b % 2 = 0 group by k;
+
+query I
+select count(*) from
+  (select k, n, sb, count(*) as c from os_gen group by k, n, sb) x
+  full join (select k, n, sb, count(*) as c from os_fresh_gen group by k, n, sb) y
+  on x.k = y.k and x.n = y.n and x.sb = y.sb and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query T
+select count(*) > 0 from os_gen;
+----
+t
+
+######## Cleanup.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+drop materialized view os_fresh_gen;
+
+statement ok
+drop materialized view os_gen;
+
+statement ok
+drop table os_tg;
+
+statement ok
+drop materialized view os_mv;
+
+statement ok
+drop table os_t;
+
+statement ok
+drop user os_reader;

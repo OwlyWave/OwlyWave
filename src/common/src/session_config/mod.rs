@@ -1719,19 +1719,22 @@ pub struct SessionConfig {
     /// switch-over, followed by a recovery. One of `before_install` (the intent is persisted,
     /// no barrier runs), `between_barriers` (the second barrier fails), `before_catalog_commit`
     /// (both barriers are committed, the catalog is not), or `hang_before_catalog_commit` (same
-    /// point, then the statement never returns, for a test that restarts the cluster). Honored
-    /// by debug builds of the meta service only. Defaults to empty: no failure.
+    /// point, then the statement never returns, for a test that restarts the cluster). A change of
+    /// the output signature also accepts `after_catalog_commit` (the catalog is committed, the old
+    /// jobs are not dropped yet). Honored by debug builds of the meta service only. Defaults to
+    /// empty: no failure.
     #[parameter(default = "", check_hook = check_alter_in_place_test_failure)]
     alter_in_place_test_failure: String,
 }
 
 /// Values of the session variable `alter_in_place_test_failure`, the empty string included.
-pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 5] = [
+pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 6] = [
     "",
     "before_install",
     "between_barriers",
     "before_catalog_commit",
     "hang_before_catalog_commit",
+    "after_catalog_commit",
 ];
 
 fn check_alter_in_place_test_failure(val: &str) -> Result<(), String> {

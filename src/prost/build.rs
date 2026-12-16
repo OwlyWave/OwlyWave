@@ -202,6 +202,10 @@ for_all_wrapped_id_fields! (
         AlterFragmentParallelismRequest {
             fragment_ids: FragmentId,
         }
+        AlterInPlaceReplacement {
+            old_object_id: ObjectId,
+            new_object_id: ObjectId,
+        }
         AlterMaterializedViewInPlace {
             shadow_job_id: JobId,
             dependencies: ObjectId,

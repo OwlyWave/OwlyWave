@@ -87,6 +87,9 @@ pub(super) enum TestFailure {
     BeforeCatalogCommit,
     /// Same point, then the statement never returns: a test restarts the cluster.
     HangBeforeCatalogCommit,
+    /// Replacement of a view whose output signature changes: the catalog is committed, then
+    /// the meta service "crashes" before the replaced jobs are stopped.
+    AfterCatalogCommit,
 }
 
 impl TestFailure {
@@ -97,6 +100,7 @@ impl TestFailure {
             "between_barriers" => Self::BetweenBarriers,
             "before_catalog_commit" => Self::BeforeCatalogCommit,
             "hang_before_catalog_commit" => Self::HangBeforeCatalogCommit,
+            "after_catalog_commit" => Self::AfterCatalogCommit,
             other => {
                 return Err(MetaError::invalid_parameter(format!(
                     "unknown alter_in_place_test_failure \"{other}\""

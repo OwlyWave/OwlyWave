@@ -209,6 +209,9 @@ pub enum DdlCommand {
         dependencies: HashSet<ObjectId>,
         /// For tests: a simulated crash during the switch-over, empty for none.
         test_failure: String,
+        /// When not empty, the output signature of the view changes: each object (the view
+        /// first) is replaced by its shadow under its name, and dropped.
+        replacements: Vec<(ObjectId, ObjectId)>,
     },
     /// Fork: in-place `ALTER VIEW` of a simple view, with an atomic switch-over of the
     /// materialized views that read it.
@@ -586,15 +589,25 @@ impl DdlController {
                     shadow_job_id,
                     dependencies,
                     test_failure,
+                    replacements,
                 } => {
-                    Box::pin(ctrl.alter_materialized_view_in_place(
-                        view,
-                        fragment_graph,
-                        shadow_job_id,
-                        dependencies,
-                        test_failure,
-                    ))
-                    .await
+                    if replacements.is_empty() {
+                        Box::pin(ctrl.alter_materialized_view_in_place(
+                            view,
+                            fragment_graph,
+                            shadow_job_id,
+                            dependencies,
+                            test_failure,
+                        ))
+                        .await
+                    } else {
+                        Box::pin(ctrl.alter_materialized_view_by_replacement(
+                            view,
+                            replacements,
+                            test_failure,
+                        ))
+                        .await
+                    }
                 }
                 DdlCommand::AlterViewInPlace {
                     view,
@@ -2747,5 +2760,6 @@ mod tests {
 
 /// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW`.
 mod alter_in_place;
+mod alter_output_signature;
 mod alter_view_in_place;
 pub use alter_view_in_place::AlterViewInPlaceJob;

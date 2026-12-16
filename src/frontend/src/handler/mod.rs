@@ -47,6 +47,7 @@ mod alter_connection_props;
 mod alter_database_param;
 mod alter_mv;
 mod alter_mv_in_place;
+mod alter_mv_output_signature;
 mod alter_owner;
 mod alter_parallelism;
 mod alter_rename;

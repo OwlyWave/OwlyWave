@@ -224,6 +224,9 @@ pub struct AlterPlanDiff {
     pub(crate) reused_tables: Vec<ReusedTable>,
     pub(crate) refusals: Vec<Refusal>,
     pub(crate) warnings: Vec<String>,
+    /// The output of the job is recomputed: its signature changes, and the job cannot keep its
+    /// identifier (section 8 of the design document).
+    pub(crate) output_changes: bool,
 }
 
 impl AlterPlanDiff {
@@ -290,6 +293,12 @@ impl AlterPlanDiff {
     /// Whether the alteration can be done in place.
     pub fn is_supported(&self) -> bool {
         self.refusals.is_empty()
+    }
+
+    /// Whether the output of the job is recomputed. The in-place switch-over is then refused:
+    /// `ALTER MATERIALIZED VIEW` replaces the view by a new materialized view instead.
+    pub fn changes_output(&self) -> bool {
+        self.output_changes
     }
 
     /// Whether the new plan is identical to the plan in place: nothing to recompute.
