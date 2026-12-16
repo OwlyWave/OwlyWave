@@ -1069,6 +1069,13 @@ local sur le même arbre : tests unitaires du lot 6 en plus des précédents, et
 `output_signature` (45 s), `views_more` (121 s), `views` (116 s), `switch` (118 s), `shadow`
 (33 s) et `switch_recovery` (93 s).
 
+**Non-régression vérifiée le 2026-12-16 avec les bascules successives** : la pointe
+`1321361ef3`, poussée telle quelle, a passé « Fork Validation » 49792242364 entièrement en
+vert du premier coup. En local sur le même arbre : 38 tests de l'appariement, les tests du
+meta et du frontend, 49 tests du stream, et les SLT `successive` (291 s), `output_signature`
+(44 s), `views_more` (121 s), `views` (116 s), `switch` (117 s), `shadow` (33 s) et
+`switch_recovery` (93 s).
+
 **Lot 2, ce qui est livré** ([reconcile.rs](../../src/stream/src/executor/reconcile.rs)) :
 
 - Nœud protobuf `ReconcileNode` (champ `reconcile = 300` de `StreamNode.node_body`, les
