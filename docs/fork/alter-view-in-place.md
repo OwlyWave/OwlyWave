@@ -64,6 +64,12 @@ Décisions prises le 2026-12-15 (questions ouvertes de la section 13) :
 | Nouveaux consommateurs pendant l'opération | **Refusés**, ou **mis en attente** jusqu'à la fin de la bascule quand c'est possible (section 9.4). Jamais intégrés dynamiquement à la zone recalculée. | Partiel : des refus, pas de mise en attente, et pas sur toute la durée de l'opération (section 9.4). |
 | Deux phases (V2) | **Plus tard** : idée retenue, mais hors de la V2 initiale. | À faire. |
 
+Décision prise le 2026-12-16 :
+
+| Sujet | Décision | Réalisation au 2026-12-16 |
+|---|---|---|
+| `now()` dans la zone recalculée | **Accepter** l'opérateur `Now` et le filtre dynamique qu'il alimente (filtres temporels `ts > now() - X`, `ts < now()`) : l'ombre et l'ancien fragment évaluent le filtre avec le même `now()`, celui de la barrière, et l'ombre recalcule depuis une entrée complète. Restent refusés : watermark d'événement, EOWC, `Sort`, entrée sans historique complet, consommateur qui purge son état par watermark. Activation conditionnée à des SLT qui comparent ligne à ligne à une MV recréée au même instant, avant et après l'écoulement du temps. | À faire, en tête de file. Aujourd'hui refusé (`is_time_dependent`). |
+
 ## 2. Vocabulaire
 
 | Terme | Sens |
