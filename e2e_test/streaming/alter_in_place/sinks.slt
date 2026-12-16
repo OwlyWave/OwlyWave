@@ -20,7 +20,7 @@ system ok
 rm -f /tmp/rw_alter_in_place_sinks_body.txt; pkill -f '[h]ttp_sink_mock_server.py /tmp/rw_alter_in_place_sinks_body.txt'; true
 
 system ok
-python3 e2e_test/sink/http_sink_mock_server.py /tmp/rw_alter_in_place_sinks_body.txt 18093 < /dev/null > /dev/null 2>&1 &
+setsid python3 e2e_test/sink/http_sink_mock_server.py /tmp/rw_alter_in_place_sinks_body.txt 18093 < /dev/null > /dev/null 2>&1 &
 
 system ok
 for i in $(seq 1 240); do curl -sf -o /dev/null http://localhost:18093 && exit 0; sleep 0.5; done; exit 1
@@ -63,7 +63,7 @@ statement ok
 set sink_decouple = false;
 
 statement ok
-create sink sk_blackhole from sk_mv with (connector = 'blackhole');
+create sink sk_blackhole from sk_mv with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
 
 # The decoupled sink delivered the rows of the old definition.
 system ok
