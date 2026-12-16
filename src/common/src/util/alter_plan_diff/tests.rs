@@ -498,6 +498,7 @@ fn test_unchanged_plan_has_empty_zone() {
             f.status,
             FragmentStatus::Kept {
                 old_fragment_id: 100 + f.new_fragment_id,
+                chained_old_fragments: vec![],
                 absorbs_diff: false
             }
         );
@@ -560,6 +561,7 @@ fn test_filter_change_under_hash_join() {
         status(&d, 0),
         FragmentStatus::Split {
             old_fragment_id: Some(100),
+            chained_old_fragments: vec![],
             absorbs_diff: true
         }
     );
@@ -567,6 +569,7 @@ fn test_filter_change_under_hash_join() {
         status(&d, 1),
         FragmentStatus::Kept {
             old_fragment_id: 101,
+            chained_old_fragments: vec![],
             absorbs_diff: false
         }
     );
@@ -580,6 +583,7 @@ fn test_filter_change_under_hash_join() {
         status(&d, 3),
         FragmentStatus::Kept {
             old_fragment_id: 103,
+            chained_old_fragments: vec![],
             absorbs_diff: false
         }
     );
@@ -641,6 +645,7 @@ fn test_filter_change_under_hash_join() {
         status(&d2, 0),
         FragmentStatus::Split {
             old_fragment_id: Some(100),
+            chained_old_fragments: vec![],
             absorbs_diff: true
         }
     );
@@ -688,6 +693,7 @@ fn test_aggregate_change_under_join() {
         status(&d, 0),
         FragmentStatus::Kept {
             old_fragment_id: 100,
+            chained_old_fragments: vec![],
             absorbs_diff: true
         }
     );
@@ -695,6 +701,7 @@ fn test_aggregate_change_under_join() {
         status(&d, 2),
         FragmentStatus::Kept {
             old_fragment_id: 102,
+            chained_old_fragments: vec![],
             absorbs_diff: false
         }
     );
@@ -830,6 +837,7 @@ fn test_key_change_left_of_join_keeps_right_aggregate() {
         status(&d, 3),
         FragmentStatus::Kept {
             old_fragment_id: 103,
+            chained_old_fragments: vec![],
             absorbs_diff: false
         }
     );
@@ -837,6 +845,7 @@ fn test_key_change_left_of_join_keeps_right_aggregate() {
         status(&d, 4),
         FragmentStatus::Kept {
             old_fragment_id: 104,
+            chained_old_fragments: vec![],
             absorbs_diff: false
         }
     );
@@ -844,6 +853,7 @@ fn test_key_change_left_of_join_keeps_right_aggregate() {
         status(&d, 0),
         FragmentStatus::Split {
             old_fragment_id: Some(100),
+            chained_old_fragments: vec![],
             absorbs_diff: true
         }
     );
@@ -2323,5 +2333,296 @@ fn test_sink_delivery() {
         downstream_refusal(&sync)
             .unwrap()
             .contains("synced log store")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Successive alterations
+// ---------------------------------------------------------------------------------------------
+
+/// Applies a switch-over to the fragments in place of the view, as the meta service commits it:
+/// replaced fragments and the staging fragment removed, adopted fragments added, the consumer
+/// rebuilt or reading the producer, the dispatchers following the new edges.
+fn apply_switch(
+    view: &risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo,
+    shadow_job: &risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo,
+    plan: &SwitchPlan,
+) -> risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo {
+    let gone: std::collections::HashSet<u32> = plan
+        .replaced_fragments
+        .iter()
+        .copied()
+        .chain([plan.staging_fragment])
+        .collect();
+    let removed_upstreams: Vec<u32> = plan
+        .rebuilt_consumer
+        .as_ref()
+        .map(|r| r.removed_upstream_fragments.clone())
+        .unwrap_or_default();
+    let mut fragments: Vec<_> = view
+        .fragments
+        .iter()
+        .filter(|f| !gone.contains(&f.id.as_raw_id()))
+        .cloned()
+        .collect();
+    fragments.extend(
+        shadow_job
+            .fragments
+            .iter()
+            .filter(|f| plan.adopted_fragments.contains(&f.id.as_raw_id()))
+            .cloned(),
+    );
+    for fragment in &mut fragments {
+        let id = fragment.id.as_raw_id();
+        for actor in &mut fragment.actors {
+            actor.dispatcher.retain(|d| {
+                let to = d.dispatcher_id.as_raw_id();
+                !gone.contains(&to)
+                    && !(to == plan.consumer_fragment && removed_upstreams.contains(&id))
+            });
+            if id == plan.producer_fragment {
+                actor
+                    .dispatcher
+                    .push(risingwave_pb::stream_plan::Dispatcher {
+                        r#type: plan.high_cut_strategy.r#type,
+                        dist_key_indices: plan.high_cut_strategy.dist_key_indices.clone(),
+                        output_mapping: plan.high_cut_strategy.output_mapping.clone(),
+                        dispatcher_id: FragmentId::new(plan.consumer_fragment),
+                        ..Default::default()
+                    });
+            }
+            if id == plan.consumer_fragment {
+                let node = actor.node.as_mut().unwrap();
+                match &plan.rebuilt_consumer {
+                    Some(rebuilt) => *node = rebuilt.node.clone(),
+                    None => {
+                        let old_producer = plan.old_producer_fragment.unwrap();
+                        let mut replaced = 0;
+                        crate::util::stream_graph_visitor::visit_stream_node_mut(node, |body| {
+                            if let NodeBody::Merge(m) = body
+                                && m.upstream_fragment_id.as_raw_id() == old_producer
+                            {
+                                m.upstream_fragment_id = FragmentId::new(plan.producer_fragment);
+                                replaced += 1;
+                            }
+                        });
+                        assert_eq!(replaced, 1);
+                    }
+                }
+            }
+        }
+    }
+    risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo {
+        fragments,
+        ctx: view.ctx.clone(),
+    }
+}
+
+/// Creates the view with `plans[0]`, then alters it in place to each next plan in turn: dry run,
+/// shadow, switch-over applied as the meta service does. After each switch-over, the view in place
+/// must be the plan of the definition in force (an unchanged diff), so that the next alteration
+/// matches it. Returns the switch plans.
+fn alter_successively(plans: &[PbStreamFragmentGraph], job_table: &PbTable) -> Vec<SwitchPlan> {
+    let options = ShadowOptions {
+        vnode_count: 256,
+        ..shadow_options(job_table)
+    };
+    let mut in_place = simulate_deployment(&plans[0], Some(job_table), 100, 1000);
+    let mut switches = vec![];
+    for (i, new) in plans.iter().enumerate().skip(1) {
+        let base = 1000 * (i as u32 + 1);
+        let new_graph = PlanGraph::from_fragment_graph(new, Some(job_table)).unwrap();
+        let d = AlterPlanDiff::compute(
+            &PlanGraph::from_table_fragment_info(&in_place).unwrap(),
+            &new_graph,
+        );
+        println!("alteration {i}:\n{}", d.explain_lines().join("\n"));
+        assert!(
+            d.is_supported(),
+            "alteration {i}: {}",
+            d.explain_lines().join("\n")
+        );
+        AlterPlanDiff::check_switch(&in_place, new.clone(), &options)
+            .unwrap_or_else(|e| panic!("dry run of alteration {i}: {e}"));
+        let shadow = d.build_shadow(new.clone(), &options).unwrap();
+        let mut staging = shadow.staging_table.clone();
+        staging.id = TableId::new(base + 999);
+        staging.maybe_vnode_count = Some(256);
+        let shadow_job = simulate_deployment(&shadow.graph, Some(&staging), base, base);
+        let plan = AlterPlanDiff::plan_switch(&in_place, &shadow_job, new.clone(), &options)
+            .unwrap_or_else(|e| panic!("switch-over of alteration {i}: {e}"));
+        println!("{}", plan.explain_lines().join("\n"));
+        in_place = apply_switch(&in_place, &shadow_job, &plan);
+        let after = AlterPlanDiff::compute(
+            &PlanGraph::from_table_fragment_info(&in_place).unwrap(),
+            &new_graph,
+        );
+        assert!(
+            after.is_unchanged(),
+            "after alteration {i}: {}",
+            after.explain_lines().join("\n")
+        );
+        switches.push(plan);
+    }
+    switches
+}
+
+/// `Materialize <- Project(c0, c1 * factor, c2, c3) <- HashJoin(f1, f2)`, with
+/// `f1 = Filter(c0 > threshold) <- scan of t1` and `f2 = scan of t2`: an expression computed
+/// above a join, as the planner puts `SELECT v.k, v.a * 2, u.b FROM v JOIN u`.
+fn project_over_join(factor: i64, threshold: i64) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    let s1 = b.scan(T1, 2);
+    let filter = b.filter_gt(s1, threshold);
+    b.fragment(1, filter);
+    let s2 = b.scan(T2, 2);
+    b.fragment(2, s2);
+    let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+    let x2 = b.exchange(2, 0, DispatcherType::Hash, 2);
+    let join = b.hash_join(x1, x2);
+    let project = b.project(
+        join,
+        vec![
+            input_ref(0),
+            call(ExprType::Multiply, vec![input_ref(1), constant(factor)]),
+            input_ref(2),
+            input_ref(3),
+        ],
+    );
+    let mat = b.materialize(project);
+    b.fragment(0, mat);
+    b.build()
+}
+
+/// The case of a join view altered twice: the first alteration changes the expression above the
+/// join (the materialize fragment is rebuilt, the projection and the join are adopted from the
+/// shadow in another fragment), the second one the filter below the join. The plan chains the
+/// materialize, the projection and the join in one fragment, laid out as two fragments in place:
+/// both are kept, and the join, in the second one, absorbs the diff without restarting.
+#[test]
+fn test_successive_alterations_of_a_join() {
+    let switches = alter_successively(
+        &[
+            project_over_join(2, 10),
+            project_over_join(3, 10),
+            project_over_join(3, 20),
+            project_over_join(4, 20),
+            project_over_join(4, 30),
+        ],
+        &mv_table(4),
+    );
+    // First alteration: the materialize fragment is rebuilt over the adopted projection.
+    assert_eq!(switches[0].consumer_fragment, 100);
+    assert!(switches[0].rebuilt_consumer.is_some());
+    // Second alteration: the join, in a fragment adopted by the first one, absorbs the diff on
+    // its left side; the materialize fragment and the join fragment both keep running.
+    let second = &switches[1];
+    assert!(second.rebuilt_consumer.is_none());
+    assert_ne!(second.consumer_fragment, 100);
+    assert!(second.kept_fragments.contains(&100));
+    assert!(second.kept_fragments.contains(&second.consumer_fragment));
+    assert_eq!(second.adopted_fragments.len(), 1);
+    // Third alteration: the materialize fragment is rebuilt again.
+    assert_eq!(switches[2].consumer_fragment, 100);
+    assert!(switches[2].rebuilt_consumer.is_some());
+}
+
+/// `Materialize <- HashJoin(HashAgg [FILTER] <- f3, Filter(c0 > threshold) <- f2)`: an aggregation
+/// and a filter chained under the join.
+fn join_agg_filter(agg_filter: Option<i64>, threshold: i64) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    let s1 = b.scan(T1, 2);
+    b.fragment(3, s1);
+    let x3 = b.exchange(3, 1, DispatcherType::Hash, 2);
+    let agg = b.hash_agg(x3, agg_filter);
+    b.fragment(1, agg);
+    let s2 = b.scan(T2, 2);
+    b.fragment(2, s2);
+    let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+    let x2 = b.exchange(2, 0, DispatcherType::Hash, 2);
+    let filter = b.filter_gt(x2, threshold);
+    let join = b.hash_join(x1, filter);
+    let mat = b.materialize(join);
+    b.fragment(0, mat);
+    b.build()
+}
+
+/// A cut inside the fragment of the join (the chained filter), then the aggregation, then the
+/// filter again, then both.
+#[test]
+fn test_successive_alterations_inside_a_fragment() {
+    let switches = alter_successively(
+        &[
+            join_agg_filter(None, 10),
+            join_agg_filter(None, 20),
+            join_agg_filter(Some(0), 20),
+            join_agg_filter(Some(0), 30),
+            join_agg_filter(Some(0), 40),
+        ],
+        &mv_table(4),
+    );
+    assert!(switches[0].rebuilt_consumer.is_some());
+    // The aggregation change: the join fragment absorbs the diff without being rebuilt, and the
+    // filter fragment laid out apart by the first switch-over keeps running.
+    assert!(switches[1].rebuilt_consumer.is_none());
+    assert_eq!(switches[1].consumer_fragment, 100);
+    assert!(switches[1].kept_fragments.len() >= 3);
+    assert!(switches[2].rebuilt_consumer.is_some());
+    assert!(switches[3].rebuilt_consumer.is_some());
+
+    alter_successively(
+        &[
+            join_over_filter(10),
+            join_over_filter(20),
+            join_over_filter(30),
+            join_over_filter(10),
+        ],
+        &mv_table(4),
+    );
+}
+
+/// An aggregation change with the projection chained above it, three times; a filter directly
+/// under the materialize (a `NoShuffle` cut, rebuilt consumer), three times; a filter in its own
+/// fragment under a join (kept consumer), three times.
+#[test]
+fn test_successive_alterations_of_aggregates_and_filters() {
+    alter_successively(
+        &[
+            agg_cut_on_producer_plan(None),
+            agg_cut_on_producer_plan(Some(5)),
+            agg_cut_on_producer_plan(Some(7)),
+            agg_cut_on_producer_plan(None),
+        ],
+        &mv_table(2),
+    );
+
+    fn filter_under_materialize(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s = b.scan(T1, 4);
+        b.fragment(1, s);
+        let x = b.exchange(1, 0, DispatcherType::Hash, 4);
+        let filter = b.filter_gt(x, threshold);
+        let mat = b.materialize(filter);
+        b.fragment(0, mat);
+        b.build()
+    }
+    alter_successively(
+        &[
+            filter_under_materialize(10),
+            filter_under_materialize(20),
+            filter_under_materialize(30),
+            filter_under_materialize(5),
+        ],
+        &mv_table(4),
+    );
+
+    alter_successively(
+        &[
+            join_over_scan_filter(10),
+            join_over_scan_filter(20),
+            join_over_scan_filter(30),
+            join_over_scan_filter(5),
+        ],
+        &mv_table(4),
     );
 }

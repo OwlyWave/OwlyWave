@@ -79,7 +79,12 @@ pub struct OperatorRef {
 pub enum FragmentStatus {
     /// The fragment in place keeps running as is, with its actors and state.
     Kept {
+        /// The fragment in place that holds the root operator of the fragment.
         old_fragment_id: u32,
+        /// Other fragments in place whose operators are all kept in this fragment. The plan
+        /// chains them with `old_fragment_id` where an earlier switch-over put an exchange in
+        /// place of the chain (see [`RebuiltConsumer`]). They keep running as well.
+        chained_old_fragments: Vec<u32>,
         /// The fragment receives a diff on one of its inputs (or from an operator below it that
         /// receives one) and absorbs it incrementally.
         absorbs_diff: bool,
@@ -92,8 +97,12 @@ pub enum FragmentStatus {
     /// Some operators are recomputed and the others are kept: `NoShuffle` exchanges are
     /// inserted between them (see [`AlterPlanDiff::no_shuffle_insertions`]).
     Split {
-        /// The fragment in place that held the kept operators.
+        /// The fragment in place that held the kept operators together with operators that are
+        /// recomputed or belong to other fragments of the new plan, if any.
         old_fragment_id: Option<u32>,
+        /// Fragments in place whose operators are all kept in this fragment, laid out apart by
+        /// an earlier switch-over (see [`FragmentStatus::Kept`]). They keep running.
+        chained_old_fragments: Vec<u32>,
         absorbs_diff: bool,
     },
 }
@@ -153,6 +162,9 @@ impl StoredCopy {
 pub struct HighCut {
     /// The kept operator that consumes the edge and absorbs the diff.
     pub consumer: OperatorRef,
+    /// Position of the consumer in place: its fragment and path may differ from those of the
+    /// new plan when an earlier switch-over laid the operators out in more fragments.
+    pub consumer_in_place: OperatorPos,
     pub input: u32,
     /// The recomputed operator that produces the edge.
     pub producer: OperatorRef,

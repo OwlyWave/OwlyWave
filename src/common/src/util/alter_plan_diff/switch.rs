@@ -448,6 +448,7 @@ impl AlterPlanDiff {
                 f.status
                     != FragmentStatus::Kept {
                         old_fragment_id: real(f.new_fragment_id),
+                        chained_old_fragments: vec![],
                         absorbs_diff: false,
                     }
             });
@@ -501,21 +502,31 @@ impl AlterPlanDiff {
         let mut replaced: BTreeSet<u32> = diff.replaced_fragments().iter().copied().collect();
         let mut split = None;
         let mut split_in_shadow = BTreeSet::new();
+        // The fragment in place that holds the consumer of the high cut. After an earlier
+        // switch-over that rebuilt a consumer, it may be another fragment than the one holding
+        // the root of the new fragment of the consumer (`chained_old_fragments`).
+        let consumer_in_place = shadow.high_cut.consumer_in_place.fragment_id;
         for fragment in diff.fragments() {
             let id = fragment.new_fragment_id;
             match &fragment.status {
                 FragmentStatus::Kept {
-                    old_fragment_id, ..
+                    old_fragment_id,
+                    chained_old_fragments,
+                    ..
                 } => {
+                    let olds = std::iter::once(*old_fragment_id)
+                        .chain(chained_old_fragments.iter().copied());
                     if rebuilt_below.contains(&id) {
-                        counterparts.insert(*old_fragment_id);
+                        counterparts.extend(olds);
                     } else {
-                        kept.insert(*old_fragment_id);
+                        kept.extend(olds);
                     }
                 }
                 FragmentStatus::Recomputed { .. } => {}
                 FragmentStatus::Split {
-                    old_fragment_id, ..
+                    old_fragment_id,
+                    chained_old_fragments,
+                    ..
                 } => {
                     let parts: Vec<u32> = std::iter::once(id)
                         .chain(
@@ -527,21 +538,33 @@ impl AlterPlanDiff {
                         )
                         .collect();
                     let insertions = parts.len() - 1;
-                    match old_fragment_id {
-                        Some(old) if id == shadow.consumer_fragment_id && insertions == 1 => {
-                            split = Some(*old)
+                    if id == shadow.consumer_fragment_id && insertions == 1 {
+                        // The whole fragments in place keep running; the split one, if any,
+                        // must be the one of the consumer, rebuilt below.
+                        kept.extend(chained_old_fragments.iter().copied());
+                        match old_fragment_id {
+                            Some(old) if *old == consumer_in_place => split = Some(*old),
+                            None => {}
+                            Some(old) => {
+                                return Err(refuse!(
+                                    "fragment {id} of the new plan splits the fragment {old} in \
+                                     place, which does not hold the consumer of the high cut: \
+                                     not supported by the switch-over yet"
+                                ));
+                            }
                         }
-                        Some(old) if parts.iter().all(|p| in_shadow.contains(p)) => {
-                            split_in_shadow.insert(*old);
-                        }
-                        _ => {
-                            return Err(refuse!(
-                                "fragment {} of the new plan splits a fragment in place \
-                                 elsewhere than at the high cut: rebuilding it is not supported \
-                                 by the switch-over yet",
-                                fragment.new_fragment_id
-                            ));
-                        }
+                    } else if (old_fragment_id.is_some() || !chained_old_fragments.is_empty())
+                        && parts.iter().all(|p| in_shadow.contains(p))
+                    {
+                        split_in_shadow.extend(old_fragment_id.iter().copied());
+                        split_in_shadow.extend(chained_old_fragments.iter().copied());
+                    } else {
+                        return Err(refuse!(
+                            "fragment {} of the new plan splits a fragment in place \
+                             elsewhere than at the high cut: rebuilding it is not supported \
+                             by the switch-over yet",
+                            fragment.new_fragment_id
+                        ));
                     }
                 }
             }
@@ -552,25 +575,16 @@ impl AlterPlanDiff {
         // placed like the consumer, so its output must be shuffled.
         let (consumer_fragment, rebuild) = match split {
             Some(old) => (old, true),
-            None => match diff
-                .fragments()
-                .iter()
-                .find(|f| f.new_fragment_id == shadow.consumer_fragment_id)
-                .map(|f| &f.status)
-            {
-                Some(FragmentStatus::Kept {
-                    old_fragment_id, ..
-                }) => (
-                    *old_fragment_id,
-                    shadow.high_cut_strategy.r#type() == DispatcherType::NoShuffle,
-                ),
-                _ => {
-                    return Err(refuse!(
-                        "the consumer of the high cut is neither a kept fragment nor the kept \
-                         part of a fragment in place: not supported by the switch-over yet"
-                    ));
-                }
-            },
+            None if kept.contains(&consumer_in_place) => (
+                consumer_in_place,
+                shadow.high_cut_strategy.r#type() == DispatcherType::NoShuffle,
+            ),
+            None => {
+                return Err(refuse!(
+                    "the consumer of the high cut is neither a kept fragment nor the kept \
+                     part of a fragment in place: not supported by the switch-over yet"
+                ));
+            }
         };
         if rebuild {
             kept.remove(&consumer_fragment);
@@ -596,7 +610,7 @@ impl AlterPlanDiff {
             .collect();
         let consumer_node = fragment_node(view_fragments[&consumer_fragment])?;
         let high_cut = &shadow.high_cut;
-        let below_cut = node_at(consumer_node, &high_cut.consumer.pos.path)
+        let below_cut = node_at(consumer_node, &high_cut.consumer_in_place.path)
             .and_then(|n| n.input.get(high_cut.input as usize))
             .ok_or_else(|| {
                 refuse!(
@@ -776,7 +790,7 @@ impl AlterPlanDiff {
             high_cut_strategy.r#type = staging_strategy.r#type;
             high_cut_strategy.dist_key_indices = staging_strategy.dist_key_indices.clone();
             let mut node = consumer_node.clone();
-            let below = node_at_mut(&mut node, &high_cut.consumer.pos.path)
+            let below = node_at_mut(&mut node, &high_cut.consumer_in_place.path)
                 .and_then(|n| n.input.get_mut(high_cut.input as usize))
                 .ok_or_else(|| refuse!("no input below the high cut in place"))?;
             dropped_below_cut = tables_of(below, true)
