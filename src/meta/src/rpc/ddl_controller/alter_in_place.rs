@@ -56,10 +56,12 @@ use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{
     AlterPlanDiff, PlanGraph, ShadowOptions, SwitchPlan, downstream_refusal,
+    sinks_held_until_committed,
 };
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::{JobStatus, ObjectId, TableId};
 use risingwave_pb::catalog::PbTable;
+use risingwave_pb::id::SinkId;
 use risingwave_pb::meta::list_table_fragments_response::{
     ActorInfo, FragmentInfo, TableFragmentInfo,
 };
@@ -287,12 +289,13 @@ impl DdlController {
 
     /// Checks of a planned switch-over against the catalog, shared by the dry run and the
     /// switch-over: the table of the view stays where it is, and every fragment that receives
-    /// the diff can absorb it. Returns the jobs downstream of the change.
+    /// the diff can absorb it. Returns the jobs downstream of the change, and the decoupled sinks
+    /// among them, whose log store reader must hold the switch epoch until its commit.
     async fn check_alter_in_place_switch_targets(
         &self,
         plan: &SwitchPlan,
         view_in_place: &PbTable,
-    ) -> MetaResult<HashSet<JobId>> {
+    ) -> MetaResult<(HashSet<JobId>, Vec<SinkId>)> {
         let catalog = &self.metadata_manager.catalog_controller;
         // The table of the view stays where it is: in a kept fragment, or in the rebuilt
         // fragment, which keeps its id and its state tables.
@@ -320,6 +323,7 @@ impl DdlController {
                 .collect::<Vec<_>>(),
             "fragments that receive the diff of an in-place alteration"
         );
+        let mut held_sinks = vec![];
         for (fragment_id, job_id, node, status) in &downstream {
             // A rebuilt consumer is checked with its new node: the subtree below the cut goes.
             let node = match &plan.rebuilt_consumer {
@@ -336,8 +340,14 @@ impl DdlController {
                     "fragment {fragment_id} of job {job_id} downstream of the change: {reason}"
                 )));
             }
+            held_sinks.extend(sinks_held_until_committed(node));
         }
-        Ok(downstream.iter().map(|(_, job_id, _, _)| *job_id).collect())
+        held_sinks.sort_unstable();
+        held_sinks.dedup();
+        Ok((
+            downstream.iter().map(|(_, job_id, _, _)| *job_id).collect(),
+            held_sinks,
+        ))
     }
 
     /// The edges of a rebuilt consumer with the kept fragments around it, checked against the
@@ -729,9 +739,16 @@ impl DdlController {
             "switch-over of an in-place alteration:\n{}",
             plan.explain_lines().join("\n")
         );
-        let downstream_jobs = self
+        let (downstream_jobs, held_sinks) = self
             .check_alter_in_place_switch_targets(&plan, &view_in_place)
             .await?;
+        if !held_sinks.is_empty() {
+            tracing::info!(
+                view = %view_in_place.name,
+                ?held_sinks,
+                "decoupled sinks downstream hold the switch epoch until its commit"
+            );
+        }
 
         let reconcile_fragment = FragmentId::from(
             self.env
@@ -764,6 +781,7 @@ impl DdlController {
             high_cut_strategy: plan.high_cut_strategy.clone(),
             ctx,
             fail_finish_for_test: test_failure == TestFailure::BetweenBarriers,
+            held_sinks,
         };
 
         // The catalog commit, persisted as an intent before the first barrier.

@@ -653,6 +653,9 @@ pub struct AlterInPlaceSwitchPlan {
     pub ctx: crate::model::StreamContext,
     /// For tests: the finish step fails its barrier, as a crash between the two barriers would.
     pub fail_finish_for_test: bool,
+    /// Decoupled sinks downstream of the change: the install barrier makes their log store
+    /// reader hold the switch epoch until it is committed (`sinks_held_until_committed`).
+    pub held_sinks: Vec<risingwave_pb::id::SinkId>,
 }
 
 /// Fork: the consumer fragment of a switch-over, rebuilt with new actors placed like the old
@@ -1469,6 +1472,7 @@ impl Command {
                     }),
                     sink_schema_change: Default::default(),
                     subscriptions_to_drop: vec![],
+                    sinks_held_until_committed: vec![],
                 });
                 tracing::debug!("update mutation: {mutation:?}");
                 Ok(Some(mutation))
