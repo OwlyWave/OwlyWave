@@ -39,6 +39,18 @@ impl fmt::Display for OperatorRef {
     }
 }
 
+/// Mentions the whole fragments in place laid out apart from the main one, if any.
+fn chained_suffix(chained_old_fragments: &[u32]) -> String {
+    if chained_old_fragments.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (with fragments {} kept whole)",
+            chained_old_fragments.iter().join(", ")
+        )
+    }
+}
+
 impl AlterPlanDiff {
     /// Renders the diff as lines of text. New fragments are named `f<id>` with their frontend
     /// local ids; fragments and tables in place are named by their global ids.
@@ -77,9 +89,11 @@ impl AlterPlanDiff {
                 let text = match &fragment.status {
                     FragmentStatus::Kept {
                         old_fragment_id,
+                        chained_old_fragments,
                         absorbs_diff,
                     } => format!(
-                        "kept as fragment {old_fragment_id}{}",
+                        "kept as fragment {old_fragment_id}{}{}",
+                        chained_suffix(chained_old_fragments),
                         if *absorbs_diff {
                             ", absorbs the diff"
                         } else {
@@ -92,12 +106,14 @@ impl AlterPlanDiff {
                     },
                     FragmentStatus::Split {
                         old_fragment_id,
+                        chained_old_fragments,
                         absorbs_diff,
                     } => format!(
-                        "split{}: part recomputed, part kept{}",
+                        "split{}: part recomputed, part kept{}{}",
                         old_fragment_id
                             .map(|o| format!(" from fragment {o}"))
                             .unwrap_or_default(),
+                        chained_suffix(chained_old_fragments),
                         if *absorbs_diff {
                             ", absorbs the diff"
                         } else {
