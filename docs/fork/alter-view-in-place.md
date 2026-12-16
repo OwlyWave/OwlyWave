@@ -1051,6 +1051,14 @@ les SLT `views` (119 s), `switch` (118 s), `shadow` (31 s) et `switch_recovery` 
 Clippy ne signale que des erreurs « large future » dans le code de test du meta, hors de la
 branche.
 
+**Non-régression vérifiée le 2026-12-16 avec les cas complémentaires du lot 5** : la pointe
+`3925d62cf2`, poussée telle quelle, a passé « Fork Validation » 49758354668 entièrement en
+vert. En local sur le même arbre : mêmes tests unitaires que la passe précédente, et les SLT
+`views_more` (126 s), `views` (116 s), `switch` (119 s), `shadow` (32 s) et
+`switch_recovery` (93 s). Clippy passe sur le meta, le frontend et le stream une fois
+autorisés `large_futures`, `manual_is_multiple_of` et `doc_markdown`, qui échouent dans des
+fichiers hors de la branche.
+
 **Lot 2, ce qui est livré** ([reconcile.rs](../../src/stream/src/executor/reconcile.rs)) :
 
 - Nœud protobuf `ReconcileNode` (champ `reconcile = 300` de `StreamNode.node_body`, les
