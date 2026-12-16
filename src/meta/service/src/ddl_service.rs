@@ -910,6 +910,11 @@ impl DdlService for DdlServiceImpl {
                 dependencies: alter_in_place.dependencies.into_iter().collect(),
                 test_failure: alter_in_place.test_failure,
                 dry_run: alter_in_place.dry_run,
+                replacements: alter_in_place
+                    .replacements
+                    .into_iter()
+                    .map(|r| (r.old_object_id, r.new_object_id))
+                    .collect(),
             },
             replace_job => {
                 DdlCommand::ReplaceStreamJob(Self::extract_replace_table_info(ReplaceJobPlan {

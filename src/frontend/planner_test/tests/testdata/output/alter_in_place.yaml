@@ -230,8 +230,9 @@
     explain alter materialized view mv as select k, sum(a) as sa, count(*) as n from t group by k;
   explain_output: |
     In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
     Refused because:
-      Materialize@f0: the output of the job changes (operator changed): changing the output signature is not supported yet
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
     Fragments:
       f0: recomputed, replaces fragment 5000
       f1: recomputed, replaces fragment 5001

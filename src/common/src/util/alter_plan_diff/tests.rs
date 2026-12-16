@@ -870,6 +870,7 @@ fn test_refuse_output_signature_change() {
     }
     let d = diff(&plan(false), &mv_table(2), &plan(true), &mv_table(3));
     assert!(!d.is_supported());
+    assert!(d.changes_output());
     assert!(
         d.refusals()
             .iter()
@@ -877,6 +878,10 @@ fn test_refuse_output_signature_change() {
         "{:?}",
         d.refusals()
     );
+    assert!(d.explain_lines()[1].starts_with("Output signature changes"));
+    // The same plan keeps the output.
+    let same = diff(&plan(false), &mv_table(2), &plan(false), &mv_table(2));
+    assert!(!same.changes_output());
 }
 
 #[test]

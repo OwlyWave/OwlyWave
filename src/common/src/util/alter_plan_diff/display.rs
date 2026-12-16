@@ -52,6 +52,13 @@ impl AlterPlanDiff {
             "supported"
         };
         lines.push(format!("In-place alteration: {status}"));
+        if self.output_changes {
+            lines.push(
+                "Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new \
+                 materialized view with the same name and a new identifier"
+                    .to_owned(),
+            );
+        }
 
         if !self.refusals.is_empty() {
             lines.push("Refused because:".to_owned());

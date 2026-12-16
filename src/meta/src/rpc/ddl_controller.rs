@@ -211,6 +211,9 @@ pub enum DdlCommand {
         test_failure: String,
         /// Only check, before the shadow job is built, that the switch-over would be accepted.
         dry_run: bool,
+        /// When not empty, the output signature of the view changes: each object (the view
+        /// first) is replaced by its shadow under its name, and dropped.
+        replacements: Vec<(ObjectId, ObjectId)>,
     },
     /// Fork: in-place `ALTER VIEW` of a simple view, with an atomic switch-over of the
     /// materialized views that read it.
@@ -589,16 +592,24 @@ impl DdlController {
                     dependencies,
                     test_failure,
                     dry_run,
+                    replacements,
                 } => {
                     if dry_run {
                         Box::pin(ctrl.check_alter_materialized_view_in_place(view, fragment_graph))
                             .await
-                    } else {
+                    } else if replacements.is_empty() {
                         Box::pin(ctrl.alter_materialized_view_in_place(
                             view,
                             fragment_graph,
                             shadow_job_id,
                             dependencies,
+                            test_failure,
+                        ))
+                        .await
+                    } else {
+                        Box::pin(ctrl.alter_materialized_view_by_replacement(
+                            view,
+                            replacements,
                             test_failure,
                         ))
                         .await
@@ -2760,5 +2771,6 @@ mod tests {
 
 /// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW`.
 mod alter_in_place;
+mod alter_output_signature;
 mod alter_view_in_place;
 pub use alter_view_in_place::AlterViewInPlaceJob;

@@ -628,6 +628,10 @@ différentiel.
 - Quand la signature de sortie ne change pas, la MV garde au contraire son identifiant et sa
   table : le différentiel y est écrit en place, ce qui préserve souscriptions et index.
 
+Réalisation (section 14.3, lot 6) : la première tranche remplace la MV par une MV complète de la
+nouvelle définition, échangée avec elle dans une seule transaction de catalogue ; les vues simples
+et les index suivent, les jobs en aval sont encore refusés.
+
 ## 9. Garanties et limites
 
 ### 9.1 Ce que voient les lecteurs
@@ -976,7 +980,8 @@ Les décisions déjà prises sont en section 1.
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery` | fait le 2026-12-15 : intention persistée avant `B`, avancée ou retour en arrière à la reprise selon les époques committées dans Hummock (voir plus bas) |
 | Jalon 1 : refus avant l'ombre, ombre résiduelle, reconstruits sous une coupe basse | `work/alter-view-in-place-milestone-one` | fait le 2026-12-15 : essai à blanc de la bascule avant l'ombre, ombre supprimée par le meta après tout échec ou retour en arrière, fragments `RebuiltBelowLowCut` adoptés et `dropped_edges` acceptés (voir « Jalon 1 » plus bas) |
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs` | fait le 2026-12-15 pour les vues simples lues par des MV indépendantes : `ALTER VIEW … AS` et `CREATE OR REPLACE VIEW`, bascule atomique de plusieurs jobs, intention étendue ; les chaînes de MV à basculer sont refusées (voir plus bas) |
-| 6 à 9 | | à faire |
+| 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature` | première tranche faite le 2026-12-15 : remplacement de la MV par une nouvelle sous le même nom, index reconstruits, vues simples reliées, droits, propriétaire et commentaires copiés ; les jobs en aval (MV, sinks, souscriptions) sont refusés (voir plus bas) |
+| 7 à 9 | | à faire |
 
 **Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
 
@@ -1702,6 +1707,125 @@ Limites et suites du lot 5 :
 - Les MV sont replanifiées avec le `search_path` de la session courante, comme l'`ALTER
   MATERIALIZED VIEW` d'upstream : un nom non qualifié pourrait se résoudre autrement qu'à la
   création.
+
+**Lot 6, signature de sortie d'une MV, première tranche** (2026-12-15 ;
+[alter_mv_output_signature.rs (frontend)](../../src/frontend/src/handler/alter_mv_output_signature.rs),
+[alter_output_signature.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_output_signature.rs),
+[alter_output_signature.rs (catalogue)](../../src/meta/src/controller/alter_output_signature.rs)) :
+
+- **Quand.** Avec `alter_in_place`, un `ALTER MATERIALIZED VIEW … AS` dont la sortie est dans la
+  zone recalculée (colonnes ajoutées ou supprimées, type changé, clé primaire ou distribution
+  changée : `AlterPlanDiff::changes_output`) ne passe plus par la bascule par fragments : la MV est
+  remplacée. `EXPLAIN ALTER` le signale par la ligne « Output signature changes ».
+- **Choix retenu : remplacement complet plutôt que zone recalculée.** La nouvelle MV est une MV
+  complète, construite comme par un `CREATE MATERIALIZED VIEW` de la nouvelle définition, nommée
+  `<vue>__alter_in_place_shadow` dans le schéma de la vue (même nom que l'ombre des lots
+  précédents, donc même verrou DDL et même refus d'un second `ALTER`). C'est l'option la plus
+  simple qui soit exacte : son contenu est par construction celui d'un recréé de zéro, et comme sa
+  table change de toute façon d'identifiant et de clés Hummock (section 8), l'ombre partielle des
+  lots 1 à 3 n'aurait économisé que le recalcul des fragments gardés. Les refus propres à la zone
+  (source sans table, watermark, TTL, filtre temporel) ne s'appliquent pas : un recréé ferait la
+  même chose.
+- **Identifiants de colonnes.** Les colonnes qui gardent leur nom et leur type reprennent
+  l'identifiant de la colonne d'origine ; les autres reçoivent des identifiants au-dessus de tous
+  ceux de la vue d'origine (`align_column_ids`, dans la table et dans le nœud `Materialize`).
+  `ColumnIdGenerator` n'est pas utilisable tel quel : il exige une version de table, que les MV
+  n'ont pas. Point ouvert 1 levé pour ce cas.
+- **Déroulé côté frontend**, tous les refus avant toute construction :
+  1. lecteurs de la vue (dépendances d'objets du catalogue, index, souscriptions) : seuls les vues
+     simples et les index sont acceptés ;
+  2. nouvelle définition planifiée sous le nom temporaire, avec les colonnes, options et mode
+     d'émission de la définition d'origine ;
+  3. chaque vue simple lectrice est liée à nouveau en substituant le nouveau catalogue à la vue
+     (nouvelle surcharge de session `table_overrides`, lue par le binder dans
+     `resolve_table_relation`, comme `view_definition_overrides` au lot 5) : refus si ses types de
+     colonnes changent ou si sa requête ne se lie plus. Une vue `SELECT *` sur une MV qui gagne une
+     colonne est donc refusée (RisingWave stocke le `*`, et la liaison exige les colonnes du
+     catalogue de la vue) ;
+  4. chaque index est planifié sur le nouveau catalogue : refus s'il ne peut plus l'être (colonne
+     supprimée) ;
+  5. construction de la nouvelle MV (premier plan, dépendance vers la vue comme verrou), puis d'une
+     ombre de chaque index sur elle, nommée `<index>__alter_in_place_shadow` ;
+  6. un appel `ReplaceJobPlan.ReplaceMaterializedView` avec le nouveau champ
+     `AlterMaterializedViewInPlace.replacements = 5` (paires ancien objet → ombre, la vue
+     d'abord). Tout échec supprime la nouvelle MV en cascade (ses index avec) : rien n'a changé.
+- **Côté meta, une seule transaction de catalogue** (`commit_alter_in_place_replacement`) :
+  - vérifications : chaque paire est du même type (MV ou index), dans le même schéma, l'ombre
+    porte le nom attendu, les deux jobs sont `Created` ; aucun lecteur de l'ancien objet hors vues
+    simples et objets remplacés, aucun index sans ombre, aucune souscription ; personne ne lit une
+    ombre sauf une autre ombre. Sinon refus, rien de changé ;
+  - les droits de l'ancien objet passent à l'ombre (celle-ci perd les siens, par exemple ceux
+    donnés par des droits par défaut) ; le propriétaire de l'ancien objet devient celui de l'ombre
+    et de ses tables internes ; la description de la table et les commentaires des colonnes de
+    même nom sont recopiés ;
+  - les anciens objets sont supprimés (la cascade emporte tables internes, fragments,
+    dépendances) ; chaque ombre prend le nom de l'objet qu'elle remplace (`rename_relation`, qui
+    réécrit aussi sa définition), les définitions des index nomment la vue
+    (`rename_relation_refer`), les tables internes prennent les noms correspondants ;
+  - les dépendances des vues simples sont reportées sur la nouvelle MV : leur texte nomme la vue,
+    qui garde son nom ;
+  - notifications : suppressions d'abord (un frontend ne voit jamais deux relations du même
+    nom), utilisateurs, puis mise à jour des nouveaux objets et des dépendances des vues ; la
+    version rendue est celle de cette notification de catalogue.
+
+  Puis, comme pour un `DROP`, sous le verrou de reschedule et la pause des ticks de source :
+  mappings de service supprimés, `drop_streaming_jobs` des anciens jobs, désenregistrement des
+  fragments de source.
+- **Reprise.** Aucune barrière ne participe au commit : jusque-là les deux jobs tournent côte à
+  côte, chacun cohérent à chaque époque committée. Avant le commit, rien n'a changé (au pire une
+  ombre reste, que le frontend supprime, ou à supprimer à la main après un crash du frontend) ;
+  après, la reprise charge le nouveau catalogue, où les anciens jobs n'existent plus, et la purge
+  de la reprise globale désenregistre leurs tables. Pas d'intention persistée : contrairement à
+  la bascule, il n'y a pas d'époque à trancher. Le meta ne renvoie jamais d'erreur après le
+  commit (le frontend supprimerait la nouvelle MV) ; le frontend ne supprime l'ombre que si elle
+  porte encore son nom temporaire.
+- **Injection de pannes** : `alter_in_place_test_failure = 'before_catalog_commit'` (refus avant la
+  transaction) et la nouvelle valeur `after_catalog_commit` (transaction committée, puis reprise
+  au lieu de l'arrêt des anciens jobs). Aucune variable de session nouvelle.
+- **Refus de cette tranche** : vue lue par une MV, un sink, une table ou une souscription (« is
+  read by … ») ; vue simple dont les colonnes changeraient ; index impossible sur la nouvelle
+  définition ou encore en création ; `alter_in_place_keep_shadow` ; MV en rafraîchissement batch.
+- **Tests.** Unitaires : `changes_output` et la ligne d'`EXPLAIN` (`alter_plan_diff`),
+  `align_column_ids` (frontend), renommage des tables internes et copie des commentaires
+  (`controller::alter_output_signature`). Planner : sortie attendue de `alter_in_place.yaml`
+  mise à jour (deux lignes). SLT
+  [output_signature.slt](../../e2e_test/streaming/alter_in_place/output_signature.slt) : colonne
+  ajoutée (nouvel identifiant, même propriétaire, aucun fragment de l'ancien identifiant, aucune
+  ombre, définition, commentaires, droit `SELECT`, vue simple et index servis par la nouvelle MV),
+  type changé (refusé tant qu'une vue simple changerait, accepté après), clé primaire changée,
+  refus (MV en aval, souscription, `keep_shadow`, index impossible), panne avant et après le
+  commit, insertions continues d'une table `datagen` pendant la construction et l'échange ; à
+  chaque fois contenu identique, multiplicités comprises, à une MV fraîche de la nouvelle
+  définition, avant et après de nouvelles écritures.
+  [shadow.slt](../../e2e_test/streaming/alter_in_place/shadow.slt) : le changement de type, qui
+  était refusé, l'est désormais parce qu'une MV lit la vue.
+  Résultats (2026-12-16, un nœud, build debug) : `alter_plan_diff` 30 tests, `alter_in_place`
+  (meta) 4, `alter_output_signature` (meta) 2, `alter_mv_output_signature` (frontend) 2, test de
+  planner `alter_in_place` : tous verts. `shadow.slt`, `switch.slt`, `views.slt`,
+  `switch_recovery.slt` puis `output_signature.slt` verts à la suite sur le même nœud (le dernier
+  passe aussi une seconde fois sur un nœud déjà utilisé). `cargo check --tests` sans
+  avertissement sur le stream, le meta, son service et le frontend ; clippy `--tests -D warnings`
+  sans erreur dans les fichiers touchés (erreurs préexistantes ailleurs : `row/mod.rs`,
+  `large_futures`, `manual_is_multiple_of`, `doc_markdown`).
+
+Ce qui reste pour le lot 6 :
+
+- **Jobs en aval.** Les consommateurs compatibles (colonne ajoutée ou supprimée qu'ils ne lisent
+  pas, type qu'ils absorbent) devraient être rebranchés sur la nouvelle MV avec un différentiel
+  projeté (section 7.2) : réconciliation entre l'ancienne table et la nouvelle sur les colonnes
+  lues, par la bascule des lots 3 à 5 (scan aval réécrit : table amont, `upstream_column_ids`,
+  arêtes, dépendances), avec l'intention persistée pour la reprise. Les autres devraient être
+  recalculés. Une étape intermédiaire simple et exacte : reconstruire toute la descendance comme
+  des ombres (la surcharge `table_overrides` permet déjà de planifier une MV aval sur la nouvelle
+  MV sans réécrire son texte), puis remplacer tous les objets dans la même transaction, que
+  `commit_alter_in_place_replacement` accepte déjà (liste de paires). Les sinks en aval resteront
+  refusés (pas de recréation sans réémission).
+- Souscriptions : refusées (le schéma du change log change).
+- `SELECT *` dans une vue simple : refusé ; il faudrait figer la liste de colonnes dans le texte de
+  la vue, comme PostgreSQL.
+- Le parallélisme, le groupe de ressources, les limites de débit et la configuration propres à
+  l'ancienne MV ne sont pas recopiés : la nouvelle MV prend ceux de la session, comme un recréé.
+- Les OID changent : un outil qui les retient verrait un nouvel objet (section 8).
 
 ### 14.4 Lot 0 : ce qui est en place
 

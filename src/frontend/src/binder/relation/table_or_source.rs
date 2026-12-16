@@ -529,6 +529,12 @@ impl Binder {
         schema_name: &str,
         as_of: Option<&AsOf>,
     ) -> Result<(Relation, Vec<(bool, Field)>)> {
+        // Fork: an in-place `ALTER MATERIALIZED VIEW` binds the new catalog of the view.
+        let table_catalog = self
+            .table_overrides
+            .get(&table_catalog.id())
+            .cloned()
+            .unwrap_or(table_catalog);
         let table_id = table_catalog.id();
         let columns = table_catalog
             .columns
@@ -691,7 +697,12 @@ impl Binder {
         let (table_catalog, schema_name) =
             self.catalog
                 .get_created_table_by_name(db_name, schema_path, table_name)?;
-        let table_catalog = table_catalog.clone();
+        // Fork: an in-place `ALTER MATERIALIZED VIEW` binds the new catalog of the view.
+        let table_catalog = self
+            .table_overrides
+            .get(&table_catalog.id())
+            .cloned()
+            .unwrap_or_else(|| table_catalog.clone());
 
         let table_id = table_catalog.id();
         let table_indexes = self.resolve_table_indexes(db_name, schema_name, table_id)?;

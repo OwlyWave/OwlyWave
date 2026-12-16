@@ -526,11 +526,11 @@ impl<'a> Ctx<'a> {
 
         // The output of the job.
         if self.in_zone(new.root) {
+            diff.output_changes = true;
             diff.refusals.push(Refusal {
                 operator: Some(self.op_ref(new.root)),
                 reason: format!(
-                    "the output of the job changes ({}): changing the output signature is \
-                     not supported yet",
+                    "the output of the job changes ({}): the job cannot keep its identifier",
                     self.reason[new.root].clone().unwrap_or_default()
                 ),
             });

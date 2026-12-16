@@ -70,9 +70,16 @@ public.mv_filter CREATE MATERIALIZED VIEW mv_filter AS SELECT k, a FROM t1 WHERE
 
 ######## Refusals.
 
-# The output of the view changes (lot 6).
-statement error changing the output signature is not supported yet
+# The output of the view changes (lot 6, output_signature.slt): the view would be replaced by a
+# new one, which is refused while a streaming job reads it.
+statement ok
+create materialized view mv_filter_reader as select k from mv_filter;
+
+statement error is read by materialized view "mv_filter_reader"
 alter materialized view mv_filter as select k, a::bigint as a from t1 where a > 300;
+
+statement ok
+drop materialized view mv_filter_reader;
 
 # The same plan: nothing to recompute, only the definition is updated (switch.slt).
 statement ok

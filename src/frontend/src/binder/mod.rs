@@ -71,7 +71,7 @@ use crate::catalog::catalog_service::CatalogReadGuard;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::schema_catalog::SchemaCatalog;
 use crate::catalog::view_catalog::ViewCatalog;
-use crate::catalog::{CatalogResult, DatabaseId, SecretId, ViewId};
+use crate::catalog::{CatalogResult, DatabaseId, SecretId, TableId, ViewId};
 use crate::error::ErrorCode;
 use crate::session::{AuthContext, SessionImpl, StagingCatalogManager, TemporarySourceManager};
 use crate::user::user_service::UserInfoReadGuard;
@@ -148,6 +148,10 @@ pub struct Binder {
     /// Fork (alter a view in place): new definitions of simple views, bound instead of their
     /// catalog.
     view_definition_overrides: HashMap<ViewId, ViewCatalog>,
+
+    /// Fork (alter a view in place): catalogs of materialized views bound instead of the
+    /// catalog with the same id.
+    table_overrides: HashMap<TableId, Arc<crate::catalog::TableCatalog>>,
 
     /// Information for `secure_compare` function. It's ONLY available when binding the
     /// `VALIDATE` clause of Webhook source i.e. `VALIDATE SECRET ... AS SECURE_COMPARE(...)`.
@@ -273,6 +277,7 @@ impl Binder {
             temporary_source_manager: session.temporary_source_manager(),
             staging_catalog_manager: session.staging_catalog_manager(),
             view_definition_overrides: session.view_definition_overrides(),
+            table_overrides: session.table_overrides(),
             secure_compare_context: None,
         }
     }

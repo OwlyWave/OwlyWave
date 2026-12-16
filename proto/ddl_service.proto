@@ -544,6 +544,20 @@ message AlterMaterializedViewInPlace {
   // against the shadow job as it would be deployed and check the fragments downstream, without
   // changing anything. Refused with the reason the switch-over would be refused.
   bool dry_run = 5;
+  // The output signature of the view changes: when not empty, `shadow_job_id` is a complete new
+  // materialized view that takes the place of the view under its name, with a new identifier.
+  // Each pair replaces an object (the view first, then its indexes) by its shadow, in one
+  // catalog transaction; the replaced objects are dropped. The fragment graph is not used.
+  repeated AlterInPlaceReplacement replacements = 6;
+}
+
+// Fork (alter a view in place): an object replaced by its shadow when the output signature of a
+// materialized view changes.
+message AlterInPlaceReplacement {
+  // The object in place: a materialized view or an index.
+  uint32 old_object_id = 1;
+  // Its shadow, of the same kind, named `<old name>__alter_in_place_shadow`.
+  uint32 new_object_id = 2;
 }
 
 // Fork (alter a view in place): one materialized view of an `AlterViewInPlaceRequest`.

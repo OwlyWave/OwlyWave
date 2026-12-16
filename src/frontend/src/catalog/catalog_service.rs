@@ -32,7 +32,7 @@ use risingwave_pb::ddl_service::replace_job_plan::{
     ReplaceJob, ReplaceMaterializedView, ReplaceSink, ReplaceSource, ReplaceTable,
 };
 use risingwave_pb::ddl_service::{
-    AlterMaterializedViewInPlace, PbAlterInPlaceJob, PbTableJobType, StreamingJobResourceType,
+    AlterMaterializedViewInPlace, PbAlterInPlaceJob, PbAlterInPlaceReplacement, PbTableJobType, StreamingJobResourceType,
     TableJobType, WaitVersion, alter_name_request, alter_owner_request, alter_set_schema_request,
     alter_swap_rename_request, create_connection_request, streaming_job_resource_type,
 };
@@ -139,6 +139,17 @@ pub trait CatalogWriter: Send + Sync {
         graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
         step: AlterInPlaceStep,
+    ) -> Result<()>;
+
+    /// Fork: replaces the materialized view `table` (its catalog in place) and its indexes by
+    /// their shadows, built with its new definition, when its output signature changes. Each
+    /// pair of `replacements` is (object in place, shadow), the view first. Refused with nothing
+    /// changed when the catalog is not as planned.
+    async fn replace_materialized_view_in_place(
+        &self,
+        table: PbTable,
+        replacements: Vec<(ObjectId, ObjectId)>,
+        test_failure: String,
     ) -> Result<()>;
 
     /// Fork: gives the simple view `view` its new query and columns, and switches every
@@ -484,6 +495,37 @@ impl CatalogWriter for CatalogWriterImpl {
                         definition_only,
                         test_failure,
                         dry_run,
+                        replacements: vec![],
+                    }),
+                }),
+            )
+            .await?;
+
+        self.wait_version(version).await
+    }
+
+    async fn replace_materialized_view_in_place(
+        &self,
+        table: PbTable,
+        replacements: Vec<(ObjectId, ObjectId)>,
+        test_failure: String,
+    ) -> Result<()> {
+        let version = self
+            .meta_client
+            .replace_job(
+                StreamFragmentGraph::default(),
+                ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView {
+                    table: Some(table),
+                    alter_in_place: Some(AlterMaterializedViewInPlace {
+                        test_failure,
+                        replacements: replacements
+                            .into_iter()
+                            .map(|(old_object_id, new_object_id)| PbAlterInPlaceReplacement {
+                                old_object_id,
+                                new_object_id,
+                            })
+                            .collect(),
+                        ..Default::default()
                     }),
                 }),
             )

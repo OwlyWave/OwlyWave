@@ -796,6 +796,11 @@ pub struct SessionImpl {
     /// catalog when binding, while an in-place `ALTER VIEW` replans the materialized views
     /// that read them.
     view_definition_overrides: Arc<Mutex<HashMap<ViewId, ViewCatalog>>>,
+
+    /// Fork (alter a view in place): catalogs of materialized views bound instead of the
+    /// catalog of the view with the same id, while an in-place `ALTER MATERIALIZED VIEW` whose
+    /// output signature changes checks the simple views that read the view.
+    table_overrides: Arc<Mutex<HashMap<TableId, Arc<TableCatalog>>>>,
 }
 
 /// If TEMPORARY or TEMP is specified, the source is created as a temporary source.
@@ -908,6 +913,7 @@ impl SessionImpl {
             temporary_source_manager: Default::default(),
             staging_catalog_manager: Default::default(),
             view_definition_overrides: Default::default(),
+            table_overrides: Default::default(),
         }
     }
 
@@ -942,6 +948,7 @@ impl SessionImpl {
             temporary_source_manager: Default::default(),
             staging_catalog_manager: Default::default(),
             view_definition_overrides: Default::default(),
+            table_overrides: Default::default(),
         }
     }
 
@@ -1512,6 +1519,18 @@ impl SessionImpl {
     /// catalog (empty to remove them).
     pub fn set_view_definition_overrides(&self, overrides: HashMap<ViewId, ViewCatalog>) {
         *self.view_definition_overrides.lock() = overrides;
+    }
+
+    /// Fork: the catalogs of materialized views that binding uses instead of the catalog with
+    /// the same id.
+    pub fn table_overrides(&self) -> HashMap<TableId, Arc<TableCatalog>> {
+        self.table_overrides.lock().clone()
+    }
+
+    /// Fork: sets the catalogs of materialized views that binding uses instead of the catalog
+    /// with the same id (empty to remove them).
+    pub fn set_table_overrides(&self, overrides: HashMap<TableId, Arc<TableCatalog>>) {
+        *self.table_overrides.lock() = overrides;
     }
 
     pub async fn check_cluster_limits(&self) -> Result<()> {
