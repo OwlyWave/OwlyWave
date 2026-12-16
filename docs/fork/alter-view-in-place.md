@@ -1639,19 +1639,69 @@ Limites et suites du lot 4b :
   clippy sans avertissement (`--tests -D warnings`) sur le meta, son service, le frontend, le
   client RPC et le stream. Aucune variable de session nouvelle.
 
+**Lot 5, cas complémentaires** (2026-12-15, branche de travail
+`work/alter-view-in-place-lot5-cases` ;
+[views_more.slt](../../e2e_test/streaming/alter_in_place/views_more.slt)). Chaque cas compare
+chaque MV, ligne à ligne et multiplicités comprises, à une MV créée après coup avec la définition
+en vigueur, avant et après de nouvelles écritures :
+
+- **Plusieurs MV et chaînes en aval : pris en charge.** Une vue lue par trois MV : `vm_m1` ne lit
+  pas la colonne modifiée (plan inchangé, ses acteurs ne bougent pas), `vm_m2` (agrégat) et
+  `vm_m3` (jointure) basculent par les mêmes barrières. Une chaîne de deux MV sur `vm_m2` et une MV
+  sur `vm_m3`, qui ne lisent pas la vue, absorbent le différentiel sans redémarrer.
+- **Chaîne de MV qui lisent toutes deux la vue : refusée** avant toute construction (inchangé),
+  désormais avec vérification du contenu après le refus.
+- **Index et sink sur une MV qui lit la vue : pris en charge.** Un index et un sink vers une table
+  (clé primaire égale à la clé de flux) sur la MV basculée absorbent le différentiel ; la requête
+  qui passe par l'index et la table cible égalent la référence. Un sink upsert dont la clé ne
+  couvre pas la clé de flux est **refusé** par le meta (« reorders each epoch in memory ») :
+  ombre supprimée, rien changé. Un sink ou un index qui lit **directement** la vue reste refusé.
+- **`Ctrl-C` pendant la construction des ombres : rien ne reste.** L'annulation (requête
+  d'annulation de `psql`) annule le job d'ombre en cours côté meta ; la création échoue et le
+  frontend supprime les ombres déjà construites. Le frontend ne lâche jamais le futur de
+  l'instruction sur une annulation ou une déconnexion, donc ce nettoyage s'exécute toujours (seul
+  un arrêt du frontend lui-même peut laisser des ombres). L'erreur le dit désormais (« No shadow
+  is left »). Testé : annulation pendant la construction de la deuxième ombre, la première étant
+  construite.
+- **MV créée sur la vue pendant l'opération : sûre dans les deux fenêtres.**
+  - Pendant la construction des ombres (avant la vérification du meta) : la MV est créée, la
+    vérification du meta voit un lecteur absent de la requête et refuse ; ombres supprimées, rien
+    changé (testé).
+  - Entre la vérification du meta et le commit du catalogue : **corrigé**. Le meta enregistre la vue
+    (`CatalogController::alter_in_place_register_view`, ensemble en mémoire
+    `views_altered_in_place`) avant de lire ses lecteurs, et la garde jusqu'à la fin de
+    l'instruction ; `create_job_catalog` refuse tout job de streaming qui dépend d'une vue
+    enregistrée (« is being altered in place … retry »). Les deux prennent le verrou du catalogue
+    (`inner`), ce qui les rend exclusifs : une création est soit vue comme lecteur, soit refusée.
+    Les dépendances d'un job comprennent toutes les vues simples traversées, donc une MV qui lit la
+    vue à travers une autre vue est refusée aussi. Testé avec la nouvelle valeur de test
+    `delay_before_install` de `alter_in_place_test_failure` (`ALTER VIEW` seulement : bascule
+    retenue 20 s après l'écriture des intentions) : les deux créations sont refusées, l'`ALTER`
+    bascule les deux MV, et une MV créée ensuite a la nouvelle définition.
+  - **Refus plutôt que mise en attente.** La création refusée a été planifiée par le frontend
+    avec l'ancienne définition de la vue : la faire attendre dans le meta la fin de la bascule
+    puis l'enregistrer donnerait une MV calculée avec l'ancienne définition, non basculée. Une
+    attente sûre demanderait de replanifier la création après le commit, dans le frontend
+    (réessai sur cette erreur), ce qui n'est ni simple ni nécessaire pour la sûreté. Le refus ne
+    change rien et le message invite à réessayer.
+
 Limites et suites du lot 5 :
 
 - Chaînes de MV à basculer : refusées. Pistes : ombre aval qui lit le staging de l'ombre amont
   et ne reçoit pas le différentiel amont pendant la bascule, ou lot 7 (transactions DDL).
-- Sinks et index qui lisent `v` : refusés.
-- Les ombres sont construites l'une après l'autre ; un `Ctrl-C` pendant la construction laisse
-  les ombres déjà construites (à supprimer à la main, comme après un retour en arrière annulé).
+- Sinks et index qui lisent `v` directement : refusés.
+- Fenêtre résiduelle de la course : une MV planifiée par un frontend avec l'ancienne définition
+  avant le commit, mais dont le catalogue est écrit par le meta après le commit (quelques
+  millisecondes entre la planification et l'appel au meta), n'est ni refusée ni basculée. La fermer
+  demande que la création transporte la version des vues liées (ajout de protobuf).
+- Une MV déjà basculée une fois dont la nouvelle bascule touche un fragment découpé par la
+  précédente est refusée par l'appariement (« the operators kept in new fragment 0 are not laid
+  out as one fragment in place ») : vu sur une jointure (`vm_m3`) modifiée deux fois de suite. Le
+  refus est propre (rien construit) ; c'est une limite des bascules successives (lot 3), pas du
+  lot 5.
 - Les MV sont replanifiées avec le `search_path` de la session courante, comme l'`ALTER
   MATERIALIZED VIEW` d'upstream : un nom non qualifié pourrait se résoudre autrement qu'à la
   création.
-- Une MV créée sur `v` entre la vérification du meta et le commit ne serait pas basculée
-  (question ouverte 5 de la section 13) : la vérification se fait sous le verrou de reschedule,
-  qui ne bloque pas les créations.
 
 ### 14.4 Lot 0 : ce qui est en place
 

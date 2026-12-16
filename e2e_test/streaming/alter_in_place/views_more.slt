@@ -1,0 +1,712 @@
+# In-place alteration of a simple view (`alter_in_place`, lot 5 of docs/fork/alter-view-in-place.md):
+# the cases that views.slt does not cover.
+#
+# - several materialized views read the view at once, one of them with an unchanged plan, with
+#   chains of materialized views downstream (they absorb the diff, nothing to switch);
+# - a chain of materialized views that both read the view: refused, nothing changed;
+# - an index and sinks reading a materialized view that reads the view: switched with it, or
+#   refused with nothing changed when the sink reorders each epoch;
+# - Ctrl-C while the shadows are being built: no shadow left, nothing changed;
+# - a materialized view created on the view while the alteration runs: before the check of the
+#   meta service, the alteration is refused; between that check and the commit, the creation is
+#   refused.
+#
+# Acceptance criterion: after each statement, every materialized view holds what a materialized
+# view freshly created with the definition in force gives, multiplicities included, before and
+# after new writes.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+set alter_in_place = true;
+
+######## Several materialized views read the view. `vm_m1` does not read the column that the
+######## first alteration changes: its plan does not change. Chains of materialized views read
+######## `vm_m2` and `vm_m3` only, not the view: they absorb the diff.
+
+statement ok
+create table vm_t (k int, a int);
+
+statement ok
+create table vm_u (k int, b int);
+
+statement ok
+insert into vm_t select x % 30, x from generate_series(1, 900) t(x);
+
+statement ok
+insert into vm_u select x % 30, x from generate_series(1, 120) t(x);
+
+statement ok
+create view vm_v as select k, a, a * 2 as b2 from vm_t where a > 100;
+
+statement ok
+create materialized view vm_m1 as select k, count(*) as n, sum(a) as sa from vm_v group by k;
+
+statement ok
+create materialized view vm_m2 as select k, sum(b2) as sb from vm_v group by k;
+
+statement ok
+create materialized view vm_m3 as select v.k, v.b2, vm_u.b from vm_v v join vm_u on v.k = vm_u.k;
+
+statement ok
+create materialized view vm_m2_down as select count(*) as c, sum(sb) as s from vm_m2;
+
+statement ok
+create materialized view vm_m2_down2 as select c * 2 as c2, s from vm_m2_down;
+
+statement ok
+create materialized view vm_m3_down as select k, count(*) as n, sum(b2) as s from vm_m3 group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vm_m1', 'vm_m2_down', 'vm_m2_down2', 'vm_m3_down'))" | LC_ALL=C sort > /tmp/rw_alter_view_more_kept_before.txt
+
+statement ok
+alter view vm_v as select k, a, a * 3 as b2 from vm_t where a > 100;
+
+query TT
+show create view vm_v;
+----
+public.vm_v CREATE VIEW vm_v AS SELECT k, a, a * 3 AS b2 FROM vm_t WHERE a > 100
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# `vm_m1` (unchanged plan) and the chains downstream did not restart.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vm_m1', 'vm_m2_down', 'vm_m2_down2', 'vm_m3_down'))" | LC_ALL=C sort | diff /tmp/rw_alter_view_more_kept_before.txt -
+
+statement ok
+create materialized view vm_f1 as select k, count(*) as n, sum(a) as sa from vm_t where a > 100 group by k;
+
+statement ok
+create materialized view vm_f2 as select k, sum(a * 3) as sb from vm_t where a > 100 group by k;
+
+statement ok
+create materialized view vm_f3 as
+select v.k, v.b2, vm_u.b from (select k, a * 3 as b2 from vm_t where a > 100) v join vm_u on v.k = vm_u.k;
+
+statement ok
+create materialized view vm_f2_down as select count(*) as c, sum(sb) as s from vm_f2;
+
+statement ok
+create materialized view vm_f2_down2 as select c * 2 as c2, s from vm_f2_down;
+
+statement ok
+create materialized view vm_f3_down as select k, count(*) as n, sum(b2) as s from vm_f3 group by k;
+
+query I
+select count(*) from vm_m1 x full join vm_f1 y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vm_m2 x full join vm_f2 y on x.k = y.k and x.sb = y.sb
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, b2, b, count(*) as c from vm_m3 group by k, b2, b) x
+  full join (select k, b2, b, count(*) as c from vm_f3 group by k, b2, b) y
+  on x.k = y.k and x.b2 = y.b2 and x.b = y.b and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query BBB
+select (select row(c, s) from vm_m2_down) = (select row(c, s) from vm_f2_down),
+       (select row(c2, s) from vm_m2_down2) = (select row(c2, s) from vm_f2_down2),
+       (select c from vm_m2_down) = 30;
+----
+t t t
+
+query I
+select count(*) from vm_m3_down x full join vm_f3_down y on x.k = y.k and x.n = y.n and x.s = y.s
+where x.k is null or y.k is null;
+----
+0
+
+# New writes after the switch-over.
+statement ok
+insert into vm_t select x % 30, x from generate_series(901, 1000) t(x);
+
+statement ok
+delete from vm_t where a between 301 and 330;
+
+statement ok
+update vm_t set a = a + 1000 where a between 500 and 520;
+
+statement ok
+insert into vm_u values (3, 500), (31, 501);
+
+query I
+select count(*) from vm_m1 x full join vm_f1 y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vm_m2 x full join vm_f2 y on x.k = y.k and x.sb = y.sb
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, b2, b, count(*) as c from vm_m3 group by k, b2, b) x
+  full join (select k, b2, b, count(*) as c from vm_f3 group by k, b2, b) y
+  on x.k = y.k and x.b2 = y.b2 and x.b = y.b and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query BB
+select (select row(c, s) from vm_m2_down) = (select row(c, s) from vm_f2_down),
+       (select row(c2, s) from vm_m2_down2) = (select row(c2, s) from vm_f2_down2);
+----
+t t
+
+query I
+select count(*) from vm_m3_down x full join vm_f3_down y on x.k = y.k and x.n = y.n and x.s = y.s
+where x.k is null or y.k is null;
+----
+0
+
+# The chains downstream did not restart.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vm_m1', 'vm_m2_down', 'vm_m2_down2', 'vm_m3_down'))" | LC_ALL=C sort | diff /tmp/rw_alter_view_more_kept_before.txt -
+
+statement ok
+drop materialized view vm_f3_down;
+
+statement ok
+drop materialized view vm_f2_down2;
+
+statement ok
+drop materialized view vm_f2_down;
+
+statement ok
+drop materialized view vm_f3;
+
+statement ok
+drop materialized view vm_f2;
+
+statement ok
+drop materialized view vm_f1;
+
+statement ok
+drop materialized view vm_m3_down;
+
+statement ok
+drop materialized view vm_m2_down2;
+
+statement ok
+drop materialized view vm_m2_down;
+
+statement ok
+drop materialized view vm_m3;
+
+statement ok
+drop materialized view vm_m2;
+
+statement ok
+drop materialized view vm_m1;
+
+statement ok
+drop view vm_v;
+
+######## A chain of materialized views that both read the view (`vm_chain` reads the view and
+######## `vm_h1`): refused before anything is built, nothing changes.
+
+statement ok
+create view vm_hv as select k, a from vm_t where a > 100;
+
+statement ok
+create materialized view vm_h1 as select k, count(*) as n, sum(a) as sa from vm_hv group by k;
+
+statement ok
+create materialized view vm_chain as select v.k, v.a, m.n from vm_hv v join vm_h1 m on v.k = m.k;
+
+statement error a chain of materialized views to switch is not supported yet
+alter view vm_hv as select k, a from vm_t where a > 400;
+
+query TT
+show create view vm_hv;
+----
+public.vm_hv CREATE VIEW vm_hv AS SELECT k, a FROM vm_t WHERE a > 100
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create materialized view vm_f1 as select k, count(*) as n, sum(a) as sa from vm_t where a > 100 group by k;
+
+statement ok
+create materialized view vm_f_chain as
+select v.k, v.a, m.n from (select k, a from vm_t where a > 100) v join vm_f1 m on v.k = m.k;
+
+statement ok
+insert into vm_t select x % 30, x from generate_series(1001, 1050) t(x);
+
+query I
+select count(*) from
+  (select k, a, n, count(*) as c from vm_chain group by k, a, n) x
+  full join (select k, a, n, count(*) as c from vm_f_chain group by k, a, n) y
+  on x.k = y.k and x.a = y.a and x.n = y.n and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query I
+select count(*) from vm_h1 x full join vm_f1 y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view vm_f_chain;
+
+statement ok
+drop materialized view vm_f1;
+
+statement ok
+drop materialized view vm_chain;
+
+statement ok
+drop materialized view vm_h1;
+
+statement ok
+drop view vm_hv;
+
+######## An index and a sink into a table read `vm_s2`, which reads the view: they absorb the diff
+######## of its switch-over like a materialized view downstream.
+
+statement ok
+create view vm_sv as select k, a from vm_t where a > 100;
+
+statement ok
+create materialized view vm_s2 as select k, sum(a) as sa from vm_sv group by k;
+
+statement ok
+create index vm_s2_idx on vm_s2 (sa);
+
+statement ok
+create table vm_sink_target (k int primary key, sa bigint);
+
+statement ok
+create sink vm_sink into vm_sink_target from vm_s2;
+
+statement ok
+alter view vm_sv as select k, a from vm_t where a > 400;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create materialized view vm_f2 as select k, sum(a) as sa from vm_t where a > 400 group by k;
+
+# The index is used by this query, and returns what the reference gives.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain select k, sa from vm_s2 where sa > 0" | grep -q vm_s2_idx
+
+query I
+select count(*) from (select k, sa from vm_s2 where sa > 0) x full join vm_f2 y on x.k = y.k and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vm_sink_target x full join vm_f2 y on x.k = y.k and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+insert into vm_t select x % 30, x from generate_series(1051, 1100) t(x);
+
+statement ok
+delete from vm_t where a between 401 and 420;
+
+query I
+select count(*) from (select k, sa from vm_s2 where sa > 0) x full join vm_f2 y on x.k = y.k and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vm_sink_target x full join vm_f2 y on x.k = y.k and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view vm_f2;
+
+statement ok
+drop sink vm_sink;
+
+statement ok
+drop table vm_sink_target;
+
+statement ok
+drop index vm_s2_idx;
+
+statement ok
+drop materialized view vm_s2;
+
+statement ok
+drop view vm_sv;
+
+######## An upsert sink whose primary key does not cover the stream key reorders each epoch in
+######## memory: the switch-over is refused and nothing changes.
+
+statement ok
+create view vm_bv as select k, a from vm_t where a > 100;
+
+statement ok
+create materialized view vm_b3 as select v.k, v.a, vm_u.b from vm_bv v join vm_u on v.k = vm_u.k;
+
+statement ok
+create sink vm_sink_bad from vm_b3 with (connector = 'blackhole', type = 'upsert', primary_key = 'k');
+
+statement error reorders each epoch in memory
+alter view vm_bv as select k, a from vm_t where a > 500;
+
+query TT
+show create view vm_bv;
+----
+public.vm_bv CREATE VIEW vm_bv AS SELECT k, a FROM vm_t WHERE a > 100
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create materialized view vm_f3 as
+select v.k, v.a, vm_u.b from (select k, a from vm_t where a > 100) v join vm_u on v.k = vm_u.k;
+
+statement ok
+insert into vm_t select x % 30, x from generate_series(1101, 1120) t(x);
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as c from vm_b3 group by k, a, b) x
+  full join (select k, a, b, count(*) as c from vm_f3 group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+statement ok
+drop materialized view vm_f3;
+
+statement ok
+drop sink vm_sink_bad;
+
+statement ok
+drop materialized view vm_b3;
+
+statement ok
+drop view vm_bv;
+
+statement ok
+drop table vm_u;
+
+statement ok
+drop table vm_t;
+
+######## Concurrent DDL. `vm_c1` reads a small table through the view; `vm_c2` joins the view to a
+######## big table, so that its shadow backfills that table and can be slowed down by a rate
+######## limit. The shadows are built in the order of the materialized views: `vm_c1` first.
+
+statement ok
+create table vm_cs (k int, a int);
+
+statement ok
+create table vm_cb (k int, b int);
+
+statement ok
+insert into vm_cs select x % 20, x from generate_series(1, 40) t(x);
+
+statement ok
+insert into vm_cb select x % 20, x from generate_series(1, 20000) t(x);
+
+statement ok
+create view vm_cv as select k, a from vm_cs where a > 0;
+
+statement ok
+create view vm_cw as select v.k, v.a, b.b from vm_cv v join vm_cb b on v.k = b.k;
+
+statement ok
+create materialized view vm_c1 as select k, count(*) as n, sum(a) as sa from vm_cv group by k;
+
+statement ok
+create materialized view vm_c2 as select k, count(*) as n, sum(b) as sb from vm_cw group by k;
+
+######## Ctrl-C (a cancel request from psql) while the second shadow is being built: the build is
+######## cancelled, the first shadow, already built, is dropped, nothing changes.
+
+skipif madsim
+system ok
+rm -f /tmp/rw_vm_cancel.out /tmp/rw_vm_cancel.pid /tmp/rw_vm_cancel.done; nohup bash -c 'psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -c "set alter_in_place = true" -c "set backfill_rate_limit = 20" -c "alter view vm_cv as select k, a from vm_cs where a > 10" > /tmp/rw_vm_cancel.out 2>&1 & echo $! > /tmp/rw_vm_cancel.pid; wait; touch /tmp/rw_vm_cancel.done' > /dev/null 2>&1 &
+
+# Wait until the shadow of `vm_c2` is being built (that of `vm_c1` is then built), then Ctrl-C.
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_ddl_progress where ddl_statement like \$\$%vm_c2__alter_in_place_shadow%\$\$")" = 1 ]; do sleep 0.5; done'
+
+query T
+select name from rw_materialized_views where name = 'vm_c1__alter_in_place_shadow';
+----
+vm_c1__alter_in_place_shadow
+
+skipif madsim
+system ok
+kill -INT "$(cat /tmp/rw_vm_cancel.pid)"
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ -f /tmp/rw_vm_cancel.done ]; do sleep 0.5; done' || { kill -9 "$(cat /tmp/rw_vm_cancel.pid)"; cat /tmp/rw_vm_cancel.out; exit 1; }
+
+skipif madsim
+system ok
+grep -q -i "cancel" /tmp/rw_vm_cancel.out && grep -q "No shadow is left" /tmp/rw_vm_cancel.out || { cat /tmp/rw_vm_cancel.out; exit 1; }
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query I
+select count(*) from rw_ddl_progress where ddl_statement like '%alter_in_place_shadow%';
+----
+0
+
+query TT
+show create view vm_cv;
+----
+public.vm_cv CREATE VIEW vm_cv AS SELECT k, a FROM vm_cs WHERE a > 0
+
+statement ok
+create materialized view vm_fc1 as select k, count(*) as n, sum(a) as sa from vm_cs where a > 0 group by k;
+
+statement ok
+create materialized view vm_fc2 as
+select v.k, count(*) as n, sum(b.b) as sb from (select k, a from vm_cs where a > 0) v join vm_cb b on v.k = b.k group by v.k;
+
+statement ok
+insert into vm_cs values (3, 41), (4, 42);
+
+query I
+select count(*) from vm_c1 x full join vm_fc1 y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vm_c2 x full join vm_fc2 y on x.k = y.k and x.n = y.n and x.sb = y.sb
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view vm_fc2;
+
+statement ok
+drop materialized view vm_fc1;
+
+######## A materialized view created on the view while the shadows are being built: the meta
+######## service sees a reader that is not part of the alteration and refuses it; the shadows are
+######## dropped and nothing changes.
+
+skipif madsim
+system ok
+rm -f /tmp/rw_vm_race1.out /tmp/rw_vm_race1.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -c "set alter_in_place = true" -c "set backfill_rate_limit = 500" -c "alter view vm_cv as select k, a from vm_cs where a > 10" > /tmp/rw_vm_race1.out 2>&1; touch /tmp/rw_vm_race1.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_ddl_progress where ddl_statement like \$\$%vm_c2__alter_in_place_shadow%\$\$")" = 1 ]; do sleep 0.5; done'
+
+statement ok
+create materialized view vm_late as select k, a from vm_cv;
+
+skipif madsim
+system ok
+timeout 300 bash -c 'until [ -f /tmp/rw_vm_race1.done ]; do sleep 0.5; done'
+
+skipif madsim
+system ok
+grep -q "is not part of the alteration" /tmp/rw_vm_race1.out || { cat /tmp/rw_vm_race1.out; exit 1; }
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query TT
+show create view vm_cv;
+----
+public.vm_cv CREATE VIEW vm_cv AS SELECT k, a FROM vm_cs WHERE a > 0
+
+statement ok
+create materialized view vm_fc1 as select k, count(*) as n, sum(a) as sa from vm_cs where a > 0 group by k;
+
+statement ok
+create materialized view vm_fc2 as
+select v.k, count(*) as n, sum(b.b) as sb from (select k, a from vm_cs where a > 0) v join vm_cb b on v.k = b.k group by v.k;
+
+statement ok
+insert into vm_cs values (5, 43);
+
+query I
+select count(*) from vm_c1 x full join vm_fc1 y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vm_c2 x full join vm_fc2 y on x.k = y.k and x.n = y.n and x.sb = y.sb
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, a, count(*) as c from vm_late group by k, a) x
+  full join (select k, a, count(*) as c from vm_cs where a > 0 group by k, a) y
+  on x.k = y.k and x.a = y.a and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+statement ok
+drop materialized view vm_fc2;
+
+statement ok
+drop materialized view vm_fc1;
+
+statement ok
+drop materialized view vm_late;
+
+######## A materialized view created on the view between the check of the meta service and the
+######## catalog commit (`delay_before_install` holds the switch-over 20 seconds after the
+######## check): the creation is refused, the alteration goes on and switches both materialized
+######## views.
+
+skipif madsim
+system ok
+rm -f /tmp/rw_vm_race2.out /tmp/rw_vm_race2.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set alter_in_place_test_failure = delay_before_install" -c "alter view vm_cv as select k, a from vm_cs where a > 10" > /tmp/rw_vm_race2.out 2>&1; echo "exit=$?" >> /tmp/rw_vm_race2.out; touch /tmp/rw_vm_race2.done' > /dev/null 2>&1 &
+
+# Both shadows are built: the switch-over is then held after the check, for 20 seconds.
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_streaming_jobs where name in (\$\$vm_c1__alter_in_place_shadow\$\$, \$\$vm_c2__alter_in_place_shadow\$\$) and status = \$\$CREATED\$\$")" = 2 ]; do sleep 0.5; done'; sleep 3
+
+statement error is being altered in place
+create materialized view vm_late as select k, a from vm_cv;
+
+# Through another simple view too.
+statement error is being altered in place
+create materialized view vm_late as select k, count(*) as n from vm_cw group by k;
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ -f /tmp/rw_vm_race2.done ]; do sleep 0.5; done'
+
+skipif madsim
+system ok
+grep -q "exit=0" /tmp/rw_vm_race2.out || { cat /tmp/rw_vm_race2.out; exit 1; }
+
+query TT
+show create view vm_cv;
+----
+public.vm_cv CREATE VIEW vm_cv AS SELECT k, a FROM vm_cs WHERE a > 10
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Created after the commit, with the new definition.
+statement ok
+create materialized view vm_late as select k, a from vm_cv;
+
+statement ok
+create materialized view vm_fc1 as select k, count(*) as n, sum(a) as sa from vm_cs where a > 10 group by k;
+
+statement ok
+create materialized view vm_fc2 as
+select v.k, count(*) as n, sum(b.b) as sb from (select k, a from vm_cs where a > 10) v join vm_cb b on v.k = b.k group by v.k;
+
+query I
+select count(*) from vm_c1 x full join vm_fc1 y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vm_c2 x full join vm_fc2 y on x.k = y.k and x.n = y.n and x.sb = y.sb
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+insert into vm_cs values (6, 44), (7, 5);
+
+statement ok
+delete from vm_cs where a = 15;
+
+query I
+select count(*) from vm_c1 x full join vm_fc1 y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vm_c2 x full join vm_fc2 y on x.k = y.k and x.n = y.n and x.sb = y.sb
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, a, count(*) as c from vm_late group by k, a) x
+  full join (select k, a, count(*) as c from vm_cs where a > 10 group by k, a) y
+  on x.k = y.k and x.a = y.a and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+statement ok
+drop materialized view vm_fc2;
+
+statement ok
+drop materialized view vm_fc1;
+
+statement ok
+drop materialized view vm_late;
+
+statement ok
+drop materialized view vm_c2;
+
+statement ok
+drop materialized view vm_c1;
+
+statement ok
+drop view vm_cw;
+
+statement ok
+drop view vm_cv;
+
+statement ok
+drop table vm_cb;
+
+statement ok
+drop table vm_cs;
