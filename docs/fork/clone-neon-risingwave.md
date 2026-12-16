@@ -1,7 +1,11 @@
 # Cloner un environnement Neon + RisingWave en quelques minutes
 
-> Statut : **implémenté** (branches `work/env-clone-cut`, `work/env-clone` et
-> `work/env-clone-tool`, candidates). Ce document décrit comment créer, à partir d'un environnement
+> Statut : **implémenté**, réuni sur la branche `work/env-clone-main` (issue de `work/env-clone-cut`,
+> `work/env-clone` et `work/env-clone-tool`), candidate. Les scripts `scripts/fork/clone_cut.py` et
+> `scripts/fork/clone_env.py` sont l'implémentation de référence, exercée par la CI
+> (`scripts/fork/clone_env_e2e.sh`) ; l'orchestration en exploitation relève du projet séparé
+> OwlyStack, qui reprend les mêmes étapes avec un slot `clone_feed_<id>` par clone enfant.
+> Ce document décrit comment créer, à partir d'un environnement
 > en production (Neon + RisingWave), un clone complet en quelques secondes à quelques minutes, sans
 > arrêter la production, puis maintenir ce clone à jour par réplication logique. Mode d'emploi :
 > [coupure](evolutions/environment-clone-cut.md) côté production et
@@ -152,9 +156,16 @@ flowchart LR
     style BR fill:#5cc98f1a,stroke:#5cc98f,stroke-width:2px
 ```
 
-**Mais** : une branche Neon **n'hérite ni des slots de réplication ni des abonnements**
-([documentation Neon](https://neon.com/docs/guides/logical-replication-neon)). Le slot de RisingWave
-n'existe donc pas sur la branche, et il faut en recréer un.
+**Mais** : une branche Neon **n'hérite pas des slots de réplication** (ils ne font pas partie des
+pages copiées). Le slot de RisingWave n'existe donc pas sur la branche, et il faut en recréer un.
+
+En revanche, les **abonnements** (`pg_subscription`) sont des lignes du catalogue : la branche en
+hérite. Démarrée telle quelle, une branche dont le parent est abonné à une autre base reprendrait
+ses abonnements et disputerait le slot distant au parent. Le calcul de la branche doit donc être
+démarré avec `drop_subscriptions_before_start` (spécification du nœud de calcul), qui supprime les
+abonnements hérités au premier démarrage, sans toucher au slot distant. Sur Neon hébergé, la plateforme
+s'en charge ([documentation Neon](https://neon.com/docs/guides/logical-replication-neon)) ; en
+auto-hébergement, c'est à l'orchestrateur de le demander.
 
 ---
 
@@ -184,6 +195,11 @@ flowchart LR
 - Les transactions en rouge sont **dans la base du clone** (la branche les contient),
 - mais **jamais vues par le RisingWave du clone** (le nouveau slot démarre à L).
 - Résultat : le clone est faux, **sans aucune erreur**.
+
+> Prérequis : la coupure à L arrête chaque source sur une frontière (`cdc.fence.lsn`) que seul le
+> moteur natif des sources `postgres-cdc` (`cdc.engine = 'native'`) implémente ; `ALTER SOURCE`
+> la refuse sur une source du moteur Debezium. Toutes les sources `postgres-cdc` de l'environnement
+> à cloner doivent donc utiliser le moteur natif.
 
 La condition d'exactitude est donc : **`o_E = L`**, au sens « aucune transaction validée sur les tables
 publiées entre la position de RisingWave et le début du nouveau slot ».
@@ -233,7 +249,11 @@ Aucune transaction ne tombe entre deux chaises : celles d'avant L sont dans la b
 du RisingWave cloné, celles d'après L arrivent par `clone_feed`.
 
 > Remarque : la création d'un slot logique attend la fin des transactions déjà ouvertes sur la
-> production. Une transaction très longue retarde donc le clonage (sans rien bloquer d'autre).
+> production. Une transaction très longue retarde donc le clonage, et pendant cette attente les
+> sources CDC sont déjà tenues et les sinks de read déjà en pause : la fraîcheur de la production
+> se dégrade d'autant. Créer le slot avec un `statement_timeout` (puis lever la coupure et
+> recommencer plus tard) borne cette gêne ; une transaction préparée (`pg_prepared_xacts`) bloque
+> la création jusqu'à sa résolution.
 
 ---
 
@@ -280,10 +300,11 @@ sequenceDiagram
     rect rgba(92,201,143,0.13)
     Note over OP,RC: Phase 3 · RisingWave du clone
     OP->>OS: restauration (nouveau catalogue, répertoire propre au clone)
-    OP->>RC: démarrage, sources en pause, réseau isolé de la prod
+    OP->>OS: connexions réécrites dans le catalogue : sources vers la branche, sinks en pause
+    OP->>RC: démarrage, sources tenues à L sur rw_clone
     RC->>OS: récupère l'époque E (aucune reconstruction)
-    OP->>RC: ALTER SOURCE vers la branche, sinks de faits redirigés, sinks de read vers la branche
-    OP->>RC: relancer les sources
+    OP->>RC: sinks de read reprennent vers la branche, sinks de faits restent en pause
+    OP->>RC: lever la coupure des sources
     RC->>NC: lit rw_clone à partir de L
     end
 
@@ -299,18 +320,18 @@ sequenceDiagram
 
 | Phase | Commande |
 |---|---|
-| Préalable (une fois) | `scripts/fork/clone_env.py prepare-feed --prod-dsn … --exclude-tables <tables de read>` : publication `clone_feed` sur la production, créée **avant** le slot (pgoutput lit les publications à la position de chaque changement) |
-| 1 · coupure | `scripts/fork/clone_cut.py cut --sinks <sinks de read> --sources <sources CDC> --create-slot-dsn … --slot-name clone_feed --risectl 'risingwave risectl'` (ou `freeze`, `fence --lsn L`, `thaw`) ; produit l'état JSON (L, sauvegarde, seuil d'identifiants, sinks en pause) |
-| 2 · base du clone | `scripts/fork/clone_env.py branch --cut-state cut.json --neon-project <id>` (API Neon, clé dans `NEON_API_KEY`) ou `--branch-dsn …` ; crée `rw_clone` sur la branche avant toute écriture |
-| 3 · RisingWave du clone | `scripts/fork/clone_env.py restore --sink-policies sinks.json --restore-args '…'` → `risectl meta restore-meta --as-clone --clone-base-object-id-floor N --clone-overrides <fichier>` ; démarrage des nœuds par l'opérateur ; puis `scripts/fork/clone_env.py finish` |
-| 4 · mode suiveur | `scripts/fork/clone_env.py finish --follow --feed-dsn …` : `CREATE SUBSCRIPTION clone_follow … (create_slot = false, slot_name = 'clone_feed', copy_data = false)` |
+| Préalable (une fois) | `scripts/fork/clone_env.py prepare-feed --state clone.json --prod-dsn … --exclude-tables <tables de read>` : publication `clone_feed` sur la production, créée **avant** le slot (pgoutput lit les publications à la position de chaque changement) |
+| 1 · coupure | `scripts/fork/clone_cut.py cut --state cut.json --sinks <sinks de read> --sources <sources CDC> --create-slot-dsn … --slot-name clone_feed --risectl 'risingwave risectl'` (ou `freeze`, `fence --lsn L`, `thaw`) ; produit l'état JSON (L, sauvegarde, seuil d'identifiants, sinks en pause) |
+| 2 · base du clone | `scripts/fork/clone_env.py branch --state clone.json --cut-state cut.json --branch-dsn …` (branche déjà créée, seule forme possible en auto-hébergement) ou `--neon-project <id>` (API de la console Neon hébergée, clé dans `NEON_API_KEY` ; absente d'un déploiement auto-hébergé) ; crée `rw_clone` sur la branche avant toute écriture |
+| 3 · RisingWave du clone | `scripts/fork/clone_env.py restore --state clone.json --cut-state cut.json --sink-policies sinks.json --restore-args '…'` → `risectl meta restore-meta --as-clone --clone-base-object-id-floor N --clone-overrides <fichier>` ; démarrage des nœuds par l'opérateur ; puis `scripts/fork/clone_env.py finish --state clone.json --cut-state cut.json` |
+| 4 · mode suiveur | `scripts/fork/clone_env.py finish --state clone.json --cut-state cut.json --follow --feed-dsn …` : `CREATE SUBSCRIPTION clone_follow … (create_slot = false, slot_name = 'clone_feed', copy_data = false)` |
 
 `scripts/fork/clone_env.py all` enchaîne les phases 2 et 3 (avec `--start-command`) et la phase 4.
 
-Écart avec le schéma : le clone ne démarre pas « sources en pause puis ALTER SOURCE ». Les
-connexions sont réécrites **dans le catalogue restauré, avant le premier démarrage**
-(`--clone-overrides`, voir section 9) ; les sources démarrent en tenant la coupure
-(`cdc.fence.lsn = L`) sur `rw_clone`, et `finish` lève la coupure une fois les sinks traités.
+Les connexions sont réécrites **dans le catalogue restauré, avant le premier démarrage**
+(`--clone-overrides`, voir section 9), et non par `ALTER SOURCE` sur un clone démarré en pause ;
+les sources démarrent en tenant la coupure (`cdc.fence.lsn = L`) sur `rw_clone`, et `finish` lève
+la coupure une fois les sinks traités.
 
 ### Pourquoi cet ordre
 
@@ -325,12 +346,20 @@ connexions sont réécrites **dans le catalogue restauré, avant le premier dém
   (log store) et en upsert. La publication de `clone_feed` exclut les tables de read : chacune n'est
   écrite que par le RisingWave de son environnement.
 
+- **Les sinks de faits ne sont pas couverts par la coupure** : ils ne sont pas mis en pause, et la
+  sauvegarde contient ce qui attend dans leur log store, dont une partie a déjà été écrite par la
+  production (avant L, donc dans la branche, ou après L par la production elle-même). Un sink de
+  faits en ajout seul (append-only : simple `INSERT`) qui reprendrait ce log store sur le clone
+  écrirait ces lignes une seconde fois. Sur le clone, un sink de faits reste donc en pause, ou est
+  supprimé, ou est recréé à l'identique (log store vide) ; il n'est jamais repris tel que restauré
+  vers une cible qui ne serait pas idempotente.
+
 - **Le slot `clone_feed` d'abord**, parce qu'il définit L. Tout le reste s'aligne sur lui.
 - **Le slot `rw_clone` sur la branche avant l'abonnement** : sinon les premières transactions reçues
   de la production seraient appliquées sur la branche avant que `rw_clone` n'existe, et le RisingWave
   du clone ne les verrait jamais (même piège qu'à la section 4).
-- **Sources du clone en pause au démarrage** : le catalogue restauré pointe encore vers la production ;
-  on le corrige avant toute connexion (voir section 9).
+- **Connexions du clone corrigées avant son premier démarrage** : le catalogue restauré pointe encore
+  vers la production ; il est réécrit avant toute connexion (voir section 9).
 
 ### Le relais par la branche (mode suiveur)
 
@@ -421,7 +450,7 @@ flowchart TB
     Q{{"Comment le clone accède-t-il<br/>aux fichiers de données ?"}}:::neutral
 
     X["❌ <b>Même répertoire que la prod</b><br/><br/>reprend le compteur d'identifiants :<br/>écraserait des fichiers de la prod ;<br/>son nettoyage en supprimerait"]:::danger
-    C["⏳ <b>Copie côté serveur Azure</b><br/><br/>sûr, sans développement<br/>dans le stockage ;<br/>durée proportionnelle à l'état"]:::key
+    C["⏳ <b>Copie côté serveur</b><br/><br/>sûr, sans développement<br/>dans le stockage ;<br/>durée proportionnelle à l'état"]:::key
     W["✅ <b>Copie sur écriture</b><br/><br/>lecture prod, écriture clone ;<br/>quelques secondes,<br/>quelle que soit la taille"]:::clone
 
     Q --> X
@@ -471,9 +500,9 @@ décrivent la base ; voir `src/meta/src/backup_restore/README.md`.
 ### Bascule sur le clone : aucun déplacement de fichiers
 
 Quand le clone devient la nouvelle production, on ne déplace pas les fichiers de l'ancien répertoire
-de production. Sur Azure Blob Storage, un déplacement n'est pas instantané : c'est une copie côté
-serveur puis une suppression, fichier par fichier, ce qui n'est pas atomique, et l'API Blob utilisée
-par RisingWave ne sait pas renommer. À la place :
+de production. Sur un stockage objet, un déplacement n'est pas instantané : c'est une copie côté
+serveur puis une suppression, fichier par fichier, ce qui n'est pas atomique, et l'API de stockage
+utilisée par RisingWave ne sait pas renommer. À la place :
 
 ```mermaid
 flowchart LR
@@ -492,8 +521,9 @@ flowchart LR
 
 1. **Bascule** : l'ancienne production est arrêtée. Plus rien n'écrit dans son répertoire et plus rien
    n'y fait de nettoyage. Le clone continue d'y lire les fichiers d'avant la coupure, comme avant.
-   On peut supprimer tout de suite, dans l'ancien répertoire, les fichiers que le clone ne référence
-   pas : c'est la partie propre à l'ancienne production.
+   Les fichiers de l'ancien répertoire que le clone ne référence pas (la partie propre à l'ancienne
+   production) pourraient être supprimés tout de suite, mais aucun outil ne le fait aujourd'hui : ils
+   partent avec l'ancien répertoire à l'étape 4.
 2. **Compactions** : au fil de l'eau, le clone réécrit ses données dans son propre répertoire. Une
    compaction complète déclenchée à la main accélère le processus.
 3. **Rapatriement** : les fichiers jamais réécrits (données froides) restent lus dans l'ancien
@@ -501,8 +531,11 @@ flowchart LR
 4. **Suppression** : l'ancien répertoire, la sauvegarde et le catalogue de l'ancienne production sont
    supprimés.
 
-Le déroulé complet de la bascule (abonnement, sinks, rapatriement) est dans la section « Failover
-and repatriation » de l'[outil de clonage](evolutions/environment-clone-tool.md).
+Le déroulé de la bascule côté RisingWave (abonnement, rapatriement) est esquissé dans la section
+« Failover and repatriation » de l'[outil de clonage](evolutions/environment-clone-tool.md).
+Attention : reprendre tels quels sur le clone les sinks de faits restés en pause rejouerait tout ce
+qui s'est accumulé dans leur log store depuis le clonage ; ils doivent être recréés (voir section 6).
+La procédure de bascule de référence est celle de l'orchestrateur OwlyStack.
 
 ### Règle : au plus un répertoire de base
 
@@ -567,7 +600,7 @@ flowchart LR
    dans le répertoire propre (équivalent de `validate_integrity`).
 6. **Suppression** de l'ancien répertoire.
 
-Commandes : `risectl hummock repatriate-clone-base [--dry-run] [--concurrency N]` (étapes 2 à 4,
+Commandes : `risectl hummock repatriate-clone-base [--dry-run] [--concurrency N] [--skip-checksum]` (étapes 2 à 4,
 idempotente), `risectl hummock detach-clone-base` (étape 5 : contrôle final puis effacement des
 paramètres de la base ; redémarrer ensuite tous les nœuds), suppression manuelle (étape 6).
 
@@ -593,14 +626,13 @@ flowchart TB
     classDef neutral fill:#3f4a5a,stroke:#9aa5b4,stroke-width:2px,color:#ffffff
 
     START(["▶ Démarrage du clone"]):::prod
-    P1["🛡️ Sources en pause<br/>pause_on_next_bootstrap_offline"]:::key
-    P2["🛡️ Réseau isolé<br/>ni Neon prod, ni cibles des sinks de faits prod"]:::key
-    P3["ALTER SOURCE … CONNECTOR WITH<br/>hostname, port, password, slot"]:::neutral
-    P4["Sinks de faits redirigés ou désactivés<br/>sinks de read → Neon branche L"]:::neutral
+    P3["🛡️ Catalogue réécrit avant le démarrage<br/>--clone-overrides : hostname, port,<br/>password, slot rw_clone, coupure certifiée"]:::key
+    P4["🛡️ Sinks en pause au démarrage<br/>sinks de read → Neon branche L"]:::key
+    P2["🛡️ Défense en profondeur<br/>pare-feu : ni Neon prod,<br/>ni cibles des sinks de faits prod"]:::key
     P5["🛡️ Garde-fou du lecteur CDC<br/>slot cohérent avec la position ?"]:::key
-    GO(["✅ Reprise des sources"]):::clone
+    GO(["✅ Levée de la coupure des sources"]):::clone
 
-    START --> P1 --> P2 --> P3 --> P4 --> P5 --> GO
+    P3 --> P4 --> START --> P2 --> P5 --> GO
 ```
 
 Mise en œuvre : la pause au démarrage ne suffit pas. Au démarrage, le nœud meta construit
@@ -616,11 +648,12 @@ propriétés et `SINK_RATE_LIMIT`). La restauration refuse un fichier qui laisse
 
 | Risque | Conséquence | Protection |
 |---|---|---|
-| Le clone se connecte au slot `rw_prod` pendant une reconnexion de la production | il acquitte des positions à la place de la production : **perte de données en production** | sources en pause au démarrage **et** isolation réseau (liste d'adresses IP autorisées Neon) |
+| Le clone se connecte au slot `rw_prod` pendant une reconnexion de la production | il acquitte des positions à la place de la production : **perte de données en production** | connexions réécrites dans le catalogue avant le premier démarrage (`--clone-overrides`, refus si une source `postgres-cdc` reste sur la production) **et** filtrage réseau en défense en profondeur |
 | Le clone écrit dans les cibles de la production | doublons ou données de test en production (sinks de faits), tables de read de la production écrasées (sinks de read) | sinks de faits redirigés ou désactivés et sinks de read pointés vers la branche avant reprise, isolation réseau |
+| Le nœud meta du clone contacte les nœuds de la production enregistrés dans la sauvegarde | il prend le flux de contrôle d'un nœud de calcul de la production, qui part en récupération | `restore-meta --as-clone` supprime les workers du parent ; les nœuds du clone s'enregistrent à neuf |
 | Le clone partage le répertoire de données de la production | **corruption de la production** | répertoire propre au clone, compteur d'identifiants décalé (section 8) |
 | Slot `rw_clone` créé trop tard, ou mauvais L | trou silencieux dans les données du clone | garde-fou : le lecteur CDC refuse de démarrer si la position du slot dépasse sa position de reprise sans coupure certifiée (`cdc.resume.cut.lsn`) |
-| Le clone suiveur s'arrête longtemps | `clone_feed` retient le WAL de la production (coût de stockage) ; Neon supprime les slots inactifs après environ 40 h | supervision du retard de `clone_feed` ; suppression du slot à la destruction du clone |
+| Le clone suiveur s'arrête longtemps | `clone_feed` retient le WAL de la production (disque local du nœud de calcul, coût de stockage), plafonné par `max_slot_wal_keep_size` au-delà duquel le slot est invalidé ; le moniteur de réplication logique de Neon supprime des slots, **même actifs**, dès que `neon.logical_replication_max_snap_files` ou `neon.logical_replication_max_logicalsnapdir_size` est dépassé | supervision du retard de `clone_feed` et du nombre de fichiers `pg_logical/snapshots` ; limites élevées plutôt que désactivées (`-1`) ; suppression du slot à la destruction du clone |
 | Clone démarré longtemps après la coupure (fork divergent) | les filtres temporels (`now()`) retirent d'un coup tout ce qui a expiré entre-temps | démarrer le clone rapidement après la coupure, ou prévoir la charge |
 
 ---
@@ -659,18 +692,24 @@ servies, la fraîcheur des vues prend quelques secondes de retard puis rattrape.
 | Refus de démarrer si le slot a disparu | ✅ existe | lecteur CDC natif |
 | Pause d'un sink avec conservation des résultats dans son log store | ✅ existe | `ALTER SINK … SET SINK_RATE_LIMIT = 0` (sinks découplés) |
 | **Détection de la fin des écritures d'un sink en pause** | ✅ construit | `rw_catalog.rw_sink_pause_status` (`quiesced`) |
-| **Coupure CDC à un LSN donné** | ✅ construit | option de source `cdc.fence.lsn` (moteur natif), `scripts/fork/clone_cut.py` |
+| **Coupure CDC à un LSN donné** | ✅ construit | option de source `cdc.fence.lsn`, `scripts/fork/clone_cut.py` ; **moteur natif uniquement** : toutes les sources `postgres-cdc` clonées doivent avoir `cdc.engine = 'native'` |
 | **Changement du nom de slot** à la reprise | ✅ construit | `slot.name`, `publication.name`, `username` modifiables par `ALTER SOURCE … CONNECTOR WITH` |
 | **Garde-fou position du slot / position de reprise** | ✅ construit | refus de démarrer, coupure certifiée par `cdc.resume.cut.lsn` |
 | **Stockage superposé (copie sur écriture)** | ✅ construit | `restore-meta --as-clone`, paramètres `clone_base_*` |
 | **Décalage du compteur d'identifiants à la restauration** | ✅ construit | `--clone-base-object-id-floor`, `risectl hummock next-object-id` |
 | **Rapatriement et mode sans base** | ✅ construit | `risectl hummock repatriate-clone-base`, `risectl hummock detach-clone-base` |
 | **Réécriture des connexions avant le premier démarrage** | ✅ construit | `restore-meta --clone-overrides` (voir section 9) |
-| **Outil de clonage** qui enchaîne les étapes | ✅ construit | `scripts/fork/clone_env.py` (`prepare-feed`, `branch`, `restore`, `finish`, `all`) : API Neon + `risectl` + SQL, contrôles à chaque étape ; bascule et rapatriement documentés, non automatisés |
+| **Outil de clonage** qui enchaîne les étapes | ✅ construit | `scripts/fork/clone_env.py` (`prepare-feed`, `branch`, `restore`, `finish`, `all`) : `risectl` + SQL, contrôles à chaque étape ; implémentation de référence exercée par la CI, l'orchestration en exploitation relève d'OwlyStack |
 
 ---
 
 ## 12. Points à valider par des tests
+
+Les points 1, 3 et 5 sont couverts par `scripts/fork/clone_env_e2e.sh` (CI) : coupure sous
+écritures continues, branche simulée par restauration à un instant donné jusqu'à L, clone suiveur
+recevant par la branche les écritures de la production, isolation de la production. Le point 4 ne
+l'est qu'en partie (une source partagée, deux tables CDC). Les points 2, 6 et 7 restent à valider
+sur un déploiement Neon réel.
 
 1. **Sémantique exacte du point de coupure** : une transaction validée « pile » à L doit être, de façon
    cohérente, soit dans la branche et dans l'état RisingWave, soit dans `clone_feed`, jamais dans les
@@ -720,7 +759,7 @@ flowchart LR
 ### Références
 
 - [Neon : réplication logique dans Neon](https://neon.com/docs/guides/logical-replication-neon) :
-  les branches n'héritent ni des slots ni des abonnements ; suppression des slots inactifs.
+  slots et abonnements sur une branche (voir section 3 pour l'auto-hébergement).
 - [Neon : concepts de la réplication logique](https://neon.com/docs/guides/logical-replication-concepts.md)
 - [Neon : gérer la réplication logique](https://neon.com/docs/guides/logical-replication-manage)
 - [PostgreSQL : `CREATE SUBSCRIPTION`](https://www.postgresql.org/docs/current/sql-createsubscription.html)
