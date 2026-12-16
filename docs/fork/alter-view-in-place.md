@@ -1060,6 +1060,15 @@ vert. En local sur le même arbre : mêmes tests unitaires que la passe précéd
 autorisés `large_futures`, `manual_is_multiple_of` et `doc_markdown`, qui échouent dans des
 fichiers hors de la branche.
 
+**Non-régression vérifiée le 2026-12-16 avec la première tranche du lot 6** : la pointe
+`d7240fe5c5`, poussée telle quelle, a passé « Fork Validation » 49771694868 entièrement en
+vert à la deuxième tentative. La première a de nouveau échoué sur
+`e2e_test/sink/postgres_wal_retention_cluster.slt` seul, avec le même écart (150 lignes au lieu
+de 100) : ce test de la branche `fork/postgres-sink-wal-retention-budget` est instable. En
+local sur le même arbre : tests unitaires du lot 6 en plus des précédents, et les SLT
+`output_signature` (45 s), `views_more` (121 s), `views` (116 s), `switch` (118 s), `shadow`
+(33 s) et `switch_recovery` (93 s).
+
 **Lot 2, ce qui est livré** ([reconcile.rs](../../src/stream/src/executor/reconcile.rs)) :
 
 - Nœud protobuf `ReconcileNode` (champ `reconcile = 300` de `StreamNode.node_body`, les
