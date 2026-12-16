@@ -385,6 +385,7 @@ impl<'a> Ctx<'a> {
         {
             return Ok(HighCut {
                 consumer: self.op_ref(n),
+                consumer_in_place: old_op.pos.clone(),
                 input: input as u32,
                 producer: self.op_ref(y),
                 stored_copy: StoredCopy::ConsumerState {
@@ -408,6 +409,7 @@ impl<'a> Ctx<'a> {
         {
             return Ok(HighCut {
                 consumer: self.op_ref(n),
+                consumer_in_place: old_op.pos.clone(),
                 input: input as u32,
                 producer: self.op_ref(y),
                 stored_copy: StoredCopy::ProducerState {
@@ -642,9 +644,21 @@ impl<'a> Ctx<'a> {
                 .or_default()
                 .push(n);
         }
-        let mut old_ops_by_fragment: BTreeMap<u32, usize> = BTreeMap::new();
-        for op in &old.ops {
-            *old_ops_by_fragment.entry(op.pos.fragment_id).or_default() += 1;
+        let mut old_ops_by_fragment: BTreeMap<u32, Vec<OpIdx>> = BTreeMap::new();
+        for (o, op) in old.ops.iter().enumerate() {
+            old_ops_by_fragment
+                .entry(op.pos.fragment_id)
+                .or_default()
+                .push(o);
+        }
+        // The new fragment of the kept operators in place, by operator in place.
+        let mut kept_in: HashMap<OpIdx, u32> = HashMap::new();
+        for (n, op) in new.ops.iter().enumerate() {
+            if !self.in_zone(n)
+                && let Some(o) = self.status[n].counterpart()
+            {
+                kept_in.insert(o, op.pos.fragment_id);
+            }
         }
         let mut kept_old = BTreeSet::new();
         for (&fragment_id, ops) in &ops_by_fragment {
@@ -655,26 +669,56 @@ impl<'a> Ctx<'a> {
                 .filter_map(|&n| self.status[n].counterpart())
                 .map(|o| old.ops[o].pos.fragment_id)
                 .collect();
+            // The fragments in place whose operators are all kept in this new fragment ("whole"),
+            // and the others, whose operators are only partly kept here. A new fragment covers
+            // several whole fragments in place when an earlier switch-over replaced a chain of
+            // its operators by an exchange (`CHAIN_MERGE_IDENTITY`): the fingerprints match such
+            // an exchange with the chain of the plan, so the layouts are equivalent.
+            let (whole, partial): (Vec<u32>, Vec<u32>) =
+                kept_old_fragments.iter().copied().partition(|f| {
+                    old_ops_by_fragment[f]
+                        .iter()
+                        .all(|o| kept_in.get(o) == Some(&fragment_id))
+                });
             let status = if kept.len() == ops.len() {
-                match kept_old_fragments.iter().collect::<Vec<_>>()[..] {
-                    [&old_fragment_id] if old_ops_by_fragment[&old_fragment_id] == ops.len() => {
-                        kept_old.insert(old_fragment_id);
+                let root = new.fragment_roots[&fragment_id];
+                let root_fragment = self.status[root]
+                    .counterpart()
+                    .map(|o| old.ops[o].pos.fragment_id);
+                match (&partial[..], root_fragment) {
+                    ([], Some(old_fragment_id)) if whole.contains(&old_fragment_id) => {
+                        kept_old.extend(whole.iter().copied());
                         FragmentStatus::Kept {
                             old_fragment_id,
+                            chained_old_fragments: whole
+                                .iter()
+                                .copied()
+                                .filter(|&f| f != old_fragment_id)
+                                .collect(),
                             absorbs_diff,
                         }
                     }
                     // The kept part of a fragment in place that is split by an exchange.
-                    [&old_fragment_id] => FragmentStatus::Split {
-                        old_fragment_id: Some(old_fragment_id),
-                        absorbs_diff,
-                    },
+                    ([old_fragment_id], _) => {
+                        kept_old.extend(whole.iter().copied());
+                        FragmentStatus::Split {
+                            old_fragment_id: Some(*old_fragment_id),
+                            chained_old_fragments: whole.clone(),
+                            absorbs_diff,
+                        }
+                    }
                     // Nothing to recompute: the plan is the plan in place, laid out in more
-                    // fragments (e.g. a chain replaced by an exchange by an earlier switch-over).
-                    [&old_fragment_id, ..] if diff.recomputed.is_empty() => {
+                    // fragments.
+                    _ if diff.recomputed.is_empty() && root_fragment.is_some() => {
+                        let old_fragment_id = root_fragment.unwrap();
                         kept_old.extend(kept_old_fragments.iter().copied());
                         FragmentStatus::Kept {
                             old_fragment_id,
+                            chained_old_fragments: kept_old_fragments
+                                .iter()
+                                .copied()
+                                .filter(|&f| f != old_fragment_id)
+                                .collect(),
                             absorbs_diff,
                         }
                     }
@@ -687,7 +731,8 @@ impl<'a> Ctx<'a> {
                             ),
                         });
                         FragmentStatus::Split {
-                            old_fragment_id: kept_old_fragments.first().copied(),
+                            old_fragment_id: partial.first().copied(),
+                            chained_old_fragments: whole.clone(),
                             absorbs_diff,
                         }
                     }
@@ -700,7 +745,7 @@ impl<'a> Ctx<'a> {
                         .map(|o| old.ops[o].pos.fragment_id),
                 }
             } else {
-                if kept_old_fragments.len() > 1 {
+                if partial.len() > 1 {
                     diff.refusals.push(Refusal {
                         operator: None,
                         reason: format!(
@@ -709,8 +754,10 @@ impl<'a> Ctx<'a> {
                         ),
                     });
                 }
+                kept_old.extend(whole.iter().copied());
                 FragmentStatus::Split {
-                    old_fragment_id: kept_old_fragments.first().copied(),
+                    old_fragment_id: partial.first().copied(),
+                    chained_old_fragments: whole,
                     absorbs_diff,
                 }
             };

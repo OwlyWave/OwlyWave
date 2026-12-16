@@ -976,6 +976,7 @@ Les décisions déjà prises sont en section 1.
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery` | fait le 2026-12-15 : intention persistée avant `B`, avancée ou retour en arrière à la reprise selon les époques committées dans Hummock (voir plus bas) |
 | Jalon 1 : refus avant l'ombre, ombre résiduelle, reconstruits sous une coupe basse | `work/alter-view-in-place-milestone-one` | fait le 2026-12-15 : essai à blanc de la bascule avant l'ombre, ombre supprimée par le meta après tout échec ou retour en arrière, fragments `RebuiltBelowLowCut` adoptés et `dropped_edges` acceptés (voir « Jalon 1 » plus bas) |
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs` | fait le 2026-12-15 pour les vues simples lues par des MV indépendantes : `ALTER VIEW … AS` et `CREATE OR REPLACE VIEW`, bascule atomique de plusieurs jobs, intention étendue ; les chaînes de MV à basculer sont refusées (voir plus bas) |
+| Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 : une vue déjà basculée se modifie à nouveau en place, quel que soit l'endroit de la nouvelle coupe (voir « Bascules successives » plus bas) |
 | 6 à 9 | | à faire |
 
 **Non-régression vérifiée le 2026-12-14** (lots 0 et 2, variable désactivée) :
@@ -1694,14 +1695,64 @@ Limites et suites du lot 5 :
   avant le commit, mais dont le catalogue est écrit par le meta après le commit (quelques
   millisecondes entre la planification et l'appel au meta), n'est ni refusée ni basculée. La fermer
   demande que la création transporte la version des vues liées (ajout de protobuf).
-- Une MV déjà basculée une fois dont la nouvelle bascule touche un fragment découpé par la
-  précédente est refusée par l'appariement (« the operators kept in new fragment 0 are not laid
-  out as one fragment in place ») : vu sur une jointure (`vm_m3`) modifiée deux fois de suite. Le
-  refus est propre (rien construit) ; c'est une limite des bascules successives (lot 3), pas du
-  lot 5.
+- Une MV déjà basculée une fois dont la nouvelle bascule touchait un fragment découpé par la
+  précédente était refusée par l'appariement : levé, voir « Bascules successives » ci-dessous.
 - Les MV sont replanifiées avec le `search_path` de la session courante, comme l'`ALTER
   MATERIALIZED VIEW` d'upstream : un nom non qualifié pourrait se résoudre autrement qu'à la
   création.
+
+**Bascules successives** (2026-12-16, branche de travail `work/alter-view-in-place-successive` ;
+[propagate.rs](../../src/common/src/util/alter_plan_diff/propagate.rs),
+[switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs),
+[successive.slt](../../e2e_test/streaming/alter_in_place/successive.slt)) :
+
+- **Cause.** Une bascule qui reconstruit le consommateur de la coupe haute remplace un chaînage
+  par un échange marqué (`CHAIN_MERGE_IDENTITY`) : la vue a alors un fragment de plus que son
+  plan. Exemple, une jointure dont l'expression au-dessus change (`a * 2` devient `a * 3`) :
+  avant, `Materialize ← Project ← HashJoin` dans un fragment ; après, `Materialize ← échange`
+  dans le fragment reconstruit et `Project ← HashJoin` dans un fragment adopté de l'ombre.
+  L'empreinte traite l'échange marqué comme un chaînage, donc l'appariement d'une modification
+  suivante retrouve bien chaque opérateur. Mais le classement des fragments supposait un fragment
+  en place par fragment gardé du nouveau plan, sauf si rien n'était recalculé. Quand la
+  modification suivante tombe ailleurs (le filtre sous la jointure), le fragment 0 du nouveau
+  plan, entièrement gardé, correspond à deux fragments en place, et l'appariement refusait
+  (« the operators kept in new fragment 0 are not laid out as one fragment in place »). Reproduit
+  par un test unitaire qui enchaîne les bascules (ci-dessous) : la deuxième modification de la
+  jointure donne exactement ce cas.
+- **Correction.** Pour chaque fragment du nouveau plan, les fragments en place de ses opérateurs
+  gardés sont classés en fragments **entiers** (tous leurs opérateurs gardés dans ce fragment) et
+  **partiels**. Les entiers restent en place tels quels (`chained_old_fragments` de
+  `FragmentStatus::Kept` et `Split`) ; il peut y avoir au plus un partiel, comme avant. C'est sûr
+  parce que les arêtes entre opérateurs gardés ont la même signature des deux côtés (sinon
+  l'opérateur serait recalculé) : un chaînage du plan ne correspond qu'à un chaînage, un échange
+  marqué ou un `NoShuffle` identité en place. La coupe haute porte maintenant la position de son
+  consommateur **en place** (`HighCut::consumer_in_place`) : la bascule y lit le fragment du
+  consommateur et le chemin vers la coupe, qui peuvent différer de ceux du nouveau plan. Le
+  consommateur est gardé s'il est dans un fragment entier (reconstruit si l'arête de la coupe est
+  un `NoShuffle`, comme avant), reconstruit s'il est dans le fragment partiel.
+- **Cas pris en charge**, chacun modifié quatre fois de suite en alternant des deux côtés de
+  l'échange marqué, par `ALTER MATERIALIZED VIEW` et par `ALTER VIEW` : jointure dont
+  l'expression au-dessus puis le filtre en dessous changent (dont la forme exacte de `vm_m3` :
+  vue lue par la jointure) ; agrégation dont l'agrégat puis le filtre changent ; jointure avec un
+  filtre chaîné dans son fragment et une agrégation de l'autre côté (coupe dans le fragment, puis
+  sur l'autre entrée) ; filtre directement sous la table de la vue (coupe `NoShuffle`, fragment
+  reconstruit à chaque fois).
+- **Refus qui restent** (propres, rien construit) : un fragment partiel qui ne contient pas le
+  consommateur, plusieurs fragments partiels, et l'ambiguïté des fragments gardés en double par
+  le jalon 1 (recalcul plus large ou refus).
+- **Tests.** Unitaires (`cargo test -p risingwave_common --lib alter_plan_diff`, 38 tests) :
+  `alter_successively` applique chaque bascule aux fragments en place comme le meta (fragments
+  remplacés et staging retirés, adoptés ajoutés, consommateur reconstruit ou rebranché,
+  dispatchers), puis vérifie après chaque bascule que la vue en place **est** le plan de la
+  définition en vigueur (diff vide) et que l'essai à blanc accepte la suivante ; trois tests
+  (jointure, coupe dans un fragment, agrégat et filtres) de quatre à cinq modifications chacun.
+  SLT `successive.slt` : huit MV, chacune modifiée quatre fois ; après chaque modification,
+  MV et MV en aval égales, multiplicités comprises, à des MV recréées avec la définition en
+  vigueur, avant et après de nouvelles écritures ; aucune ombre restante ; acteurs des MV en aval
+  inchangés du début à la fin.
+- **Point ouvert.** Quand la coupe retombe sur un échange marqué, le fragment du consommateur est
+  reconstruit (le nouveau plan y voit un `NoShuffle`), alors que rebrancher l'échange hash déjà en
+  place suffirait et éviterait de recréer ses acteurs.
 
 ### 14.4 Lot 0 : ce qui est en place
 
