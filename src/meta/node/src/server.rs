@@ -537,6 +537,13 @@ pub async fn start_service_as_election_leader(
     .await;
     tracing::info!("GlobalBarrierManager started");
     sub_tasks.push((join_handle, shutdown_rx));
+    // Lifts the CDC fences and the sink pauses of an abandoned clone cut at their deadline.
+    sub_tasks.push(
+        risingwave_meta::stream::cut_deadline::start_cut_deadline_worker(
+            metadata_manager.clone(),
+            barrier_scheduler.clone(),
+        ),
+    );
 
     {
         let source_manager = source_manager.clone();

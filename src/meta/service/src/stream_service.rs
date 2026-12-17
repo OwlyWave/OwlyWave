@@ -20,11 +20,13 @@ use risingwave_common::id::JobId;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_connector::source::SplitMetaData;
+use risingwave_connector::source::cdc::native::CDC_FENCE_DEADLINE_KEY;
 use risingwave_meta::barrier::BarrierManagerRef;
 use risingwave_meta::controller::fragment::StreamingJobInfo;
 use risingwave_meta::controller::utils::FragmentDesc;
 use risingwave_meta::manager::MetadataManager;
 use risingwave_meta::manager::iceberg_compaction::IcebergCompactionManagerRef;
+use risingwave_meta::stream::cut_deadline::notify_cut_deadline_changed;
 use risingwave_meta::stream::{GlobalRefreshManagerRef, SourceManagerRunningInfo};
 use risingwave_meta::{MetaError, model};
 use risingwave_meta_model::{ConnectionId, FragmentId, JobStatus, SourceId, StreamingParallelism};
@@ -196,6 +198,14 @@ impl StreamManagerService for StreamServiceImpl {
         let raw_object_id: u32;
         let fragments: HashMap<FragmentId, _>;
 
+        if request.deadline_ms.is_some()
+            && (throttle_type, throttle_target) != (ThrottleType::Sink, ThrottleTarget::Sink)
+        {
+            return Err(Status::invalid_argument(
+                "a deadline is only supported for the sink rate limit of a sink",
+            ));
+        }
+
         match (throttle_type, throttle_target) {
             (ThrottleType::Source, ThrottleTarget::Source | ThrottleTarget::Table) => {
                 fragments = self
@@ -223,8 +233,15 @@ impl StreamManagerService for StreamServiceImpl {
             (ThrottleType::Sink, ThrottleTarget::Sink) => {
                 fragments = self
                     .metadata_manager
-                    .update_sink_rate_limit_by_sink_id(request.id.into(), request.rate)
+                    .update_sink_rate_limit_by_sink_id(
+                        request.id.into(),
+                        request.rate,
+                        request.deadline_ms,
+                    )
                     .await?;
+                if request.deadline_ms.is_some() {
+                    notify_cut_deadline_changed();
+                }
                 raw_object_id = request.id;
             }
             // FIXME(kwannoel): specialize for throttle type x target
@@ -772,6 +789,9 @@ impl StreamManagerService for StreamServiceImpl {
                     .source_manager
                     .validate_source_once(request.object_id.into(), options_with_secret.clone())
                     .await?;
+                if request.changed_props.contains_key(CDC_FENCE_DEADLINE_KEY) {
+                    notify_cut_deadline_changed();
+                }
 
                 let (options, secret_refs) = options_with_secret.into_parts();
                 (

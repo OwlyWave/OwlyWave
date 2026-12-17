@@ -374,6 +374,9 @@ message ApplyThrottleRequest {
   common.ThrottleType throttle_type = 2;
   uint32 id = 3;
   optional uint32 rate = 4;
+  // Only for the sink rate limit of a sink: the rate limit of before is restored at this time
+  // (Unix time in milliseconds, wall clock of the meta node).
+  optional uint64 deadline_ms = 5;
 }
 
 message ApplyThrottleResponse {
@@ -1151,8 +1154,11 @@ message ListRateLimitsResponse {
     uint32 fragment_id = 1;
     uint32 job_id = 2;
     uint32 fragment_type_mask = 3;
-    uint32 rate_limit = 4;
+    // Absent only for a sink whose temporary rate limit expired without a rate limit to restore.
+    optional uint32 rate_limit = 4;
     string node_name = 5;
+    // Sinks only: the temporary rate limit (`SINK_RATE_LIMIT ... UNTIL`).
+    optional stream_plan.SinkRateLimitDeadline sink_deadline = 6;
   }
   repeated RateLimitInfo rate_limits = 1;
 }

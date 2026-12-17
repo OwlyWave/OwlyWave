@@ -1,0 +1,206 @@
+# The deadline of a CDC fence (`cdc.fence.deadline`) and of the pause of a sink
+# (`SINK_RATE_LIMIT = 0 UNTIL ...`): a clone cut abandoned by its orchestrator does not hold the
+# source and the sink forever. At the deadline, the meta node lifts the fence and resumes the
+# sink by itself, also across a recovery, and records the expiry, which the cut detects.
+
+control substitution on
+
+statement ok
+drop sink if exists fence_deadline_sink;
+
+statement ok
+drop table if exists fence_deadline_local;
+
+statement ok
+drop source if exists fence_deadline_src cascade;
+
+system ok
+rm -f /tmp/rw_fence_deadline_state.json /tmp/rw_fence_deadline_fence.log
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql \
+    -c "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = 'fence_deadline_rw' AND active_pid IS NOT NULL" \
+    -c "SELECT pg_sleep(1)" \
+    -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'fence_deadline_rw'" \
+    -c "DROP PUBLICATION IF EXISTS fence_deadline_pub" \
+    -c "DROP TABLE IF EXISTS public.fence_deadline" \
+    -c "CREATE TABLE public.fence_deadline (id int PRIMARY KEY)" \
+    -c "CREATE PUBLICATION fence_deadline_pub FOR TABLE public.fence_deadline" \
+    -c "INSERT INTO public.fence_deadline VALUES (1)"
+
+statement ok
+create source fence_deadline_src with (
+    connector = 'postgres-cdc',
+    hostname = '${PGHOST:localhost}',
+    port = '${PGPORT:5432}',
+    username = '${PGUSER:$USER}',
+    password = '${PGPASSWORD:}',
+    database.name = '${PGDATABASE:postgres}',
+    schema.name = 'public',
+    publication.name = 'fence_deadline_pub',
+    publication.create.enable = 'false',
+    slot.name = 'fence_deadline_rw',
+    cdc.engine = 'native'
+);
+
+statement ok
+create table fence_deadline_rw (*) from fence_deadline_src table 'public.fence_deadline';
+
+statement ok
+create table fence_deadline_local (k int primary key);
+
+statement ok
+set sink_decouple = true;
+
+statement ok
+create sink fence_deadline_sink from fence_deadline_local with (connector = 'blackhole');
+
+statement ok
+set sink_decouple = default;
+
+query I retry 60 backoff 1s
+select count(*) from fence_deadline_rw;
+----
+1
+
+# The deadline comes with a fence, has a time zone, and the expiry is set by the meta node only.
+statement error must be set together with a fence
+alter source fence_deadline_src connector with (cdc.fence.deadline = '2099-01-01 00:00:00+00:00');
+
+statement error Invalid value
+alter source fence_deadline_src connector with (cdc.fence.lsn = '0/0', cdc.fence.deadline = '2099-01-01 00:00:00');
+
+statement error set by the meta node
+alter source fence_deadline_src connector with (cdc.fence.expired = '0/0');
+
+query TTTT
+select source_name, fence_lsn, fence_deadline, expired_fence_lsn from rw_catalog.rw_cdc_fence_status where source_name = 'fence_deadline_src';
+----
+fence_deadline_src NULL NULL NULL
+
+# A fence with a deadline far away holds the source, also across a recovery.
+statement ok
+alter source fence_deadline_src connector with (cdc.fence.lsn = '0/0', cdc.fence.deadline = '2099-01-01T01:00:00+01:00');
+
+query TTT
+select fence_lsn, fence_deadline, expired_fence_lsn from rw_catalog.rw_cdc_fence_status where source_name = 'fence_deadline_src';
+----
+0/0 2099-01-01 00:00:00+00:00 NULL
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "INSERT INTO public.fence_deadline VALUES (2)"
+
+sleep 5s
+
+query I
+select count(*) from fence_deadline_rw;
+----
+1
+
+# A deadline a few seconds away, and a recovery before it passes: the fence still expires and
+# the source reads again.
+system ok
+python3 -c "import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=10)).strftime('%Y-%m-%d %H:%M:%S+00:00'))" | xargs -I{} env PGPASSWORD= psql -X -q -h "${RISEDEV_RW_FRONTEND_LISTEN_ADDRESS}" -p "${RISEDEV_RW_FRONTEND_PORT}" -U root -d dev -v ON_ERROR_STOP=1 -c "ALTER SOURCE fence_deadline_src CONNECTOR WITH (cdc.fence.lsn = '0/0', cdc.fence.deadline = '{}')" > /dev/null
+
+statement ok
+recover;
+
+query I retry 10 backoff 1s
+select count(*) from fence_deadline_rw;
+----
+1
+
+query I retry 60 backoff 1s
+select count(*) from fence_deadline_rw;
+----
+2
+
+query TTT
+select fence_lsn, fence_deadline is not null, expired_fence_lsn from rw_catalog.rw_cdc_fence_status where source_name = 'fence_deadline_src';
+----
+NULL t 0/0
+
+# A new fence without a deadline drops the deadline and the expiry of the previous one, and holds
+# until it is lifted (no deadline: as before).
+statement ok
+alter source fence_deadline_src connector with (cdc.fence.lsn = '0/0');
+
+query TTT
+select fence_lsn, fence_deadline, expired_fence_lsn from rw_catalog.rw_cdc_fence_status where source_name = 'fence_deadline_src';
+----
+0/0 NULL NULL
+
+statement ok
+alter source fence_deadline_src connector with (cdc.fence.lsn = '');
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "INSERT INTO public.fence_deadline VALUES (3)"
+
+query I retry 60 backoff 1s
+select count(*) from fence_deadline_rw;
+----
+3
+
+# The cut script with a deadline: an abandoned freeze resumes by itself, and the next step of the
+# cut refuses to go on, since the sources and the sink may have moved.
+system ok
+python3 scripts/fork/clone_cut.py freeze --state /tmp/rw_fence_deadline_state.json --sinks fence_deadline_sink --sources fence_deadline_src --deadline-seconds 10 > /dev/null
+
+query TT
+select fence_lsn, expired_fence_lsn from rw_catalog.rw_cdc_fence_status where source_name = 'fence_deadline_src';
+----
+0/0 NULL
+
+query TT
+select rate_limit_deadline is not null, rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'fence_deadline_sink';
+----
+t f
+
+query T retry 30 backoff 1s
+select expired_fence_lsn from rw_catalog.rw_cdc_fence_status where source_name = 'fence_deadline_src';
+----
+0/0
+
+query T retry 30 backoff 1s
+select rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'fence_deadline_sink';
+----
+t
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql -c "INSERT INTO public.fence_deadline VALUES (4)"
+
+query I retry 60 backoff 1s
+select count(*) from fence_deadline_rw;
+----
+4
+
+system ok
+python3 scripts/fork/clone_cut.py fence --state /tmp/rw_fence_deadline_state.json --lsn 0/1 > /tmp/rw_fence_deadline_fence.log 2>&1; grep -c "the deadline of the cut .* passed" /tmp/rw_fence_deadline_fence.log || cat /tmp/rw_fence_deadline_fence.log
+----
+1
+
+
+system ok
+python3 scripts/fork/clone_cut.py thaw --state /tmp/rw_fence_deadline_state.json > /dev/null
+
+query TTTT
+select fence_lsn, fence_deadline, expired_fence_lsn, (select rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'fence_deadline_sink') from rw_catalog.rw_cdc_fence_status where source_name = 'fence_deadline_src';
+----
+NULL NULL NULL f
+
+statement ok
+drop sink fence_deadline_sink;
+
+statement ok
+drop table fence_deadline_local;
+
+statement ok
+drop source fence_deadline_src cascade;
+
+system ok
+PGDATABASE=${PGDATABASE:-postgres} psql \
+    -c "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = 'fence_deadline_rw' AND active_pid IS NOT NULL" \
+    -c "SELECT pg_sleep(1)" \
+    -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'fence_deadline_rw'" \
+    -c "DROP PUBLICATION IF EXISTS fence_deadline_pub" \
+    -c "DROP TABLE IF EXISTS public.fence_deadline"

@@ -16,6 +16,12 @@ Steps (each subcommand is idempotent and records its progress in the state file)
   thaw     lift the fences and restore the previous rate limits of the sinks.
   cut      all of the above, creating the slot itself; on failure, thaw and drop the slot.
 
+With `--deadline-seconds N`, the pauses and the fences carry a deadline N seconds after the
+start of `freeze` (`SINK_RATE_LIMIT = 0 UNTIL ...`, `cdc.fence.deadline`): if this script dies
+in the middle of the cut, the meta node resumes the sinks and lifts the fences by itself at the
+deadline. An expired pause or fence invalidates the cut, which `fence` detects, also after the
+backup (`rw_sink_pause_status.rate_limit_expired`, `rw_cdc_fence_status.expired_fence_lsn`).
+
 The final state (printed as JSON, and kept in the state file) holds what the clone needs: the
 cut LSN, the backup id, the object id floor, the paused sinks and the offsets of the sources.
 
@@ -23,6 +29,7 @@ Only needs `psql` (and `risingwave risectl` for the object id floor).
 """
 
 import argparse
+import datetime
 import json
 import os
 import subprocess
@@ -157,12 +164,12 @@ def sink_pause_status(rw, sinks):
     ids = ",".join(str(s["id"]) for s in sinks)
     rows = rw.run(
         "SELECT sink_id, coalesce(decoupled::varchar, 'unknown'), actor_count, "
-        "reported_actor_count, paused_actor_count, idle_actor_count, quiesced "
+        "reported_actor_count, paused_actor_count, idle_actor_count, quiesced, rate_limit_expired "
         f"FROM rw_catalog.rw_sink_pause_status WHERE sink_id IN ({ids})"
     )
     status = {}
     for row in rows:
-        sid, decoupled, actors, reported, paused, idle, quiesced = row.split("|")
+        sid, decoupled, actors, reported, paused, idle, quiesced, expired = row.split("|")
         status[int(sid)] = {
             "decoupled": decoupled,
             "actors": int(actors),
@@ -170,8 +177,46 @@ def sink_pause_status(rw, sinks):
             "paused": int(paused),
             "idle": int(idle),
             "quiesced": quiesced == "t",
+            "expired": expired == "t",
         }
     return status
+
+
+def check_not_expired(rw, data):
+    """Fails when a pause or a fence of the cut passed its deadline: the meta node resumed the
+    sink or lifted the fence, so the state of RisingWave may no longer be at the cut."""
+    expired = []
+    sinks = data.get("paused_sinks", [])
+    if sinks:
+        status = sink_pause_status(rw, sinks)
+        expired += [f"sink {s['name']}" for s in sinks if status.get(s["id"], {}).get("expired")]
+    sources = data.get("sources", [])
+    if sources:
+        ids = ",".join(str(s["id"]) for s in sources)
+        rows = rw.run(
+            "SELECT source_id FROM rw_catalog.rw_cdc_fence_status "
+            f"WHERE source_id IN ({ids}) AND expired_fence_lsn IS NOT NULL"
+        )
+        names = {s["id"]: s["name"] for s in sources}
+        expired += [f"source {names[int(r)]}" for r in rows]
+    if expired:
+        raise RuntimeError(
+            f"the deadline of the cut ({data.get('deadline')}) passed, the meta node resumed: "
+            f"{', '.join(expired)}. The cut is invalid: thaw and start again."
+        )
+
+
+def deadline_clause(data):
+    """The `UNTIL` clause of the pause of a sink, empty without a deadline."""
+    return f" UNTIL {quote_literal(data['deadline'])}" if data.get("deadline") else ""
+
+
+def fence_options(data, lsn):
+    """The options of `ALTER SOURCE ... CONNECTOR WITH` that fence a source at `lsn`."""
+    options = f"cdc.fence.lsn = {quote_literal(lsn)}"
+    if data.get("deadline"):
+        options += f", cdc.fence.deadline = {quote_literal(data['deadline'])}"
+    return options
 
 
 def find_start_offset(value):
@@ -237,11 +282,18 @@ def freeze(args, rw, state):
 
     data.clear()
     data.update({"phase": "freezing", "paused_sinks": sinks, "sources": sources})
+    if args.deadline_seconds:
+        # The clock of this host: the deadline must leave a margin for the clock difference
+        # with the meta node, which compares it with its own clock.
+        deadline = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+            seconds=args.deadline_seconds
+        )
+        data["deadline"] = deadline.strftime("%Y-%m-%d %H:%M:%S+00:00")
     state.save()
 
     for sink in sinks:
         log(f"pausing sink {sink['name']}")
-        rw.run(f"ALTER SINK {qualified(sink['name'])} SET SINK_RATE_LIMIT = 0")
+        rw.run(f"ALTER SINK {qualified(sink['name'])} SET SINK_RATE_LIMIT = 0{deadline_clause(data)}")
     if sinks:
 
         def quiesced():
@@ -260,7 +312,7 @@ def freeze(args, rw, state):
         log(f"holding source {source['name']}")
         rw.run(
             f"ALTER SOURCE {qualified(source['name'])} "
-            f"CONNECTOR WITH (cdc.fence.lsn = {quote_literal(HOLD_LSN)})"
+            f"CONNECTOR WITH ({fence_options(data, HOLD_LSN)})"
         )
     data["phase"] = "frozen"
     state.save()
@@ -272,6 +324,7 @@ def fence(args, rw, state):
     if data.get("phase") not in ("frozen", "fencing"):
         raise RuntimeError(f"the state file is in phase {data.get('phase')}: run `freeze` first")
     cut = parse_lsn(args.lsn)
+    check_not_expired(rw, data)
     data["phase"] = "fencing"
     data["cut_lsn"] = format_lsn(cut)
     state.save()
@@ -280,10 +333,11 @@ def fence(args, rw, state):
         log(f"fencing source {source['name']} at {format_lsn(cut)}")
         rw.run(
             f"ALTER SOURCE {qualified(source['name'])} "
-            f"CONNECTOR WITH (cdc.fence.lsn = {quote_literal(format_lsn(cut))})"
+            f"CONNECTOR WITH ({fence_options(data, format_lsn(cut))})"
         )
 
     def reached():
+        check_not_expired(rw, data)
         pending = {}
         for source in sources:
             lsn = committed_lsn_commit(rw, source)
@@ -318,6 +372,10 @@ def fence(args, rw, state):
         moving = [s["name"] for s in sinks if not status.get(s["id"], {}).get("quiesced")]
         if moving:
             raise RuntimeError(f"sinks no longer quiesced during the backup: {moving}")
+    # A pause or a fence that expired before the backup may have let data pass the cut; an
+    # expiry is recorded in the catalog before the sink or the source resumes, so checking
+    # after the backup covers the whole cut.
+    check_not_expired(rw, data)
 
     data["object_id_floor"] = None
     if args.risectl:
@@ -388,6 +446,9 @@ def main():
                         "to record the object id floor (needs RW_META_ADDR)")
     parser.add_argument("--sink-timeout", type=int, default=120)
     parser.add_argument("--fence-timeout", type=int, default=300)
+    parser.add_argument("--deadline-seconds", type=int, default=0,
+                        help="freeze: the meta node resumes the sinks and lifts the fences by "
+                        "itself this many seconds after the start of the freeze (0: never)")
     parser.add_argument("--rw-host", default=os.environ.get("RISEDEV_RW_FRONTEND_LISTEN_ADDRESS", "localhost"))
     parser.add_argument("--rw-port", default=os.environ.get("RISEDEV_RW_FRONTEND_PORT", "4566"))
     parser.add_argument("--rw-user", default="root")

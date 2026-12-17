@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod cdc;
+pub mod cut_deadline;
 mod refresh_manager;
 mod scale;
 mod sink;

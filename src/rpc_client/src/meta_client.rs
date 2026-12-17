@@ -1327,12 +1327,14 @@ impl MetaClient {
         throttle_type: risingwave_pb::common::PbThrottleType,
         id: u32,
         rate: Option<u32>,
+        deadline_ms: Option<u64>,
     ) -> Result<ApplyThrottleResponse> {
         let request = ApplyThrottleRequest {
             throttle_target: throttle_target as i32,
             throttle_type: throttle_type as i32,
             id,
             rate,
+            deadline_ms,
         };
         let resp = self.inner.apply_throttle(request).await?;
         Ok(resp)

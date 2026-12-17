@@ -15,7 +15,8 @@
 use risingwave_common::id::{ConnectionId, SourceId};
 use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::source::cdc::native::{
-    CDC_ENGINE_KEY, CDC_FENCE_LSN_KEY, CDC_RESUME_CUT_LSN_KEY, CdcEngine, parse_lsn_value,
+    CDC_ENGINE_KEY, CDC_FENCE_DEADLINE_KEY, CDC_FENCE_EXPIRED_KEY, CDC_FENCE_LSN_KEY,
+    CDC_RESUME_CUT_LSN_KEY, CdcEngine, parse_fence_deadline, parse_lsn_value,
 };
 use risingwave_pb::catalog::connection::Info::ConnectionParams;
 
@@ -98,7 +99,7 @@ async fn handle_alter_source_props_inner(
         session,
         None,
     )?;
-    let (changed_props, changed_secret_refs) = resolved_with_options.into_parts();
+    let (mut changed_props, changed_secret_refs) = resolved_with_options.into_parts();
     if connector_conn_ref.is_some() {
         return Err(ErrorCode::InvalidInputSyntax(
             "ALTER SOURCE CONNECTOR does not support CONNECTION".to_owned(),
@@ -174,6 +175,37 @@ async fn handle_alter_source_props_inner(
             )
             .into());
         }
+    }
+
+    // The deadline of the fence comes with the fence it bounds; the meta node lifts the fence at
+    // the deadline and records it in `cdc.fence.expired`, which only the meta node sets.
+    if changed_props.contains_key(CDC_FENCE_EXPIRED_KEY) {
+        return Err(ErrorCode::InvalidInputSyntax(format!(
+            "`{}` is set by the meta node when the deadline of a fence passes",
+            CDC_FENCE_EXPIRED_KEY
+        ))
+        .into());
+    }
+    if let Some(deadline) = changed_props
+        .get(CDC_FENCE_DEADLINE_KEY)
+        .filter(|deadline| !deadline.trim().is_empty())
+    {
+        if !changed_props
+            .get(CDC_FENCE_LSN_KEY)
+            .is_some_and(|fence| !fence.trim().is_empty())
+        {
+            return Err(ErrorCode::InvalidInputSyntax(format!(
+                "`{}` must be set together with a fence (`{}`) in the same statement",
+                CDC_FENCE_DEADLINE_KEY, CDC_FENCE_LSN_KEY
+            ))
+            .into());
+        }
+        let parsed = parse_fence_deadline(deadline).map_err(|_| ErrorCode::InvalidConfigValue {
+            config_entry: CDC_FENCE_DEADLINE_KEY.to_owned(),
+            config_value: deadline.to_owned(),
+        })?;
+        // A single spelling, the one `rw_cdc_fence_status` shows.
+        changed_props.insert(CDC_FENCE_DEADLINE_KEY.to_owned(), parsed.to_string());
     }
 
     meta_client

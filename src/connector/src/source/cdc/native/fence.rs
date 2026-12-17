@@ -64,10 +64,23 @@
 //! A source that stopped inside a transaction committed at or after `F` (only possible when it
 //! consumed part of it before the fence was set) holds without moving its offset, which keeps
 //! the position inside that transaction for the next reader.
+//!
+//! # Deadline
+//!
+//! [`CDC_FENCE_DEADLINE_KEY`], set in the same `ALTER SOURCE` as the fence, bounds how long the
+//! fence holds, so that a cut abandoned by its orchestrator cannot hold the source forever. The
+//! reader itself ignores it: once the deadline is past, the meta node lifts the fence exactly as
+//! `ALTER SOURCE ... CONNECTOR WITH (cdc.fence.lsn = '')` does, and records the expired fence in
+//! [`CDC_FENCE_EXPIRED_KEY`] (see `src/meta/src/stream/cut_deadline.rs`). The lift therefore has
+//! the semantics described above, and the expiry is part of the catalog, so that a check made
+//! after a backup sees it. Any later change of the fence removes both options unless they are
+//! given again.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 use anyhow::Context;
+use risingwave_common::types::Timestamptz;
 
 use super::pgoutput::Lsn;
 use super::resume_guard::parse_lsn_value;
@@ -75,6 +88,31 @@ use super::resume_guard::parse_lsn_value;
 /// The option that sets the fence, see the [module](self) documentation. An empty value
 /// lifts it.
 pub const CDC_FENCE_LSN_KEY: &str = "cdc.fence.lsn";
+
+/// The deadline of the fence, a timestamp with time zone (`2026-12-17 10:00:00+00:00`). An
+/// empty value removes it. See the [module](self) documentation.
+pub const CDC_FENCE_DEADLINE_KEY: &str = "cdc.fence.deadline";
+
+/// Set by the meta node only, when it lifts a fence whose deadline passed: the expired fence.
+/// Removed by the next change of the fence.
+pub const CDC_FENCE_EXPIRED_KEY: &str = "cdc.fence.expired";
+
+/// The deadline of the fence, `None` if the option is absent or empty.
+pub fn fence_deadline(
+    properties: &BTreeMap<String, String>,
+) -> anyhow::Result<Option<Timestamptz>> {
+    match properties.get(CDC_FENCE_DEADLINE_KEY) {
+        Some(value) if !value.trim().is_empty() => parse_fence_deadline(value).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Parses a deadline, which must carry its time zone.
+pub fn parse_fence_deadline(value: &str) -> anyhow::Result<Timestamptz> {
+    Timestamptz::from_str(value.trim())
+        .map_err(|e| anyhow::anyhow!(e))
+        .with_context(|| format!("invalid `{}`", CDC_FENCE_DEADLINE_KEY))
+}
 
 /// The fence of the source, `None` if the option is absent or empty.
 pub fn fence_lsn(properties: &BTreeMap<String, String>) -> anyhow::Result<Option<Lsn>> {
@@ -104,9 +142,37 @@ mod tests {
     }
 
     #[test]
+    fn test_fence_deadline() {
+        let props = |v: &str| BTreeMap::from([(CDC_FENCE_DEADLINE_KEY.to_owned(), v.to_owned())]);
+        assert_eq!(fence_deadline(&BTreeMap::new()).unwrap(), None);
+        assert_eq!(fence_deadline(&props("")).unwrap(), None);
+        assert_eq!(
+            fence_deadline(&props("2026-12-17 10:00:00+00:00"))
+                .unwrap()
+                .unwrap()
+                .timestamp_millis(),
+            1_797_501_600_000
+        );
+        assert_eq!(
+            fence_deadline(&props("2026-12-17T11:00:00+01:00")).unwrap(),
+            fence_deadline(&props("2026-12-17 10:00:00Z")).unwrap()
+        );
+        // The time zone is required: the meta node and the orchestrator may not share one.
+        assert!(fence_deadline(&props("2026-12-17 10:00:00")).is_err());
+        assert!(fence_deadline(&props("tomorrow")).is_err());
+    }
+
+    #[test]
     fn test_fence_is_alterable() {
         use crate::allow_alter_on_fly_fields::check_source_allow_alter_on_fly_fields;
-        check_source_allow_alter_on_fly_fields("postgres-cdc", &[CDC_FENCE_LSN_KEY.to_owned()])
-            .unwrap();
+        check_source_allow_alter_on_fly_fields(
+            "postgres-cdc",
+            &[
+                CDC_FENCE_LSN_KEY.to_owned(),
+                CDC_FENCE_DEADLINE_KEY.to_owned(),
+                CDC_FENCE_EXPIRED_KEY.to_owned(),
+            ],
+        )
+        .unwrap();
     }
 }
