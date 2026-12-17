@@ -207,6 +207,10 @@ pub struct MetaNodeOpts {
     /// Feature disabled by default.
     #[clap(long, env = "RW_SBC_ADDR", default_value = "")]
     pub serverless_backfill_controller_addr: String,
+
+    /// Restore a meta backup as a clone into an empty meta store before the first start.
+    #[clap(flatten)]
+    pub bootstrap_restore: risingwave_meta::backup_restore::BootstrapRestoreOpts,
 }
 
 impl risingwave_common::opts::Opts for MetaNodeOpts {
@@ -616,6 +620,7 @@ pub fn start(
                 enable_legacy_table_migration: config.meta.enable_legacy_table_migration,
                 pause_on_next_bootstrap_offline: config.meta.pause_on_next_bootstrap_offline,
                 serverless_backfill_controller_addr: opts.serverless_backfill_controller_addr,
+                bootstrap_restore: opts.bootstrap_restore,
             },
             config.system.into_init_system_params(),
             config.session_init,
