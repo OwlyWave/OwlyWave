@@ -70,13 +70,14 @@ public.mv_filter CREATE MATERIALIZED VIEW mv_filter AS SELECT k, a FROM t1 WHERE
 
 ######## Refusals.
 
-# The output of the view changes (lot 6, output_signature.slt): the view would be replaced by a
-# new one, which is refused while a streaming job reads it.
+# The output of the view changes (lot 6, output_signature.slt and replacement_downstream.slt):
+# the view would be replaced by a new one, with the materialized views that read it rebuilt;
+# refused when one of them no longer plans on the new definition (it reads the dropped column).
 statement ok
-create materialized view mv_filter_reader as select k from mv_filter;
+create materialized view mv_filter_reader as select k, a from mv_filter;
 
-statement error is read by materialized view "mv_filter_reader"
-alter materialized view mv_filter as select k, a::bigint as a from t1 where a > 300;
+statement error the materialized view "mv_filter_reader" reads "mv_filter", directly or not, and cannot be planned again
+alter materialized view mv_filter as select k from t1 where a > 300;
 
 statement ok
 drop materialized view mv_filter_reader;

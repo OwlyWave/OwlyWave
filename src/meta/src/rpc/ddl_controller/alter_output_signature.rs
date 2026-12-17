@@ -35,6 +35,7 @@
 use risingwave_meta_model::ObjectId;
 use risingwave_meta_model::object::ObjectType;
 use risingwave_pb::catalog::PbTable;
+use risingwave_pb::catalog::table::PbTableType;
 use thiserror_ext::AsReport;
 
 use super::alter_in_place::TestFailure;
@@ -61,8 +62,9 @@ enum ShadowCleanup {
 }
 
 impl DdlController {
-    /// Replaces the materialized view `view` (its catalog in place) and its indexes by their
-    /// shadows (`replacements`, the view first), built by the frontend with the new definition.
+    /// Replaces the materialized view `view` (its catalog in place), the materialized views
+    /// downstream of it and their indexes by their shadows (`replacements`, the view first),
+    /// built by the frontend with the new definitions.
     /// Refused, with nothing changed, when the catalog is not as planned; the shadows are then
     /// dropped here, whether the statement still waits or not.
     pub(crate) async fn alter_materialized_view_by_replacement(
@@ -87,24 +89,32 @@ impl DdlController {
             .alter_in_place_replacement_lock
             .clone();
         let _replacement_guard = lock.lock().await;
+        let replacements_for_cleanup = replacements.clone();
         match Box::pin(self.replace_materialized_view(view, replacements, test_failure)).await {
             Ok(version) => Ok(version),
             Err((error, true)) => Err(error),
             Err((error, false)) => {
-                // Nothing was committed: the shadows are useless.
-                match self.drop_replacement_shadow(view_id, shadow_id).await {
-                    ShadowCleanup::Dropped(_) => tracing::info!(
-                        shadow = %shadow_id,
-                        "dropped the shadow of a refused replacement"
-                    ),
-                    ShadowCleanup::Failed(name, e) => tracing::warn!(
-                        error = %e.as_report(),
-                        shadow = %name,
-                        "failed to drop the shadow of a refused replacement"
-                    ),
-                    ShadowCleanup::Gone
-                    | ShadowCleanup::Committed(_)
-                    | ShadowCleanup::NotShadow(_) => {}
+                // Nothing was committed: the shadows are useless. The shadows of the views
+                // downstream read the new view and go with it in the cascade; the others are
+                // dropped after it, only those that still exist and are shadows of their view
+                // (the pairs of indexes are not materialized views and are left out).
+                for &(old, new) in std::iter::once(&(view_id, shadow_id))
+                    .chain(replacements_for_cleanup.iter().skip(1))
+                {
+                    match self.drop_replacement_shadow(old, new).await {
+                        ShadowCleanup::Dropped(_) => tracing::info!(
+                            shadow = %new,
+                            "dropped the shadow of a refused replacement"
+                        ),
+                        ShadowCleanup::Failed(name, e) => tracing::warn!(
+                            error = %e.as_report(),
+                            shadow = %name,
+                            "failed to drop the shadow of a refused replacement"
+                        ),
+                        ShadowCleanup::Gone
+                        | ShadowCleanup::Committed(_)
+                        | ShadowCleanup::NotShadow(_) => {}
+                    }
                 }
                 Err(error)
             }
@@ -158,6 +168,11 @@ impl DdlController {
         let Ok(shadow) = catalog.get_table_by_id(shadow_id.as_table_id()).await else {
             return ShadowCleanup::Gone;
         };
+        // Only the shadow of a materialized view is dropped here; the shadows of its indexes
+        // depend on it and go with it.
+        if shadow.table_type() != PbTableType::MaterializedView {
+            return ShadowCleanup::NotShadow(shadow.name);
+        }
         if !shadow.name.ends_with(SHADOW_NAME_SUFFIX) {
             return ShadowCleanup::Committed(shadow.name);
         }

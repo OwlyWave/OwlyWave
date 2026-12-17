@@ -16,23 +16,31 @@
 //! `docs/fork/alter-view-in-place.md`): the columns, their types, the primary key or the
 //! distribution of the table of the view change, so its stored rows cannot receive a diff.
 //!
-//! The view keeps its name and gets a new identifier:
+//! The view keeps its name and gets a new identifier, and so does every materialized view
+//! downstream of it, which is rebuilt as a whole (the intermediate step of section 8, before the
+//! rewiring of compatible consumers with a projected diff):
 //!
-//! 1. every refusal is checked before anything is built: the objects that read the view must be
-//!    simple views, whose query must still bind to the same columns, or indexes, whose
-//!    definition must still plan on the new view;
+//! 1. every refusal is checked before anything is built: the objects that read the view,
+//!    directly or not, must be materialized views of the same database (rebuilt), simple views,
+//!    whose query must still bind to the same columns, or indexes, whose definition must still
+//!    plan on their new view. Sinks, subscriptions, tables and readers in other databases are
+//!    refused. Each downstream definition is planned with the binder resolving every replaced
+//!    view to its new catalog (`table_overrides`), and must still plan and read the same
+//!    relations;
 //! 2. the new view is built as a complete materialized view named
 //!    `<view>__alter_in_place_shadow` in the schema of the view, with the column ids of the view
-//!    where a column keeps its name and type; then a shadow of each index on it;
-//! 3. one meta call replaces the view and its indexes by their shadows in one catalog
-//!    transaction: names, privileges, owner and comments move to the shadows, the simple views
-//!    read the new view, and the replaced jobs are dropped.
+//!    where a column keeps its name and type; then each downstream view the same way, upstream
+//!    first, planned on the new views; then a shadow of each index;
+//! 3. one meta call replaces all these objects by their shadows in one catalog transaction:
+//!    names, privileges, owner and comments move to the shadows, the simple views read the new
+//!    views, and the replaced jobs are dropped.
 //!
-//! The result is what dropping and creating the view and its indexes again gives, without the
-//! window where they do not exist. A refusal of the meta service, or any failure before it,
-//! drops the shadows and leaves everything unchanged.
+//! The result is what dropping and creating the view, its downstream views and their indexes
+//! again gives, without the window where they do not exist. A refusal of the meta service, or
+//! any failure before it, drops the shadows (they all depend on the new view) and leaves
+//! everything unchanged.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -47,7 +55,7 @@ use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
 use risingwave_sqlparser::parser::Parser;
 
-use super::alter_mv_in_place::{find_shadow, not_supported, shadow_name};
+use super::alter_mv_in_place::{SHADOW_NAME_SUFFIX, find_shadow, not_supported, shadow_name};
 use super::create_index::gen_create_index_plan;
 use super::util::{LongRunningNotificationAction, execute_with_long_running_notification};
 use super::{HandlerArgs, RwPgResponse, create_mv};
@@ -146,137 +154,309 @@ pub(super) fn align_column_ids(
     table.columns.iter().map(|c| c.column_id()).collect()
 }
 
-/// The objects that read the view, by kind.
-struct Readers {
-    views: Vec<Arc<ViewCatalog>>,
-    indexes: Vec<Arc<IndexCatalog>>,
+/// How the replacement treats an object that reads a replaced materialized view, directly or
+/// through simple views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReaderKind {
+    /// A created materialized view of the same database: rebuilt and replaced with the view.
+    MaterializedView,
+    /// A simple view of the same database: kept, its query must still bind to its columns.
+    SimpleView,
+    /// An index: rebuilt on the new materialized view.
+    Index,
+    /// Anything else (sink, subscription, table, reader of another database, job being created,
+    /// shadow of another alteration): the replacement is refused. The text names the object.
+    Refused(String),
 }
 
-/// Lists the objects that read `original`. Refused if one is neither a simple view nor an index,
-/// or if an index is being created.
-fn list_readers(session: &SessionImpl, original: &TableCatalog) -> Result<Readers> {
-    let reader = session.env().catalog_reader().read_guard();
-    let database = reader.get_database_by_id(original.database_id)?;
-    let original_oid = original.id.as_object_id();
-    let dependents: HashSet<ObjectId> = reader
-        .iter_object_dependencies()
-        .filter(|d| d.referenced_object_id == original_oid)
-        .map(|d| d.object_id)
-        .collect();
-    let schema = reader.get_schema_by_id(original.database_id, original.schema_id)?;
-    let indexes = schema.get_any_indexes_by_table_id(original.id);
-    if let Some(index) = indexes.iter().find(|i| !i.is_created()) {
-        return Err(not_supported(
-            "replacing a materialized view with an index being created",
-            format!("wait for the index \"{}\" to be created", index.name),
-        ));
-    }
-    let index_ids: HashSet<ObjectId> = indexes.iter().map(|i| i.id.as_object_id()).collect();
+/// The objects reached from the altered view through the dependencies of the catalog.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DescendanceIds {
+    /// The materialized views to replace, the altered view first, each after every replaced
+    /// materialized view and simple view it reads.
+    views: Vec<ObjectId>,
+    /// The simple views that read a replaced materialized view, directly or not.
+    simple_views: Vec<ObjectId>,
+    /// The indexes of the replaced materialized views.
+    indexes: Vec<ObjectId>,
+    /// The readers that make the replacement refuse, sorted.
+    refused: Vec<String>,
+}
 
-    let mut views = vec![];
-    let mut others = vec![];
-    for schema in database.iter_schemas() {
-        for view in schema.iter_view() {
-            if dependents.contains(&view.id.as_object_id()) {
-                views.push(view.clone());
+/// Walks the objects that read `root` (`readers_of`: object → its readers) through materialized
+/// views and simple views, and orders the materialized views to replace so that each comes after
+/// what it reads.
+fn descendance_ids(
+    root: ObjectId,
+    readers_of: &HashMap<ObjectId, BTreeSet<ObjectId>>,
+    kind: impl Fn(ObjectId) -> ReaderKind,
+) -> DescendanceIds {
+    let mut kinds: HashMap<ObjectId, ReaderKind> =
+        HashMap::from([(root, ReaderKind::MaterializedView)]);
+    let mut indexes = BTreeSet::new();
+    let mut refused = BTreeSet::new();
+    let mut queue = VecDeque::from([root]);
+    while let Some(object) = queue.pop_front() {
+        let object_is_view = kinds.get(&object) == Some(&ReaderKind::MaterializedView);
+        for &reader in readers_of.get(&object).into_iter().flatten() {
+            if kinds.contains_key(&reader) || indexes.contains(&reader) {
+                continue;
             }
-        }
-        for subscription in schema.iter_subscription() {
-            if subscription.dependent_table_id == original.id {
-                others.push(format!("subscription \"{}\"", subscription.name));
+            match kind(reader) {
+                k @ (ReaderKind::MaterializedView | ReaderKind::SimpleView) => {
+                    kinds.insert(reader, k);
+                    queue.push_back(reader);
+                }
+                ReaderKind::Index if object_is_view => {
+                    indexes.insert(reader);
+                }
+                // An index reads its primary table only; anything else is not expected.
+                ReaderKind::Index => {
+                    refused.insert(format!("index {reader}"));
+                }
+                ReaderKind::Refused(text) => {
+                    refused.insert(text);
+                }
             }
         }
     }
-    // Jobs read the view from any database: a materialized view of another database reads its
-    // table through the change log, and would be left on a dropped table. They are named with
-    // their database. A simple view of another database is not replaced with the view either.
-    for other_database in reader.iter_databases() {
-        let place = if other_database.id() == original.database_id {
+
+    // Topological order of the reached materialized views and simple views.
+    let mut in_degree: HashMap<ObjectId, usize> = kinds.keys().map(|o| (*o, 0)).collect();
+    for object in kinds.keys() {
+        for reader in readers_of.get(object).into_iter().flatten() {
+            if let Some(degree) = in_degree.get_mut(reader) {
+                *degree += 1;
+            }
+        }
+    }
+    let mut ready: BTreeSet<ObjectId> = in_degree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(o, _)| *o)
+        .collect();
+    let mut ids = DescendanceIds::default();
+    while let Some(object) = ready.pop_first() {
+        match kinds[&object] {
+            ReaderKind::MaterializedView => ids.views.push(object),
+            _ => ids.simple_views.push(object),
+        }
+        for reader in readers_of.get(&object).into_iter().flatten() {
+            if let Some(degree) = in_degree.get_mut(reader) {
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.insert(*reader);
+                }
+            }
+        }
+    }
+    ids.indexes = indexes.into_iter().collect();
+    ids.refused = refused.into_iter().collect();
+    ids
+}
+
+/// The objects that the replacement rebuilds or binds again, from the catalog.
+struct Descendance {
+    /// The materialized views to replace, the altered view first, each after what it reads.
+    views: Vec<Arc<TableCatalog>>,
+    /// The simple views that read one of them, directly or not.
+    simple_views: Vec<Arc<ViewCatalog>>,
+    /// The indexes of each materialized view to replace.
+    indexes: HashMap<TableId, Vec<Arc<IndexCatalog>>>,
+    /// What each simple view and materialized view reads, from the catalog.
+    reads: HashMap<ObjectId, HashSet<ObjectId>>,
+    /// Every relation id of the catalog (tables, views, sources, sinks...), to compare the
+    /// relations that a definition reads.
+    relations: HashSet<ObjectId>,
+}
+
+/// Finds what reads `original`, directly or not. Refused if one of them cannot be rebuilt with
+/// the new definition: a sink (it would emit everything again), a subscription (its change log
+/// would change schema), a table, a reader in another database, a job or an index being created.
+fn find_descendance(session: &SessionImpl, original: &TableCatalog) -> Result<Descendance> {
+    let reader = session.env().catalog_reader().read_guard();
+    let mut readers_of: HashMap<ObjectId, BTreeSet<ObjectId>> = HashMap::new();
+    let mut reads: HashMap<ObjectId, HashSet<ObjectId>> = HashMap::new();
+    for dependency in reader.iter_object_dependencies() {
+        readers_of
+            .entry(dependency.referenced_object_id)
+            .or_default()
+            .insert(dependency.object_id);
+        reads
+            .entry(dependency.object_id)
+            .or_default()
+            .insert(dependency.referenced_object_id);
+    }
+
+    let mut kinds: HashMap<ObjectId, ReaderKind> = HashMap::new();
+    let mut mvs: HashMap<ObjectId, Arc<TableCatalog>> = HashMap::new();
+    let mut views: HashMap<ObjectId, Arc<ViewCatalog>> = HashMap::new();
+    let mut indexes: HashMap<ObjectId, Arc<IndexCatalog>> = HashMap::new();
+    let mut relations: HashSet<ObjectId> = HashSet::new();
+    for database in reader.iter_databases() {
+        let same_database = database.id() == original.database_id;
+        let place = if same_database {
             String::new()
         } else {
-            format!(" in database \"{}\"", other_database.name())
+            format!(" in database \"{}\"", database.name())
         };
-        for schema in other_database.iter_schemas() {
-            if !place.is_empty() {
-                for view in schema.iter_view() {
-                    if dependents.contains(&view.id.as_object_id()) {
-                        others.push(format!("view \"{}\"{place}", view.name));
-                    }
-                }
-            }
+        for schema in database.iter_schemas() {
             for table in schema.iter_all() {
-                if dependents.contains(&table.id.as_object_id())
-                    && !index_ids.contains(&table.id.as_object_id())
-                {
-                    let kind = if table.is_mview() {
-                        "materialized view"
-                    } else {
-                        "table"
-                    };
-                    others.push(format!("{kind} \"{}\"{place}", table.name));
+                let oid = table.id.as_object_id();
+                relations.insert(oid);
+                if table.is_index() || table.is_internal_table() {
+                    continue;
                 }
+                let kind = if !table.is_mview() {
+                    ReaderKind::Refused(format!("table \"{}\"{place}", table.name))
+                } else if !same_database {
+                    ReaderKind::Refused(format!("materialized view \"{}\"{place}", table.name))
+                } else if table.name.ends_with(SHADOW_NAME_SUFFIX) {
+                    ReaderKind::Refused(format!(
+                        "materialized view \"{}\" (the shadow of an in-place alteration in \
+                         progress)",
+                        table.name
+                    ))
+                } else if !table.is_created() {
+                    ReaderKind::Refused(format!(
+                        "materialized view \"{}\" (being created)",
+                        table.name
+                    ))
+                } else {
+                    mvs.insert(oid, table.clone());
+                    ReaderKind::MaterializedView
+                };
+                kinds.insert(oid, kind);
+            }
+            for index in schema.iter_index() {
+                let oid = index.id.as_object_id();
+                relations.insert(oid);
+                readers_of
+                    .entry(index.primary_table.id.as_object_id())
+                    .or_default()
+                    .insert(oid);
+                let kind = if !index.is_created() {
+                    ReaderKind::Refused(format!("index \"{}\" (being created)", index.name))
+                } else {
+                    indexes.insert(oid, index.clone());
+                    ReaderKind::Index
+                };
+                kinds.insert(oid, kind);
+            }
+            for view in schema.iter_view() {
+                let oid = view.id.as_object_id();
+                relations.insert(oid);
+                let kind = if same_database {
+                    views.insert(oid, view.clone());
+                    ReaderKind::SimpleView
+                } else {
+                    ReaderKind::Refused(format!("view \"{}\"{place}", view.name))
+                };
+                kinds.insert(oid, kind);
             }
             for sink in schema.iter_sink() {
-                if dependents.contains(&sink.id.as_object_id()) {
-                    others.push(format!("sink \"{}\"{place}", sink.name));
-                }
+                let oid = sink.id.as_object_id();
+                relations.insert(oid);
+                kinds.insert(
+                    oid,
+                    ReaderKind::Refused(format!("sink \"{}\"{place}", sink.name)),
+                );
+            }
+            for subscription in schema.iter_subscription() {
+                let oid = subscription.id.as_object_id();
+                readers_of
+                    .entry(subscription.dependent_table_id.as_object_id())
+                    .or_default()
+                    .insert(oid);
+                kinds.insert(
+                    oid,
+                    ReaderKind::Refused(format!("subscription \"{}\"{place}", subscription.name)),
+                );
+            }
+            for source in schema.iter_source() {
+                relations.insert(source.id.as_object_id());
             }
         }
     }
-    let known: HashSet<ObjectId> = views
-        .iter()
-        .map(|v| v.id.as_object_id())
-        .chain(index_ids.iter().copied())
-        .collect();
-    let unknown = dependents.iter().filter(|d| !known.contains(*d)).count();
-    if !others.is_empty() || unknown > others.len() {
-        if others.is_empty() {
-            others.push(format!("{unknown} other object(s)"));
-        }
+
+    let ids = descendance_ids(original.id.as_object_id(), &readers_of, |oid| {
+        kinds
+            .get(&oid)
+            .cloned()
+            .unwrap_or_else(|| ReaderKind::Refused(format!("object {oid}")))
+    });
+    if !ids.refused.is_empty() {
         return Err(not_supported(
-            "changing the output signature of a materialized view that streaming jobs read",
+            "changing the output signature of a materialized view that these objects read",
             format!(
-                "\"{}\" is read by {}: they would have to be recomputed on the new view, which \
-                 is not supported yet. Drop them first, or keep the output signature (same \
-                 columns, types and primary key).",
+                "\"{}\" is read by {}, directly or through the objects downstream of it. \
+                 Materialized views, simple views and indexes are rebuilt with the new \
+                 definition, but sinks (they would emit again), subscriptions (their change log \
+                 would change schema), tables, readers in other databases, objects being \
+                 created and other in-place alterations are not. Drop them first, or keep the \
+                 output signature (same columns, types and primary key).",
                 original.name,
-                others.iter().sorted().join(", ")
+                ids.refused.join(", ")
             ),
         ));
     }
-    Ok(Readers {
-        views,
-        indexes: indexes.into_iter().collect(),
+
+    let mut by_table: HashMap<TableId, Vec<Arc<IndexCatalog>>> = HashMap::new();
+    for oid in &ids.indexes {
+        let index = &indexes[oid];
+        by_table
+            .entry(index.primary_table.id)
+            .or_default()
+            .push(index.clone());
+    }
+    let mut replaced = vec![];
+    for oid in &ids.views {
+        replaced.push(mvs.get(oid).cloned().ok_or_else(|| {
+            ErrorCode::InternalError(format!("materialized view {oid} not found"))
+        })?);
+    }
+    Ok(Descendance {
+        views: replaced,
+        simple_views: ids
+            .simple_views
+            .iter()
+            .map(|oid| views[oid].clone())
+            .collect(),
+        indexes: by_table,
+        reads,
+        relations,
     })
 }
 
-/// Checks that each simple view that reads `original` binds to the same columns when the view
-/// has the catalog `new_table`.
+/// The catalog that the binder resolves for `original` while checking the new definitions: its
+/// identity and name, with the columns, keys and distribution of `new_table`.
+fn as_view(original: &TableCatalog, new_table: &TableCatalog) -> Arc<TableCatalog> {
+    Arc::new(TableCatalog {
+        id: original.id,
+        name: original.name.clone(),
+        vnode_count: VnodeCount::set(original.vnode_count()),
+        ..new_table.clone()
+    })
+}
+
+/// Checks that each simple view in `views` binds to the same columns when the binder resolves
+/// the replaced materialized views to `overrides`. `names` gives the names of the replaced
+/// views, for the message.
 fn check_views(
     session: &SessionImpl,
-    original: &TableCatalog,
-    new_table: &TableCatalog,
+    database_id: risingwave_common::catalog::DatabaseId,
+    overrides: &HashMap<TableId, Arc<TableCatalog>>,
     views: &[Arc<ViewCatalog>],
+    reads: &HashMap<ObjectId, HashSet<ObjectId>>,
 ) -> Result<()> {
     if views.is_empty() {
         return Ok(());
     }
-    let _guard = TableOverrideGuard::new(
-        session,
-        HashMap::from([(
-            original.id,
-            Arc::new(TableCatalog {
-                vnode_count: VnodeCount::set(original.vnode_count()),
-                ..new_table.clone()
-            }),
-        )]),
-    );
+    let _guard = TableOverrideGuard::new(session, overrides.clone());
     for view in views {
         let schema_name = {
             let reader = session.env().catalog_reader().read_guard();
-            reader
-                .get_schema_by_id(original.database_id, view.schema_id)?
-                .name()
+            reader.get_schema_by_id(database_id, view.schema_id)?.name()
         };
         let sql = format!(
             "SELECT * FROM {}.{}",
@@ -293,12 +473,21 @@ fn check_views(
         };
         let mut binder = Binder::new_for_batch(session);
         if let Err(e) = binder.bind_query(&query) {
+            let read: Vec<&str> = reads
+                .get(&view.id.as_object_id())
+                .into_iter()
+                .flatten()
+                .filter_map(|oid| overrides.get(&oid.as_table_id()))
+                .map(|t| t.name.as_str())
+                .sorted()
+                .collect();
             return Err(not_supported(
                 "changing the output signature of a materialized view that a simple view reads",
                 format!(
                     "the view \"{}\" reads \"{}\" and would no longer have the same columns with \
                      the new definition: {e}. Alter or drop the view first.",
-                    view.name, original.name
+                    view.name,
+                    read.join("\", \"")
                 ),
             ));
         }
@@ -458,9 +647,47 @@ fn plan_view_shadow(
     Ok((table, graph, dependencies, resource_type))
 }
 
+/// The name and the query of the definition of the materialized view `view`.
+fn definition_of(view: &TableCatalog) -> Result<(ObjectName, Query)> {
+    match view.create_sql_ast()? {
+        Statement::CreateView { name, query, .. } => Ok((name, *query)),
+        _ => Err(ErrorCode::InternalError(format!(
+            "the definition of \"{}\" is not a CREATE MATERIALIZED VIEW",
+            view.name
+        ))
+        .into()),
+    }
+}
+
+/// The name of the schema `schema_id` of the database of `table`.
+fn schema_name_of(session: &SessionImpl, table: &TableCatalog) -> Result<String> {
+    let reader = session.env().catalog_reader().read_guard();
+    Ok(reader
+        .get_schema_by_id(table.database_id, table.schema_id)?
+        .name())
+}
+
+/// A materialized view to replace, with what its shadow is planned from.
+struct ToReplace {
+    original: Arc<TableCatalog>,
+    schema_name: String,
+    /// The name of the statement (the view being altered) or of the definition (downstream).
+    name: ObjectName,
+    query: Query,
+    indexes: Vec<Arc<IndexCatalog>>,
+}
+
+/// The relations among `ids`: what to compare between two plans of a definition.
+fn relations_among(ids: &HashSet<ObjectId>, relations: &HashSet<ObjectId>) -> BTreeSet<ObjectId> {
+    ids.iter()
+        .filter(|oid| relations.contains(*oid))
+        .copied()
+        .collect()
+}
+
 /// `ALTER MATERIALIZED VIEW name AS query` with `alter_in_place`, when the output signature of
-/// the view changes: replaces the view and its indexes by new ones built with the new
-/// definition, under the same names.
+/// the view changes: replaces the view, the materialized views downstream of it and their
+/// indexes by new ones built with the new definition, under the same names.
 pub(super) async fn handle_alter_mv_by_replacement(
     session: Arc<SessionImpl>,
     original: Arc<TableCatalog>,
@@ -478,54 +705,216 @@ pub(super) async fn handle_alter_mv_by_replacement(
             ),
         ));
     }
-    let schema_name = {
-        let reader = session.env().catalog_reader().read_guard();
-        reader
-            .get_schema_by_id(original.database_id, original.schema_id)?
-            .name()
-    };
 
     // Every refusal before anything is built.
-    let readers = list_readers(&session, &original)?;
-    let (table, graph, mut dependencies, resource_type) =
-        plan_view_shadow(&session, &original, &schema_name, &name, &new_query)?;
-    check_views(&session, &original, &table, &readers.views)?;
-    // The indexes are planned on the new catalog under the identity of the view, which the
-    // binder resolves by name.
-    let as_view = Arc::new(TableCatalog {
-        id: original.id,
-        name: original.name.clone(),
-        vnode_count: VnodeCount::set(original.vnode_count()),
-        ..table.clone()
-    });
-    let guard = TableOverrideGuard::new(&session, HashMap::from([(original.id, as_view.clone())]));
-    for index in &readers.indexes {
-        if let Err(e) = plan_index_shadow(
+    let descendance = find_descendance(&session, &original)?;
+    let mut to_replace = vec![];
+    for (position, view) in descendance.views.iter().enumerate() {
+        let (name, query) = if position == 0 {
+            (name.clone(), (*new_query).clone())
+        } else {
+            definition_of(view)?
+        };
+        to_replace.push(ToReplace {
+            original: if position == 0 {
+                original.clone()
+            } else {
+                view.clone()
+            },
+            schema_name: schema_name_of(&session, view)?,
+            name,
+            query,
+            indexes: descendance
+                .indexes
+                .get(&view.id)
+                .cloned()
+                .unwrap_or_default(),
+        });
+    }
+
+    // Each new definition planned on the new catalogs of what it reads, under their identity:
+    // the altered view first, then each downstream view after what it reads.
+    let mut overrides: HashMap<TableId, Arc<TableCatalog>> = HashMap::new();
+    for (position, view) in to_replace.iter().enumerate() {
+        let guard = TableOverrideGuard::new(&session, overrides.clone());
+        let planned = plan_view_shadow(
             &session,
-            &schema_name,
-            index,
-            as_view.clone(),
-            &shadow_name(&original.name),
-        ) {
-            return Err(not_supported(
-                "changing the output signature of a materialized view with this index",
-                format!(
-                    "the index \"{}\" cannot be built on the new definition: {e}. Drop it first.",
-                    index.name
-                ),
-            ));
+            &view.original,
+            &view.schema_name,
+            &view.name,
+            &view.query,
+        );
+        drop(guard);
+        let (table, _graph, dependencies, _) = match planned {
+            Ok(planned) => planned,
+            Err(e) if position == 0 => return Err(e),
+            Err(e) => {
+                return Err(not_supported(
+                    "changing the output signature of a materialized view that this materialized \
+                     view reads",
+                    format!(
+                        "the materialized view \"{}\" reads \"{}\", directly or not, and cannot \
+                         be planned again on the new definition: {e}. Alter or drop it first.",
+                        view.original.name, original.name
+                    ),
+                ));
+            }
+        };
+        if position > 0 {
+            // The definition is planned in this session: it must read the same relations as when
+            // it was created (another search path could resolve its names to other objects).
+            let read_before = relations_among(
+                descendance
+                    .reads
+                    .get(&view.original.id.as_object_id())
+                    .unwrap_or(&HashSet::new()),
+                &descendance.relations,
+            );
+            let read_now = relations_among(&dependencies, &descendance.relations);
+            if read_before != read_now {
+                return Err(not_supported(
+                    "rebuilding this materialized view in this session",
+                    format!(
+                        "the definition of \"{}\", downstream of \"{}\", resolves to other \
+                         relations in this session than when it was created (objects {:?} \
+                         instead of {:?}); set the search path it was created with, then retry",
+                        view.original.name, original.name, read_now, read_before
+                    ),
+                ));
+            }
+        }
+        overrides.insert(view.original.id, as_view(&view.original, &table));
+    }
+    check_views(
+        &session,
+        original.database_id,
+        &overrides,
+        &descendance.simple_views,
+        &descendance.reads,
+    )?;
+    let guard = TableOverrideGuard::new(&session, overrides.clone());
+    for view in &to_replace {
+        for index in &view.indexes {
+            if let Err(e) = plan_index_shadow(
+                &session,
+                &view.schema_name,
+                index,
+                overrides[&view.original.id].clone(),
+                &shadow_name(&view.original.name),
+            ) {
+                return Err(not_supported(
+                    "changing the output signature of a materialized view with this index",
+                    format!(
+                        "the index \"{}\" cannot be built on the new definition: {e}. Drop it \
+                         first.",
+                        index.name
+                    ),
+                ));
+            }
         }
     }
     drop(guard);
     tracing::info!(
         mv = %original.name,
-        indexes = readers.indexes.len(),
-        views = readers.views.len(),
+        downstream = to_replace.len() - 1,
+        indexes = to_replace.iter().map(|v| v.indexes.len()).sum::<usize>(),
+        views = descendance.simple_views.len(),
         "replacing a materialized view whose output signature changes:\n{plan_text}"
     );
 
-    // The new view. Its dependency on the view in place is the DDL lock of the alteration.
-    dependencies.insert(original.id.as_object_id());
+    // Built in the order of `to_replace`; on failure, the shadows built are dropped by the meta
+    // service, under the lock of the replacements.
+    let mut built: Vec<(Arc<TableCatalog>, ObjectId)> = vec![];
+    let result = build_and_replace(&session, &to_replace, &mut built).await;
+    let catalog_writer = session.catalog_writer()?;
+    match result {
+        Ok(()) => {
+            let indexes: usize = to_replace.iter().map(|v| v.indexes.len()).sum();
+            let mut rebuilt = vec![];
+            if to_replace.len() > 1 {
+                rebuilt.push(format!(
+                    "{} materialized view(s) downstream",
+                    to_replace.len() - 1
+                ));
+            }
+            if indexes > 0 {
+                rebuilt.push(format!("{indexes} index(es)"));
+            }
+            Ok(PgResponse::builder(StatementType::ALTER_MATERIALIZED_VIEW)
+                .notice(format!(
+                    "the output signature of \"{}\" changed: it was replaced by a new \
+                     materialized view with the same name and a new identifier{}",
+                    original.name,
+                    if rebuilt.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", and {} rebuilt", rebuilt.join(" and "))
+                    }
+                ))
+                .into())
+        }
+        Err(e) => {
+            if built.is_empty() {
+                // Nothing was built (the new view itself failed): the meta service dropped what
+                // it created.
+                return Err(e);
+            }
+            // Never decided from the local catalog, which may lag behind the meta service after
+            // a lost connection: once the replacement is committed, the shadows are the views,
+            // under the same identifiers. The meta service drops a shadow, with the shadows that
+            // depend on it, only if it is still the shadow of its view, serialized with the
+            // replacement. It drops them itself after a refusal; this covers the other failures.
+            let (root, root_shadow) = &built[0];
+            let detail = match catalog_writer
+                .drop_replacement_shadow(root.to_prost(), *root_shadow)
+                .await
+            {
+                Ok(()) => {
+                    // The shadows downstream read the new view and went with it; dropping them
+                    // again only covers a shadow that would not depend on it.
+                    for (view, shadow) in &built[1..] {
+                        if let Err(cleanup) = catalog_writer
+                            .drop_replacement_shadow(view.to_prost(), *shadow)
+                            .await
+                        {
+                            tracing::debug!(
+                                error = %cleanup,
+                                view = %view.name,
+                                "no shadow left downstream of a failed replacement"
+                            );
+                        }
+                    }
+                    format!(
+                        "The shadows were dropped; \"{}\" is unchanged.",
+                        original.name
+                    )
+                }
+                Err(cleanup) => {
+                    tracing::info!(
+                        error = %cleanup,
+                        shadow = %root_shadow,
+                        "the shadow of a failed replacement was not dropped by the frontend"
+                    );
+                    format!("{cleanup}")
+                }
+            };
+            Err(not_supported(
+                "replacing the materialized view by its new definition",
+                format!("{e}\n{detail}"),
+            ))
+        }
+    }
+}
+
+/// Creates the materialized view `table` with `graph`, for the replacement.
+async fn create_shadow_view(
+    session: &Arc<SessionImpl>,
+    original: &TableCatalog,
+    table: TableCatalog,
+    graph: PbStreamFragmentGraph,
+    dependencies: HashSet<ObjectId>,
+    resource_type: streaming_job_resource_type::ResourceType,
+) -> Result<Arc<TableCatalog>> {
     let shadow = shadow_name(&original.name);
     {
         let _job_guard =
@@ -547,128 +936,108 @@ pub(super) async fn handle_alter_mv_by_replacement(
                 false,
                 None,
             ),
-            &session,
+            session,
             "ALTER MATERIALIZED VIEW (replacement, new view)",
             LongRunningNotificationAction::MonitorBackfillJob,
         )
         .await?;
     }
-    let shadow_table = find_shadow(&session, &original)?.ok_or_else(|| {
-        ErrorCode::InternalError(format!("\"{shadow}\" not found after creation"))
-    })?;
-
-    let result = build_indexes_and_replace(
-        &session,
-        &original,
-        &shadow_table,
-        &schema_name,
-        &readers.indexes,
-    )
-    .await;
-    let catalog_writer = session.catalog_writer()?;
-    match result {
-        Ok(()) => Ok(PgResponse::builder(StatementType::ALTER_MATERIALIZED_VIEW)
-            .notice(format!(
-                "the output signature of \"{}\" changed: it was replaced by a new materialized \
-                 view with the same name and a new identifier{}",
-                original.name,
-                if readers.indexes.is_empty() {
-                    String::new()
-                } else {
-                    format!(", and its {} index(es) rebuilt", readers.indexes.len())
-                }
-            ))
-            .into()),
-        Err(e) => {
-            // Never decided from the local catalog, which may lag behind the meta service after
-            // a lost connection: once the replacement is committed, the shadow is the view, under
-            // the same identifier. The meta service drops the shadow, and the shadows of the
-            // indexes with it, only if it is still the shadow of the view, serialized with the
-            // replacement. It drops it itself after a refusal; this covers the other failures.
-            let detail = match catalog_writer
-                .drop_replacement_shadow(original.to_prost(), shadow_table.id.as_object_id())
-                .await
-            {
-                Ok(()) => format!(
-                    "The shadows were dropped; \"{}\" is unchanged.",
-                    original.name
-                ),
-                Err(cleanup) => {
-                    tracing::info!(
-                        error = %cleanup,
-                        shadow = %shadow,
-                        "the shadow of a failed replacement was not dropped by the frontend"
-                    );
-                    format!("{cleanup}")
-                }
-            };
-            Err(not_supported(
-                "replacing the materialized view by its new definition",
-                format!("{e}\n{detail}"),
-            ))
-        }
-    }
+    find_shadow(session, original)?.ok_or_else(|| {
+        ErrorCode::InternalError(format!("\"{shadow}\" not found after creation")).into()
+    })
 }
 
-/// Builds the shadow of each index on the new view `shadow_table`, then asks the meta service
-/// to replace the view and its indexes by their shadows.
-async fn build_indexes_and_replace(
+/// Builds the new materialized views in order, each planned on the new views it reads, then the
+/// shadow of each index on them, then asks the meta service to replace every object by its
+/// shadow in one catalog transaction. `built` receives each new view as soon as it exists.
+async fn build_and_replace(
     session: &Arc<SessionImpl>,
-    original: &TableCatalog,
-    shadow_table: &Arc<TableCatalog>,
-    schema_name: &str,
-    indexes: &[Arc<IndexCatalog>],
+    to_replace: &[ToReplace],
+    built: &mut Vec<(Arc<TableCatalog>, ObjectId)>,
 ) -> Result<()> {
     let catalog_writer = session.catalog_writer()?;
-    let mut replacements = vec![(original.id.as_object_id(), shadow_table.id.as_object_id())];
-    for index in indexes {
-        let (graph, index_table, pb_index) = plan_index_shadow(
+    // The binder resolves each replaced view to its new view.
+    let mut shadows: HashMap<TableId, Arc<TableCatalog>> = HashMap::new();
+    let mut replacements = vec![];
+    for view in to_replace {
+        let guard = TableOverrideGuard::new(session, shadows.clone());
+        let planned = plan_view_shadow(
             session,
-            schema_name,
-            index,
-            shadow_table.clone(),
-            &shadow_table.name,
-        )?;
-        let index_shadow = pb_index.name.clone();
-        {
-            let _job_guard = session.env().creating_streaming_job_tracker().guard(
-                CreatingStreamingJobInfo::new(
-                    session.session_id(),
-                    pb_index.database_id,
-                    pb_index.schema_id,
-                    index_shadow.clone(),
-                ),
-            );
-            execute_with_long_running_notification(
-                catalog_writer.create_index(
-                    pb_index,
-                    index_table.to_prost(),
-                    graph,
-                    streaming_job_resource_type::ResourceType::Regular(true),
-                    false,
-                ),
-                session,
-                "ALTER MATERIALIZED VIEW (replacement, index)",
-                LongRunningNotificationAction::MonitorBackfillJob,
-            )
-            .await?;
-        }
-        let new_index = {
-            let reader = session.env().catalog_reader().read_guard();
-            reader
-                .get_schema_by_id(original.database_id, original.schema_id)?
-                .get_any_indexes_by_table_id(shadow_table.id)
-                .into_iter()
-                .find(|i| i.name == index_shadow)
-                .ok_or_else(|| {
-                    ErrorCode::InternalError(format!(
-                        "index \"{index_shadow}\" not found after creation"
-                    ))
-                })?
-        };
-        replacements.push((index.id.as_object_id(), new_index.id.as_object_id()));
+            &view.original,
+            &view.schema_name,
+            &view.name,
+            &view.query,
+        );
+        drop(guard);
+        let (table, graph, mut dependencies, resource_type) = planned?;
+        // Its dependency on the view in place is the DDL lock of the alteration.
+        dependencies.insert(view.original.id.as_object_id());
+        let shadow = create_shadow_view(
+            session,
+            &view.original,
+            table,
+            graph,
+            dependencies,
+            resource_type,
+        )
+        .await?;
+        built.push((view.original.clone(), shadow.id.as_object_id()));
+        replacements.push((view.original.id.as_object_id(), shadow.id.as_object_id()));
+        shadows.insert(view.original.id, shadow);
     }
 
+    for view in to_replace {
+        let shadow_table = &shadows[&view.original.id];
+        for index in &view.indexes {
+            let (graph, index_table, pb_index) = plan_index_shadow(
+                session,
+                &view.schema_name,
+                index,
+                shadow_table.clone(),
+                &shadow_table.name,
+            )?;
+            let index_shadow = pb_index.name.clone();
+            {
+                let _job_guard = session.env().creating_streaming_job_tracker().guard(
+                    CreatingStreamingJobInfo::new(
+                        session.session_id(),
+                        pb_index.database_id,
+                        pb_index.schema_id,
+                        index_shadow.clone(),
+                    ),
+                );
+                execute_with_long_running_notification(
+                    catalog_writer.create_index(
+                        pb_index,
+                        index_table.to_prost(),
+                        graph,
+                        streaming_job_resource_type::ResourceType::Regular(true),
+                        false,
+                    ),
+                    session,
+                    "ALTER MATERIALIZED VIEW (replacement, index)",
+                    LongRunningNotificationAction::MonitorBackfillJob,
+                )
+                .await?;
+            }
+            let new_index = {
+                let reader = session.env().catalog_reader().read_guard();
+                reader
+                    .get_schema_by_id(view.original.database_id, view.original.schema_id)?
+                    .get_any_indexes_by_table_id(shadow_table.id)
+                    .into_iter()
+                    .find(|i| i.name == index_shadow)
+                    .ok_or_else(|| {
+                        ErrorCode::InternalError(format!(
+                            "index \"{index_shadow}\" not found after creation"
+                        ))
+                    })?
+            };
+            replacements.push((index.id.as_object_id(), new_index.id.as_object_id()));
+        }
+    }
+
+    let original = &to_replace[0].original;
     let test_failure = session.config().alter_in_place_test_failure();
     execute_with_long_running_notification(
         catalog_writer.replace_materialized_view_in_place(
@@ -766,6 +1135,99 @@ mod tests {
             .filter(|id| *id >= USER_COLUMN_ID_OFFSET)
             .collect();
         assert_eq!(in_graph, vec![1, 6, 7]);
+    }
+
+    fn graph(edges: &[(u32, u32)]) -> HashMap<ObjectId, BTreeSet<ObjectId>> {
+        // (read, reader)
+        let mut readers_of: HashMap<ObjectId, BTreeSet<ObjectId>> = HashMap::new();
+        for (read, reader) in edges {
+            readers_of
+                .entry(ObjectId::new(*read))
+                .or_default()
+                .insert(ObjectId::new(*reader));
+        }
+        readers_of
+    }
+
+    fn ids(values: &[u32]) -> Vec<ObjectId> {
+        values.iter().map(|v| ObjectId::new(*v)).collect()
+    }
+
+    /// Kinds by id range: 1-99 materialized views, 100-199 simple views, 200-299 indexes,
+    /// 300 and above refused.
+    fn kind(oid: ObjectId) -> ReaderKind {
+        match oid.as_raw_id() {
+            0..100 => ReaderKind::MaterializedView,
+            100..200 => ReaderKind::SimpleView,
+            200..300 => ReaderKind::Index,
+            other => ReaderKind::Refused(format!("sink {other}")),
+        }
+    }
+
+    #[test]
+    fn test_descendance_chain_and_diamond() {
+        // 1 → 2 → 3, and 4 reads 1 and 3 (diamond), 5 reads 1 through the view 100 (and
+        // directly, as the binder records), 101 reads 3, index 200 on 2.
+        let readers_of = graph(&[
+            (1, 2),
+            (2, 3),
+            (1, 4),
+            (3, 4),
+            (1, 100),
+            (100, 5),
+            (1, 5),
+            (3, 101),
+            (2, 200),
+        ]);
+        let found = descendance_ids(ObjectId::new(1), &readers_of, kind);
+        assert_eq!(found.refused, Vec::<String>::new());
+        assert_eq!(found.indexes, ids(&[200]));
+        assert_eq!(found.simple_views, ids(&[100, 101]));
+        // Each view after everything it reads; the altered view first.
+        let position = |v: u32| {
+            found
+                .views
+                .iter()
+                .position(|o| *o == ObjectId::new(v))
+                .unwrap()
+        };
+        assert_eq!(found.views.len(), 5);
+        assert_eq!(position(1), 0);
+        assert!(position(2) < position(3));
+        assert!(position(3) < position(4));
+        assert!(position(1) < position(5));
+    }
+
+    #[test]
+    fn test_descendance_view_only_path() {
+        // 5 reads 1 only through the simple view 100: it is still rebuilt, after the view.
+        let readers_of = graph(&[(1, 100), (100, 5)]);
+        let found = descendance_ids(ObjectId::new(1), &readers_of, kind);
+        assert_eq!(found.views, ids(&[1, 5]));
+        assert_eq!(found.simple_views, ids(&[100]));
+    }
+
+    #[test]
+    fn test_descendance_refused() {
+        // A sink on a downstream view, and one on a simple view: both named, sorted, once.
+        let readers_of = graph(&[(1, 2), (2, 301), (1, 100), (100, 300), (2, 300)]);
+        let found = descendance_ids(ObjectId::new(1), &readers_of, kind);
+        assert_eq!(
+            found.refused,
+            vec!["sink 300".to_owned(), "sink 301".to_owned()]
+        );
+        // Nothing reached through a refused object.
+        let readers_of = graph(&[(1, 300), (300, 2)]);
+        let found = descendance_ids(ObjectId::new(1), &readers_of, kind);
+        assert_eq!(found.views, ids(&[1]));
+        assert_eq!(found.refused, vec!["sink 300".to_owned()]);
+    }
+
+    #[test]
+    fn test_descendance_alone() {
+        let found = descendance_ids(ObjectId::new(7), &HashMap::new(), kind);
+        assert_eq!(found.views, ids(&[7]));
+        assert!(found.simple_views.is_empty() && found.indexes.is_empty());
     }
 
     #[test]
