@@ -128,6 +128,8 @@ where
             Info::HummockStats(_) => true,
             Info::Recovery(_) => true,
             Info::ClusterResource(_) => true,
+            // It carries the whole list, sent in order: the last one applied is the latest.
+            Info::CdcSlots(_) => true,
             Info::StreamingWorkerSlotMapping(_) => {
                 notification.version
                     > info

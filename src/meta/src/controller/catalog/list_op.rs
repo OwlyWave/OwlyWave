@@ -15,7 +15,9 @@
 use risingwave_common::catalog::FragmentTypeMask;
 use risingwave_common::id::JobId;
 use risingwave_meta_model::refresh_job::{self, RefreshState};
-use risingwave_pb::meta::ObjectDependency as PbObjectDependency;
+use risingwave_meta_model::{Property, SecretRef};
+use risingwave_pb::meta::{ObjectDependency as PbObjectDependency, PbCdcSlots};
+use sea_orm::QueryOrder;
 use sea_orm::prelude::DateTime;
 
 use super::*;
@@ -244,6 +246,36 @@ impl CatalogController {
                 ObjectModel(table, obj.unwrap(), streaming_job).into()
             })
             .collect())
+    }
+
+    /// The replication slots of the Postgres CDC sources of the catalog, shared or not, whatever
+    /// the state of their jobs (see `cdc_slot_of_source`), ordered by source.
+    pub async fn list_cdc_slots(&self) -> MetaResult<PbCdcSlots> {
+        let inner = self.inner.read().await;
+        let sources: Vec<(SourceId, Property, Option<SecretRef>)> = Source::find()
+            .select_only()
+            .columns([
+                source::Column::SourceId,
+                source::Column::WithProperties,
+                source::Column::SecretRef,
+            ])
+            .order_by_asc(source::Column::SourceId)
+            .into_tuple()
+            .all(&inner.db)
+            .await?;
+        let slots = sources
+            .into_iter()
+            .filter_map(|(source_id, properties, secret_refs)| {
+                risingwave_connector::sink::postgres_wal_retention::cdc_slot_of_source(
+                    source_id.as_raw_id(),
+                    &properties.into_inner(),
+                    &secret_refs
+                        .map(|refs| refs.to_protobuf())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        Ok(PbCdcSlots { slots })
     }
 
     pub async fn list_sources(&self) -> MetaResult<Vec<PbSource>> {

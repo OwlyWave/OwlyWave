@@ -1,0 +1,168 @@
+# The limit of retained WAL of Postgres sinks in a cluster: the slot of a Postgres CDC source holds
+# a decoupled Postgres sink that runs on another compute node than the source. The meta node sends
+# the slots of the CDC sources of the catalog to every compute node, the readers of the sources
+# play no part.
+#
+# Needs the cluster of the profile `selbar-on-2cn` of `scripts/selective_barriers` (on branch
+# fork/ci-validation): a compute node in the default resource group with its metrics on port 1222,
+# which runs the CDC source, and one in the resource group `wal_sinks` with its metrics on port
+# 1223, which runs the sink. Needs a Postgres server (13 or later) with `wal_level = logical` on
+# localhost, reachable with the PG* environment variables, whose user is a superuser (CREATE
+# DATABASE, replication slots, CHECKPOINT, ALTER SYSTEM: the test changes
+# `max_slot_wal_keep_size`, `postgres_wal_retention_cluster_restart.slt` resets it), and `curl`.
+#
+# The cluster is then restarted, and `postgres_wal_retention_cluster_restart.slt` goes on with the
+# same objects.
+
+control substitution on
+
+statement ok
+drop sink if exists wc_sink;
+
+statement ok
+drop table if exists wc_src;
+
+statement ok
+drop table if exists wc_captured;
+
+statement ok
+drop source if exists wc_cdc;
+
+statement ok
+drop secret if exists wc_password;
+
+system ok retry 10 backoff 2s
+PGDATABASE=postgres psql -tAc "SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots WHERE slot_name = 'sink_wal_cluster_rw' AND NOT active; SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'sink_wal_cluster_rw'" | tail -1
+----
+0
+
+
+system ok
+PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS sink_wal_cluster WITH (FORCE)"
+
+# A limit of 1GB per slot: 95 % of it is above the threshold of the sink, which applies.
+system ok
+PGDATABASE=postgres psql -qc "ALTER SYSTEM SET max_slot_wal_keep_size = '1GB'" -c "SELECT pg_reload_conf()"
+
+system ok
+PGDATABASE=postgres psql -c "CREATE DATABASE sink_wal_cluster"
+
+system ok
+PGDATABASE=sink_wal_cluster psql -c "CREATE TABLE target (id INT PRIMARY KEY, v INT); CREATE TABLE captured (id INT PRIMARY KEY, v INT); INSERT INTO captured VALUES (1, 0); CREATE TABLE filler (b TEXT);"
+
+# Two compute nodes, one per resource group.
+query T
+SELECT string_agg(resource_group, ',' ORDER BY resource_group) FROM rw_worker_nodes WHERE type = 'WORKER_TYPE_COMPUTE_NODE';
+----
+default,wal_sinks
+
+# The password of the source is a secret: the compute nodes resolve it with their own copy of the
+# secrets (the server of the tests trusts its local connections, any password works).
+statement ok
+CREATE SECRET wc_password WITH (backend = 'meta') AS 'not-needed';
+
+# The CDC source and its table run in the default resource group. Its heartbeat is pushed out
+# of the test: a heartbeat moves the slot to the end of the WAL, and one that falls between the
+# start of a hold and the checks below would end the hold (the default heartbeat interval can be
+# as short as 60 s). Only the changes of the captured table move the slot here.
+statement ok
+CREATE SOURCE wc_cdc WITH (
+    connector = 'postgres-cdc', hostname = '127.0.0.1', port = '${PGPORT:5432}',
+    username = '${PGUSER:postgres}', password = secret wc_password, database.name = 'sink_wal_cluster',
+    schema.name = 'public', slot.name = 'sink_wal_cluster_rw', publication.name = 'sink_wal_cluster_pub',
+    debezium.heartbeat.interval.ms = '3600000'
+);
+
+statement ok
+CREATE TABLE wc_captured (id INT PRIMARY KEY, v INT) FROM wc_cdc TABLE 'public.captured';
+
+query I retry 30 backoff 1s
+SELECT count(*) FROM wc_captured;
+----
+1
+
+statement ok
+CREATE TABLE wc_src (id INT PRIMARY KEY, v INT);
+
+statement ok
+CREATE SINK wc_sink FROM wc_src WITH (
+    connector = 'postgres', host = '${PGHOST:localhost}', port = '${PGPORT:5432}',
+    user = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database = 'sink_wal_cluster',
+    table = 'target', type = 'upsert', primary_key = 'id',
+    wal_retention.max_bytes = '16MB', wal_retention.resume_bytes = '1MB',
+    wal_retention.poll_interval = '200ms'
+);
+
+# The sink moves to the other compute node.
+statement ok
+ALTER SINK wc_sink SET resource_group = 'wal_sinks';
+
+query T retry 30 backoff 1s
+SELECT string_agg(DISTINCT w.resource_group, ',') FROM rw_actors a JOIN rw_fragments f ON a.fragment_id = f.fragment_id JOIN rw_worker_nodes w ON a.worker_id = w.id JOIN rw_sinks s ON f.table_id = s.id WHERE s.name = 'wc_sink';
+----
+wal_sinks
+
+query T
+SELECT string_agg(DISTINCT w.resource_group, ',') FROM rw_actors a JOIN rw_fragments f ON a.fragment_id = f.fragment_id JOIN rw_worker_nodes w ON a.worker_id = w.id JOIN rw_sources s ON f.table_id = s.id WHERE s.name = 'wc_cdc';
+----
+default
+
+statement ok
+INSERT INTO wc_src SELECT i, i * 10 FROM generate_series(1, 100) AS s(i);
+
+statement ok
+FLUSH;
+
+system ok retry 30 backoff 1s
+PGDATABASE=sink_wal_cluster psql -tAc "SELECT count(*) FROM target"
+----
+100
+
+
+# The compute node of the sink counts the slot of the source, which runs on the other one.
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1223/metrics | grep '^postgres_sink_wal_retention_slots{' | grep 'sink_wal_cluster"' | cut -d' ' -f2
+----
+1
+
+
+# 25MB of writes to a table that the source does not capture: its slot does not move (no
+# heartbeat during the test), the sink holds.
+system ok
+PGDATABASE=sink_wal_cluster psql -c "INSERT INTO filler SELECT repeat(md5(i::text), 32) FROM generate_series(1, 25000) AS s(i)"
+
+system ok retry 30 backoff 1s
+curl -sf http://127.0.0.1:1223/metrics | grep '^postgres_sink_wal_retention_held{' | grep 'sink_wal_cluster"' | cut -d' ' -f2
+----
+1
+
+
+statement ok
+INSERT INTO wc_src SELECT i, i * 10 FROM generate_series(101, 150) AS s(i);
+
+# The barriers go on while the sink is held.
+statement ok
+FLUSH;
+
+system ok
+sleep 3
+
+system ok
+PGDATABASE=sink_wal_cluster psql -tAc "SELECT count(*) FROM target"
+----
+100
+
+
+# A change of the captured table moves the slot of the source (its position is confirmed after a
+# checkpoint of RisingWave and the next offset flush of the CDC engine; a CHECKPOINT of Postgres
+# lets the restart position follow): the sink writes again.
+system ok retry 90 backoff 2s
+PGDATABASE=sink_wal_cluster psql -qc "UPDATE captured SET v = v + 1; CHECKPOINT;" && curl -sf http://127.0.0.1:1223/metrics | grep '^postgres_sink_wal_retention_held{' | grep 'sink_wal_cluster"' | cut -d' ' -f2
+----
+0
+
+
+system ok retry 60 backoff 1s
+PGDATABASE=sink_wal_cluster psql -tAc "SELECT count(*) || '/' || count(*) FILTER (WHERE v = id * 10) FROM target"
+----
+150/150
