@@ -211,6 +211,10 @@ pub(super) struct GlobalBarrierWorkerContextImpl {
     pub(super) iceberg_pk_index_sink_manager: IcebergPkIndexSinkManager,
 
     pub(super) iceberg_compaction_manager: IcebergCompactionManagerRef,
+
+    /// Fork: whether the first global recovery since the meta service started has yet to drop
+    /// the shadows of in-place alterations left without intent by the previous meta service.
+    pub(super) abandon_alter_in_place_shadows: std::sync::atomic::AtomicBool,
 }
 
 impl GlobalBarrierWorkerContextImpl {
@@ -244,6 +248,7 @@ impl GlobalBarrierWorkerContextImpl {
             sink_manager,
             iceberg_pk_index_sink_manager,
             iceberg_compaction_manager,
+            abandon_alter_in_place_shadows: std::sync::atomic::AtomicBool::new(true),
         }
     }
 

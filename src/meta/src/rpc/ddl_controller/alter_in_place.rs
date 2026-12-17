@@ -75,7 +75,7 @@ use crate::barrier::{
 };
 use crate::controller::alter_in_place::{
     AlterInPlaceCatalogCut, AlterInPlaceCatalogSwitch, SHADOW_NAME_SUFFIX,
-    commit_alter_in_place_switch, test_hide_staging_table,
+    commit_alter_in_place_switch, test_hide_staging_table, test_pause_at,
 };
 use crate::controller::id::IdCategory;
 use crate::manager::{IGNORED_NOTIFICATION_VERSION, NotificationVersion};
@@ -573,6 +573,7 @@ impl DdlController {
     ) -> MetaResult<NotificationVersion> {
         let catalog = &self.metadata_manager.catalog_controller;
         let view_job_id = view.id.as_job_id();
+        test_pause_at("alter_in_place_before_switch").await;
         // No reschedule may change the actors between the planning and the barriers.
         let _reschedule_guard = self.stream_manager.reschedule_lock_write_guard().await;
         let PlannedSwitch {
@@ -592,6 +593,7 @@ impl DdlController {
         let producer_fragment = catalog_switch.producer_fragment();
         let database_id = catalog.get_object_database_id(view_job_id).await?;
         catalog.begin_alter_in_place_switch(&catalog_switch).await?;
+        test_pause_at("alter_in_place_before_install").await;
         if test_failure == TestFailure::HangBeforeInstall {
             tracing::warn!("simulated hang before the install barrier of a switch-over");
             return std::future::pending().await;
@@ -669,6 +671,7 @@ impl DdlController {
             }
             // Both barriers are committed: commit the catalog.
             Ok(()) => {
+                test_pause_at("alter_in_place_before_catalog_commit").await;
                 match test_failure {
                     TestFailure::BeforeCatalogCommit => {
                         tracing::warn!(
