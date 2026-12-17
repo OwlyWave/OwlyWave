@@ -67,6 +67,9 @@ pub(super) fn canonicalize(node: &StreamNode, embed_inputs: bool) -> CanonicalOp
     // Collect and clear the tables. The table of a `Materialize` node is only filled in the
     // fragments in place and in the new graph after the job table is injected.
     let mut tables = Vec::new();
+    // A temporal filter forgets the left rows below the watermark of its bound: its left table
+    // is not a complete copy of its left input, although its catalog has no cleaning column.
+    let temporal_filter = is_temporal_filter(&node);
     let has_mv_table = matches!(
         node.node_body.as_ref(),
         Some(NodeBody::Materialize(m)) if m.table.is_some()
@@ -76,7 +79,7 @@ pub(super) fn canonicalize(node: &StreamNode, embed_inputs: bool) -> CanonicalOp
             role: role.to_owned(),
             id: table.id.as_raw_id(),
             format: canonical_table(table, role == MATERIALIZE_ROLE).encode_to_vec(),
-            cleaned: is_cleaned(table),
+            cleaned: is_cleaned(table) || (temporal_filter && role == TEMPORAL_FILTER_LEFT_ROLE),
             table: table.clone(),
         });
         *table = PbTable::default();
@@ -139,6 +142,11 @@ fn normalize_body(node: &mut StreamNode) {
                 // Upstream table catalog captured at planning time.
                 *t = canonical_table(t, true);
             }
+        }
+        Some(NodeBody::Now(n)) => {
+            // Filled by the meta service for a job created with snapshot backfill: it only
+            // replaces the fake epochs of the snapshot phase.
+            n.snapshot_backfill_epoch = None;
         }
         Some(NodeBody::HashAgg(a)) => {
             // Tables already collected in key order; the map has no stable encoding order.
@@ -204,8 +212,31 @@ pub(super) fn is_cleaned(table: &PbTable) -> bool {
     deprecated || !table.clean_watermark_indices.is_empty() || table.retention_seconds.is_some()
 }
 
+/// Role of the left table of a dynamic filter, as named by the table visitor.
+pub(super) const TEMPORAL_FILTER_LEFT_ROLE: &str = "DynamicFilterLeft";
+
+/// Whether the operator is a temporal filter candidate: a dynamic filter whose bound carries a
+/// watermark, so that it forgets its left rows below that watermark (`ts > now() - X`, rows
+/// leave the window) or passes them through without storing them (`ts < now()`, rows enter the
+/// window later). Whether the bound comes from `now()` is checked on the graph.
+pub(super) fn is_temporal_filter(node: &StreamNode) -> bool {
+    matches!(node.node_body.as_ref(), Some(NodeBody::DynamicFilter(f)) if f.cleaned_by_watermark)
+}
+
+/// Whether the operator is a `Now` that emits the barrier time (`now()`), as opposed to one that
+/// generates a series of timestamps (`generate_series(start, now(), step)`).
+pub(super) fn is_now_of_barrier_time(node: &StreamNode) -> bool {
+    matches!(
+        node.node_body.as_ref(),
+        Some(NodeBody::Now(now))
+            if !matches!(now.mode, Some(risingwave_pb::stream_plan::now_node::Mode::GenerateSeries(_)))
+    )
+}
+
 /// Whether the operator emits on window close, cleans its state by watermark or depends on the
-/// processing time, so that a recomputation would not see the same history.
+/// processing time, so that a recomputation would not see the same history. In the recomputed
+/// zone, a temporal filter and the `Now` that drives it are accepted anyway (see
+/// `propagate::zone_refusal`).
 pub(super) fn is_time_dependent(node: &StreamNode) -> bool {
     match node.node_body.as_ref() {
         Some(

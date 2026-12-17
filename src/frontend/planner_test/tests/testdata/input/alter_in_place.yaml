@@ -70,13 +70,32 @@
     explain alter materialized view mv as select k, sum(a) as sa, count(*) as n from t group by k;
   expected_outputs:
     - explain_output
-- name: refused, temporal filter in the recomputed zone
+- name: temporal filter in the recomputed zone, its bound changes
   sql: |
     create table t (k int, ts timestamptz);
     create materialized view mv as
       select k, count(*) as n from t where ts > now() - interval '1 hour' and k > 0 group by k;
     explain alter materialized view mv as
       select k, count(*) as n from t where ts > now() - interval '2 hour' and k > 0 group by k;
+  expected_outputs:
+    - explain_output
+- name: temporal filter letting rows in later, a filter below it changes
+  sql: |
+    create table t (k int, v int, ts timestamptz);
+    create materialized view mv as
+      select k, v, ts from t where ts + interval '1 minute' < now() and v > 0;
+    explain alter materialized view mv as
+      select k, v, ts from t where ts + interval '1 minute' < now() and v > 10;
+  expected_outputs:
+    - explain_output
+- name: refused, now() generating a series in the recomputed zone
+  sql: |
+    create materialized view mv as
+      select count(*) as n, max(ts) as last_ts from generate_series('2024-01-01 00:00:00+00:00'::timestamptz, now(), interval '1 hour') as s(ts)
+      where ts > '2024-01-02 00:00:00+00:00'::timestamptz;
+    explain alter materialized view mv as
+      select count(*) as n, max(ts) as last_ts from generate_series('2024-01-01 00:00:00+00:00'::timestamptz, now(), interval '1 hour') as s(ts)
+      where ts > '2024-01-03 00:00:00+00:00'::timestamptz;
   expected_outputs:
     - explain_output
 - name: not a materialized view
