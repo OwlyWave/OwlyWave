@@ -1737,7 +1737,7 @@ pub struct SessionConfig {
 }
 
 /// Values of the session variable `alter_in_place_test_failure`, the empty string included.
-pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 9] = [
+pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 10] = [
     "",
     "before_install",
     "hang_before_install",
