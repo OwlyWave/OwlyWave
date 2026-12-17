@@ -338,3 +338,93 @@
     create table t (k int, a int);
     explain alter materialized view t as select k, a from t;
   planner_error: 'Invalid input syntax: "t" is not a materialized view or cannot be altered'
+- name: filters change on both sides of a join, two high cuts into the join
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, b int);
+    create materialized view mv as
+      select l.k, l.a, r.b from (select k, a from t1 where a > 100) l
+      join (select k, b from t2 where b > 100) r on l.k = r.k;
+    explain alter materialized view mv as
+      select l.k, l.a, r.b from (select k, a from t1 where a > 200) l
+      join (select k, b from t2 where b > 300) r on l.k = r.k;
+  explain_output: |
+    In-place alteration: supported
+    Fragments:
+      f0: kept as fragment 6000, absorbs the diff
+      f1: kept as fragment 6001, absorbs the diff
+      f2: recomputed, replaces fragment 6002
+      f3: recomputed, replaces fragment 6003
+    Fragments in place replaced: 6002, 6003
+    Recomputed zone:
+      StreamScan@f2/0: unchanged, rebuilt for Filter@f2 (output not stored)
+      Filter@f2: operator changed
+      StreamScan@f3/0: unchanged, rebuilt for Filter@f3 (output not stored)
+      Filter@f3: operator changed
+    Low cuts:
+      StreamScan@f2/0 backfills table 4
+      StreamScan@f3/0 backfills table 5
+    High cuts:
+      HashJoin@f1 input 0 from Filter@f2: diff against consumer state table 6500 (HashJoinLeft)
+      HashJoin@f1 input 1 from Filter@f3: diff against consumer state table 6502 (HashJoinRight)
+    Reused state tables:
+      HashJoin@f1 HashJoinLeft: table 6500 kept in place
+      HashJoin@f1 HashJoinDegreeLeft: table 6501 kept in place
+      HashJoin@f1 HashJoinRight: table 6502 kept in place
+      HashJoin@f1 HashJoinDegreeRight: table 6503 kept in place
+      Materialize@f0 Materialize: table 6 kept in place
+- name: a filtered subquery read by two joins changes, two high cuts from one producer
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, b int);
+    create table t3 (k int, c int);
+    create materialized view mv as
+      with f as (select k, a from t1 where a > 100)
+      select x.k, x.b, y.c from
+        (select f.k, f.a, t2.b from f join t2 on f.k = t2.k) x
+        join (select f.k, f.a, t3.c from f join t3 on f.k = t3.k) y on x.b = y.c;
+    explain alter materialized view mv as
+      with f as (select k, a from t1 where a > 200)
+      select x.k, x.b, y.c from
+        (select f.k, f.a, t2.b from f join t2 on f.k = t2.k) x
+        join (select f.k, f.a, t3.c from f join t3 on f.k = t3.k) y on x.b = y.c;
+  explain_output: |
+    In-place alteration: supported
+    Fragments:
+      f0: kept as fragment 7000, absorbs the diff
+      f1: kept as fragment 7001, absorbs the diff
+      f2: kept as fragment 7002, absorbs the diff
+      f3: recomputed, replaces fragment 7003
+      f4: recomputed, replaces fragment 7004
+      f5: kept as fragment 7005
+      f6: kept as fragment 7006, absorbs the diff
+      f7: recomputed, replaces fragment 7007
+      f8: kept as fragment 7008
+    Fragments in place replaced: 7003, 7004, 7007
+    Recomputed zone:
+      StreamScan@f4/0/0: unchanged, rebuilt for Filter@f4/0 (output not stored)
+      Filter@f4/0: operator changed
+      Project@f4: input 0: stream not stored
+      NoOp@f3: input 0: stream not stored
+      NoOp@f7: input 0: stream not stored
+    Low cuts:
+      StreamScan@f4/0/0 backfills table 4
+    High cuts:
+      HashJoin@f2 input 0 from NoOp@f3: diff against consumer state table 7504 (HashJoinLeft)
+      HashJoin@f6 input 0 from NoOp@f7: diff against consumer state table 7510 (HashJoinLeft)
+    Reused state tables:
+      StreamScan@f5 StreamScan: table 7509 kept in place
+      HashJoin@f2 HashJoinLeft: table 7504 kept in place
+      HashJoin@f2 HashJoinDegreeLeft: table 7505 kept in place
+      HashJoin@f2 HashJoinRight: table 7506 kept in place
+      HashJoin@f2 HashJoinDegreeRight: table 7507 kept in place
+      StreamScan@f8 StreamScan: table 7514 kept in place
+      HashJoin@f6 HashJoinLeft: table 7510 kept in place
+      HashJoin@f6 HashJoinDegreeLeft: table 7511 kept in place
+      HashJoin@f6 HashJoinRight: table 7512 kept in place
+      HashJoin@f6 HashJoinDegreeRight: table 7513 kept in place
+      HashJoin@f1 HashJoinLeft: table 7500 kept in place
+      HashJoin@f1 HashJoinDegreeLeft: table 7501 kept in place
+      HashJoin@f1 HashJoinRight: table 7502 kept in place
+      HashJoin@f1 HashJoinDegreeRight: table 7503 kept in place
+      Materialize@f0 Materialize: table 7 kept in place
