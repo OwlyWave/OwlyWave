@@ -3,7 +3,7 @@
 # database reads the table of the view through its change log in Hummock (cross-database
 # snapshot backfill, which needs a subscription on the view), without any fragment edge:
 # - the switch-over finds it all the same: its operators must pass the checks of the downstream
-#   (a temporal filter is refused, with the reason), and it is never held by the switch-over;
+#   (a temporal join is refused, with the reason), and it is never held by the switch-over;
 # - once the switch epoch is committed, it reads the diff from the change log like any epoch, in
 #   the epochs of its own database: it ends up holding what a reader created afresh holds;
 # - while the shadow exists, a new reader in another database is refused, like any new reader;
@@ -58,9 +58,15 @@ create materialized view xdb_r as select k, n, sa from aip_xdb1.public.xdb_mv;
 statement ok
 create materialized view xdb_r_agg as select count(*) as c, sum(n) as sn, sum(sa) as ssa from aip_xdb1.public.xdb_mv;
 
-# A reader of another database with a temporal filter: it cleans its state by time.
+# A reader of another database with a temporal join: it keeps the changes of an epoch in memory.
 statement ok
-create materialized view xdb_r_now as select k, a from aip_xdb1.public.xdb_mv3 where ts > now() - interval '100 years';
+create table xdb_dim (k int primary key, v int);
+
+statement ok
+insert into xdb_dim select x, x * 10 from generate_series(0, 9) t(x);
+
+statement ok
+create materialized view xdb_r_tj as select m.k, m.a, d.v from aip_xdb1.public.xdb_mv3 m join xdb_dim for system_time as of proctime() d on m.k = d.k;
 
 ######## A reader of another database that cannot absorb the diff: refused, with the reason.
 
@@ -70,7 +76,7 @@ set database to aip_xdb1;
 statement ok
 set alter_in_place = true;
 
-statement error (?s)in another database.*(depends on time|watermark)
+statement error (?s)in another database.*TemporalJoin
 alter materialized view xdb_mv3 as select k, a, ts from xdb_t3 where a > 500;
 
 query T
@@ -88,7 +94,10 @@ statement ok
 set database to aip_xdb2;
 
 statement ok
-drop materialized view xdb_r_now;
+drop materialized view xdb_r_tj;
+
+statement ok
+drop table xdb_dim;
 
 statement ok
 create materialized view xdb_r3 as select k, a from aip_xdb1.public.xdb_mv3;
