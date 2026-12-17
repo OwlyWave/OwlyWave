@@ -2334,6 +2334,33 @@ fn test_sink_delivery() {
             .unwrap()
             .contains("synced log store")
     );
+
+    // A reader of another database gets the diff from the change log once it is committed: a
+    // sink that delivers as it goes is accepted there (a synced log store too, not built here: a
+    // real one carries its state tables), the operators that keep an epoch in memory or clean
+    // their state are not.
+    let unsafe_sink = sink(7, Some("http"), InMemoryLogStore, None);
+    assert!(downstream_refusal(&unsafe_sink).is_some());
+    assert_eq!(cross_db_downstream_refusal(&unsafe_sink), None);
+    assert!(
+        cross_db_downstream_refusal(&reorder)
+            .unwrap()
+            .contains("reorders each epoch")
+    );
+    let eowc = StreamNode {
+        node_body: Some(NodeBody::HashAgg(Box::new(HashAggNode {
+            group_key: vec![0],
+            emit_on_window_close: true,
+            ..Default::default()
+        }))),
+        ..Default::default()
+    };
+    assert!(cross_db_downstream_refusal(&eowc).is_some());
+    let temporal_join = StreamNode {
+        node_body: Some(NodeBody::TemporalJoin(Default::default())),
+        ..Default::default()
+    };
+    assert!(cross_db_downstream_refusal(&temporal_join).is_some());
 }
 
 // ---------------------------------------------------------------------------------------------

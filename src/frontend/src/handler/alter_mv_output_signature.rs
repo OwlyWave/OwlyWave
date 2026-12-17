@@ -181,26 +181,45 @@ fn list_readers(session: &SessionImpl, original: &TableCatalog) -> Result<Reader
                 views.push(view.clone());
             }
         }
-        for table in schema.iter_all() {
-            if dependents.contains(&table.id.as_object_id())
-                && !index_ids.contains(&table.id.as_object_id())
-            {
-                let kind = if table.is_mview() {
-                    "materialized view"
-                } else {
-                    "table"
-                };
-                others.push(format!("{kind} \"{}\"", table.name));
-            }
-        }
-        for sink in schema.iter_sink() {
-            if dependents.contains(&sink.id.as_object_id()) {
-                others.push(format!("sink \"{}\"", sink.name));
-            }
-        }
         for subscription in schema.iter_subscription() {
             if subscription.dependent_table_id == original.id {
                 others.push(format!("subscription \"{}\"", subscription.name));
+            }
+        }
+    }
+    // Jobs read the view from any database: a materialized view of another database reads its
+    // table through the change log, and would be left on a dropped table. They are named with
+    // their database. A simple view of another database is not replaced with the view either.
+    for other_database in reader.iter_databases() {
+        let place = if other_database.id() == original.database_id {
+            String::new()
+        } else {
+            format!(" in database \"{}\"", other_database.name())
+        };
+        for schema in other_database.iter_schemas() {
+            if !place.is_empty() {
+                for view in schema.iter_view() {
+                    if dependents.contains(&view.id.as_object_id()) {
+                        others.push(format!("view \"{}\"{place}", view.name));
+                    }
+                }
+            }
+            for table in schema.iter_all() {
+                if dependents.contains(&table.id.as_object_id())
+                    && !index_ids.contains(&table.id.as_object_id())
+                {
+                    let kind = if table.is_mview() {
+                        "materialized view"
+                    } else {
+                        "table"
+                    };
+                    others.push(format!("{kind} \"{}\"{place}", table.name));
+                }
+            }
+            for sink in schema.iter_sink() {
+                if dependents.contains(&sink.id.as_object_id()) {
+                    others.push(format!("sink \"{}\"{place}", sink.name));
+                }
             }
         }
     }
