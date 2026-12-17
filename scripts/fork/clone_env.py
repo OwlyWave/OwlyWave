@@ -23,6 +23,8 @@ Steps (each subcommand is idempotent and records its progress in the clone state
                 `username`, `password`, `slot.name = rw_clone`, `cdc.resume.cut.lsn`), sinks are
                 redirected or paused according to the sink policy file. The clone never connects
                 to the production systems, not even at its first start.
+                With `--overrides-file`, only write the overrides file: the meta node of the clone
+                restores the backup itself on an empty meta store (`--bootstrap-restore-*`).
   (the operator starts the clone nodes on the restored meta store, e.g. `risingwave standalone`)
   finish        on the running clone: check that each CDC source holds on the slot `rw_clone`,
                 apply the sink policies (drop, resume the redirected sinks at their previous rate
@@ -541,6 +543,25 @@ def restore(args, state, cut):
         log("dry run: " + " ".join(command) + " --clone-overrides <file>")
         print(json.dumps(redacted, indent=2))
         return
+    if args.overrides_file:
+        # The meta node of the clone restores the backup itself (`--bootstrap-restore-*`).
+        fd = os.open(args.overrides_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(overrides, f)
+        bootstrap = {
+            "backup_id": cut["backup_id"],
+            "object_id_floor": cut["object_id_floor"],
+            "overrides_file": args.overrides_file,
+        }
+        log("overrides written for the bootstrap of the meta node: "
+            f"--bootstrap-restore-backup-id {bootstrap['backup_id']} "
+            f"--bootstrap-restore-object-id-floor {bootstrap['object_id_floor']} "
+            f"--bootstrap-restore-clone-overrides {args.overrides_file} "
+            "(the file holds passwords: delete it after the bootstrap)")
+        data["restore"] = {"bootstrap": bootstrap}
+        data["phase"] = "restored"
+        state.save()
+        return
     fd, path = tempfile.mkstemp(prefix="clone-overrides-", suffix=".json")
     try:
         with os.fdopen(fd, "w") as f:
@@ -676,6 +697,9 @@ def main():
     parser.add_argument("--cut-state", help="state file of the cut (scripts/fork/clone_cut.py)")
     parser.add_argument("--dry-run", action="store_true", help="restore: print the overrides only")
     parser.add_argument("--force", action="store_true", help="restore again")
+    parser.add_argument("--overrides-file", help="restore: write the overrides file for a meta node "
+                        "that restores the backup itself (--bootstrap-restore-clone-overrides) "
+                        "instead of running restore-meta; it holds passwords (mode 0600)")
     parser.add_argument("--timeout", type=int, default=300)
     # Branch.
     parser.add_argument("--branch-dsn", help="connection string of an existing branch at the cut")

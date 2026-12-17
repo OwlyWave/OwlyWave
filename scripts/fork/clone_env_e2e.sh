@@ -12,8 +12,16 @@
 # the WAL before L, has the publications of production and no replication slot, and its WAL goes
 # on after L. The test never calls Neon.
 #
+# The meta node of the clone restores the backup itself on its empty meta store (bootstrap mode,
+# `--bootstrap-restore-*`), then starts. A meta node alone checks the restore-only mode, the exit
+# codes and the completion marker on a second meta store.
+#
 # Checks:
-# - the clone restore refuses overrides that leave a Postgres CDC source on production;
+# - the clone restore refuses overrides that leave a Postgres CDC source on production (risectl
+#   and bootstrap, exit code 78, meta store left empty and restorable);
+# - bootstrap: restore-only exits 0 and is idempotent; a meta node refuses to start on a restore
+#   in progress, or to bootstrap on a filled meta store without completed restore (exit code 78);
+#   the clone reports its restore in `rw_catalog.rw_clone_bootstrap_status`, without secrets;
 # - the restored clone holds exactly the transactions committed before L (same rows as the branch
 #   before it follows production), its CDC source holds on the slot `rw_clone` of the branch;
 # - after `finish --follow`: the clone receives the production writes after L through the branch
@@ -96,18 +104,21 @@ equals() {
   [ "$("$@" 2>/dev/null)" = "$expected" ]
 }
 
+meta_store_opts() {
+  # <store dir>: meta store and storage options of a meta node
+  echo "--backend sqlite --sql-endpoint $1/meta_store/single_node.db \
+    --state-store hummock+fs://$1/state_store --data-directory hummock_001 \
+    --backup-storage-url fs://$1/state_store --backup-storage-directory hummock_001/backup"
+}
 start_cluster() {
-  # <store dir> <port offset> <log name>: prints the pid
-  local dir=$1 o=$2 name=$3
+  # <store dir> <port offset> <log name> [extra meta options]: prints the pid
+  local dir=$1 o=$2 name=$3 extra=${4:-}
   mkdir -p "$dir/meta_store" "$dir/state_store"
   local meta="127.0.0.1:$((5690 + o))"
   "$BIN" standalone \
     --prometheus-listener-addr "127.0.0.1:$((1250 + o))" \
     --meta-opts="--listen-addr $meta --advertise-addr $meta \
-      --dashboard-host 127.0.0.1:$((5691 + o)) \
-      --backend sqlite --sql-endpoint $dir/meta_store/single_node.db \
-      --state-store hummock+fs://$dir/state_store --data-directory hummock_001 \
-      --backup-storage-url fs://$dir/state_store --backup-storage-directory hummock_001/backup" \
+      --dashboard-host 127.0.0.1:$((5691 + o)) $(meta_store_opts "$dir") $extra" \
     --compute-opts="--listen-addr 127.0.0.1:$((5688 + o)) --advertise-addr 127.0.0.1:$((5688 + o)) \
       --meta-address http://$meta --role both --parallelism 2 \
       --total-memory-bytes 3221225472" \
@@ -244,7 +255,6 @@ branch_pg "insert into notes select g, 'branch-' || g from generate_series(101, 
   || fail "write on the branch"
 
 # 6. Restore as a clone, with the overrides.
-CLONE_DB="$C/meta_store/single_node.db"
 mkdir -p "$C/meta_store" "$C/state_store"
 new_meta_store() {
   "$BIN" risectl meta create-meta-store-schema --meta-store-type sqlite --sql-endpoint "$1" \
@@ -278,17 +288,87 @@ echo '{"require_all_postgres_cdc_sources": true}' > "$OUT/refused-overrides.json
 grep -q "postgres-cdc sources without overrides" "$OUT/restore-refused.log" \
   || { tail -20 "$OUT/restore-refused.log"; fail "unexpected error of the refused restore"; }
 
-new_meta_store "$CLONE_DB"
 cat > "$OUT/sink-policies.json" <<'EOF'
 {"default": "disable", "sinks": {"public.read_sink": {"policy": "redirect"}, "public.fact_sink": {"policy": "disable"}}}
 EOF
+# The clone tool writes the overrides; the meta node of the clone restores the backup itself.
+OVERRIDES="$OUT/clone-overrides.json"
 python3 "$HERE/clone_env.py" restore --state "$OUT/clone.json" --cut-state "$OUT/cut.json" \
-  --branch-dsn "$BRANCH_DSN" --sink-policies "$OUT/sink-policies.json" --risectl "$BIN risectl" \
-  --restore-args "$(restore_args "$CLONE_DB" "$C") --validate-integrity" > "$OUT/restore.log" 2>&1 \
-  || { cat "$OUT/restore.log"; fail "restore"; }
-grep -q "clone override: source pg_src" "$OUT/restore.log" || fail "no override of the source"
-grep -q "clone override: sink public.fact_sink (id [0-9]*): SINK_RATE_LIMIT = 0" "$OUT/restore.log" \
-  || fail "the fact sink is not paused by the restore"
+  --branch-dsn "$BRANCH_DSN" --sink-policies "$OUT/sink-policies.json" --overrides-file "$OVERRIDES" \
+  > "$OUT/restore.log" 2>&1 || { cat "$OUT/restore.log"; fail "restore"; }
+grep -q "overrides written for the bootstrap of the meta node" "$OUT/restore.log" \
+  || { cat "$OUT/restore.log"; fail "no overrides file for the bootstrap"; }
+FLOOR=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["object_id_floor"])' "$OUT/cut.json")
+boot_opts() {
+  # <overrides file>: the restore parameters of the bootstrap of a meta node
+  echo "--bootstrap-restore-backup-id $BACKUP_ID \
+    --bootstrap-restore-backup-storage-url fs://$P/state_store \
+    --bootstrap-restore-backup-storage-directory hummock_001/backup \
+    --bootstrap-restore-object-id-floor $FLOOR --bootstrap-restore-clone-overrides $1 \
+    --bootstrap-restore-validate-integrity"
+}
+meta_node() {
+  # <store dir> <log name> [options...]: runs a meta node alone, returns its exit code
+  local dir=$1 name=$2
+  shift 2
+  mkdir -p "$dir/meta_store" "$dir/state_store"
+  # shellcheck disable=SC2046
+  timeout 300 "$BIN" meta-node --listen-addr 127.0.0.1:5990 --advertise-addr 127.0.0.1:5990 \
+    $(meta_store_opts "$dir") "$@" > "$OUT/$name.log" 2>&1
+}
+result_line() {
+  # <log name>: the JSON result line of the bootstrap
+  grep '^{"event":"meta_bootstrap"' "$OUT/$1.log" | tail -1
+}
+sqlite_query() {
+  # <store dir> <sql>
+  python3 -I -c '
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+for row in con.execute(sys.argv[2]).fetchall():
+    print("|".join(str(v) for v in row))
+con.commit()
+' "$1/meta_store/single_node.db" "$2"
+}
+
+# Bootstrap, restore only (a meta node of the parent's version before the cluster starts).
+B="$OUT/boot"
+# Overrides that leave the CDC source on production: refused, definitive, meta store left empty.
+# shellcheck disable=SC2046
+meta_node "$B" boot-refused $(boot_opts "$OUT/refused-overrides.json") --bootstrap-restore-only
+CODE=$?
+[ "$CODE" = 78 ] || { tail -20 "$OUT/boot-refused.log"; fail "refused bootstrap: exit code $CODE, expected 78"; }
+result_line boot-refused | grep -q '"meta_store":"empty".*postgres-cdc sources without overrides' \
+  || { tail -20 "$OUT/boot-refused.log"; fail "unexpected result line of the refused bootstrap"; }
+# The same meta store is restored on the next attempt, and restoring again is a no-op.
+# shellcheck disable=SC2046
+meta_node "$B" boot-only $(boot_opts "$OVERRIDES") --bootstrap-restore-only
+CODE=$?
+[ "$CODE" = 0 ] || { tail -30 "$OUT/boot-only.log"; fail "restore-only: exit code $CODE"; }
+result_line boot-only | grep -q '"outcome":"restored"' || fail "restore-only did not restore"
+grep -q "clone override: source pg_src" "$OUT/boot-only.log" || fail "no override of the source in the bootstrap"
+# shellcheck disable=SC2046
+meta_node "$B" boot-again $(boot_opts "$OVERRIDES") --bootstrap-restore-only
+CODE=$?
+[ "$CODE" = 0 ] || { tail -30 "$OUT/boot-again.log"; fail "second restore-only: exit code $CODE"; }
+result_line boot-again | grep -q '"outcome":"already_restored"' || fail "the second restore-only restored again"
+[ "$(sqlite_query "$B" "select value from system_parameter where name = 'state_store'")" = "hummock+fs://$B/state_store" ] \
+  || fail "the bootstrap did not move the clone to its own storage"
+# A restore in progress never starts, with or without restore parameters.
+sqlite_query "$B" "update system_parameter set value = replace(value, '\"complete\"', '\"in_progress\"') where name = 'restore_status'" \
+  || fail "mark the restore in progress"
+meta_node "$B" boot-in-progress
+CODE=$?
+[ "$CODE" = 78 ] || { tail -20 "$OUT/boot-in-progress.log"; fail "start on a restore in progress: exit code $CODE"; }
+result_line boot-in-progress | grep -q '"meta_store":"half_written"' || fail "unexpected result line on a restore in progress"
+# A filled meta store without completed restore is never restored into.
+sqlite_query "$B" "delete from system_parameter where name = 'restore_status'" || fail "drop the marker"
+# shellcheck disable=SC2046
+meta_node "$B" boot-filled $(boot_opts "$OVERRIDES") --bootstrap-restore-only
+CODE=$?
+[ "$CODE" = 78 ] || { tail -20 "$OUT/boot-filled.log"; fail "bootstrap on a filled meta store: exit code $CODE"; }
+result_line boot-filled | grep -q '"meta_store":"filled"' || fail "unexpected result line on a filled meta store"
+log "bootstrap restore-only checks passed"
 
 if [ "$SEQUENTIAL" = 1 ]; then
   stop_cluster "$PROD_NODE"
@@ -296,9 +376,21 @@ if [ "$SEQUENTIAL" = 1 ]; then
   log "production RisingWave stopped (sequential mode)"
 fi
 
-# 7. The clone starts: it holds at the cut on the slot of the branch.
-CLONE_NODE=$(start_cluster "$C" 100 clone1)
+# 7. The clone restores the backup on its empty meta store, then starts: it holds at the cut on
+# the slot of the branch.
+CLONE_NODE=$(start_cluster "$C" 100 clone1 "$(boot_opts "$OVERRIDES")")
 wait_cluster 4666 "$CLONE_NODE" clone1
+rm -f "$OVERRIDES"
+result_line clone1 | grep -q '"outcome":"restored"' || fail "the clone did not restore its meta store"
+grep -q "clone override: source pg_src" "$OUT/clone1.log" || fail "no override of the source"
+grep -q "clone override: sink public.fact_sink (id [0-9]*): SINK_RATE_LIMIT = 0" "$OUT/clone1.log" \
+  || fail "the fact sink is not paused by the restore"
+[ "$(clone_rw "select backup_id || ',' || state || ',' || as_clone from rw_catalog.rw_clone_bootstrap_status")" = "$BACKUP_ID,complete,true" ] \
+  || fail "unexpected bootstrap status: $(clone_rw "select * from rw_catalog.rw_clone_bootstrap_status")"
+[ "$(clone_rw "select count(*) from rw_catalog.rw_clone_bootstrap_status s, jsonb_array_elements(s.overrides) o where o->>'object_type' = 'source' and o->>'name' = 'pg_src'")" = 1 ] \
+  || fail "the bootstrap status does not list the override of the source"
+{ clone_rw "select overrides::varchar from rw_catalog.rw_clone_bootstrap_status"; clone_rw "show parameters"; } \
+  | grep -q "$BRANCH_SECRET" && fail "the bootstrap status shows the password of the branch"
 wait_for "the clone source on the branch slot" 180 equals t branch_pg "select active from pg_replication_slots where slot_name = 'rw_clone'"
 wait_for "the recovery of the clone" 180 clone_rw "select count(*) from events_rw"
 sleep 5

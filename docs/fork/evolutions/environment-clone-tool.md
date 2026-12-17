@@ -213,4 +213,5 @@ then the backup of the cut on production (`risectl meta delete-meta-snapshots`).
   the nodes (or `all --start-command`).
 - Sources of other connectors (Kafka, ...) are not overridden by default; list them in an
   overrides file of your own if the clone must not read them.
-- A restore that fails in the overrides leaves a written meta store: start again from an empty one.
+- A restore is all-or-nothing and records a completion marker; the meta node of the clone can
+  also restore the backup itself ([bootstrap](environment-clone-bootstrap.md)).
