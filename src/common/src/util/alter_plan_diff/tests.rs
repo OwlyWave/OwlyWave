@@ -1864,6 +1864,51 @@ fn two_joins_over_one_filter(threshold: i64) -> PbStreamFragmentGraph {
     b.build()
 }
 
+/// The same as the frontend plans a CTE read twice: the shared filter feeds each join through
+/// its own `NoOp` fragment, so the two forwarders have the same operators and the same input.
+fn two_joins_over_one_forwarded_filter(threshold: i64) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    let s1 = b.scan(T1, 2);
+    let f1 = b.filter_gt(s1, threshold);
+    b.fragment(1, f1);
+    let s2 = b.scan(T2, 2);
+    b.fragment(2, s2);
+    let s3 = b.scan(T3, 2);
+    b.fragment(3, s3);
+    for forwarder in [6, 7] {
+        let x = b.exchange(1, forwarder, DispatcherType::NoShuffle, 2);
+        let no_op = b.node(NodeBody::NoOp(Default::default()), vec![x], 2);
+        b.fragment(forwarder, no_op);
+    }
+    let x64 = b.exchange(6, 4, DispatcherType::Hash, 2);
+    let x24 = b.exchange(2, 4, DispatcherType::Hash, 2);
+    let j4 = b.hash_join(x64, x24);
+    b.fragment(4, j4);
+    let x75 = b.exchange(7, 5, DispatcherType::Hash, 2);
+    let x35 = b.exchange(3, 5, DispatcherType::Hash, 2);
+    let j5 = b.hash_join(x75, x35);
+    b.fragment(5, j5);
+    let x40 = b.exchange(4, 0, DispatcherType::Hash, 4);
+    let x50 = b.exchange(5, 0, DispatcherType::Hash, 4);
+    let top = b.hash_join(x40, x50);
+    let mat = b.materialize(top);
+    b.fragment(0, mat);
+    b.build()
+}
+
+/// Two high cuts from identical forwarders: the shadow job in place is recognised although
+/// its two forwarders cannot be told apart by their operators.
+#[test]
+fn test_switch_two_high_cuts_from_identical_forwarders() {
+    let job_table = mv_table(8);
+    let old = two_joins_over_one_forwarded_filter(10);
+    let new = two_joins_over_one_forwarded_filter(20);
+    let plan = plan_switch_with(&old, &new, &new, job_table).unwrap();
+    assert_eq!(plan.replaced_fragments, vec![101, 106, 107]);
+    assert_eq!(plan.consumer_fragments(), vec![104, 105]);
+    assert_eq!(plan.cuts.len(), 2);
+}
+
 /// Two high cuts into one join: the join keeps running and absorbs a diff on each side, from
 /// two reconcile fragments.
 #[test]
@@ -2790,6 +2835,21 @@ fn test_check_switch_before_the_shadow_exists() {
             shared_aggregate_plan_with(false, true),
             shared_aggregate_plan_with(true, true),
             mv_table(4),
+        ),
+        (
+            join_over_two_scan_filters(10, 10),
+            join_over_two_scan_filters(20, 30),
+            mv_table(4),
+        ),
+        (
+            two_joins_over_one_filter(10),
+            two_joins_over_one_filter(20),
+            mv_table(8),
+        ),
+        (
+            two_joins_over_one_forwarded_filter(10),
+            two_joins_over_one_forwarded_filter(20),
+            mv_table(8),
         ),
     ];
     // The tables in place have 256 vnodes (`simulate_deployment`), the vnode count of the view.

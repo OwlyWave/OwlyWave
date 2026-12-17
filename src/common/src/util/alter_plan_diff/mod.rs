@@ -254,6 +254,16 @@ impl AlterPlanDiff {
         propagate::compute(old, new)
     }
 
+    /// [`Self::compute`] when fragments are known to be in the same place on both sides,
+    /// given as `(new fragment, old fragment)`.
+    pub(crate) fn compute_with_fragment_pairs(
+        old: &PlanGraph,
+        new: &PlanGraph,
+        fragment_pairs: &[(u32, u32)],
+    ) -> Self {
+        propagate::compute_with_fragment_pairs(old, new, fragment_pairs)
+    }
+
     /// A diff that refuses the alteration for a reason found before the graphs could be
     /// compared (e.g. the fragments in place are not available).
     pub fn refused(reason: impl Into<String>) -> Self {

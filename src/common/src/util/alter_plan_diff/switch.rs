@@ -485,7 +485,20 @@ impl AlterPlanDiff {
             .map_err(|e| refuse!("shadow job in place: {}", e.0))?;
         let planned_shadow = PlanGraph::from_fragment_graph(&shadow.graph, Some(&staging_in_place))
             .map_err(|e| refuse!("shadow of the plan: {}", e.0))?;
-        let same = AlterPlanDiff::compute(&deployed_shadow, &planned_shadow);
+        // Each fragment of the plan is expected at a known place: pair them all, so that a
+        // staging fragment other than the root, fed by operators that are ambiguous bottom-up
+        // (two identical forwarders of a shared producer), is still recognised.
+        let fragment_pairs: Vec<(u32, u32)> = shadow
+            .graph
+            .fragments
+            .keys()
+            .map(|local| (local.as_raw_id(), real(local.as_raw_id())))
+            .collect();
+        let same = AlterPlanDiff::compute_with_fragment_pairs(
+            &deployed_shadow,
+            &planned_shadow,
+            &fragment_pairs,
+        );
         let mismatch = !same.is_unchanged()
             || same.fragments().iter().any(|f| {
                 f.status
