@@ -865,6 +865,29 @@ impl GlobalBarrierWorkerContextImpl {
                         .resolve_alter_in_place_switches(&self.hummock_manager, None)
                         .await
                         .context("resolve the switch-overs of in-place alterations")?;
+                    // Fork: the shadows that the previous meta service left without intent
+                    // (meta restarted while a shadow was built, or before its switch-over
+                    // began) are dropped by the cleaning of dirty jobs below.
+                    if self
+                        .abandon_alter_in_place_shadows
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let abandoned = self
+                            .metadata_manager
+                            .catalog_controller
+                            .abandon_alter_in_place_shadows_at_startup()
+                            .await
+                            .context("drop the shadows of interrupted in-place alterations")?;
+                        if !abandoned.is_empty() {
+                            tracing::warn!(
+                                ?abandoned,
+                                "dropping the shadows of in-place alterations interrupted by the \
+                                 restart of the meta service"
+                            );
+                        }
+                        self.abandon_alter_in_place_shadows
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
 
                     self.clean_dirty_streaming_jobs(None)
                         .await

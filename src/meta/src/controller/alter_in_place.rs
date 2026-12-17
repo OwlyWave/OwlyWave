@@ -812,6 +812,70 @@ impl CatalogController {
         Ok(())
     }
 
+    /// At the first recovery after the meta service starts: marks as `Initial` every shadow job
+    /// of an in-place alteration that holds no intent, created or still being created, so that
+    /// the cleaning of dirty jobs that follows in the same recovery drops it, with its tables in
+    /// Hummock. The statement that built such a shadow ran in the meta service that stopped (the
+    /// switch-over) or waits on it (the creation of the shadow): it can no longer switch to it,
+    /// and a leftover shadow would block the next alteration of the view. A switch-over in
+    /// progress has an intent and is resolved by [`Self::resolve_alter_in_place_switches`]. A
+    /// shadow kept for inspection by `alter_in_place_keep_shadow` is dropped as well; a shadow
+    /// that other objects depend on is kept (logged).
+    ///
+    /// Returns the shadow jobs marked.
+    pub async fn abandon_alter_in_place_shadows_at_startup(
+        &self,
+    ) -> MetaResult<Vec<(JobId, String)>> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let shadows = Table::find()
+            .filter(table::Column::TableType.eq(table::TableType::MaterializedView))
+            .filter(table::Column::Name.like(format!("%{SHADOW_NAME_SUFFIX}")))
+            .all(&txn)
+            .await?;
+        let mut abandoned = vec![];
+        for shadow in shadows {
+            let shadow_job_id = shadow.job_id();
+            if let Some(staging_fragment) = shadow.fragment_id
+                && load_staging_node(&txn, shadow_job_id, staging_fragment)
+                    .await?
+                    .as_ref()
+                    .and_then(intent_of)
+                    .is_some()
+            {
+                continue;
+            }
+            // Already marked, by the rollback of its switch-over in this recovery.
+            let status: Option<JobStatus> = StreamingJob::find_by_id(shadow_job_id)
+                .select_only()
+                .column(streaming_job::Column::JobStatus)
+                .into_tuple()
+                .one(&txn)
+                .await?;
+            if matches!(status, None | Some(JobStatus::Initial)) {
+                continue;
+            }
+            if has_dependents(&txn, shadow_job_id.as_object_id()).await? {
+                tracing::warn!(
+                    %shadow_job_id,
+                    shadow = %shadow.name,
+                    "a shadow of an in-place alteration left by the previous meta service has                      dependents: it is kept, drop it with DROP MATERIALIZED VIEW"
+                );
+                continue;
+            }
+            StreamingJob::update(streaming_job::ActiveModel {
+                job_id: Set(shadow_job_id),
+                job_status: Set(JobStatus::Initial),
+                ..Default::default()
+            })
+            .exec(&txn)
+            .await?;
+            abandoned.push((shadow_job_id, shadow.name));
+        }
+        txn.commit().await?;
+        Ok(abandoned)
+    }
+
     /// Whether other objects depend on the object `oid`.
     pub async fn alter_in_place_has_dependents(&self, oid: ObjectId) -> MetaResult<bool> {
         let inner = self.inner.read().await;
