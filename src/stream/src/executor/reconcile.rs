@@ -283,6 +283,11 @@ impl<S: StateStore> ReconcileExecutor<S> {
             for watermark in held_watermarks {
                 yield Message::Watermark(watermark);
             }
+
+            // Test hook of the simulation tests that kill a node between the two barriers of a
+            // switch-over: the changelog is emitted and the switch barrier can be committed,
+            // but the barrier that ends the switch-over waits here.
+            test_pause_at("alter_in_place_reconcile_after_merge").await;
         }
 
         // Live input, read only after the merge.
@@ -290,6 +295,29 @@ impl<S: StateStore> ReconcileExecutor<S> {
         for msg in input {
             yield msg?;
         }
+    }
+}
+
+/// Test hook of the simulation tests that kill a node during a switch-over: pauses at the fail
+/// point `name` for the number of milliseconds it returns, after evaluating the fail point
+/// `<name>_hit`, which tells the test that the pause has begun. A no-op unless the `failpoints`
+/// feature of `fail` is enabled.
+#[allow(unused_variables)]
+async fn test_pause_at(name: &str) {
+    fn pause_ms(name: &str) -> Option<u64> {
+        fail::fail_point!(name, |ms: Option<String>| ms
+            .and_then(|ms| ms.parse::<u64>().ok()));
+        None
+    }
+    if let Some(ms) = pause_ms(name) {
+        tracing::warn!(
+            fail_point = name,
+            ms,
+            "reconcile: paused at a test fail point"
+        );
+        let hit = format!("{name}_hit");
+        fail::fail_point!(hit.as_str());
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     }
 }
 

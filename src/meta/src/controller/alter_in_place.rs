@@ -360,6 +360,29 @@ fn test_hidden_staging_take(shadow_job_id: JobId) -> bool {
     hidden.len() != before
 }
 
+/// Test hook of the simulation tests that kill a node during a switch-over: pauses at the fail
+/// point `name` for the number of milliseconds it returns (`fail::cfg(name, "return(60000)")`),
+/// after evaluating the fail point `<name>_hit`, which tells the test (`fail::cfg_callback`)
+/// that the pause has begun. A no-op unless the `failpoints` feature of `fail` is enabled.
+#[allow(unused_variables)]
+pub async fn test_pause_at(name: &str) {
+    fn pause_ms(name: &str) -> Option<u64> {
+        fail::fail_point!(name, |ms: Option<String>| ms
+            .and_then(|ms| ms.parse::<u64>().ok()));
+        None
+    }
+    if let Some(ms) = pause_ms(name) {
+        tracing::warn!(
+            fail_point = name,
+            ms,
+            "paused at a test fail point of a switch-over"
+        );
+        let hit = format!("{name}_hit");
+        fail::fail_point!(hit.as_str());
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
 /// The intent held by the root `Materialize` of a node, if any.
 fn intent_of(node: &PbStreamNode) -> Option<&PbAlterInPlaceSwitchIntent> {
     match &node.node_body {
@@ -1340,6 +1363,7 @@ pub async fn commit_alter_in_place_switch(
     else {
         return Ok(None);
     };
+    test_pause_at("alter_in_place_after_catalog_commit").await;
     hummock_manager
         .unregister_table_ids(dropped_table_ids.iter().copied())
         .await?;
