@@ -689,3 +689,32 @@ fn validate_config(config: &RwConfig) {
         panic!("{}", error_msg);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn test_meta_node_opts() {
+        MetaNodeOpts::command().debug_assert();
+        let opts = MetaNodeOpts::parse_from([
+            "meta-node",
+            "--backup-storage-url",
+            "fs:///own",
+            "--bootstrap-restore-backup-id",
+            "7",
+            "--bootstrap-restore-backup-storage-url",
+            "fs:///parent",
+            "--bootstrap-restore-only",
+        ]);
+        assert_eq!(opts.backup_storage_url.as_deref(), Some("fs:///own"));
+        assert_eq!(opts.bootstrap_restore.backup_id, Some(7));
+        assert_eq!(
+            opts.bootstrap_restore.backup_storage_url.as_deref(),
+            Some("fs:///parent")
+        );
+        assert!(opts.bootstrap_restore.restore_only);
+    }
+}

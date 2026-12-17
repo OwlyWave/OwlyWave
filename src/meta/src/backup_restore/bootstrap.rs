@@ -62,6 +62,7 @@ pub struct BootstrapRestoreOpts {
     /// the cluster it was taken from (copy-on-write storage), like `risectl meta restore-meta
     /// --as-clone`.
     #[clap(
+        id = "bootstrap_restore_backup_id",
         long = "bootstrap-restore-backup-id",
         env = "RW_BOOTSTRAP_RESTORE_BACKUP_ID"
     )]
@@ -69,6 +70,7 @@ pub struct BootstrapRestoreOpts {
 
     /// Storage URL of the backups of the parent cluster.
     #[clap(
+        id = "bootstrap_restore_backup_storage_url",
         long = "bootstrap-restore-backup-storage-url",
         env = "RW_BOOTSTRAP_RESTORE_BACKUP_STORAGE_URL"
     )]
@@ -76,6 +78,7 @@ pub struct BootstrapRestoreOpts {
 
     /// Storage directory of the backups of the parent cluster.
     #[clap(
+        id = "bootstrap_restore_backup_storage_directory",
         long = "bootstrap-restore-backup-storage-directory",
         env = "RW_BOOTSTRAP_RESTORE_BACKUP_STORAGE_DIRECTORY"
     )]
@@ -84,6 +87,7 @@ pub struct BootstrapRestoreOpts {
     /// Object store URL of the clone's own data, without `hummock+`. Defaults to the node's
     /// `state_store`.
     #[clap(
+        id = "bootstrap_restore_hummock_storage_url",
         long = "bootstrap-restore-hummock-storage-url",
         env = "RW_BOOTSTRAP_RESTORE_HUMMOCK_STORAGE_URL"
     )]
@@ -91,6 +95,7 @@ pub struct BootstrapRestoreOpts {
 
     /// Data directory of the clone. Defaults to the node's `data_directory`.
     #[clap(
+        id = "bootstrap_restore_hummock_storage_directory",
         long = "bootstrap-restore-hummock-storage-directory",
         env = "RW_BOOTSTRAP_RESTORE_HUMMOCK_STORAGE_DIRECTORY"
     )]
@@ -98,6 +103,7 @@ pub struct BootstrapRestoreOpts {
 
     /// Backup storage URL of the clone. Defaults to the node's `backup_storage_url`.
     #[clap(
+        id = "bootstrap_restore_overwrite_backup_storage_url",
         long = "bootstrap-restore-overwrite-backup-storage-url",
         env = "RW_BOOTSTRAP_RESTORE_OVERWRITE_BACKUP_STORAGE_URL"
     )]
@@ -106,6 +112,7 @@ pub struct BootstrapRestoreOpts {
     /// Backup storage directory of the clone. Defaults to the node's
     /// `backup_storage_directory`.
     #[clap(
+        id = "bootstrap_restore_overwrite_backup_storage_directory",
         long = "bootstrap-restore-overwrite-backup-storage-directory",
         env = "RW_BOOTSTRAP_RESTORE_OVERWRITE_BACKUP_STORAGE_DIRECTORY"
     )]
@@ -114,6 +121,7 @@ pub struct BootstrapRestoreOpts {
     /// Object store URL of the base layer as the clone reaches it. Defaults to the parent's
     /// `state_store` recorded in the backup.
     #[clap(
+        id = "bootstrap_restore_clone_base_storage_url",
         long = "bootstrap-restore-clone-base-storage-url",
         env = "RW_BOOTSTRAP_RESTORE_CLONE_BASE_STORAGE_URL"
     )]
@@ -122,6 +130,7 @@ pub struct BootstrapRestoreOpts {
     /// Data directory of the base layer. Defaults to the parent's `data_directory` recorded in
     /// the backup.
     #[clap(
+        id = "bootstrap_restore_clone_base_storage_directory",
         long = "bootstrap-restore-clone-base-storage-directory",
         env = "RW_BOOTSTRAP_RESTORE_CLONE_BASE_STORAGE_DIRECTORY"
     )]
@@ -130,6 +139,7 @@ pub struct BootstrapRestoreOpts {
     /// Lower bound of the base threshold: the parent's object id sequence at the cut (`risectl
     /// hummock next-object-id`).
     #[clap(
+        id = "bootstrap_restore_object_id_floor",
         long = "bootstrap-restore-object-id-floor",
         env = "RW_BOOTSTRAP_RESTORE_OBJECT_ID_FLOOR"
     )]
@@ -138,6 +148,7 @@ pub struct BootstrapRestoreOpts {
     /// JSON file of connector overrides (see `clone_overrides.rs`). It may hold passwords:
     /// mount it as a secret and delete it after the bootstrap.
     #[clap(
+        id = "bootstrap_restore_clone_overrides",
         long = "bootstrap-restore-clone-overrides",
         env = "RW_BOOTSTRAP_RESTORE_CLONE_OVERRIDES"
     )]
@@ -145,6 +156,7 @@ pub struct BootstrapRestoreOpts {
 
     /// Check that every object the backup references exists in the base layer.
     #[clap(
+        id = "bootstrap_restore_validate_integrity",
         long = "bootstrap-restore-validate-integrity",
         env = "RW_BOOTSTRAP_RESTORE_VALIDATE_INTEGRITY"
     )]
@@ -153,7 +165,11 @@ pub struct BootstrapRestoreOpts {
     /// Exit with code 0 once the meta store is restored (or found already restored), without
     /// starting. Lets a container of the parent's version restore the backup before the
     /// cluster starts with another version, which migrates the meta store.
-    #[clap(long = "bootstrap-restore-only", env = "RW_BOOTSTRAP_RESTORE_ONLY")]
+    #[clap(
+        id = "bootstrap_restore_only",
+        long = "bootstrap-restore-only",
+        env = "RW_BOOTSTRAP_RESTORE_ONLY"
+    )]
     pub restore_only: bool,
 }
 
