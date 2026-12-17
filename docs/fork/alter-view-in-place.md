@@ -59,7 +59,7 @@ Décisions prises le 2026-12-15 (questions ouvertes de la section 13) :
 
 | Sujet | Décision | Réalisation au 2026-12-16 |
 |---|---|---|
-| Sinks sans transaction en aval | **Livraison après commit imposée** par le log store découplé : un tel sink ne livre rien de l'époque de bascule avant son commit (section 7.3). | En cours (`work/alter-view-in-place-sinks`). |
+| Sinks sans transaction en aval | **Livraison après commit imposée** par le log store découplé : un tel sink ne livre rien de l'époque de bascule avant son commit (section 7.3). | Fait le 2026-12-16 (`work/alter-view-in-place-sinks`, 14.3.3 « Sinks en aval d'une bascule ») : le lecteur d'un sink découplé retient l'époque de bascule jusqu'à son commit ; un sink ni découplé ni transactionnel par checkpoint est refusé avant l'ombre. |
 | Échec de la bascule | **Une seule tentative.** Un échec ou un retour en arrière par la reprise fait échouer l'`ALTER`, l'ombre est supprimée, et l'utilisateur relance s'il le souhaite. Une nouvelle tentative automatique referait le même travail pour, le plus souvent, le même échec. | Fait (lot 4b et jalon 1, section 6.5). |
 | Nouveaux consommateurs pendant l'opération | **Refusés**, ou **mis en attente** jusqu'à la fin de la bascule quand c'est possible (section 9.4). Jamais intégrés dynamiquement à la zone recalculée. | Partiel : des refus, pas de mise en attente, et pas sur toute la durée de l'opération (section 9.4). |
 | Deux phases (V2) | **Plus tard** : idée retenue, mais hors de la V2 initiale. | À faire. |
@@ -832,7 +832,12 @@ Conséquences d'une époque longue, à accepter :
   ses messages au fil de l'époque, éventuellement plusieurs par clé. Pour qu'il ne livre
   qu'après le commit, il faut passer par le log store découplé, et vérifier que son lecteur
   ne lit que des époques committées. Décision du 2026-12-15 : cette livraison après commit est
-  imposée à tout sink sans transaction situé en aval de la bascule.
+  imposée à tout sink sans transaction situé en aval de la bascule. **Ce qui est appliqué**
+  (section 14.3, « Sinks en aval ») : le lecteur du log store kv lit d'ordinaire le tampon de
+  l'écrivain avant le commit ; la barrière `B` liste donc les sinks découplés en aval, et leur
+  lecteur retient l'époque de bascule jusqu'à son commit. Un sink ni découplé ni transactionnel
+  par checkpoint est refusé avant l'ombre, avec la consigne de le recréer après
+  `SET sink_decouple = true`.
 
 **Option ultérieure, si le gel est trop long** : une atomicité *logique* sur plusieurs
 époques physiques. Les époques sont committées normalement (mémoire et reprise bornées),
@@ -943,8 +948,8 @@ Ce qui diffère de la cible décrite ci-dessus :
 | `SELECT` sur une MV touchée ou en aval | ancienne définition | nouvelle définition |
 | Souscription | ancien flux | reçoit le différentiel en une seule époque |
 | Sink transactionnel (commit par checkpoint) | normal | reçoit le différentiel en une seule transaction |
-| Sink sans transaction | normal | cible : rien n'est livré avant le commit de l'époque de bascule (décision du 2026-12-15, section 7.3). Réalisation en cours : avant elle, les messages partent au fil de l'époque. |
-| Sink `force_append_only` en aval | normal | les suppressions du différentiel sont ignorées et chaque mise à jour devient une insertion. Ni refus ni avertissement aujourd'hui (14.3.1). |
+| Sink sans transaction | normal | découplé : rien n'est livré avant le commit de l'époque de bascule, puis le différentiel est livré ; rien après un retour en arrière. Non découplé : la modification est refusée avant l'ombre (section 7.3, 14.3.3). |
+| Sink `force_append_only` en aval | normal | les suppressions du différentiel sont ignorées et chaque mise à jour devient une insertion, comme pour tout changement que ce sink reçoit (le différentiel ne contient que les lignes changées). Avec `force_compaction`, la modification est refusée (époque gardée en mémoire). |
 | Sink qui réordonne l'époque en mémoire | normal | sans objet : la modification est refusée (section 7.3). |
 | Lecteur d'une autre base | normal | reçoit le différentiel par le change log de la table, après l'époque de bascule et hors des contrôles de l'aval (point relevé à la relecture, 14.3.1). |
 
@@ -1322,7 +1327,7 @@ Le lot 2 ne dépend que du format des tables : il a avancé en parallèle des lo
 | 1. Ombre | Fait | L'ombre est un job séparé, avec une seule coupe haute. Pas de copie de tables. Pas de vue `rw_alter_progress` : la progression est dans `rw_ddl_progress`. Le verrou DDL ne couvre que la MV modifiée. |
 | 2. Exécuteur de réconciliation | Fait | Aucun. |
 | 3. Bascule par fragments | Fait | Pas de réaffectation de tables : les tables gardées restent dans leurs fragments. Le catalogue est committé après `B+1`, depuis une intention persistée. |
-| 4. Époques géantes et reprise | **Partiel** | Fait : audit, compaction du sink avec débordement (non activée par la bascule), reprise pendant la bascule (lot 4b). En cours : livraison après commit pour les sinks. À faire : test d'époque géante, tests de récupération madsim. |
+| 4. Époques géantes et reprise | **Partiel** | Fait : audit, compaction du sink avec débordement (non activée par la bascule), reprise pendant la bascule (lot 4b), livraison après commit pour les sinks (2026-12-16). À faire : test d'époque géante, tests de récupération madsim. |
 | Jalon 1 | Atteint le 2026-12-15 | « Aval quelconque » n'est pas encore vrai : certains opérateurs et sinks en aval font refuser la modification (14.3.1). |
 | 5. Entre jobs et vues simples | Fait | Pour une vue simple lue par des MV indépendantes. Refusés : chaînes de MV à basculer, sinks et index qui lisent la vue. |
 | 6. Signature de sortie d'une MV | **Première tranche** | Fait : remplacement d'une MV sans job en aval, vues simples reliées, index reconstruits, droits et commentaires repris. À faire : consommateurs rebranchés, différentiel projeté. |
@@ -1478,7 +1483,7 @@ Dernière pointe validée : `1321361ef3` (« Fork Validation » 49792242364, sec
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks et index qui lisent la vue directement. Essai à blanc avant de construire les ombres. Fenêtre résiduelle d'une MV créée pendant le commit. |
 | 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature` | première tranche faite le 2026-12-15 : remplacement de la MV | Jobs en aval (MV, sinks, souscriptions) : refusés aujourd'hui. Différentiel projeté. `SELECT *` dans une vue simple. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
-| Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | en cours | Livraison après commit (décision du 2026-12-15, section 7.3). |
+| Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
 | 7 et 8 (V2), 9 | | à faire | |
 
 **Ce qui marche**, avec `SET alter_in_place = true` :
@@ -1547,15 +1552,16 @@ Voici ce qui en diffère aujourd'hui :
   change log, sans arête entre fragments. Le parcours de l'aval
   (`alter_in_place_downstream_fragments`) ne la voit pas : ses opérateurs ne passent pas les
   refus de l'aval, et elle absorbe le différentiel hors de l'époque de bascule.
-- **Sink append-only avec `force_append_only` et `force_compaction`.** Ce sink garde l'époque en
-  mémoire, sans débordement (14.5). `downstream_refusal` laisse passer tout sink append-only :
-  il n'est pas refusé.
+- ~~**Sink append-only avec `force_append_only` et `force_compaction`.**~~ Refusé depuis le
+  2026-12-16 (14.3.3, « Sinks en aval d'une bascule »).
 - **Sink `force_append_only` en aval.** Il reçoit le différentiel : les suppressions sont
-  ignorées et chaque mise à jour devient une insertion. Ni refus ni avertissement.
+  ignorées et chaque mise à jour devient une insertion. C'est la sémantique choisie pour tout
+  changement de ce sink, et le différentiel ne contient que les lignes changées : ni refus ni
+  avis (le meta n'a pas de canal d'avis vers la session ; à reprendre si l'on en veut un).
 
 **Reste à faire, dans l'ordre proposé**
 
-1. Sinks en aval d'une bascule : livraison après commit (en cours).
+1. ~~Sinks en aval d'une bascule : livraison après commit~~ (fait le 2026-12-16).
 2. Lot 6, suite : jobs en aval d'une MV dont la sortie change.
 3. Lot 4 : test d'époque géante sous mémoire contrainte, tests de simulation des pannes.
 4. Lot 5 : essai à blanc avant les ombres d'un `ALTER VIEW`, chaînes de MV, fenêtre résiduelle
@@ -2449,6 +2455,69 @@ Code : [propagate.rs](../../src/common/src/util/alter_plan_diff/propagate.rs),
   place suffirait et éviterait de recréer ses acteurs.
 
 
+##### Sinks en aval d'une bascule (2026-12-16)
+
+Branche de travail `work/alter-view-in-place-sinks` ;
+[hold_until_committed.rs](../../src/stream/src/executor/sink/hold_until_committed.rs),
+`sink_delivery` dans [switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs).
+
+- **Constat.** Aucun sink de cette version ne livre seulement après le commit de RisingWave. Le
+  lecteur du log store kv lit le tampon en mémoire de l'écrivain dès l'écriture
+  (`next_item` de [reader.rs](../../src/stream/src/common/log_store_impl/kv_log_store/reader.rs)),
+  et lit les chunks déjà vidés dans le state store sans attendre leur commit. Le log store en
+  mémoire (sink non découplé) fait attendre chaque barrière de checkpoint jusqu'à ce que le sink
+  ait committé chez sa cible, donc avant le commit de RisingWave.
+- **Qui est découplé.** `sink_decouple` vaut `default` : tous les connecteurs sont découplés par
+  défaut (`Sink::is_sink_decouple`), sauf blackhole et le sink vers une table
+  ([trivial.rs](../../src/connector/src/sink/trivial.rs)) ; fichiers et Turbopuffer l'exigent.
+  Le choix est figé à la création (`log_store_type` du `SinkNode`).
+- **Classement** (`sink_delivery`) : *interne* (sink vers une table, absorbé dans l'époque ;
+  blackhole, rien ne sort) ; *découplé* ; *transactionnel par checkpoint* non découplé, Iceberg et
+  Delta Lake, dont le coordinateur committe un instantané par checkpoint
+  (`commit_checkpoint_interval` forcé à 1 sans découplage) ; *non sûr* sinon : Kafka, HTTP, Redis,
+  JDBC, etc. ; Postgres committe par lot et non par checkpoint ; Snowflake et Redshift, non
+  vérifiés, sont rangés là aussi.
+- **Règle.** Un sink non sûr en aval fait refuser l'`ALTER` avant l'ombre : « sink … (connector
+  …) is not decoupled and does not commit one transaction per checkpoint … Recreate the sink after
+  `SET sink_decouple = true`, then retry ». Un sink découplé est accepté : le meta liste les sinks
+  découplés de l'aval dans la mutation de `B` (`UpdateMutation.sinks_held_until_committed`).
+  L'exécuteur de sink marque l'époque ouverte par `B` avant d'en écrire le moindre chunk ; son
+  lecteur, enveloppé, ne rend aucun élément de cette époque ni d'une suivante avant
+  `try_wait_epoch(Committed)` sur la table du log store. L'écrivain du log store kv n'attend le
+  lecteur que pour un changement de schéma ou un vidage demandé, que la bascule ne porte pas, et
+  `B+1` est un checkpoint : l'attente ne bloque pas les barrières. Après un retour en arrière, le
+  log store est relu depuis ce qui est committé, sans l'époque de bascule : rien n'a été livré.
+- **Refusés en plus** : un log store synchronisé (`SyncLogStore` : sink vers une table découplé,
+  jointure non alignée), qui laisse le différentiel déborder sur les époques suivantes ; un sink
+  `force_append_only` avec `force_compaction`, qui garde l'époque en mémoire sans débordement.
+- **Débordement de la compaction.** La livraison après commit ne le remplace pas : la compaction
+  se fait côté écrivain, avant le log store, donc découpler ne borne pas cette mémoire. Les sinks
+  qui réordonnent restent refusés tant que la bascule ne sait pas que le débordement est actif
+  sur les nœuds de calcul.
+- **Tests.** `test_sink_delivery` et cas ajoutés à `test_downstream_refusal` (classement, refus,
+  sinks retenus) ; deux tests du log store kv réel : époque de bascule rendue seulement après son
+  commit (aussi après un `next_item` annulé), et jamais rendue après un retour en arrière suivi
+  d'une reprise. SLT [sinks.slt](../../e2e_test/streaming/alter_in_place/sinks.slt) : un sink
+  HTTP découplé et un blackhole sur une MV basculée, serveur HTTP de test local ; sink HTTP non
+  découplé refusé, rien changé ; panne entre les deux barrières : aucune ligne du différentiel
+  livrée ; bascule réussie : lignes livrées égales, comme ensemble (sink au moins une fois), à
+  une MV fraîche de la nouvelle définition, avant et après de nouvelles écritures. Le serveur de
+  test est lancé et arrêté par le harnais, hors de `risedev slt`, comme pour `http_sink.slt` en
+  CI.
+- **Résultats locaux (2026-12-16 et 17, build debug, un nœud).** 39 tests `alter_plan_diff`
+  (après fusion de la branche principale), 4 tests `alter_in_place` du meta, 50 tests
+  `reconcile`, `compaction_spill` et `sink` du stream (dont les deux du log store) ;
+  `sinks.slt` 30 s, `views.slt` 117 s, `switch.slt` 119 s, `shadow.slt` 34 s,
+  `switch_recovery.slt` 93 s, tous verts à la suite sur le même nœud ; clippy
+  (`--tests -D warnings`, lints déjà en échec ailleurs autorisés) sans avertissement sur meta,
+  frontend et stream.
+- **Points ouverts.** Un sink transactionnel non découplé committe chez sa cible avant le commit
+  de RisingWave : une panne entre les deux laisse le différentiel chez la cible après le retour
+  en arrière (fenêtre courte, acceptée par la décision du 2026-12-15) ; le recréer découplé la
+  ferme. Le sink `force_append_only` ne reçoit pas d'avis. Les sinks découplés retiennent toute
+  l'époque de bascule : sa livraison commence au commit, ce qui allonge la latence de bout en
+  bout du sink de la durée de l'absorption.
+
 ### 14.4 Lot 0 : ce qui est en place
 
 Tableau écrit à la fin du lot 0 (2026-12-14). Les mentions « depuis » signalent ce que les
@@ -2495,7 +2564,7 @@ l'audit lui renvoyait.
 | Log store des sinks (en mémoire, kv, sync) | Chunks de l'époque | Tampon borné, puis écriture dans le state store ou attente | Rien. |
 | **Sink qui réordonne l'époque** : `force_compaction`, ou pk du sink qui ne couvre pas la clé de flux | Tous les chunks de l'époque, puis une entrée par clé | Aucune | **Corrigé, derrière un réglage** : compaction par tri externe sur disque (ci-dessous). |
 | Même sink, entrée upsert | Idem | Aucune | Non traité par le débordement : reste en mémoire. **Refusé** en aval d'une bascule, comme tout sink qui réordonne. |
-| Sink append-only avec `force_append_only` et `force_compaction` | Chunks de l'époque | Aucune | À l'audit, il n'existait que sur `fork/sink-append-only-force-compaction`. Il est dans la branche depuis qu'elle est posée sur OwlyWave 1.0.1 (`compact_before_ignore_delete` dans [sink.rs](../../src/stream/src/executor/sink.rs)). **À traiter** : le débordement n'y est pas branché, et la bascule ne le refuse pas (14.3.1). |
+| Sink append-only avec `force_append_only` et `force_compaction` | Chunks de l'époque | Aucune | À l'audit, il n'existait que sur `fork/sink-append-only-force-compaction`. Il est dans la branche depuis qu'elle est posée sur OwlyWave 1.0.1 (`compact_before_ignore_delete` dans [sink.rs](../../src/stream/src/executor/sink.rs)). Le débordement n'y est pas branché : **refusé** par la bascule depuis le 2026-12-16 (14.3.3). |
 | Écrivains des connecteurs de sink | Selon le connecteur : fichiers Iceberg ouverts, lots JDBC, etc. | Propre à chaque connecteur | **À faire** : audit par connecteur. Réponse générale : le log store découplé. |
 | Jointure temporelle, côté table | Changements du côté droit, retenus jusqu'à la barrière (`chunks_until_barrier`) | Aucune | **Refusé** en aval d'une bascule (lot 3). Correction : à faire. |
 | Changelog avec clés (`execute_keyed`) | Chunks de l'époque, compactés à la barrière | Aucune | **Refusé** en aval d'une bascule (lot 3). Correction par le tri externe du sink : à faire. |

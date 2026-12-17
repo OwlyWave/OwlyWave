@@ -8,22 +8,23 @@
 #   webhook) is refused before anything is built, with the way out in the reason;
 # - a blackhole sink, which delivers nothing, is accepted as before.
 #
-# The HTTP sink posts each row to a local mock server, which appends the bodies to a file (the
-# `python3` of `risedev slt` runs it through `uv`, whose first start can take a while). The
+# The HTTP sink posts each row to a local mock server, which appends the bodies to a file. The
 # delivered rows are compared, as a set (the sink is at-least-once), with a materialized view
 # freshly created with the expected definition.
+#
+# The harness starts the mock server before this file and stops it after, outside `risedev slt`
+# (as ci/scripts/e2e-sink-test.sh does for http_sink.slt):
+#
+#   python3 e2e_test/sink/http_sink_mock_server.py /tmp/rw_alter_in_place_sinks_body.txt 18093 &
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
 
 system ok
-rm -f /tmp/rw_alter_in_place_sinks_body.txt; pkill -f '[h]ttp_sink_mock_server.py /tmp/rw_alter_in_place_sinks_body.txt'; true
+for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:18093 && exit 0; sleep 0.5; done; echo "no mock server on port 18093: start it before this file" >&2; exit 1
 
 system ok
-setsid python3 e2e_test/sink/http_sink_mock_server.py /tmp/rw_alter_in_place_sinks_body.txt 18093 < /dev/null > /dev/null 2>&1 &
-
-system ok
-for i in $(seq 1 240); do curl -sf -o /dev/null http://localhost:18093 && exit 0; sleep 0.5; done; exit 1
+: > /tmp/rw_alter_in_place_sinks_body.txt
 
 statement ok
 create table sk_t1 (k int primary key, a int);
@@ -205,4 +206,4 @@ statement ok
 set sink_decouple = default;
 
 system ok
-pkill -f '[h]ttp_sink_mock_server.py /tmp/rw_alter_in_place_sinks_body.txt'; rm -f /tmp/rw_alter_in_place_sinks_body.txt /tmp/rw_alter_in_place_sinks_expected.txt /tmp/rw_alter_in_place_sinks_got.txt
+rm -f /tmp/rw_alter_in_place_sinks_expected.txt /tmp/rw_alter_in_place_sinks_got.txt
