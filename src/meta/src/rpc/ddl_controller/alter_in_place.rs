@@ -56,8 +56,7 @@ use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{
     AlterPlanDiff, PlanGraph, ShadowOptions, SwitchPlan, cross_db_downstream_refusal,
-    downstream_refusal,
-    sinks_held_until_committed,
+    downstream_refusal, sinks_held_until_committed,
 };
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::{JobStatus, ObjectId, TableId};

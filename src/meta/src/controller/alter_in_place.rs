@@ -51,7 +51,6 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
     TransactionTrait,
 };
-
 use thiserror_ext::AsReport;
 
 use crate::controller::ObjectModel;
@@ -190,8 +189,7 @@ pub const FORCE_ROLLBACK_ENV: &str = "RW_ALTER_IN_PLACE_FORCE_ROLLBACK";
 
 /// Whether [`FORCE_ROLLBACK_ENV`] is set on this meta node.
 pub fn force_rollback_from_env() -> bool {
-    std::env::var(FORCE_ROLLBACK_ENV)
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    std::env::var(FORCE_ROLLBACK_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 /// The epochs committed in Hummock for the tables of a switch-over in progress, read during a
@@ -218,29 +216,31 @@ impl AlterInPlaceSwitchEpochs {
         let Some(view) = self.view else {
             return Some("the table of the view is not in Hummock".to_owned());
         };
-        self.old_shape.iter().find_map(|(table_id, epoch)| match epoch {
-            None => Some(format!(
-                "table {table_id} of the view is not in Hummock"
-            )),
-            Some(epoch) if *epoch != view => Some(format!(
-                "table {table_id} of the view is committed up to epoch {epoch}, the table of \
+        self.old_shape
+            .iter()
+            .find_map(|(table_id, epoch)| match epoch {
+                None => Some(format!("table {table_id} of the view is not in Hummock")),
+                Some(epoch) if *epoch != view => Some(format!(
+                    "table {table_id} of the view is committed up to epoch {epoch}, the table of \
                  the view up to epoch {view}"
-            )),
-            Some(_) => None,
-        })
+                )),
+                Some(_) => None,
+            })
     }
 
     /// Why the new shape cannot be started, if it cannot: the adopted tables must be committed
     /// up to the epoch of the table of the view.
     fn adopted_issue(&self, view: u64) -> Option<String> {
-        self.adopted.iter().find_map(|(table_id, epoch)| match epoch {
-            None => Some(format!("adopted table {table_id} is not in Hummock")),
-            Some(epoch) if *epoch != view => Some(format!(
-                "adopted table {table_id} is committed up to epoch {epoch}, the table of the \
+        self.adopted
+            .iter()
+            .find_map(|(table_id, epoch)| match epoch {
+                None => Some(format!("adopted table {table_id} is not in Hummock")),
+                Some(epoch) if *epoch != view => Some(format!(
+                    "adopted table {table_id} is committed up to epoch {epoch}, the table of the \
                  view up to epoch {view}"
-            )),
-            Some(_) => None,
-        })
+                )),
+                Some(_) => None,
+            })
     }
 }
 
@@ -309,9 +309,9 @@ pub fn decide_alter_in_place_switch(
         (Some(view), Some(staging)) => format!(
             "the table of the view (epoch {view}) is behind the staging table (epoch {staging})"
         ),
-        (None, staging) => format!(
-            "the table of the view is not in Hummock (staging table at epoch {staging:?})"
-        ),
+        (None, staging) => {
+            format!("the table of the view is not in Hummock (staging table at epoch {staging:?})")
+        }
         (Some(view), None) => {
             format!("the staging table is not in Hummock (table of the view at epoch {view})")
         }
@@ -337,9 +337,7 @@ pub fn decide_alter_in_place_switch(
             ),
         },
         Some(issue) => Unresolvable {
-            reason: format!(
-                "{reason}. The old shape cannot be restarted either: {issue}"
-            ),
+            reason: format!("{reason}. The old shape cannot be restarted either: {issue}"),
         },
     }
 }

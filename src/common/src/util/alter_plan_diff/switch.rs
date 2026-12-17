@@ -1029,8 +1029,11 @@ fn downstream_refusal_impl(node: &StreamNode, after_commit: bool) -> Option<Stri
                 "Changelog keeps the chunks of an epoch until the barrier, without a bound"
                     .to_owned(),
             ),
-            Some(NodeBody::Sink(sink)) => sink_reorder_refusal(n, sink)
-                .or_else(|| (!after_commit).then(|| sink_delivery_refusal(sink)).flatten()),
+            Some(NodeBody::Sink(sink)) => sink_reorder_refusal(n, sink).or_else(|| {
+                (!after_commit)
+                    .then(|| sink_delivery_refusal(sink))
+                    .flatten()
+            }),
             Some(NodeBody::SyncLogStore(_)) if !after_commit => Some(
                 "a synced log store (decoupled sink into table, or unaligned join) lets the \
                  changes of the switch epoch trail into later epochs: the diff would not be \

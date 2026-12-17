@@ -1456,6 +1456,8 @@ tranchée :
     tentative » visait un échec qui se répéterait. Quand la cause est étrangère à la bascule
     (un nœud de calcul qui tombe), l'ombre est intacte à `P`. Faut-il la garder et laisser
     l'utilisateur relancer la seule bascule ?
+    *Fait du 2026-12-17* : la reprise ne boucle plus sur un état inattendu (section 6.5) ;
+    l'ombre est toujours supprimée par le retour en arrière.
 11. **Chaînes de MV à basculer.** La section 11.3 décrit la bascule simultanée d'une MV et
     d'une MV en aval comme sûre. Le lot 5 la refuse. Quel est le cas exact qui pose problème,
     et le lot 7 doit-il le lever ?
@@ -1566,7 +1568,7 @@ même MV, insertions continues pendant la bascule, pannes à chaque étape de la
 |---|---|
 | Plan d'impact (frontend, visible dans `EXPLAIN ALTER`) : rien n'est construit | Source, backfill de source, CDC ou fichier dans la zone. Scan sans backfill. Opérateur de la zone, ou opérateur qui absorbe le différentiel, dépendant du temps (`Now`, filtre de watermark, EOWC, `Sort`) ou à état nettoyé par watermark ou TTL. Opérateur qui absorbe un différentiel et produit un flux append-only. Entrée de la zone qui ne peut pas être lue en entier. Opérateurs gardés répartis autrement qu'un fragment partiel au plus (« not laid out as one fragment in place », « come from several fragments in place »). |
 | Construction de l'ombre (frontend) : rien n'est construit | Plusieurs coupes hautes. Copie stockée distribuée par colonne de vnode. Sortie du producteur qui ne correspond pas colonne à colonne à la copie stockée. Opérateur à reconstruire sous une coupe basse qui est lui-même refusé (source, watermark…). `ALTER` d'une ombre. Modification en place déjà en cours sur la MV (son ombre existe). |
-| Essai à blanc (meta, pour chaque MV qui bascule, `ALTER VIEW` compris) : rien n'est construit | Forme de la bascule : fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
+| Essai à blanc (meta, pour chaque MV qui bascule, `ALTER VIEW` compris) : rien n'est construit | Forme de la bascule : fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus, y compris les MV d'une autre base qui lisent par change log une table de l'aval : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
 | Bascule (meta) : l'ombre est construite, puis supprimée | Tout ce que l'essai à blanc vérifie, revérifié sous le verrou. En plus : flux en pause, ombre avec abonnés ou dépendants, catalogue changé pendant le rattrapage (l'ombre n'est plus celle du plan), job qui n'est plus `Created`. Pour `ALTER VIEW`, ce qui concerne plusieurs MV à la fois (plans disjoints). |
 | Création de l'ombre (meta) : rien n'est construit | Job en aval de la MV encore en création. MV renommée depuis la planification. |
 | Pendant l'opération, pour les autres sessions (meta) | Nouveau job de streaming, vue simple ou souscription qui lit la MV modifiée, directement ou à travers l'aval. Renommage (`RENAME TO`, `SWAP WITH`) de la MV, de son ombre, d'un objet lu par la nouvelle définition, ou de la vue d'un `ALTER VIEW`. L'opération continue. |
@@ -2657,6 +2659,76 @@ Branche de travail `work/alter-view-in-place-sinks` ;
   ferme. Le sink `force_append_only` ne reçoit pas d'avis. Les sinks découplés retiennent toute
   l'époque de bascule : sa livraison commence au commit, ce qui allonge la latence de bout en
   bout du sink de la durée de l'absorption.
+
+##### Lecteurs d'une autre base et reprise qui ne boucle plus (2026-12-17)
+
+Branche de travail `work/alter-view-in-place-crossdb`, sur `515fac85ef` ;
+`alter_in_place_downstream_fragments` et `decide_alter_in_place_switch` dans
+[alter_in_place.rs](../../src/meta/src/controller/alter_in_place.rs),
+`cross_db_downstream_refusal` dans [switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs).
+
+- **Constat 1, confirmé.** Une MV d'une autre base lit la table d'une MV par un scan
+  `CrossDbSnapshotBackfill` (`UpstreamTableExecutor`) qui suit le change log de la table, époque
+  par époque, sans acteur amont ni arête de fragment (`actor.rs`, « doesn't have any upstream
+  actor »). Le parcours de l'aval, qui ne suivait que `fragment_relation`, ne la voyait pas. Une
+  telle MV exige une souscription sur la table lue (`validate_cross_db_snapshot_backfill`) : le
+  change log existe pendant la bascule, et la souscription est déjà acceptée en aval.
+- **Est-ce correct ?** Oui. L'époque `B` du change log de la table de la vue contient
+  exactement le différentiel (écrit par le `Materialize` de la vue avec les anciennes valeurs),
+  et n'apparaît qu'au commit de `B+1` ; après un retour en arrière, elle n'existe pas. Le lecteur
+  l'applique comme une époque ordinaire, étalée sur les époques de sa base (le scan avance par
+  morceaux entre ses barrières) : pas d'atomicité entre bases, ni de gel de l'autre base.
+- **Règle.** Le parcours suit aussi, depuis chaque fragment qui matérialise une table (la vue
+  ou un job en aval), les fragments qui la lisent par un scan entre bases, puis leur propre aval
+  (marqués `through_cross_db`). Ils doivent être `Created` et passer
+  `cross_db_downstream_refusal` : les mêmes refus que l'aval (dépendance au temps, état nettoyé,
+  `TemporalJoin`, `Changelog`, sink qui réordonne), sans les deux refus qui ne valent qu'avant le
+  commit (sink sans transaction, log store synchronisé). Le message dit « in another database,
+  reading the change log of a table downstream of the change ». Leurs sinks découplés ne sont pas
+  retenus (ils ne voient le différentiel qu'après le commit, et leurs acteurs ne reçoivent pas
+  les barrières de la bascule). Les jobs atteints comptent dans `downstream_jobs` (chaînes de
+  l'`ALTER VIEW`).
+- **Remplacement (section 8).** Il était déjà refusé (la souscription obligatoire est un
+  lecteur), mais un lecteur d'une autre base n'était compté que comme « N other object(s) ». Le
+  refus le nomme maintenant avec sa base (`materialized view "r" in database "db2"`).
+- **Garde des nouveaux lecteurs** (`alter_in_place_guard.rs`). Elle suit `object_dependency`,
+  qui enregistre aussi la dépendance d'une MV d'une autre base : une nouvelle MV d'une autre
+  base sur une MV en cours de modification est refusée (« is being altered in place »), vérifié
+  par le SLT.
+- **Constat 2, confirmé par lecture du code.** `resolve_alter_in_place_switches` propageait
+  l'erreur de la décision (table absente, vue en retard) et celle du commit de catalogue : la
+  reprise échouait et recommençait sans fin, pour tout le cluster (reprise globale). Pire, une
+  issue imposée à la main en effaçant l'intention aurait pu faire paniquer la reprise suivante
+  (`resolve_jobs_committed_epoch` exige une seule époque par job).
+- **Règle de reprise** (section 6.5) : vérification en plus de l'ancienne forme (toutes les
+  tables de la vue dans le catalogue, à l'époque de sa table) et des tables adoptées ; état
+  inattendu ramené en arrière quand l'ancienne forme est intacte et que le staging ne prouve pas
+  le commit de `B+1` ; refus seulement quand aucune forme n'est utilisable ; issue forcée par
+  `RW_ALTER_IN_PLACE_FORCE_ROLLBACK=true` sur le meta, seulement quand l'ancienne forme peut
+  repartir. Nouvelle valeur de test `missing_staging_before_install` (builds debug) : la reprise
+  qui suit voit la table de staging absente de Hummock.
+- **Tests.** Unitaires : `test_switch_decision_expected_states`,
+  `test_switch_decision_unexpected_states` (staging absent, vue en retard, table de la vue
+  absente, table de l'ancienne forme absente ou en retard, table adoptée absente ou en retard,
+  avec et sans issue forcée), cas entre bases ajoutés à `test_sink_delivery`. SLT
+  [cross_db.slt](../../e2e_test/streaming/alter_in_place/cross_db.slt) : deux bases, une MV lue
+  par trois MV de l'autre base ; lecteur avec jointure temporelle refusé, rien construit ; filtre
+  sous la table de la MV puis filtre sous une agrégation basculés, chaque lecteur égal à un
+  lecteur créé après coup, avant et après de nouvelles écritures ; nouveau lecteur refusé pendant
+  l'ombre ; remplacement refusé en nommant le lecteur et sa base. Cas `1b` de
+  [switch_recovery.slt](../../e2e_test/streaming/alter_in_place/switch_recovery.slt) : staging
+  absent à la reprise, retour en arrière, cluster revenu, vue inchangée et juste.
+- **Résultats locaux (2026-12-17, build debug, un nœud).** 39 tests `alter_plan_diff`,
+  5 tests `alter_in_place` du meta ; `cross_db.slt` 38 s, `switch_recovery.slt` 103 s,
+  `concurrent_ddl.slt` 46 s, `switch.slt` 122 s, `shadow.slt` 34 s, `views.slt` 116 s,
+  `output_signature.slt` 55 s, tous verts ; clippy (`--tests -D warnings`, lints déjà en échec ailleurs autorisés) sans avertissement sur meta, frontend et stream.
+- **Points ouverts.** Un filtre temporel (`DynamicFilter` dont l'état n'est pas nettoyé) est
+  accepté en aval, dans la base comme dans une autre : son `Now` est en amont du filtre, hors du
+  parcours, et l'opérateur applique correctement les corrections. Une intention à refuser bloque
+  encore la reprise globale de toutes les bases ; le cas « ancienne forme qui a perdu l'époque
+  de bascule et nouvelle forme non committable » n'a pas d'issue automatique. L'issue forcée
+  n'est testée que par les tests unitaires (une variable d'environnement du meta ne se change pas
+  depuis un SLT).
 
 ### 14.4 Lot 0 : ce qui est en place
 
