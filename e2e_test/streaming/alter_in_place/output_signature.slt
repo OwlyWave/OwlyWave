@@ -360,6 +360,72 @@ os_mv
 statement ok
 drop materialized view os_fresh;
 
+# A lost connection to the meta service right after the catalog commit
+# (`error_after_catalog_commit`): the statement gets an error while the catalog of the frontend
+# still names the new view after its shadow, for 5 seconds. The cleanup of the frontend must not
+# drop the new view, which is the view now, nor its index and the simple view that reads it.
+statement ok
+create view os_lv as select k, sa from os_mv;
+
+statement ok
+set alter_in_place_test_failure = 'error_after_catalog_commit';
+
+statement error (?s)simulated lost connection.*The replacement was committed
+alter materialized view os_mv as select k, sum(a) as sa, max(b) as mb, count(*) as n from os_t group by k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_materialized_views where name = \$\$os_mv\$\$ and definition like \$\$%count(*) AS n%\$\$")" = 1 ]; do sleep 0.5; done'
+
+query T
+select name from rw_materialized_views where name like 'os_%' union all select name from rw_indexes where name like 'os_%' union all select name from rw_views where name like 'os_%' order by name;
+----
+os_idx
+os_lv
+os_mv
+
+query TT
+show create materialized view os_mv;
+----
+public.os_mv CREATE MATERIALIZED VIEW os_mv AS SELECT k, sum(a) AS sa, max(b) AS mb, count(*) AS n FROM os_t GROUP BY k
+
+statement ok
+insert into os_t select x % 20, x, x % 5 from generate_series(801, 850) t(x);
+
+statement ok
+create materialized view os_fresh as select k, sum(a) as sa, max(b) as mb, count(*) as n from os_t group by k;
+
+query I
+select count(*) from
+  (select k, sa, mb, n, count(*) as c from os_mv group by k, sa, mb, n) x
+  full join (select k, sa, mb, n, count(*) as c from os_fresh group by k, sa, mb, n) y
+  on x.k = y.k and x.sa = y.sa and x.mb = y.mb and x.n = y.n and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, count(*) as c from os_lv group by k, sa) x
+  full join (select k, sa, count(*) as c from os_fresh group by k, sa) y
+  on x.k = y.k and x.sa = y.sa and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain select k, sa from os_mv where sa > 0" | grep -q os_idx
+
+statement ok
+drop materialized view os_fresh;
+
+statement ok
+drop view os_lv;
+
 ######## Concurrent inserts: a generator writes during the build of the new view and the swap.
 
 statement ok

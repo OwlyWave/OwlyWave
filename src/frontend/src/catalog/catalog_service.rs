@@ -32,9 +32,10 @@ use risingwave_pb::ddl_service::replace_job_plan::{
     ReplaceJob, ReplaceMaterializedView, ReplaceSink, ReplaceSource, ReplaceTable,
 };
 use risingwave_pb::ddl_service::{
-    AlterMaterializedViewInPlace, PbAlterInPlaceJob, PbAlterInPlaceReplacement, PbTableJobType, StreamingJobResourceType,
-    TableJobType, WaitVersion, alter_name_request, alter_owner_request, alter_set_schema_request,
-    alter_swap_rename_request, create_connection_request, streaming_job_resource_type,
+    AlterMaterializedViewInPlace, PbAlterInPlaceJob, PbAlterInPlaceReplacement, PbTableJobType,
+    StreamingJobResourceType, TableJobType, WaitVersion, alter_name_request, alter_owner_request,
+    alter_set_schema_request, alter_swap_rename_request, create_connection_request,
+    streaming_job_resource_type,
 };
 use risingwave_pb::meta::PbTableParallelism;
 use risingwave_pb::stream_plan::StreamFragmentGraph;
@@ -151,6 +152,13 @@ pub trait CatalogWriter: Send + Sync {
         replacements: Vec<(ObjectId, ObjectId)>,
         test_failure: String,
     ) -> Result<()>;
+
+    /// Fork: after a failed replacement of the materialized view `table` (its catalog in
+    /// place), asks the meta service to drop its shadow `shadow` and the objects that depend on
+    /// it, only if it is still the shadow of the view. Never decided from the local catalog,
+    /// which may lag behind: once committed, the shadow is the view. Refused, with what was
+    /// found, when nothing is dropped.
+    async fn drop_replacement_shadow(&self, table: PbTable, shadow: ObjectId) -> Result<()>;
 
     /// Fork: gives the simple view `view` its new query and columns, and switches every
     /// materialized view that reads it to its new plan (`jobs`) in one atomic switch-over.
@@ -496,6 +504,7 @@ impl CatalogWriter for CatalogWriterImpl {
                         test_failure,
                         dry_run,
                         replacements: vec![],
+                        drop_shadow: false,
                     }),
                 }),
             )
@@ -525,6 +534,29 @@ impl CatalogWriter for CatalogWriterImpl {
                                 new_object_id,
                             })
                             .collect(),
+                        ..Default::default()
+                    }),
+                }),
+            )
+            .await?;
+
+        self.wait_version(version).await
+    }
+
+    async fn drop_replacement_shadow(&self, table: PbTable, shadow: ObjectId) -> Result<()> {
+        let view_id = table.id.as_object_id();
+        let version = self
+            .meta_client
+            .replace_job(
+                StreamFragmentGraph::default(),
+                ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView {
+                    table: Some(table),
+                    alter_in_place: Some(AlterMaterializedViewInPlace {
+                        replacements: vec![PbAlterInPlaceReplacement {
+                            old_object_id: view_id,
+                            new_object_id: shadow,
+                        }],
+                        drop_shadow: true,
                         ..Default::default()
                     }),
                 }),

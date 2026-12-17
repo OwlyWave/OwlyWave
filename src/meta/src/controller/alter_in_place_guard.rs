@@ -1,0 +1,315 @@
+// Copyright 2026 RisingWave Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Fork: DDL refused while an in-place alteration is in progress (section 9.4 of
+//! `docs/fork/alter-view-in-place.md`).
+//!
+//! An alteration is in progress while its shadow exists: a materialized view named
+//! `<view>__alter_in_place_shadow` that depends on the materialized view `<view>` of its schema
+//! (the DDL lock of the alteration). It is created at the start of the alteration, before it is
+//! built, and disappears with the switch-over, the replacement (which renames it) or the failure
+//! of the alteration. Deriving the alterations in progress from the catalog, instead of
+//! registering them in memory, leaves nothing behind when a frontend stops in the middle of one:
+//! a shadow left behind is reported and dropped by hand like any shadow left behind.
+//!
+//! While an alteration is in progress, checked in the transaction that records the new object
+//! (with `inner` locked for writing, like the creation of the shadow):
+//! - no streaming job, simple view or subscription may start reading the altered view, directly
+//!   or through the objects downstream of it: a job still being created at the switch-over makes
+//!   it refuse and wastes the shadow, and a replacement would not check a new reader;
+//! - the shadow is only created if no job downstream of the view is being created, and if the
+//!   view still has the name the shadow is named after;
+//! - the view, its shadow and the objects that the new definition reads cannot be renamed: the
+//!   shadow is tied to the view by its name, and the new definition names what it reads.
+
+use std::collections::{HashMap, HashSet};
+
+use risingwave_meta_model::prelude::*;
+use risingwave_meta_model::table::TableType;
+use risingwave_meta_model::{
+    JobStatus, ObjectId, SchemaId, index, object, object_dependency, streaming_job, table,
+};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
+
+use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
+use crate::controller::catalog::CatalogController;
+use crate::controller::utils::get_referring_objects_cascade;
+use crate::{MetaError, MetaResult};
+
+/// An in-place alteration in progress.
+#[derive(Debug, Clone)]
+struct AlterationInProgress {
+    /// The altered materialized view.
+    view_id: ObjectId,
+    view_name: String,
+    /// Its shadow.
+    shadow_id: ObjectId,
+}
+
+/// The ids of every relation (table or index) named like a shadow, and the alterations in
+/// progress among them.
+async fn alterations_in_progress<C: ConnectionTrait>(
+    db: &C,
+) -> MetaResult<(HashSet<ObjectId>, Vec<AlterationInProgress>)> {
+    let pattern = format!("%{SHADOW_NAME_SUFFIX}");
+    // `_` is a wildcard of `LIKE`: the names are checked again below.
+    let tables: Vec<(ObjectId, String, TableType)> = Table::find()
+        .select_only()
+        .column(table::Column::TableId)
+        .column(table::Column::Name)
+        .column(table::Column::TableType)
+        .filter(table::Column::Name.like(pattern.as_str()))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let indexes: Vec<(ObjectId, String)> = Index::find()
+        .select_only()
+        .column(index::Column::IndexId)
+        .column(index::Column::Name)
+        .filter(index::Column::Name.like(pattern.as_str()))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut shadow_like: HashSet<ObjectId> = indexes
+        .iter()
+        .filter(|(_, name)| name.ends_with(SHADOW_NAME_SUFFIX))
+        .map(|(oid, _)| *oid)
+        .collect();
+    let mut alterations = vec![];
+    for (shadow_id, shadow_name, table_type) in tables {
+        let Some(view_name) = shadow_name.strip_suffix(SHADOW_NAME_SUFFIX) else {
+            continue;
+        };
+        shadow_like.insert(shadow_id);
+        if table_type != TableType::MaterializedView {
+            continue;
+        }
+        if let Some(view_id) = shadowed_view(db, shadow_id, view_name).await? {
+            alterations.push(AlterationInProgress {
+                view_id,
+                view_name: view_name.to_owned(),
+                shadow_id,
+            });
+        }
+    }
+    Ok((shadow_like, alterations))
+}
+
+/// Among the objects that the shadow `shadow_id` depends on, the materialized view named
+/// `view_name` in the schema of the shadow.
+async fn shadowed_view<C: ConnectionTrait>(
+    db: &C,
+    shadow_id: ObjectId,
+    view_name: &str,
+) -> MetaResult<Option<ObjectId>> {
+    let Some(shadow) = Object::find_by_id(shadow_id).one(db).await? else {
+        return Ok(None);
+    };
+    let used: Vec<ObjectId> = ObjectDependency::find()
+        .select_only()
+        .column(object_dependency::Column::Oid)
+        .filter(object_dependency::Column::UsedBy.eq(shadow_id))
+        .into_tuple()
+        .all(db)
+        .await?;
+    materialized_view_named(db, &used, view_name, shadow.schema_id).await
+}
+
+/// Among `candidates`, the materialized view named `name` in the schema `schema_id`.
+async fn materialized_view_named<C: ConnectionTrait>(
+    db: &C,
+    candidates: &[ObjectId],
+    name: &str,
+    schema_id: Option<SchemaId>,
+) -> MetaResult<Option<ObjectId>> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let found: Vec<(ObjectId, Option<SchemaId>)> = Table::find()
+        .select_only()
+        .column(table::Column::TableId)
+        .column(object::Column::SchemaId)
+        .inner_join(Object)
+        .filter(table::Column::TableId.is_in(candidates.iter().map(|oid| oid.as_table_id())))
+        .filter(table::Column::Name.eq(name))
+        .filter(table::Column::TableType.eq(TableType::MaterializedView))
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(found
+        .into_iter()
+        .find(|(_, found_schema)| *found_schema == schema_id)
+        .map(|(oid, _)| oid))
+}
+
+/// The objects that read `root`, directly or not.
+async fn downstream_of<C: ConnectionTrait>(
+    db: &C,
+    root: ObjectId,
+) -> MetaResult<HashSet<ObjectId>> {
+    Ok(get_referring_objects_cascade(root, db)
+        .await?
+        .into_iter()
+        .map(|o| o.oid)
+        .collect())
+}
+
+fn refused(reason: String) -> MetaError {
+    MetaError::permission_denied(reason)
+}
+
+impl CatalogController {
+    /// Refuses a new object named `name` in the schema `schema_id` that reads `dependencies` (a
+    /// streaming job, a simple view or a subscription) while the materialized view it reads, directly or through the
+    /// objects downstream of it, is being altered in place. The shadows of an alteration are not
+    /// refused; the shadow of a materialized view (`is_materialized_view`) is checked against
+    /// the view instead. Called with `inner` locked
+    /// for writing, in the transaction that records the object.
+    pub(crate) async fn check_no_reader_of_object_altered_in_place<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        name: &str,
+        schema_id: SchemaId,
+        is_materialized_view: bool,
+        dependencies: &HashSet<ObjectId>,
+    ) -> MetaResult<()> {
+        if let Some(view_name) = name.strip_suffix(SHADOW_NAME_SUFFIX) {
+            if is_materialized_view {
+                return check_alter_in_place_shadow_creation(
+                    db,
+                    name,
+                    view_name,
+                    schema_id,
+                    dependencies,
+                )
+                .await;
+            }
+            // The shadow of an index of a replaced view.
+            return Ok(());
+        }
+        if dependencies.is_empty() {
+            return Ok(());
+        }
+        let (_, alterations) = alterations_in_progress(db).await?;
+        for alteration in alterations {
+            let mut reached = downstream_of(db, alteration.view_id).await?;
+            reached.insert(alteration.view_id);
+            if dependencies.iter().any(|oid| reached.contains(oid)) {
+                return Err(refused(format!(
+                    "the materialized view \"{}\" that the new object reads, directly or not, is \
+                     being altered in place (its shadow \"{}{SHADOW_NAME_SUFFIX}\" exists): retry \
+                     once the alteration is finished, or drop the shadow to cancel it",
+                    alteration.view_name, alteration.view_name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses to rename `object_id` (`RENAME TO`, `SWAP WITH`) while it is altered in place, is
+    /// the shadow of an alteration, or is read by the new definition of an alteration. Called
+    /// with `inner` locked for writing, in the transaction of the rename.
+    pub(crate) async fn check_rename_not_altered_in_place<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        object_id: ObjectId,
+    ) -> MetaResult<()> {
+        if self
+            .views_altered_in_place
+            .lock()
+            .iter()
+            .any(|view_id| view_id.as_object_id() == object_id)
+        {
+            return Err(refused(format!(
+                "the view {object_id} is being altered in place (ALTER VIEW with \
+                 alter_in_place): retry the rename once the alteration is finished"
+            )));
+        }
+        let (shadow_like, alterations) = alterations_in_progress(db).await?;
+        if alterations.is_empty() && !shadow_like.contains(&object_id) {
+            return Ok(());
+        }
+        if shadow_like.contains(&object_id) {
+            return Err(refused(format!(
+                "the object {object_id} is the shadow of an in-place alteration, which is being \
+                 altered in place: it cannot be renamed"
+            )));
+        }
+        let shadows: HashMap<ObjectId, &AlterationInProgress> =
+            alterations.iter().map(|a| (a.shadow_id, a)).collect();
+        let readers: Vec<ObjectId> = ObjectDependency::find()
+            .select_only()
+            .column(object_dependency::Column::UsedBy)
+            .filter(object_dependency::Column::Oid.eq(object_id))
+            .into_tuple()
+            .all(db)
+            .await?;
+        if let Some(alteration) = readers.iter().find_map(|oid| shadows.get(oid)) {
+            return Err(refused(format!(
+                "the materialized view \"{}\" is being altered in place (its shadow \"{}{}\" \
+                 exists), and the object {object_id} is that view or is read by its new \
+                 definition: retry the rename once the alteration is finished",
+                alteration.view_name, alteration.view_name, SHADOW_NAME_SUFFIX
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The creation of the shadow `shadow_name` of the materialized view `view_name`, in the schema
+/// `schema_id`: the view must still have that name (it is among the `dependencies` of the
+/// shadow, its DDL lock), and no job downstream of it may be being created, which would make the
+/// switch-over refuse after the shadow is built. Shadows of other alterations do not count.
+async fn check_alter_in_place_shadow_creation<C: ConnectionTrait>(
+    db: &C,
+    shadow_name: &str,
+    view_name: &str,
+    schema_id: SchemaId,
+    dependencies: &HashSet<ObjectId>,
+) -> MetaResult<()> {
+    let dependencies: Vec<ObjectId> = dependencies.iter().copied().collect();
+    let Some(view_id) =
+        materialized_view_named(db, &dependencies, view_name, Some(schema_id)).await?
+    else {
+        return Err(refused(format!(
+            "the shadow \"{shadow_name}\" does not read a materialized view named \"{view_name}\": \
+             it was renamed or dropped since the alteration was planned. Nothing was built; retry"
+        )));
+    };
+    let (shadow_like, _) = alterations_in_progress(db).await?;
+    let downstream: Vec<ObjectId> = downstream_of(db, view_id)
+        .await?
+        .into_iter()
+        .filter(|oid| !shadow_like.contains(oid))
+        .collect();
+    if downstream.is_empty() {
+        return Ok(());
+    }
+    let creating: Vec<ObjectId> = StreamingJob::find()
+        .select_only()
+        .column(streaming_job::Column::JobId)
+        .filter(streaming_job::Column::JobId.is_in(downstream.iter().map(|oid| oid.as_job_id())))
+        .filter(streaming_job::Column::JobStatus.ne(JobStatus::Created))
+        .into_tuple()
+        .all(db)
+        .await?;
+    if let Some(job) = creating.first() {
+        return Err(refused(format!(
+            "the job {job} that reads \"{view_name}\", directly or not, is being created: the \
+             switch-over would be refused once the shadow is built. Nothing was built; retry once \
+             the job is created"
+        )));
+    }
+    Ok(())
+}

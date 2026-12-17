@@ -1699,12 +1699,15 @@ pub struct SessionConfig {
     #[parameter(default = false)]
     upsert_dml: bool,
 
-    /// Alter materialized views in place, recomputing only the fragments that the new
-    /// definition modifies. Experimental and not complete yet: when enabled,
-    /// `ALTER MATERIALIZED VIEW ... AS` builds the recomputed fragments next to the running
-    /// ones (the shadow) and waits until they catch up, then drops them and reports that the
-    /// switch-over is not implemented yet; the view is not changed.
-    /// Defaults to false, which keeps the upstream behavior.
+    /// Alter materialized views and simple views in place, recomputing only the fragments that
+    /// the new definition modifies (fork, experimental). When enabled,
+    /// `ALTER MATERIALIZED VIEW ... AS` builds the recomputed fragments next to the running ones
+    /// (the shadow), waits until they catch up, then switches the view to them atomically,
+    /// without restarting the jobs downstream; when the output signature of the view changes,
+    /// the view is replaced by a new materialized view under the same name. `ALTER VIEW ... AS`
+    /// and `CREATE OR REPLACE VIEW` switch every materialized view that reads the view at once.
+    /// An alteration that cannot be done safely is refused and changes nothing. Also allowed on
+    /// production builds. Defaults to false, which keeps the upstream behavior.
     #[parameter(default = false)]
     alter_in_place: bool,
 
@@ -1723,14 +1726,16 @@ pub struct SessionConfig {
     /// `before_catalog_commit` (both barriers are committed, the catalog is not), or
     /// `hang_before_catalog_commit` (same point, then the statement never returns). A change of
     /// the output signature also accepts `after_catalog_commit` (the catalog is committed, the old
-    /// jobs are not dropped yet). Honored by debug builds of the meta service only. Defaults to
-    /// empty: no failure.
+    /// jobs are not dropped yet) and `error_after_catalog_commit` (the catalog is committed, but
+    /// the statement gets an error and the frontends see the new catalog 5 seconds later, as
+    /// after a lost connection to the meta service). Honored by debug builds of the meta service
+    /// only. Defaults to empty: no failure.
     #[parameter(default = "", check_hook = check_alter_in_place_test_failure)]
     alter_in_place_test_failure: String,
 }
 
 /// Values of the session variable `alter_in_place_test_failure`, the empty string included.
-pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 8] = [
+pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 9] = [
     "",
     "before_install",
     "hang_before_install",
@@ -1739,6 +1744,7 @@ pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 8] = [
     "before_catalog_commit",
     "hang_before_catalog_commit",
     "after_catalog_commit",
+    "error_after_catalog_commit",
 ];
 
 fn check_alter_in_place_test_failure(val: &str) -> Result<(), String> {

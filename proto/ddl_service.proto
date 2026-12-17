@@ -549,6 +549,12 @@ message AlterMaterializedViewInPlace {
   // Each pair replaces an object (the view first, then its indexes) by its shadow, in one
   // catalog transaction; the replaced objects are dropped. The fragment graph is not used.
   repeated AlterInPlaceReplacement replacements = 6;
+  // Cleanup after a failed replacement, as seen by the frontend (refusal, lost connection):
+  // drop the shadow of the first pair of `replacements`, with the objects that depend on it,
+  // only if it is still the shadow of the view. Serialized with the replacements: a committed
+  // replacement, whose shadow is the view now, is never dropped. Refused, with the reason, when
+  // nothing is dropped.
+  bool drop_shadow = 7;
 }
 
 // Fork (alter a view in place): an object replaced by its shadow when the output signature of a

@@ -905,7 +905,9 @@ impl DdlService for DdlServiceImpl {
                 view: table.ok_or_else(|| Status::invalid_argument("missing table"))?,
                 fragment_graph: fragment_graph
                     .ok_or_else(|| Status::invalid_argument("missing fragment graph"))?,
-                shadow_job_id: (!alter_in_place.definition_only && !alter_in_place.dry_run)
+                shadow_job_id: (!alter_in_place.definition_only
+                    && !alter_in_place.dry_run
+                    && !alter_in_place.drop_shadow)
                     .then_some(alter_in_place.shadow_job_id),
                 dependencies: alter_in_place.dependencies.into_iter().collect(),
                 test_failure: alter_in_place.test_failure,
@@ -915,6 +917,7 @@ impl DdlService for DdlServiceImpl {
                     .into_iter()
                     .map(|r| (r.old_object_id, r.new_object_id))
                     .collect(),
+                drop_shadow: alter_in_place.drop_shadow,
             },
             replace_job => {
                 DdlCommand::ReplaceStreamJob(Self::extract_replace_table_info(ReplaceJobPlan {

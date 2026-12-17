@@ -49,9 +49,8 @@ use risingwave_sqlparser::parser::Parser;
 
 use super::alter_mv_in_place::{find_shadow, not_supported, shadow_name};
 use super::create_index::gen_create_index_plan;
-use super::create_mv;
 use super::util::{LongRunningNotificationAction, execute_with_long_running_notification};
-use super::{HandlerArgs, RwPgResponse};
+use super::{HandlerArgs, RwPgResponse, create_mv};
 use crate::TableCatalog;
 use crate::binder::Binder;
 use crate::catalog::index_catalog::IndexCatalog;
@@ -313,7 +312,10 @@ fn index_definition(index: &IndexCatalog, table_name: &str) -> Result<IndexDefin
     else {
         return Err(not_supported(
             "rebuilding this index",
-            format!("the definition of the index \"{}\" is not a CREATE INDEX", index.name),
+            format!(
+                "the definition of the index \"{}\" is not a CREATE INDEX",
+                index.name
+            ),
         ));
     };
     let statement = Statement::CreateIndex {
@@ -477,8 +479,7 @@ pub(super) async fn handle_alter_mv_by_replacement(
         vnode_count: VnodeCount::set(original.vnode_count()),
         ..table.clone()
     });
-    let guard =
-        TableOverrideGuard::new(&session, HashMap::from([(original.id, as_view.clone())]));
+    let guard = TableOverrideGuard::new(&session, HashMap::from([(original.id, as_view.clone())]));
     for index in &readers.indexes {
         if let Err(e) = plan_index_shadow(
             &session,
@@ -560,45 +561,31 @@ pub(super) async fn handle_alter_mv_by_replacement(
             ))
             .into()),
         Err(e) => {
-            // The meta service never fails after the catalog commit: the shadow still has its
-            // name. Its indexes depend on it: one cascade drops them all.
-            let still_shadow = find_shadow(&session, &original)?
-                .is_some_and(|t| t.id == shadow_table.id);
-            if !still_shadow {
-                return Err(not_supported(
-                    "replacing the materialized view by its new definition",
-                    format!(
-                        "{e}\nThe shadow \"{shadow}\" no longer exists: check the definition of \
-                         \"{}\" with SHOW CREATE MATERIALIZED VIEW.",
-                        original.name
-                    ),
-                ));
-            }
-            if let Err(drop_err) = catalog_writer
-                .drop_materialized_view(shadow_table.id, true)
+            // Never decided from the local catalog, which may lag behind the meta service after
+            // a lost connection: once the replacement is committed, the shadow is the view, under
+            // the same identifier. The meta service drops the shadow, and the shadows of the
+            // indexes with it, only if it is still the shadow of the view, serialized with the
+            // replacement. It drops it itself after a refusal; this covers the other failures.
+            let detail = match catalog_writer
+                .drop_replacement_shadow(original.to_prost(), shadow_table.id.as_object_id())
                 .await
             {
-                tracing::warn!(
-                    error = %drop_err,
-                    shadow = %shadow,
-                    "failed to drop the shadow after a refused replacement"
-                );
-                return Err(not_supported(
-                    "replacing the materialized view by its new definition",
-                    format!(
-                        "{e}\nThe shadow \"{shadow}\" could not be dropped ({drop_err}): check \
-                         the definition of \"{}\" with SHOW CREATE MATERIALIZED VIEW, and drop \
-                         the shadow if it still exists.",
-                        original.name
-                    ),
-                ));
-            }
-            Err(not_supported(
-                "replacing the materialized view by its new definition",
-                format!(
-                    "{e}\nThe shadows were dropped; \"{}\" is unchanged.",
+                Ok(()) => format!(
+                    "The shadows were dropped; \"{}\" is unchanged.",
                     original.name
                 ),
+                Err(cleanup) => {
+                    tracing::info!(
+                        error = %cleanup,
+                        shadow = %shadow,
+                        "the shadow of a failed replacement was not dropped by the frontend"
+                    );
+                    format!("{cleanup}")
+                }
+            };
+            Err(not_supported(
+                "replacing the materialized view by its new definition",
+                format!("{e}\n{detail}"),
             ))
         }
     }
@@ -625,16 +612,14 @@ async fn build_indexes_and_replace(
         )?;
         let index_shadow = pb_index.name.clone();
         {
-            let _job_guard =
-                session
-                    .env()
-                    .creating_streaming_job_tracker()
-                    .guard(CreatingStreamingJobInfo::new(
-                        session.session_id(),
-                        pb_index.database_id,
-                        pb_index.schema_id,
-                        index_shadow.clone(),
-                    ));
+            let _job_guard = session.env().creating_streaming_job_tracker().guard(
+                CreatingStreamingJobInfo::new(
+                    session.session_id(),
+                    pb_index.database_id,
+                    pb_index.schema_id,
+                    index_shadow.clone(),
+                ),
+            );
             execute_with_long_running_notification(
                 catalog_writer.create_index(
                     pb_index,
@@ -683,9 +668,8 @@ async fn build_indexes_and_replace(
 mod tests {
     use risingwave_common::catalog::{ColumnCatalog, ColumnDesc};
     use risingwave_common::types::DataType;
-    use risingwave_pb::stream_plan::{
-        PbMaterializeNode, PbStreamNode, stream_fragment_graph::PbStreamFragment,
-    };
+    use risingwave_pb::stream_plan::stream_fragment_graph::PbStreamFragment;
+    use risingwave_pb::stream_plan::{PbMaterializeNode, PbStreamNode};
 
     use super::*;
 
@@ -739,7 +723,11 @@ mod tests {
         let ids: Vec<i32> = ids.iter().map(|id| id.get_id()).collect();
         // k keeps 1; n and sa (new type) get ids above every id of the original.
         assert_eq!(ids, vec![1, 6, 7, -1]);
-        let PbNodeBody::Materialize(materialize) = graph.fragments.values().next().unwrap()
+        let PbNodeBody::Materialize(materialize) = graph
+            .fragments
+            .values()
+            .next()
+            .unwrap()
             .node
             .as_ref()
             .unwrap()

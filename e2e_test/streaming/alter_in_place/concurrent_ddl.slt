@@ -1,0 +1,229 @@
+# DDL that runs while an in-place alteration is in progress (`alter_in_place`, section 9.4 of
+# docs/fork/alter-view-in-place.md). From the creation of the shadow until the end of the
+# statement:
+# - a new streaming job or simple view that reads the altered materialized view, directly or
+#   through the jobs downstream of it, is refused: it would make the switch-over refuse (job still
+#   being created) and waste the shadow, or read columns that a replacement removes;
+# - the altered materialized view, its shadow and the objects that the new definition reads cannot
+#   be renamed (`RENAME TO`, `SWAP WITH`): the shadow is tied to the view by its name, and the new
+#   definition names the objects it reads.
+# The alteration itself goes on and switches the view.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table cd_t (k int, a int);
+
+statement ok
+insert into cd_t select x % 10, x from generate_series(1, 20000) t(x);
+
+statement ok
+create materialized view cd_mv as select k, count(*) as n, sum(a) as sa from cd_t where a > 0 group by k;
+
+statement ok
+create materialized view cd_down as select k, n from cd_mv;
+
+statement ok
+create table cd_o (k int);
+
+statement ok
+create materialized view cd_other as select k from cd_o;
+
+######## ALTER MATERIALIZED VIEW: the shadow scans `cd_t` at 500 rows per second (about 40 s).
+
+skipif madsim
+system ok
+rm -f /tmp/rw_cd_alter.out /tmp/rw_cd_alter.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set backfill_rate_limit = 500" -c "alter materialized view cd_mv as select k, count(*) as n, sum(a) as sa from cd_t where a > 5 group by k" > /tmp/rw_cd_alter.out 2>&1; echo "exit=$?" >> /tmp/rw_cd_alter.out; touch /tmp/rw_cd_alter.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_ddl_progress where ddl_statement like \$\$%cd_mv__alter_in_place_shadow%\$\$")" = 1 ]; do sleep 0.5; done'
+
+# New consumers of the altered view.
+statement error is being altered in place
+create materialized view cd_new as select k, n from cd_mv;
+
+statement error is being altered in place
+create sink cd_sink from cd_mv with (connector = 'blackhole');
+
+statement error is being altered in place
+create index cd_idx on cd_mv(sa);
+
+statement error is being altered in place
+create view cd_v as select k from cd_mv;
+
+# Downstream of the altered view: its fragments receive the diff too.
+statement error is being altered in place
+create materialized view cd_new as select count(*) as c from cd_down;
+
+# Renames of the view, of its shadow, and of a table that the new definition reads.
+statement error is being altered in place
+alter materialized view cd_mv rename to cd_mv2;
+
+statement error is being altered in place
+alter materialized view cd_mv swap with cd_other;
+
+# A shadow being built is not visible to the frontend: its rename fails there ("not found").
+statement error not found
+alter materialized view cd_mv__alter_in_place_shadow rename to cd_x;
+
+statement error is being altered in place
+alter table cd_t rename to cd_t2;
+
+# Unrelated DDL goes on.
+statement ok
+create materialized view cd_unrelated as select count(*) as c from cd_o;
+
+statement ok
+alter materialized view cd_other rename to cd_other2;
+
+statement ok
+alter materialized view cd_other2 rename to cd_other;
+
+skipif madsim
+system ok
+timeout 300 bash -c 'until [ -f /tmp/rw_cd_alter.done ]; do sleep 0.5; done'
+
+skipif madsim
+system ok
+grep -q "exit=0" /tmp/rw_cd_alter.out || { cat /tmp/rw_cd_alter.out; exit 1; }
+
+query T
+select name from rw_materialized_views where name like 'cd_%' order by name;
+----
+cd_down
+cd_mv
+cd_other
+cd_unrelated
+
+query TT
+show create materialized view cd_mv;
+----
+public.cd_mv CREATE MATERIALIZED VIEW cd_mv AS SELECT k, count(*) AS n, sum(a) AS sa FROM cd_t WHERE a > 5 GROUP BY k
+
+statement ok
+create materialized view cd_fresh as select k, count(*) as n, sum(a) as sa from cd_t where a > 5 group by k;
+
+query I
+select count(*) from
+  (select k, n, sa, count(*) as c from cd_mv group by k, n, sa) x
+  full join (select k, n, sa, count(*) as c from cd_fresh group by k, n, sa) y
+  on x.k = y.k and x.n = y.n and x.sa = y.sa and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, count(*) as c from cd_down group by k, n) x
+  full join (select k, n, count(*) as c from cd_fresh group by k, n) y
+  on x.k = y.k and x.n = y.n and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+# Once the alteration is finished, the same DDL is accepted.
+statement ok
+create materialized view cd_new as select k, n from cd_mv;
+
+statement ok
+create index cd_idx on cd_mv(sa);
+
+statement ok
+alter materialized view cd_mv rename to cd_mv2;
+
+statement ok
+alter materialized view cd_mv2 rename to cd_mv;
+
+statement ok
+drop materialized view cd_new;
+
+statement ok
+drop index cd_idx;
+
+statement ok
+drop materialized view cd_fresh;
+
+######## ALTER VIEW: the simple view and the materialized view that reads it.
+
+statement ok
+create view cd_vv as select k, a from cd_t where a > 0;
+
+statement ok
+create materialized view cd_vm as select k, count(*) as n from cd_vv group by k;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_cd_view.out /tmp/rw_cd_view.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set backfill_rate_limit = 500" -c "alter view cd_vv as select k, a from cd_t where a > 7" > /tmp/rw_cd_view.out 2>&1; echo "exit=$?" >> /tmp/rw_cd_view.out; touch /tmp/rw_cd_view.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_ddl_progress where ddl_statement like \$\$%cd_vm__alter_in_place_shadow%\$\$")" = 1 ]; do sleep 0.5; done'
+
+statement error is being altered in place
+alter view cd_vv rename to cd_vv2;
+
+statement error is being altered in place
+alter materialized view cd_vm rename to cd_vm2;
+
+statement error is being altered in place
+create materialized view cd_new as select k from cd_vm;
+
+skipif madsim
+system ok
+timeout 300 bash -c 'until [ -f /tmp/rw_cd_view.done ]; do sleep 0.5; done'
+
+skipif madsim
+system ok
+grep -q "exit=0" /tmp/rw_cd_view.out || { cat /tmp/rw_cd_view.out; exit 1; }
+
+query TT
+show create view cd_vv;
+----
+public.cd_vv CREATE VIEW cd_vv AS SELECT k, a FROM cd_t WHERE a > 7
+
+statement ok
+create materialized view cd_fresh as select k, count(*) as n from cd_t where a > 7 group by k;
+
+query I
+select count(*) from
+  (select k, n, count(*) as c from cd_vm group by k, n) x
+  full join (select k, n, count(*) as c from cd_fresh group by k, n) y
+  on x.k = y.k and x.n = y.n and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+######## Cleanup.
+
+statement ok
+drop materialized view cd_fresh;
+
+statement ok
+drop materialized view cd_vm;
+
+statement ok
+drop view cd_vv;
+
+statement ok
+drop materialized view cd_unrelated;
+
+statement ok
+drop materialized view cd_other;
+
+statement ok
+drop table cd_o;
+
+statement ok
+drop materialized view cd_down;
+
+statement ok
+drop materialized view cd_mv;
+
+statement ok
+drop table cd_t;

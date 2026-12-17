@@ -418,6 +418,22 @@ impl CatalogController {
         // Fork: no job may start reading a simple view between the check and the commit of
         // its in-place alteration.
         self.check_no_view_altered_in_place(&dependencies)?;
+        // Fork: no job may start reading a materialized view being altered in place, directly
+        // or through the jobs downstream of it.
+        {
+            let mut read = dependencies.clone();
+            if let StreamingJob::Index(index, _) = &*streaming_job {
+                read.insert(index.primary_table_id.into());
+            }
+            self.check_no_reader_of_object_altered_in_place(
+                &txn,
+                &streaming_job.name(),
+                streaming_job.schema_id(),
+                matches!(&*streaming_job, StreamingJob::MaterializedView(_)),
+                &read,
+            )
+            .await?;
+        }
 
         // check if any dependency is in altering status.
         if !dependencies.is_empty() {

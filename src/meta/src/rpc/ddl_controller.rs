@@ -214,6 +214,9 @@ pub enum DdlCommand {
         /// When not empty, the output signature of the view changes: each object (the view
         /// first) is replaced by its shadow under its name, and dropped.
         replacements: Vec<(ObjectId, ObjectId)>,
+        /// Only drop the shadow of the first replacement, if it is still the shadow of the view
+        /// (cleanup of a failed replacement).
+        drop_shadow: bool,
     },
     /// Fork: in-place `ALTER VIEW` of a simple view, with an atomic switch-over of the
     /// materialized views that read it.
@@ -593,8 +596,18 @@ impl DdlController {
                     test_failure,
                     dry_run,
                     replacements,
+                    drop_shadow,
                 } => {
-                    if dry_run {
+                    if drop_shadow {
+                        let Some(&(_, shadow_id)) = replacements.first() else {
+                            return Err(MetaError::invalid_parameter("no shadow to drop"));
+                        };
+                        ctrl.drop_alter_in_place_replacement_shadow(
+                            view.id.as_object_id(),
+                            shadow_id,
+                        )
+                        .await
+                    } else if dry_run {
                         Box::pin(ctrl.check_alter_materialized_view_in_place(view, fragment_graph))
                             .await
                     } else if replacements.is_empty() {

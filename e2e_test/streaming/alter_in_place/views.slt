@@ -325,13 +325,39 @@ statement ok
 drop sink vw_sink;
 
 # The meta service refuses the switch-over of one of the materialized views (a changelog
-# downstream): both shadows, already built, are dropped and nothing changes.
+# downstream), in its dry run before any shadow is built: nothing is created, which the
+# identifiers of tables created before and after show (a shadow and its internal tables would
+# take identifiers in between).
 statement ok
 create materialized view vw_y_changelog as
 with c as changelog from vw_y_down select m, changelog_op from c;
 
-statement error Changelog keeps the chunks of an epoch until the barrier
+statement ok
+create table vw_probe1 (k int);
+
+statement ok
+create table vw_probe2 (k int);
+
+statement error (?s)Changelog keeps the chunks of an epoch until the barrier.*Nothing was built
 alter view vw_f as select k, a from vw_t where a > 400;
+
+statement ok
+create table vw_probe3 (k int);
+
+query T
+select (select id from rw_tables where name = 'vw_probe3') - (select id from rw_tables where name = 'vw_probe2')
+     = (select id from rw_tables where name = 'vw_probe2') - (select id from rw_tables where name = 'vw_probe1');
+----
+t
+
+statement ok
+drop table vw_probe1;
+
+statement ok
+drop table vw_probe2;
+
+statement ok
+drop table vw_probe3;
 
 query T
 select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
