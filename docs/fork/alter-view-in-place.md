@@ -997,13 +997,16 @@ Réalisation : la protection est plus étroite que le premier point.
 
 | Moment | Ce qui est protégé | Ce qui ne l'est pas |
 |---|---|---|
-| Ombre et rattrapage | La MV modifiée : pas de `DROP` sans `CASCADE` (l'ombre dépend d'elle), et tout `ALTER MATERIALIZED VIEW … AS` est refusé tant que son ombre existe. | Les autres `ALTER` de la MV : un renommage passe, et fait refuser la bascule, car le lien avec l'ombre passe par le nom. Les objets en aval ne sont pas verrouillés. Un nouveau consommateur peut être créé : s'il est encore en création au moment de la bascule, elle est refusée et l'ombre est perdue. |
-| Ombres d'un `ALTER VIEW` | Une MV créée sur la vue pendant la construction des ombres fait refuser l'opération. | Il reste une courte fenêtre à la création d'un lecteur, pendant le commit (14.3.3, lot 5, cas complémentaires). |
+| Ombre et rattrapage | La MV modifiée : pas de `DROP` sans `CASCADE` (l'ombre dépend d'elle), et tout `ALTER MATERIALIZED VIEW … AS` est refusé tant que son ombre existe. Tout nouveau job de streaming, vue simple ou souscription qui lit la MV, directement ou à travers les objets en aval d'elle, est **refusé** (« is being altered in place … retry once the alteration is finished »). Renommage (`RENAME TO`, `SWAP WITH`) refusé pour la MV, son ombre et les objets que lit la nouvelle définition. L'ombre n'est créée que si aucun job en aval de la MV n'est en création. | Les autres `ALTER` (propriétaire, schéma, parallélisme) des objets en aval. La fenêtre entre l'essai à blanc et la création de l'ombre est couverte par la vérification à la création de l'ombre. |
+| Ombres d'un `ALTER VIEW` | Les mêmes refus pour chaque MV lectrice qui bascule (elle a une ombre). Renommage de la vue refusé (l'ombre en dépend). Une MV créée sur la vue elle-même pendant la construction des ombres fait refuser l'opération. | Il reste une courte fenêtre à la création d'un lecteur de la vue, pendant le commit (14.3.3, lot 5, cas complémentaires). |
 | Bascule | Toute création, suppression ou remplacement d'un job de streaming **attend** la fin de la bascule (section 9.6). Pour `ALTER VIEW`, la création d'un lecteur de la vue est refusée. | |
 | Intention non tranchée après une panne | `DROP` de la vue ou de son ombre refusé, jusqu'à ce qu'une reprise tranche (section 6.5). | |
 
-Il n'y a donc pas de mise en attente d'un nouveau consommateur pendant la construction de
-l'ombre : il est accepté, et c'est la bascule qui échoue s'il n'a pas fini son backfill.
+Il n'y a pas de mise en attente d'un nouveau consommateur pendant l'opération : il est refusé
+tout de suite, et l'opération continue (décision du 2026-12-15 : refus, ou mise en attente quand
+c'est possible ; la mise en attente demanderait de replanifier la création après le commit, voir
+14.3.3, lot 5, « Refus plutôt que mise en attente »). Ces refus se déduisent du catalogue :
+une modification est en cours tant que son ombre existe (14.3.3, « Points de la relecture »).
 
 ### 9.5 Ce que voit l'utilisateur
 
@@ -1028,7 +1031,8 @@ rien modifier, variable activée ou non. Il n'existe pas pour `ALTER VIEW`.
 | `Warnings:` | Fonctions non déterministes dans la zone. |
 
 `EXPLAIN` ne fait pas l'essai à blanc : une modification `supported` peut encore être refusée
-par le meta, pour la forme de la bascule ou pour l'aval. `EXPLAIN (VERBOSE)` ajoute le nouveau
+par le meta, pour la forme de la bascule ou pour l'aval. `ALTER MATERIALIZED VIEW` et
+`ALTER VIEW` font cet essai avant de construire quoi que ce soit. `EXPLAIN (VERBOSE)` ajoute le nouveau
 graphe de fragments.
 
 **Pendant l'opération.** L'instruction ne rend la main qu'à la fin. L'ombre apparaît comme une
@@ -1054,8 +1058,14 @@ seul un avis générique prévient quand l'attente se prolonge.
 | « The shadow "…" was dropped; the view "mv" is unchanged. » | Refus ou échec à la bascule. Le meta a supprimé l'ombre. |
 | « No shadow of the in-place alteration is left. » | L'ombre avait déjà disparu, par exemple supprimée par une reprise. |
 | « The shadow "…" could not be dropped (…): drop it with DROP MATERIALIZED VIEW. » | Ombre à supprimer à la main. |
+| « The replacement was committed: "mv" has the new definition, and nothing was dropped. » | Remplacement : l'instruction a reçu une erreur (connexion perdue, délai) alors que le meta avait committé. La MV est remplacée. |
 | « the switch-over was interrupted by a failure and rolled back by the recovery » | Panne pendant la bascule, défaite par la reprise (section 6.5). |
 | « an in-place alteration of "mv" is in progress: its shadow "…" exists. Wait for it, or drop the shadow to cancel it. » | Une autre modification de la même MV est en cours, ou a laissé une ombre. |
+
+**Pendant l'opération**, d'autres sessions voient refuser (section 9.4), avec « is being altered
+in place » : la création d'un job de streaming, d'une vue simple ou d'une souscription qui lit la
+MV modifiée (ou un objet en aval d'elle), et le renommage de la MV, de son ombre ou d'un objet que
+lit la nouvelle définition. Il suffit de réessayer une fois l'opération finie.
 
 **Annuler.** `Ctrl-C` pendant la construction de l'ombre, ou `DROP MATERIALIZED VIEW` sur
 l'ombre. Pendant la bascule, `Ctrl-C` n'a pas d'effet.
@@ -1475,7 +1485,7 @@ Dernière pointe validée : `1321361ef3` (« Fork Validation » 49792242364, sec
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | partiel, fait le 2026-12-14 (14.5) | Test d'époque géante sous mémoire contrainte. Débordement du sink non activé par la bascule : ces sinks sont refusés. Corrections de `TemporalJoin` et `Changelog` (refusés). Audit des connecteurs de sink. |
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery` | fait le 2026-12-15 | Tests de simulation (madsim) qui tuent le meta ou un nœud de calcul. |
 | Jalon 1 | `work/alter-view-in-place-milestone-one` | atteint le 2026-12-15 : essai à blanc avant l'ombre, ombre supprimée par le meta après tout échec, fragments reconstruits sous une coupe basse adoptés | Les restes des lots 1 et 4 ci-dessus. |
-| 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks et index qui lisent la vue directement. Essai à blanc avant de construire les ombres. Fenêtre résiduelle d'une MV créée pendant le commit. |
+| 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks et index qui lisent la vue directement. Fenêtre résiduelle d'une MV créée pendant le commit. |
 | 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature` | première tranche faite le 2026-12-15 : remplacement de la MV | Jobs en aval (MV, sinks, souscriptions) : refusés aujourd'hui. Différentiel projeté. `SELECT *` dans une vue simple. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | en cours | Livraison après commit (décision du 2026-12-15, section 7.3). |
@@ -1506,8 +1516,10 @@ même MV, insertions continues pendant la bascule, pannes à chaque étape de la
 |---|---|
 | Plan d'impact (frontend, visible dans `EXPLAIN ALTER`) : rien n'est construit | Source, backfill de source, CDC ou fichier dans la zone. Scan sans backfill. Opérateur de la zone, ou opérateur qui absorbe le différentiel, dépendant du temps (`Now`, filtre de watermark, EOWC, `Sort`) ou à état nettoyé par watermark ou TTL. Opérateur qui absorbe un différentiel et produit un flux append-only. Entrée de la zone qui ne peut pas être lue en entier. Opérateurs gardés répartis autrement qu'un fragment partiel au plus (« not laid out as one fragment in place », « come from several fragments in place »). |
 | Construction de l'ombre (frontend) : rien n'est construit | Plusieurs coupes hautes. Copie stockée distribuée par colonne de vnode. Sortie du producteur qui ne correspond pas colonne à colonne à la copie stockée. Opérateur à reconstruire sous une coupe basse qui est lui-même refusé (source, watermark…). `ALTER` d'une ombre. Modification en place déjà en cours sur la MV (son ombre existe). |
-| Essai à blanc (meta, `ALTER MATERIALIZED VIEW` seulement) : rien n'est construit | Forme de la bascule : fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
-| Bascule (meta) : l'ombre est construite, puis supprimée | Tout ce que l'essai à blanc vérifie, revérifié sous le verrou. En plus : flux en pause, ombre avec abonnés ou dépendants, catalogue changé pendant le rattrapage (l'ombre n'est plus celle du plan), job qui n'est plus `Created`. Pour `ALTER VIEW`, les refus de l'essai à blanc n'arrivent qu'ici. |
+| Essai à blanc (meta, pour chaque MV qui bascule, `ALTER VIEW` compris) : rien n'est construit | Forme de la bascule : fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
+| Bascule (meta) : l'ombre est construite, puis supprimée | Tout ce que l'essai à blanc vérifie, revérifié sous le verrou. En plus : flux en pause, ombre avec abonnés ou dépendants, catalogue changé pendant le rattrapage (l'ombre n'est plus celle du plan), job qui n'est plus `Created`. Pour `ALTER VIEW`, ce qui concerne plusieurs MV à la fois (plans disjoints). |
+| Création de l'ombre (meta) : rien n'est construit | Job en aval de la MV encore en création. MV renommée depuis la planification. |
+| Pendant l'opération, pour les autres sessions (meta) | Nouveau job de streaming, vue simple ou souscription qui lit la MV modifiée, directement ou à travers l'aval. Renommage (`RENAME TO`, `SWAP WITH`) de la MV, de son ombre, d'un objet lu par la nouvelle définition, ou de la vue d'un `ALTER VIEW`. L'opération continue. |
 | `ALTER VIEW` (frontend puis meta) | Lecteur qui n'est ni une MV ni une vue simple. Colonnes de la vue changées alors qu'elle a des lecteurs. Nouvelle requête qui lit la vue ou un de ses lecteurs. MV lectrice en création, ou déjà en cours de modification. Chaîne de MV à basculer. MV lectrice dont la sortie serait recalculée (pas de remplacement par cette voie). MV dans une autre base que la vue. MV créée sur la vue pendant la construction des ombres. Pendant la bascule, c'est la **création** d'un nouveau lecteur qui est refusée. |
 | Remplacement (sortie modifiée) | MV lue par une MV, un sink, une table ou une souscription. Vue simple lectrice dont les colonnes changeraient, ou qui contient `SELECT *`. Index impossible sur la nouvelle définition, ou en création. `alter_in_place_keep_shadow`. MV en rafraîchissement batch. |
 
@@ -1530,19 +1542,17 @@ Voici ce qui en diffère aujourd'hui :
 | 8 | Consommateurs compatibles rebranchés avec un différentiel projeté. | Aval refusé. La MV, ses index et ses vues simples sont remplacés ou reliés. |
 | 9.2 | Consommateur qui nettoie son état : la zone est étendue. | Refus. |
 | 9.2 | Fonctions non déterministes : avertissement. | L'avertissement n'apparaît que dans `EXPLAIN ALTER`, pas à l'exécution de l'`ALTER`. |
-| 9.4 | `DROP` et `ALTER` refusés sur tous les objets touchés. Nouveaux consommateurs refusés ou mis en attente. | Seule la MV modifiée est protégée (section 9.4). Pas de mise en attente. |
+| 9.4 | `DROP` et `ALTER` refusés sur tous les objets touchés. Nouveaux consommateurs refusés ou mis en attente. | Nouveaux consommateurs et renommages refusés ; les autres `ALTER` de l'aval passent (section 9.4). Pas de mise en attente. |
 | 10 | Sinks et index qui lisent la vue replanifiés avec elle. | Refusés. |
 | 12 | Tests de récupération madsim. | Reprises simulées dans le processus meta, plus deux redémarrages complets faits à la main. |
 
 **Points relevés à la relecture du 2026-12-16**, par lecture du code, à confirmer par un test :
 
-- **Remplacement, nettoyage après une erreur de transport.** Si l'appel de remplacement échoue
-  côté client alors que le meta a committé (meta arrêté juste après, délai dépassé), le frontend
-  décide de supprimer l'ombre d'après son propre catalogue, qui peut être en retard. Or l'ombre
-  est devenue la MV, sous le même identifiant, et la suppression se fait en cascade
-  ([alter_mv_output_signature.rs](../../src/frontend/src/handler/alter_mv_output_signature.rs),
-  branche d'erreur de `handle_alter_mv_by_replacement`). Le meta, lui, ne renvoie jamais
-  d'erreur après le commit.
+- ~~**Remplacement, nettoyage après une erreur de transport.**~~ **Corrigé le 2026-12-16**
+  (14.3.3, « Points de la relecture »). Si l'appel de remplacement échouait côté client alors
+  que le meta avait committé, le frontend supprimait en cascade, d'après son catalogue en
+  retard, l'ombre devenue la MV : MV, index et vues simples perdus (reproduit). Le meta supprime
+  désormais l'ombre lui-même, et seulement si elle porte encore son nom d'ombre.
 - **Consommateurs dans une autre base.** Une MV d'une autre base lit la table d'une MV par son
   change log, sans arête entre fragments. Le parcours de l'aval
   (`alter_in_place_downstream_fragments`) ne la voit pas : ses opérateurs ne passent pas les
@@ -1558,16 +1568,14 @@ Voici ce qui en diffère aujourd'hui :
 1. Sinks en aval d'une bascule : livraison après commit (en cours).
 2. Lot 6, suite : jobs en aval d'une MV dont la sortie change.
 3. Lot 4 : test d'époque géante sous mémoire contrainte, tests de simulation des pannes.
-4. Lot 5 : essai à blanc avant les ombres d'un `ALTER VIEW`, chaînes de MV, fenêtre résiduelle
-   à la création d'un lecteur.
+4. Lot 5 : chaînes de MV, fenêtre résiduelle à la création d'un lecteur.
 5. Plusieurs coupes hautes par modification.
 6. Lots 7 à 9.
 
-Divers : un renommage de la MV pendant l'opération fait refuser la bascule (le lien avec
-l'ombre passe par le nom). Clippy n'est passé qu'en local, en autorisant les lints déjà en
+Divers : Clippy n'est passé qu'en local, en autorisant les lints déjà en
 échec hors de la branche (`large_futures`, `manual_is_multiple_of`, `doc_markdown`, et cinq
 erreurs dans les tests de `row/mod.rs`). Le commentaire de la variable `alter_in_place` dans le
-code décrit encore l'état du lot 1.
+code a été mis à jour le 2026-12-16.
 
 #### 14.3.2 Validations
 
@@ -2447,6 +2455,86 @@ Code : [propagate.rs](../../src/common/src/util/alter_plan_diff/propagate.rs),
 - **Point ouvert.** Quand la coupe retombe sur un échange marqué, le fragment du consommateur est
   reconstruit (le nouveau plan y voit un `NoShuffle`), alors que rebrancher l'échange hash déjà en
   place suffirait et éviterait de recréer ses acteurs.
+
+##### Points de la relecture (2026-12-16)
+
+Code : [alter_in_place_guard.rs](../../src/meta/src/controller/alter_in_place_guard.rs),
+[alter_output_signature.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_output_signature.rs),
+[alter_view_in_place.rs (frontend)](../../src/frontend/src/handler/alter_view_in_place.rs). Tests :
+[concurrent_ddl.slt](../../e2e_test/streaming/alter_in_place/concurrent_ddl.slt), et des ajouts à
+`output_signature.slt` et `views.slt`. Chaque point a été reproduit avant d'être corrigé.
+
+- **Remplacement : nettoyage après une connexion perdue.** Reproduit avec la nouvelle valeur de
+  test `error_after_catalog_commit` (`alter_in_place_test_failure`) : le meta committe le
+  remplacement, arrête les anciens jobs, rend une erreur et n'envoie les notifications du
+  catalogue que 5 s plus tard, comme après une connexion perdue. L'ancien frontend trouvait encore
+  l'ombre dans son catalogue, la supprimait en cascade par identifiant, c'est-à-dire la nouvelle
+  MV, son index et sa vue simple, et annonçait « "os_mv" is unchanged » ; la notification
+  retardée faisait ensuite paniquer le frontend (table inconnue). Correction :
+  - le meta supprime lui-même l'ombre après un échec **avant** le commit (comme le jalon 1 pour la
+    bascule) ;
+  - le frontend ne décide plus d'après son catalogue : il demande au meta le nouveau champ
+    `drop_shadow = 7` de `AlterMaterializedViewInPlace`, qui supprime l'ombre (et les ombres des
+    index, qui en dépendent) **seulement si elle porte encore son nom d'ombre** et que la vue
+    existe sous le nom correspondant. Sinon il répond ce qu'il a trouvé : « The replacement was
+    committed: "mv" has the new definition, and nothing was dropped », ou « No shadow of the
+    in-place alteration is left » ;
+  - le remplacement et ce nettoyage prennent le même verrou du meta
+    (`alter_in_place_replacement_lock`), tenu par le remplacement jusqu'à sa réponse : un
+    nettoyage arrivé pendant un remplacement encore en cours (délai dépassé côté client) attend
+    son issue.
+  Test : `output_signature.slt`, erreur attendue « The replacement was committed », puis MV,
+  index et vue simple présents, définition nouvelle, contenus égaux à une MV fraîche après de
+  nouvelles écritures, index utilisé par une requête.
+- **`ALTER VIEW` : essai à blanc avant les ombres.** Avant de construire la première ombre, le
+  frontend appelle l'essai à blanc du jalon 1 (`AlterInPlaceStep::DryRun`) pour chaque MV qui
+  bascule ; un refus rend « Nothing was built ». Ce que l'essai ne voit pas reste vérifié à la
+  bascule, en particulier ce qui concerne plusieurs MV à la fois (plans disjoints). Avant, le
+  `Changelog` en aval de `views.slt` n'était refusé qu'après la construction des ombres (le test
+  le disait : « ombres supprimées ») ; il l'est maintenant avant, et `views.slt` le vérifie par
+  les identifiants de tables créées avant et après l'`ALTER` (une ombre et ses tables internes
+  en prendraient entre deux).
+- **Nouveaux consommateurs pendant l'opération : refusés.** Reproduit : pendant la construction
+  de l'ombre de `c_mv`, une MV, un sink, un index, une vue simple sur `c_mv` et une MV sur une MV
+  en aval étaient acceptés ; une MV encore en backfill au moment de la bascule la faisait refuser
+  (« job 18 downstream of the view is still being created ») et l'ombre était perdue.
+  Correction, dans la transaction qui enregistre l'objet (`inner` en écriture, comme la création
+  de l'ombre) : `create_job_catalog`, `create_view` et la création d'une souscription refusent un
+  objet qui lit, directement ou à travers l'aval (`get_referring_objects_cascade`), une MV en
+  cours de modification. Les ombres elles-mêmes (suffixe) ne sont pas refusées. La création de
+  l'ombre d'une MV vérifie en plus qu'aucun job en aval n'est en création, ce qui ferme la
+  fenêtre entre l'essai à blanc et la création de l'ombre, et que la MV porte toujours le nom
+  dont l'ombre est tirée.
+  **Choix : déduire les modifications en cours du catalogue, plutôt qu'un registre en mémoire**
+  comme `views_altered_in_place`. Une modification est en cours tant que son ombre existe : une
+  MV `<vue>__alter_in_place_shadow` qui dépend de la MV `<vue>` de son schéma. L'ombre existe de
+  sa création (avant sa construction) jusqu'à la bascule, au remplacement (qui la renomme) ou à
+  l'échec. Un registre tenu par le frontend pour toute l'instruction resterait après un frontend
+  arrêté au milieu ; une ombre restante, elle, est déjà signalée et se supprime à la main. Écart
+  avec la demande : la protection commence à la création de l'ombre et non au début de
+  l'instruction ; entre les deux, l'essai à blanc et la vérification à la création de l'ombre
+  refusent l'opération avant toute construction si un consommateur est apparu.
+- **Renommage pendant l'opération : refusé.** Reproduit : `ALTER MATERIALIZED VIEW r4_mv RENAME
+  TO r4_mv2` passait pendant la construction de l'ombre, puis la bascule refusait
+  (« "r4_mv__alter_in_place_shadow" is not the shadow of "r4_mv2" »). Correction : `alter_name`
+  et `alter_swap_rename` refusent de renommer un objet en cours de modification par
+  `ALTER VIEW` (registre du lot 5), une ombre, ou un objet dont dépend une ombre : la MV modifiée
+  et tout ce que lit sa nouvelle définition, la vue d'un `ALTER VIEW` comprise (la définition
+  committée nomme ces objets). Une ombre en construction n'est pas visible du frontend, qui
+  refuse déjà son renommage (« not found »).
+- **Commentaire de la variable `alter_in_place`** : décrit maintenant la bascule, le remplacement
+  et `ALTER VIEW`. Aucun fichier dérivé ne reprend ce commentaire (`pg_settings.slt.part` ne
+  liste que les noms).
+- **Tests** : [concurrent_ddl.slt](../../e2e_test/streaming/alter_in_place/concurrent_ddl.slt) :
+  pendant la construction de l'ombre d'un `ALTER MATERIALIZED VIEW`, MV, sink, index, vue simple
+  sur la MV et MV sur une MV en aval refusés, renommage et échange de la MV et renommage d'une
+  table lue par la nouvelle définition refusés, DDL sans rapport accepté ; l'`ALTER` bascule et
+  la MV et l'aval égalent une MV fraîche ; ensuite les mêmes DDL passent. Pendant un
+  `ALTER VIEW` : renommage de la vue et de la MV lectrice, MV sur la MV lectrice refusés ;
+  l'`ALTER VIEW` bascule.
+  Résultats locaux (2026-12-17, un nœud, build debug) : `concurrent_ddl.slt` 46 s,
+  `output_signature.slt` 55 s, `views.slt` 114 s, `views_more.slt` 121 s, `switch.slt` 121 s,
+  `shadow.slt` 33 s, `switch_recovery.slt` 94 s, `successive.slt` 298 s, tous verts.
 
 
 ### 14.4 Lot 0 : ce qui est en place
