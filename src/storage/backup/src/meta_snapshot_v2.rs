@@ -265,6 +265,13 @@ impl Metadata for MetadataV2 {
             .find(|m| m.name == name)
             .map(|m| m.seq)
     }
+
+    fn migration_names(&self) -> Vec<String> {
+        self.seaql_migrations
+            .iter()
+            .map(|m| m.version.clone())
+            .collect()
+    }
 }
 
 fn to_table_change_log(

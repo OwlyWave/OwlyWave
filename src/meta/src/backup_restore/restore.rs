@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -23,6 +23,7 @@ use risingwave_backup::meta_snapshot::Metadata;
 use risingwave_backup::storage::{MetaSnapshotStorage, MetaSnapshotStorageRef};
 use risingwave_common::config::{MetaBackend, ObjectStoreConfig};
 use risingwave_common::system_param::CLONE_BASE_STATE_STORE_KEY;
+use risingwave_common::system_param::restore_status::RestoreStatus;
 use risingwave_hummock_sdk::version::HummockVersion;
 use risingwave_hummock_sdk::{
     HummockRawObjectId, try_get_object_id_from_path, version_checkpoint_path,
@@ -33,9 +34,9 @@ use risingwave_object_store::object::{CloneBaseLayer, build_remote_object_store}
 use risingwave_pb::hummock::{PbHummockVersionCheckpoint, PbHummockVersionCheckpointEnvelope};
 use thiserror_ext::AsReport;
 
-use crate::backup_restore::clone_overrides::CloneOverrides;
+use crate::backup_restore::clone_overrides::{CloneOverrides, override_report_line};
 use crate::backup_restore::restore_impl::v2::{LoaderV2, WriterModelV2ToMetaStoreV2};
-use crate::backup_restore::restore_impl::{Loader, Writer};
+use crate::backup_restore::restore_impl::{Loader, StorageOverwrite, WritePlan, Writer};
 use crate::backup_restore::utils::{get_backup_store, get_meta_store};
 use crate::controller::SqlMetaStore;
 use crate::hummock::compress_payload;
@@ -305,15 +306,15 @@ async fn restore_hummock_version(
 /// Restores a meta store.
 /// Uses `meta_store` and `backup_store` if provided.
 /// Otherwise creates them based on `opts`.
-async fn restore_impl(
+///
+/// `wipe` deletes every row of the meta store in the restore transaction (see
+/// [`WritePlan::wipe`]). Returns the restore status, `None` for a dry run.
+pub(crate) async fn restore_impl(
     opts: RestoreOpts,
     meta_store: Option<SqlMetaStore>,
     backup_store: Option<MetaSnapshotStorageRef>,
-) -> BackupResult<()> {
-    if cfg!(not(test)) {
-        assert!(meta_store.is_none());
-        assert!(backup_store.is_none());
-    }
+    wipe: bool,
+) -> BackupResult<Option<RestoreStatus>> {
     let meta_store = match meta_store {
         None => get_meta_store(opts.clone()).await?,
         Some(m) => m,
@@ -349,17 +350,40 @@ async fn restore_impl(
     let format_version = snapshot.format_version;
     if format_version < 2 {
         unimplemented!("not supported: write model V1 to meta store V2");
-    } else {
-        dispatch(
-            target_id,
-            &opts,
-            LoaderV2::new(backup_store),
-            WriterModelV2ToMetaStoreV2::new(meta_store),
-        )
-        .await?;
     }
+    dispatch(
+        target_id,
+        &opts,
+        LoaderV2::new(backup_store),
+        WriterModelV2ToMetaStoreV2::new(meta_store),
+        wipe,
+    )
+    .await
+}
 
-    Ok(())
+/// Checks that the snapshot was taken by a cluster whose meta store schema is the one of this
+/// version. The restore inserts the snapshot's list of applied migrations along with its rows: a
+/// different version would leave the schema and that list out of step, and the next start would
+/// fail to migrate. Restore with the version that took the backup, then start the new version,
+/// which migrates the restored meta store as in an ordinary upgrade.
+fn check_migrations<S: Metadata>(metadata: &S) -> BackupResult<()> {
+    use risingwave_meta_model_migration::{Migrator, MigratorTrait};
+
+    let known: BTreeSet<String> = Migrator::migrations()
+        .iter()
+        .map(|m| m.name().to_owned())
+        .collect();
+    let restored: BTreeSet<String> = metadata.migration_names().into_iter().collect();
+    if known == restored {
+        return Ok(());
+    }
+    let missing = known.difference(&restored).count();
+    let unknown = restored.difference(&known).count();
+    Err(BackupError::Other(anyhow!(
+        "the backup was taken by another version: {missing} meta store migration(s) of this \
+         version are not in the backup and {unknown} migration(s) of the backup are unknown to \
+         this version; restore it with the version that took it, then start this version"
+    )))
 }
 
 async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
@@ -367,7 +391,8 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
     opts: &RestoreOpts,
     loader: L,
     writer: W,
-) -> BackupResult<()> {
+    wipe: bool,
+) -> BackupResult<Option<RestoreStatus>> {
     // Validate parameters.
     if opts.overwrite_hummock_storage_endpoint
         && (opts.overwrite_backup_storage_url.is_none()
@@ -461,45 +486,48 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
 
     if opts.dry_run {
         tracing::info!("Complete dry run.");
-        return Ok(());
+        return Ok(None);
     }
-    let hummock_version = target_snapshot.metadata.hummock_version_ref().clone();
-    writer.write(target_snapshot).await?;
-    if opts.overwrite_hummock_storage_endpoint {
-        writer
-            .overwrite(
-                &format!("hummock+{}", opts.hummock_storage_url),
-                &opts.hummock_storage_directory,
-                opts.overwrite_backup_storage_url.as_ref().unwrap(),
-                opts.overwrite_backup_storage_directory.as_ref().unwrap(),
-            )
-            .await?;
-    }
-    if let Some(plan) = &clone_base {
-        writer.set_clone_base(plan).await?;
-    }
-    if let Some(overrides) = &clone_overrides {
-        let report = writer.apply_clone_overrides(overrides).await?;
-        for line in &report {
-            // Also on stdout: the clone tool records what was rewritten.
-            println!("clone override: {line}");
-            tracing::info!("clone override: {line}");
-        }
-    }
+    check_migrations(&target_snapshot.metadata)?;
 
-    // Restore object store.
+    // Restore object store first: it goes to the cluster's own data directory. The meta store is
+    // written last, in one transaction that ends with the completion marker.
     restore_hummock_version(
         &opts.hummock_storage_url,
         &opts.hummock_storage_directory,
-        &hummock_version,
+        target_snapshot.metadata.hummock_version_ref(),
     )
     .await?;
-    Ok(())
+
+    // Restore meta store.
+    let storage = opts
+        .overwrite_hummock_storage_endpoint
+        .then(|| StorageOverwrite {
+            state_store: format!("hummock+{}", opts.hummock_storage_url),
+            data_directory: opts.hummock_storage_directory.clone(),
+            backup_storage_url: opts.overwrite_backup_storage_url.clone().unwrap(),
+            backup_storage_directory: opts.overwrite_backup_storage_directory.clone().unwrap(),
+        });
+    let plan = WritePlan {
+        wipe,
+        storage,
+        clone_base: clone_base.as_ref(),
+        overrides: clone_overrides.as_ref(),
+        backup_id: target_id,
+    };
+    let status = writer.write(target_snapshot, &plan).await?;
+    for o in &status.overrides {
+        let line = override_report_line(o);
+        // Also on stdout: the clone tool records what was rewritten.
+        println!("clone override: {line}");
+        tracing::info!("clone override: {line}");
+    }
+    Ok(Some(status))
 }
 
 pub async fn restore(opts: RestoreOpts) -> BackupResult<()> {
     tracing::info!("restore with opts: {:#?}", opts);
-    let result = restore_impl(opts, None, None).await;
+    let result = restore_impl(opts, None, None, false).await;
     match &result {
         Ok(_) => {
             tracing::info!("command succeeded");
@@ -508,7 +536,7 @@ pub async fn restore(opts: RestoreOpts) -> BackupResult<()> {
             tracing::warn!(error = %e.as_report(), "command failed");
         }
     }
-    result
+    result.map(|_| ())
 }
 
 async fn validate_integrity(
@@ -547,14 +575,14 @@ async fn validate_integrity(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use clap::Parser;
     use risingwave_backup::meta_snapshot::MetaSnapshot;
     use risingwave_backup::meta_snapshot_v2::MetadataV2;
     use risingwave_common::system_param::reader::SystemParamsRead;
-    use risingwave_meta_model::{hummock_sequence, system_parameter};
+    use risingwave_meta_model::{hummock_sequence, serde_seaql_migration, system_parameter};
     use sea_orm::{ActiveModelTrait, ActiveValue, EntityTrait};
 
     use super::*;
@@ -601,7 +629,7 @@ mod tests {
         }
     }
 
-    fn parent_metadata(sstable_object_seq: i64, clone_base: &str) -> MetadataV2 {
+    pub(crate) fn parent_metadata(sstable_object_seq: i64, clone_base: &str) -> MetadataV2 {
         MetadataV2 {
             system_parameters: vec![
                 param("state_store", "hummock+memory"),
@@ -614,8 +642,20 @@ mod tests {
                 name: SSTABLE_OBJECT_ID.to_owned(),
                 seq: sstable_object_seq,
             }],
+            seaql_migrations: this_version_migrations(),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn this_version_migrations() -> Vec<serde_seaql_migration::Model> {
+        use risingwave_meta_model_migration::{Migrator, MigratorTrait};
+        Migrator::migrations()
+            .iter()
+            .map(|m| serde_seaql_migration::Model {
+                version: m.name().to_owned(),
+                applied_at: 0,
+            })
+            .collect()
     }
 
     #[test]
@@ -707,27 +747,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Writer<MetadataV2> for MockWriter {
-        async fn write(&self, _s: MetaSnapshot<MetadataV2>) -> BackupResult<()> {
-            *self.written.lock().unwrap() = true;
-            Ok(())
-        }
-
-        async fn overwrite(&self, _: &str, _: &str, _: &str, _: &str) -> BackupResult<()> {
-            Ok(())
-        }
-
-        async fn set_clone_base(&self, plan: &CloneBasePlan) -> BackupResult<()> {
-            assert!(*self.written.lock().unwrap());
-            *self.clone_base.lock().unwrap() = Some(plan.clone());
-            Ok(())
-        }
-
-        async fn apply_clone_overrides(
+        async fn write(
             &self,
-            _overrides: &CloneOverrides,
-        ) -> BackupResult<Vec<String>> {
-            assert!(*self.written.lock().unwrap());
-            Ok(vec![])
+            _s: MetaSnapshot<MetadataV2>,
+            plan: &WritePlan<'_>,
+        ) -> BackupResult<RestoreStatus> {
+            *self.written.lock().unwrap() = true;
+            *self.clone_base.lock().unwrap() = plan.clone_base.cloned();
+            Ok(RestoreStatus {
+                state: risingwave_common::system_param::restore_status::RestoreState::Complete,
+                backup_id: plan.backup_id,
+                restored_at: String::new(),
+                as_clone: plan.clone_base.is_some(),
+                overrides: vec![],
+            })
         }
     }
 
@@ -738,7 +771,7 @@ mod tests {
             metadata,
         })));
         let writer = MockWriter::default();
-        dispatch(1, &parse_opts(args), loader, writer.clone()).await?;
+        dispatch(1, &parse_opts(args), loader, writer.clone(), false).await?;
         Ok(writer)
     }
 
@@ -786,7 +819,7 @@ mod tests {
             metadata: parent_metadata(42, "hummock+memory"),
         })));
         assert!(
-            dispatch(1, &parse_opts(CLONE_ARGS), loader, writer.clone())
+            dispatch(1, &parse_opts(CLONE_ARGS), loader, writer.clone(), false)
                 .await
                 .is_err()
         );
@@ -867,7 +900,6 @@ mod tests {
     #[tokio::test]
     async fn test_restore_as_clone_end_to_end() {
         use risingwave_backup::storage::{MetaSnapshotStorage, unused};
-        use risingwave_meta_model::serde_seaql_migration;
         use sea_orm::{ConnectionTrait, Statement};
 
         let meta_store = SqlMetaStore::for_test().await;
@@ -898,6 +930,7 @@ mod tests {
             .unwrap();
 
         let mut metadata = parent_metadata(42, "");
+        assert_eq!(metadata.seaql_migrations.len(), migrations.len());
         metadata.seaql_migrations = migrations;
         let backup_store = unused().await;
         backup_store
@@ -914,19 +947,28 @@ mod tests {
 
         let mut args = CLONE_ARGS.to_vec();
         args.extend(["--clone-base-object-id-floor", "777"]);
-        restore_impl(
+        let status = restore_impl(
             parse_opts(&args),
             Some(meta_store.clone()),
             Some(Arc::new(backup_store)),
+            false,
         )
         .await
+        .unwrap()
         .unwrap();
+        assert!(status.is_complete());
+        assert!(status.as_clone);
 
         let params =
             system_params_from_db(system_parameter::Entity::find().all(db).await.unwrap()).unwrap();
         let reader = risingwave_common::system_param::reader::SystemParamsReader::new(&params);
         assert_eq!(reader.data_directory(), "clone_dir");
         assert_eq!(reader.backup_storage_directory(), "clone_backup");
+        // The completion marker.
+        assert_eq!(
+            RestoreStatus::parse(reader.restore_status()).unwrap(),
+            Some(status)
+        );
         let base = CloneBaseLayer::from_system_params(&reader).unwrap();
         assert_eq!(base.url, "memory");
         assert_eq!(base.data_directory, "parent_dir");

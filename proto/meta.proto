@@ -910,6 +910,10 @@ message SystemParams {
   optional string clone_base_state_store = 22;
   optional string clone_base_data_directory = 23;
   optional uint64 clone_base_max_object_id = 24;
+  // Outcome of the meta backup restore that created this meta store (JSON, see
+  // `risingwave_common::system_param::restore_status`). Empty when the meta store was not created by
+  // a restore. A meta node refuses to start while it records a restore in progress.
+  optional string restore_status = 25;
 }
 
 message GetSystemParamsRequest {}

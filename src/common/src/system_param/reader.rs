@@ -246,4 +246,8 @@ where
             .clone_base_max_object_id
             .unwrap_or_else(default::clone_base_max_object_id)
     }
+
+    fn restore_status(&self) -> &str {
+        self.inner().restore_status.as_deref().unwrap_or_default()
+    }
 }

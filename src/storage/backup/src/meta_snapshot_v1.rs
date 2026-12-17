@@ -123,6 +123,10 @@ impl Metadata for ClusterMetadata {
     fn hummock_sequence(&self, _name: &str) -> Option<i64> {
         unreachable!("");
     }
+
+    fn migration_names(&self) -> Vec<String> {
+        unreachable!("");
+    }
 }
 
 /// For backward compatibility, never remove fields and only append new field.

@@ -25,6 +25,7 @@ pub mod common;
 pub mod diff;
 pub mod local_manager;
 pub mod reader;
+pub mod restore_status;
 mod state_store_url;
 
 use std::fmt::Debug;
@@ -102,6 +103,7 @@ macro_rules! for_all_params {
             { clone_base_state_store,                   $crate::system_param::StateStoreUrl, Some($crate::system_param::StateStoreUrl::from(String::new())), false, "State store URL of the read-only base layer of a cloned cluster. Objects whose id is at most `clone_base_max_object_id` are read from it. Empty means no base layer.", },
             { clone_base_data_directory,                String,                         Some(String::new()),            false,  "Data directory of the read-only base layer of a cloned cluster.", },
             { clone_base_max_object_id,                 u64,                            Some(0_u64),                    false,  "Highest object id that may be read from the base layer of a cloned cluster.", },
+            { restore_status,                           String,                         Some(String::new()),            false,  "Outcome of the meta backup restore that created this cluster (JSON). Empty when the cluster was not created by a restore. Written by the restore only.", },
         }
     };
 }
@@ -504,6 +506,10 @@ impl FromParams for OverrideFromParams {
     fn clone_base_max_object_id(_params: &PbSystemParams) -> Option<u64> {
         default::clone_base_max_object_id_opt()
     }
+
+    fn restore_status(_params: &PbSystemParams) -> Option<String> {
+        default::restore_status_opt()
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +542,7 @@ mod tests {
             (CLONE_BASE_STATE_STORE_KEY, ""),
             (CLONE_BASE_DATA_DIRECTORY_KEY, ""),
             (CLONE_BASE_MAX_OBJECT_ID_KEY, "0"),
+            (RESTORE_STATUS_KEY, ""),
             ("a_deprecated_param", "foo"),
         ];
 

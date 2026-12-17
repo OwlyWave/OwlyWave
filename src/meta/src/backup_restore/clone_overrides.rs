@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use itertools::Itertools;
 use risingwave_backup::error::{BackupError, BackupResult};
+use risingwave_common::system_param::restore_status::RestoreOverride;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_connector::WithPropertiesExt;
 use risingwave_meta_model::prelude::{
@@ -40,10 +41,7 @@ use risingwave_meta_model::{
 };
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use sea_orm::ActiveValue::Set;
-use sea_orm::{
-    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
-    TransactionTrait,
-};
+use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect};
 use serde::Deserialize;
 
 use crate::MetaError;
@@ -150,6 +148,18 @@ async fn qualified_names(
             Some((o.oid, (database, schema)))
         })
         .collect())
+}
+
+/// One line of the restore output per changed object, e.g.
+/// `sink public.fact_sink (id 12): SINK_RATE_LIMIT = 0`.
+pub fn override_report_line(o: &RestoreOverride) -> String {
+    format!(
+        "{} {} (id {}): {}",
+        o.object_type,
+        o.name,
+        o.id,
+        o.changes.join("; ")
+    )
 }
 
 /// Finds the only object named `name` among `candidates` (object id, name).
@@ -305,16 +315,15 @@ async fn drop_sink_secret_refs(
 /// Applies `overrides` to a restored meta store, in one transaction. Returns one line per change
 /// (property names only, never their values).
 pub async fn apply_clone_overrides(
-    db: &DatabaseConnection,
+    txn: &DatabaseTransaction,
     overrides: &CloneOverrides,
-) -> BackupResult<Vec<String>> {
-    let txn = db.begin().await.map_err(other)?;
-    let names = qualified_names(&txn).await?;
+) -> BackupResult<Vec<RestoreOverride>> {
+    let names = qualified_names(txn).await?;
     let mut report = vec![];
 
     // Sources.
     let sources: Vec<(SourceId, String, Option<String>)> = Source::find()
-        .all(&txn)
+        .all(txn)
         .await
         .map_err(other)?
         .into_iter()
@@ -331,16 +340,21 @@ pub async fn apply_clone_overrides(
     for (name, props) in &overrides.sources {
         let source_id = resolve("source", name, &source_candidates, &names)?;
         listed_sources.push(source_id);
-        let keys = props.keys().join(", ");
-        apply_source_props_in_txn(&txn, source_id, props.clone(), BTreeMap::new(), true)
+        apply_source_props_in_txn(txn, source_id, props.clone(), BTreeMap::new(), true)
             .await
             .map_err(meta_err(format!(
                 "cannot override the properties of source `{name}`"
             )))?;
-        let cdc_fragments = apply_to_cdc_tables(&txn, source_id, props).await?;
-        report.push(format!(
-            "source {name} (id {source_id}): {keys}; {cdc_fragments} CDC table fragment(s)"
-        ));
+        let cdc_fragments = apply_to_cdc_tables(txn, source_id, props).await?;
+        report.push(RestoreOverride {
+            object_type: "source".to_owned(),
+            name: name.clone(),
+            id: source_id.as_raw_id(),
+            changes: vec![
+                props.keys().join(", "),
+                format!("{cdc_fragments} CDC table fragment(s)"),
+            ],
+        });
     }
     if overrides.require_all_postgres_cdc_sources {
         let missing = sources
@@ -360,7 +374,7 @@ pub async fn apply_clone_overrides(
     }
 
     // Sinks.
-    let sinks: Vec<sink::Model> = Sink::find().all(&txn).await.map_err(other)?;
+    let sinks: Vec<sink::Model> = Sink::find().all(txn).await.map_err(other)?;
     let sink_candidates = sinks
         .iter()
         .map(|s| (s.sink_id, s.name.clone()))
@@ -372,50 +386,52 @@ pub async fn apply_clone_overrides(
         let sink = sinks.iter().find(|s| s.sink_id == sink_id).unwrap();
         let mut changes = vec![];
         if !o.properties.is_empty() {
-            apply_sink_props_in_txn(&txn, sink_id, &o.properties, false)
+            apply_sink_props_in_txn(txn, sink_id, &o.properties, false)
                 .await
                 .map_err(meta_err(format!(
                     "cannot override the properties of sink `{name}`"
                 )))?;
-            drop_sink_secret_refs(&txn, sink, &o.properties.keys().cloned().collect_vec()).await?;
+            drop_sink_secret_refs(txn, sink, &o.properties.keys().cloned().collect_vec()).await?;
             changes.push(o.properties.keys().join(", "));
         }
         if let Some(rate_limit) = o.rate_limit {
-            apply_sink_rate_limit_in_txn(&txn, sink_id, Some(rate_limit))
+            apply_sink_rate_limit_in_txn(txn, sink_id, Some(rate_limit))
                 .await
                 .map_err(meta_err(format!(
                     "cannot set the rate limit of sink `{name}`"
                 )))?;
             changes.push(format!("SINK_RATE_LIMIT = {rate_limit}"));
         }
-        report.push(format!(
-            "sink {name} (id {sink_id}): {}",
-            if changes.is_empty() {
-                "unchanged".to_owned()
-            } else {
-                changes.join("; ")
-            }
-        ));
+        if changes.is_empty() {
+            changes.push("unchanged".to_owned());
+        }
+        report.push(RestoreOverride {
+            object_type: "sink".to_owned(),
+            name: name.clone(),
+            id: sink_id.as_raw_id(),
+            changes,
+        });
     }
     if overrides.pause_unlisted_sinks {
         for sink in &sinks {
             if listed_sinks.contains(&sink.sink_id) || sink.target_table.is_some() {
                 continue;
             }
-            apply_sink_rate_limit_in_txn(&txn, sink.sink_id, Some(0))
+            apply_sink_rate_limit_in_txn(txn, sink.sink_id, Some(0))
                 .await
                 .map_err(meta_err(format!(
                     "cannot pause sink `{}` (not listed in the overrides)",
                     sink.name
                 )))?;
-            report.push(format!(
-                "sink {} (id {}): not listed, SINK_RATE_LIMIT = 0",
-                sink.name, sink.sink_id
-            ));
+            report.push(RestoreOverride {
+                object_type: "sink".to_owned(),
+                name: sink.name.clone(),
+                id: sink.sink_id.as_raw_id(),
+                changes: vec!["not listed".to_owned(), "SINK_RATE_LIMIT = 0".to_owned()],
+            });
         }
     }
 
-    txn.commit().await.map_err(other)?;
     Ok(report)
 }
 

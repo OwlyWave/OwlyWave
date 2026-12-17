@@ -58,6 +58,10 @@ pub trait Metadata: Display + Send + Sync {
 
     /// Returns the value of the Hummock sequence `name`, if present.
     fn hummock_sequence(&self, name: &str) -> Option<i64>;
+
+    /// Returns the names of the meta store schema migrations applied by the cluster the snapshot
+    /// was taken from.
+    fn migration_names(&self) -> Vec<String>;
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
