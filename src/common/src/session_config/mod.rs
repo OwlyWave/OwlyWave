@@ -1721,7 +1721,9 @@ pub struct SessionConfig {
     /// For tests of `alter_in_place`: simulate a crash of the meta service at a point of the
     /// switch-over, followed by a recovery. One of `before_install` (the intent is persisted,
     /// no barrier runs), `hang_before_install` (same point, then the statement never returns,
-    /// for a test that restarts the cluster), `delay_before_install` (`ALTER VIEW` only: same
+    /// for a test that restarts the cluster), `missing_staging_before_install` (same point as
+    /// `before_install`, and the recovery treats the staging table as missing from Hummock),
+    /// `delay_before_install` (`ALTER VIEW` only: same
     /// point, then the switch-over goes on after 20 seconds), `between_barriers` (the second barrier fails),
     /// `before_catalog_commit` (both barriers are committed, the catalog is not), or
     /// `hang_before_catalog_commit` (same point, then the statement never returns). A change of
@@ -1739,6 +1741,7 @@ pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 9] = [
     "",
     "before_install",
     "hang_before_install",
+    "missing_staging_before_install",
     "delay_before_install",
     "between_barriers",
     "before_catalog_commit",
