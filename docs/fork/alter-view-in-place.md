@@ -1660,6 +1660,7 @@ est poussée telle quelle.
 | 2026-12-16 | bascules successives | `1321361ef3` | 49792242364, vert du premier coup | sans objet |
 | 2026-12-17 | sinks en aval d'une bascule (livraison après commit), étape de validation dédiée | `c468626aa0` | 50002952600, vert à la deuxième tentative (3) ; nouvelle étape « Sinks downstream of an in-place alteration » verte dès la première | sans objet |
 | 2026-12-17 | corrections de la relecture (nettoyage décidé par le meta, essai à blanc d'`ALTER VIEW`, refus des nouveaux consommateurs et des renommages) | `515fac85ef` | 50023308621, vert du premier coup | sans objet |
+| 2026-12-17 | lecteurs dans d'autres bases, reprise qui ne boucle jamais | `15683dde0d` | 50051364554, échec : `postgres_wal_retention_cluster.slt` (3) et `switch_recovery.slt` (4) | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
@@ -1667,9 +1668,15 @@ est poussée telle quelle.
    et `AlterInPlaceSwitchRefusal`). Résolu depuis dans le commit qui fusionne OwlyWave 1.0.1
    (section 14.1).
 3. La première tentative a échoué sur `e2e_test/sink/postgres_wal_retention_cluster.slt` seul
-   (150 lignes livrées au lieu de 100 pendant la retenue du sink). Ce test de la branche
-   `fork/postgres-sink-wal-retention-budget` dépend du temps et est instable. Aucun fichier de
-   sink ni de connecteur n'avait changé. La relance du job a réussi.
+   (150 lignes livrées au lieu de 100 pendant la retenue du sink). On l'a d'abord cru instable ;
+   c'est un vrai défaut de la fonctionnalité `fork/postgres-sink-wal-retention-budget` : un sink
+   déjà bloqué dans la lecture de son log store quand la retenue commence écrivait le morceau
+   suivant malgré la retenue. Le correctif existait sur la branche de la fonctionnalité sans être
+   arrivé dans OwlyWave 1.0.1 ; il est repris sur cette branche le 2026-12-17 (`fb54f1b80f`),
+   avec la coupure du heartbeat CDC pendant ces tests (`8305f8ec1d`).
+4. Course dans le test : après un retour arrière par la reprise, l'`ALTER` suivant partait pendant
+   que la base était encore en reprise (« database 1 unavailable »). Le test attend désormais que
+   la base accepte de nouveau un DDL (`8f1e8d9c80`). Vert en local avant comme après.
 
 Les fichiers de `e2e_test/streaming/alter_in_place/` font partie de la suite streaming : la
 validation les exécute, variable activée par les tests eux-mêmes. Les pannes simulées
