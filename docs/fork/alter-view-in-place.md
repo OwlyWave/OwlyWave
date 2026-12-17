@@ -1524,7 +1524,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-16)
 
-Dernière pointe validée : `515fac85ef` (« Fork Validation » 50023308621, section 14.3.2).
+Dernière pointe validée : `0007f7a2bc` (« Fork Validation » 50089176603, section 14.3.2).
 
 **Par lot**
 
@@ -1661,6 +1661,7 @@ est poussée telle quelle.
 | 2026-12-17 | sinks en aval d'une bascule (livraison après commit), étape de validation dédiée | `c468626aa0` | 50002952600, vert à la deuxième tentative (3) ; nouvelle étape « Sinks downstream of an in-place alteration » verte dès la première | sans objet |
 | 2026-12-17 | corrections de la relecture (nettoyage décidé par le meta, essai à blanc d'`ALTER VIEW`, refus des nouveaux consommateurs et des renommages) | `515fac85ef` | 50023308621, vert du premier coup | sans objet |
 | 2026-12-17 | lecteurs dans d'autres bases, reprise qui ne boucle jamais | `15683dde0d` | 50051364554, échec : `postgres_wal_retention_cluster.slt` (3) et `switch_recovery.slt` (4) | sans objet |
+| 2026-12-17 | filtres temporels sur `now()` recalculés, correctif du sink Postgres retenu, attente après un retour arrière | `0007f7a2bc` | 50089176603, vert du premier coup | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
