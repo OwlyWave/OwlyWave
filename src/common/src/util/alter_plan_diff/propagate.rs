@@ -20,9 +20,10 @@ use risingwave_pb::stream_plan::StreamScanType;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 
 use super::canonical::{
-    has_non_deterministic_function, is_time_dependent, stored_input_role, stored_output_role,
+    TEMPORAL_FILTER_LEFT_ROLE, has_non_deterministic_function, is_now_of_barrier_time,
+    is_temporal_filter, is_time_dependent, stored_input_role, stored_output_role,
 };
-use super::graph::{EdgeSig, OpIdx, Operator, PlanGraph};
+use super::graph::{EdgeSig, OpIdx, PlanGraph};
 use super::{
     AlterPlanDiff, FragmentDiff, FragmentStatus, HighCut, LowCut, LowCutSource, NoShuffleInsertion,
     OperatorRef, RecomputedOperator, Refusal, ReusedTable, StoredCopy, TableReuse,
@@ -366,6 +367,15 @@ impl<'a> Ctx<'a> {
             return Err("operator changed".to_owned());
         };
         let (new_op, old_op) = (&self.new.ops[n], &self.old.ops[o]);
+        if is_temporal_filter(&new_op.node) {
+            // Its left table forgets the rows below the watermark of the bound: a diff on the
+            // left input would hit rows it no longer knows, and a lower bound on the right input
+            // could not bring back the rows already forgotten. It is recomputed instead.
+            return Err(
+                "temporal filter: it cannot absorb a diff, it is recomputed with the barrier time"
+                    .to_owned(),
+            );
+        }
         let new_edge = &new_op.inputs[input].edge;
         if *new_edge != old_op.inputs[input].edge {
             return Err(format!("input {input}: edge signature changed"));
@@ -490,11 +500,13 @@ impl<'a> Ctx<'a> {
                 operator: self.op_ref(n),
                 reason: self.reason[n].clone().unwrap_or_default(),
             });
-            if let Some(reason) = zone_refusal(op) {
+            if let Some(reason) = zone_refusal(new, n) {
                 diff.refusals.push(Refusal {
                     operator: Some(self.op_ref(n)),
                     reason,
                 });
+            } else if is_temporal_filter(&op.node) {
+                diff.temporal_filters.push(self.op_ref(n));
             }
             if has_non_deterministic_function(&op.node) {
                 diff.warnings.push(format!(
@@ -781,8 +793,10 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Returns why an operator cannot be recomputed in the shadow, if it cannot (section 9.2).
-pub(super) fn zone_refusal(op: &Operator) -> Option<String> {
+/// Returns why the operator `n` of `graph` cannot be recomputed in the shadow, if it cannot
+/// (section 9.2).
+pub(super) fn zone_refusal(graph: &PlanGraph, n: OpIdx) -> Option<String> {
+    let op = &graph.ops[n];
     if op.opaque {
         return Some("reads an input of another job that cannot be identified".to_owned());
     }
@@ -804,6 +818,31 @@ pub(super) fn zone_refusal(op: &Operator) -> Option<String> {
         }
         _ => {}
     }
+    // Decision of 2026-12-16: `now()` in streaming is the barrier time. The shadow receives the
+    // same barriers as the job in place and recomputes from a complete input, so a temporal
+    // filter evaluates the same bound in both at the switch epoch, and the rows the job in place
+    // has forgotten are outside the window in both.
+    if is_now_of_barrier_time(&op.node) {
+        return (!now_drives_temporal_filters_only(graph, n)).then(|| {
+            "now() feeds an operator other than a temporal filter: the recomputation would not \
+             see the same history"
+                .to_owned()
+        });
+    }
+    if is_temporal_filter(&op.node) {
+        if !bound_from_now(graph, n) {
+            return Some(
+                "dynamic filter cleaned by a watermark that does not come from now(): the \
+                 recomputation would not see the same history"
+                    .to_owned(),
+            );
+        }
+        return op
+            .tables
+            .iter()
+            .any(|t| t.cleaned && t.role != TEMPORAL_FILTER_LEFT_ROLE)
+            .then(|| "temporal filter with a state table cleaned by TTL".to_owned());
+    }
     if is_time_dependent(&op.node) || op.tables.iter().any(|t| t.cleaned) {
         return Some(
             "recomputed operator cleans its state by watermark, TTL or temporal filter: the \
@@ -812,6 +851,55 @@ pub(super) fn zone_refusal(op: &Operator) -> Option<String> {
         );
     }
     None
+}
+
+/// Whether the right input (the bound) of the dynamic filter `n` is computed from a `Now` of the
+/// barrier time through projections only.
+fn bound_from_now(graph: &PlanGraph, n: OpIdx) -> bool {
+    let Some(mut cur) = graph.ops[n].inputs.get(1).map(|i| i.from) else {
+        return false;
+    };
+    loop {
+        let op = &graph.ops[cur];
+        if is_now_of_barrier_time(&op.node) {
+            return true;
+        }
+        match (op.node.node_body.as_ref(), op.inputs.as_slice()) {
+            (Some(NodeBody::Project(_)), [input]) => cur = input.from,
+            _ => return false,
+        }
+    }
+}
+
+/// Whether every consumer of the `Now` operator `n`, through projections, is the bound of a
+/// temporal filter.
+fn now_drives_temporal_filters_only(graph: &PlanGraph, n: OpIdx) -> bool {
+    let mut stack = vec![n];
+    let mut seen = HashSet::from([n]);
+    while let Some(cur) = stack.pop() {
+        for &c in &graph.ops[cur].consumers {
+            let consumer = &graph.ops[c];
+            match consumer.node.node_body.as_ref() {
+                Some(NodeBody::Project(_)) => {
+                    if seen.insert(c) {
+                        stack.push(c);
+                    }
+                }
+                Some(NodeBody::DynamicFilter(_)) => {
+                    let only_bound = consumer
+                        .inputs
+                        .iter()
+                        .enumerate()
+                        .all(|(i, input)| (input.from == cur) == (i == 1));
+                    if !only_bound || !is_temporal_filter(&consumer.node) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 fn dedup_refusals(refusals: &mut Vec<Refusal>) {

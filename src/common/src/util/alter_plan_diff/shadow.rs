@@ -422,11 +422,11 @@ impl AlterPlanDiff {
                 }
             }
         }
-        for op in &plan.ops {
+        for (idx, op) in plan.ops.iter().enumerate() {
             let f = op.pos.fragment_id;
             if shadow_fragments.contains(&f)
                 && !zone_fragments.contains(&f)
-                && let Some(reason) = zone_refusal(op)
+                && let Some(reason) = zone_refusal(&plan, idx)
             {
                 return Err(refuse!(
                     "{}@f{f} would be rebuilt below a low cut on an internal state table \
