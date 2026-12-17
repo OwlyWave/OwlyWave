@@ -155,10 +155,12 @@ The meta node writes one JSON line on stderr for each bootstrap outcome, synchro
 an exit cannot lose it, besides the usual log:
 
 ```json
-{"event":"meta_bootstrap","outcome":"failed","retryable":false,"exit_code":78,"meta_store":"empty","reason":"restore failed: postgres-cdc sources without overrides (...): pg_src (id 7)"}
-{"event":"meta_bootstrap","outcome":"restored","backup_id":12,"restored_at":"...","overrides":3,"restore_only":true}
-{"event":"meta_bootstrap","outcome":"already_restored","backup_id":12,"restored_at":"...","overrides":3,"restore_only":false}
+{"event":"meta_bootstrap","exit_code":78,"meta_store":"empty","outcome":"failed","reason":"restore failed: postgres-cdc sources without overrides (...): pg_src (id 6)","retryable":false}
+{"backup_id":12,"event":"meta_bootstrap","outcome":"restored","overrides":3,"restore_only":true,"restored_at":"..."}
+{"backup_id":12,"event":"meta_bootstrap","outcome":"already_restored","overrides":3,"restore_only":false,"restored_at":"..."}
 ```
+
+The keys are in alphabetical order; parse the line as JSON rather than matching its text.
 
 `meta_store` is `empty`, `half_written`, `filled` or `unknown`. The `clone override:` lines of
 `restore-meta` are printed on stdout as before.

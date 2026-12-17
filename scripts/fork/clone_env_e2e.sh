@@ -52,6 +52,8 @@ OUT=$(cd "$OUT" && pwd)
 P="$OUT/prod"
 C="$OUT/clone"
 rm -rf "$P" "$C" "$OUT"/*.json "$OUT"/*.log
+# The meta stores of the refused restore and of the restore-only checks.
+rm -rf "${OUT:?}/refused" "${OUT:?}/bootstrap-only"
 mkdir -p "$P" "$C"
 NET=clone-e2e-net
 VOL=clone-e2e-share
@@ -318,7 +320,7 @@ meta_node() {
 }
 result_line() {
   # <log name>: the JSON result line of the bootstrap
-  grep '^{"event":"meta_bootstrap"' "$OUT/$1.log" | tail -1
+  grep -F '"event":"meta_bootstrap"' "$OUT/$1.log" | grep '^{' | tail -1
 }
 sqlite_query() {
   # <store dir> <sql>
@@ -332,7 +334,7 @@ con.commit()
 }
 
 # Bootstrap, restore only (a meta node of the parent's version before the cluster starts).
-B="$OUT/boot"
+B="$OUT/bootstrap-only"
 # Overrides that leave the CDC source on production: refused, definitive, meta store left empty.
 # shellcheck disable=SC2046
 meta_node "$B" boot-refused $(boot_opts "$OUT/refused-overrides.json") --bootstrap-restore-only
