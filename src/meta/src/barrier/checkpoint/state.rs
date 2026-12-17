@@ -2174,6 +2174,10 @@ impl DatabaseCheckpointControl {
                 let mut actors_to_create = StreamJobActorsToCreate::default();
                 let mut post_applies = vec![];
                 for plan in plans {
+                    // The decoupled sinks downstream hold the switch epoch until its commit.
+                    mutation
+                        .sinks_held_until_committed
+                        .extend(plan.held_sinks.iter().map(|sink_id| sink_id.as_raw_id()));
                     let (plan_mutation, plan_actors, post_apply) =
                         self.pre_apply_alter_in_place_install(plan, partial_graph_manager)?;
                     merge_update_mutation(&mut mutation, plan_mutation);
@@ -2724,6 +2728,7 @@ mod alter_in_place_tests {
             high_cut_strategy: Default::default(),
             ctx: StreamContext::default(),
             fail_finish_for_test: false,
+            held_sinks: vec![],
         }
     }
 

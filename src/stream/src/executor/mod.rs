@@ -178,7 +178,7 @@ pub use receiver::ReceiverExecutor;
 pub use reconcile::{ReconcileExecutor, ReconcileSide, ReconcileStats};
 use risingwave_common::id::SourceId;
 pub use row_merge::RowMergeExecutor;
-pub use sink::SinkExecutor;
+pub use sink::{SinkExecutor, WaitEpochCommitted};
 pub use sync_kv_log_store::SyncedKvLogStoreExecutor;
 pub use sync_kv_log_store::metrics::SyncedKvLogStoreMetrics;
 pub use temporal_join::TemporalJoinExecutor;
@@ -332,6 +332,9 @@ pub struct UpdateMutation {
     pub actor_cdc_table_snapshot_splits: CdcTableSnapshotSplitAssignmentWithGeneration,
     pub sink_schema_change: HashMap<SinkId, PbSinkSchemaChange>,
     pub subscriptions_to_drop: Vec<SubscriptionUpstreamInfo>,
+    /// Fork: decoupled sinks whose log store reader holds the epoch started by this barrier
+    /// until it is committed (switch-over of an in-place alteration).
+    pub sinks_held_until_committed: HashSet<SinkId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -790,6 +793,18 @@ impl Barrier {
             })
     }
 
+    /// Whether the decoupled log store of `sink_id` must hold the epoch started by this barrier
+    /// until it is committed (switch-over of an in-place alteration).
+    pub fn holds_sink_epoch_until_committed(&self, sink_id: SinkId) -> bool {
+        matches!(
+            self.mutation.as_deref(),
+            Some(Mutation::Update(UpdateMutation {
+                sinks_held_until_committed,
+                ..
+            })) if sinks_held_until_committed.contains(&sink_id)
+        )
+    }
+
     pub fn should_flush_sink_log_store(&self, sink_id: SinkId) -> bool {
         self.mutation
             .as_deref()
@@ -961,6 +976,7 @@ impl Mutation {
                 actor_cdc_table_snapshot_splits,
                 sink_schema_change,
                 subscriptions_to_drop,
+                sinks_held_until_committed,
             }) => PbMutation::Update(PbUpdateMutation {
                 dispatcher_update: dispatchers.values().flatten().cloned().collect(),
                 merge_update: merges.values().cloned().collect(),
@@ -994,6 +1010,10 @@ impl Mutation {
                     .map(|(sink_id, change)| ((*sink_id).as_raw_id(), change.clone()))
                     .collect(),
                 subscriptions_to_drop: subscriptions_to_drop.clone(),
+                sinks_held_until_committed: sinks_held_until_committed
+                    .iter()
+                    .map(|sink_id| sink_id.as_raw_id())
+                    .collect(),
             }),
             Mutation::Add(AddMutation {
                 adds,
@@ -1187,6 +1207,11 @@ impl Mutation {
                     .map(|(sink_id, change)| (SinkId::from(*sink_id), change.clone()))
                     .collect(),
                 subscriptions_to_drop: update.subscriptions_to_drop.clone(),
+                sinks_held_until_committed: update
+                    .sinks_held_until_committed
+                    .iter()
+                    .map(|sink_id| SinkId::from(*sink_id))
+                    .collect(),
             }),
 
             PbMutation::Add(add) => Mutation::Add(AddMutation {

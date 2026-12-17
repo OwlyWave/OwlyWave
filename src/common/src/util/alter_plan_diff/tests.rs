@@ -1881,29 +1881,34 @@ fn test_downstream_refusal() {
     );
     assert!(downstream_refusal(&eowc).is_some());
 
-    let sink =
-        |downstream_pk: Vec<u32>, force: bool, sink_type: risingwave_pb::catalog::PbSinkType| {
-            let mut properties = std::collections::BTreeMap::new();
-            if force {
-                properties.insert("force_compaction".to_owned(), "true".to_owned());
-            }
-            StreamNode {
-                stream_key: vec![0],
-                node_body: Some(NodeBody::Sink(Box::new(
-                    risingwave_pb::stream_plan::SinkNode {
-                        sink_desc: Some(risingwave_pb::stream_plan::SinkDesc {
-                            name: "s".to_owned(),
-                            downstream_pk,
-                            properties: properties.into_iter().collect(),
-                            sink_type: sink_type as i32,
-                            ..Default::default()
-                        }),
+    let sink = |downstream_pk: Vec<u32>,
+                force: bool,
+                sink_type: risingwave_pb::catalog::PbSinkType| {
+        let mut properties = std::collections::BTreeMap::new();
+        if force {
+            properties.insert("force_compaction".to_owned(), "true".to_owned());
+        }
+        // A decoupled sink, so that only the reordering decides here (the delivery is
+        // checked by `test_sink_delivery`).
+        properties.insert("connector".to_owned(), "kafka".to_owned());
+        StreamNode {
+            stream_key: vec![0],
+            node_body: Some(NodeBody::Sink(Box::new(
+                risingwave_pb::stream_plan::SinkNode {
+                    sink_desc: Some(risingwave_pb::stream_plan::SinkDesc {
+                        name: "s".to_owned(),
+                        downstream_pk,
+                        properties: properties.into_iter().collect(),
+                        sink_type: sink_type as i32,
                         ..Default::default()
-                    },
-                ))),
-                ..Default::default()
-            }
-        };
+                    }),
+                    log_store_type: risingwave_pb::stream_plan::SinkLogStoreType::KvLogStore as i32,
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        }
+    };
     use risingwave_pb::catalog::PbSinkType;
     assert_eq!(
         downstream_refusal(&sink(vec![], false, PbSinkType::AppendOnly)),
@@ -1916,6 +1921,28 @@ fn test_downstream_refusal() {
     assert!(downstream_refusal(&sink(vec![1], false, PbSinkType::Upsert)).is_some());
     assert!(downstream_refusal(&sink(vec![0], true, PbSinkType::Upsert)).is_some());
     assert!(downstream_refusal(&sink(vec![], false, PbSinkType::Retract)).is_some());
+    // An append-only sink that drops deletes buffers the epoch with `force_compaction` only.
+    #[expect(deprecated)]
+    let force_append_only = PbSinkType::ForceAppendOnly;
+    assert_eq!(
+        downstream_refusal(&sink(vec![], false, force_append_only)),
+        None
+    );
+    assert!(
+        downstream_refusal(&sink(vec![], true, force_append_only))
+            .unwrap()
+            .contains("force_append_only with force_compaction")
+    );
+    let mut ignore_delete = sink(vec![], true, PbSinkType::AppendOnly);
+    if let Some(NodeBody::Sink(s)) = ignore_delete.node_body.as_mut() {
+        s.sink_desc.as_mut().unwrap().raw_ignore_delete = true;
+    }
+    assert!(downstream_refusal(&ignore_delete).is_some());
+    // A real append-only input has nothing to retract: `force_compaction` buffers nothing.
+    assert_eq!(
+        downstream_refusal(&sink(vec![], true, PbSinkType::AppendOnly)),
+        None
+    );
 }
 
 /// Section 5.3 within one job: the shadow rebuilds the sales aggregation and its scan below the
@@ -2180,6 +2207,133 @@ fn test_shadow_operator_ids_fit_in_32_bits() {
     for edge in &shadow.graph.edges {
         assert!(edge.link_id <= u32::MAX as u64);
     }
+}
+
+/// A sink downstream of a switch-over must not deliver the switch epoch before its commit: it is
+/// decoupled (its reader holds the epoch), commits one transaction per checkpoint, or delivers
+/// nothing outside the database. Any other sink is refused, with the way out in the reason.
+#[test]
+fn test_sink_delivery() {
+    use risingwave_pb::catalog::PbSinkType;
+    use risingwave_pb::stream_plan::{SinkDesc, SinkLogStoreType, SinkNode};
+
+    let sink = |id: u32,
+                connector: Option<&str>,
+                log_store_type: SinkLogStoreType,
+                target_table: Option<u32>| {
+        let mut properties = std::collections::BTreeMap::new();
+        if let Some(connector) = connector {
+            properties.insert("connector".to_owned(), connector.to_owned());
+        }
+        StreamNode {
+            stream_key: vec![0],
+            node_body: Some(NodeBody::Sink(Box::new(SinkNode {
+                sink_desc: Some(SinkDesc {
+                    id: id.into(),
+                    name: format!("s{id}"),
+                    properties: properties.into_iter().collect(),
+                    sink_type: PbSinkType::AppendOnly as i32,
+                    target_table,
+                    ..Default::default()
+                }),
+                log_store_type: log_store_type as i32,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    };
+    let delivery = |node: &StreamNode| match node.node_body.as_ref() {
+        Some(NodeBody::Sink(s)) => sink_delivery(s),
+        _ => unreachable!(),
+    };
+    use SinkLogStoreType::{InMemoryLogStore, KvLogStore, Unspecified};
+
+    // Decoupled: accepted and held until the commit, whatever the connector.
+    for connector in ["http", "kafka", "postgres", "iceberg", "snowflake"] {
+        let node = sink(1, Some(connector), KvLogStore, None);
+        assert_eq!(delivery(&node), SinkDelivery::Decoupled, "{connector}");
+        assert_eq!(downstream_refusal(&node), None, "{connector}");
+        assert_eq!(
+            sinks_held_until_committed(&node),
+            vec![risingwave_pb::id::SinkId::from(1u32)]
+        );
+    }
+
+    // Not decoupled, one transaction per checkpoint: accepted, nothing to hold.
+    for connector in ["iceberg", "deltalake", "Iceberg"] {
+        let node = sink(2, Some(connector), InMemoryLogStore, None);
+        assert_eq!(
+            delivery(&node),
+            SinkDelivery::CheckpointTransactional,
+            "{connector}"
+        );
+        assert_eq!(downstream_refusal(&node), None, "{connector}");
+        assert!(sinks_held_until_committed(&node).is_empty());
+    }
+
+    // Nothing leaves the database: accepted, decoupled or not.
+    for (connector, log_store_type, target_table) in [
+        ("blackhole", InMemoryLogStore, None),
+        ("blackhole", Unspecified, None),
+        ("blackhole", KvLogStore, None),
+        ("table", InMemoryLogStore, Some(7)),
+    ] {
+        let node = sink(3, Some(connector), log_store_type, target_table);
+        assert_eq!(delivery(&node), SinkDelivery::Internal, "{connector}");
+        assert_eq!(downstream_refusal(&node), None, "{connector}");
+        assert!(sinks_held_until_committed(&node).is_empty());
+    }
+
+    // Not decoupled, without a transaction per checkpoint, or unknown: refused, with the way
+    // out in the reason.
+    for (connector, log_store_type) in [
+        (Some("http"), InMemoryLogStore),
+        (Some("kafka"), InMemoryLogStore),
+        (Some("postgres"), Unspecified),
+        (Some("jdbc"), InMemoryLogStore),
+        (Some("snowflake"), InMemoryLogStore),
+        (Some("redis"), InMemoryLogStore),
+        (None, InMemoryLogStore),
+    ] {
+        let node = sink(4, connector, log_store_type, None);
+        assert_eq!(delivery(&node), SinkDelivery::Unsafe, "{connector:?}");
+        let reason = downstream_refusal(&node).unwrap();
+        assert!(reason.contains("sink s4"), "{reason}");
+        assert!(reason.contains("SET sink_decouple = true"), "{reason}");
+        assert!(sinks_held_until_committed(&node).is_empty());
+    }
+
+    // A sink that reorders its epochs is refused for that first, even when decoupled.
+    let mut reorder = sink(5, Some("kafka"), KvLogStore, None);
+    if let Some(NodeBody::Sink(s)) = reorder.node_body.as_mut() {
+        s.sink_desc.as_mut().unwrap().sink_type = PbSinkType::Upsert as i32;
+    }
+    assert!(
+        downstream_refusal(&reorder)
+            .unwrap()
+            .contains("reorders each epoch")
+    );
+
+    // The held sinks are found below other operators of the fragment.
+    let mut b = Builder::default();
+    let scan = b.scan(T1, 2);
+    let mut node = sink(6, Some("http"), KvLogStore, None);
+    node.input = vec![scan];
+    assert_eq!(
+        sinks_held_until_committed(&node),
+        vec![risingwave_pb::id::SinkId::from(6u32)]
+    );
+
+    // A synced log store lets the diff trail into later epochs.
+    let sync = StreamNode {
+        node_body: Some(NodeBody::SyncLogStore(Default::default())),
+        ..Default::default()
+    };
+    assert!(
+        downstream_refusal(&sync)
+            .unwrap()
+            .contains("synced log store")
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

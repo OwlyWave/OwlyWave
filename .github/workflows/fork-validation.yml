@@ -181,6 +181,7 @@ jobs:
       sink_chaos: ${{ steps.sink_chaos.outcome }}
       sink_final_delete: ${{ steps.sink_final_delete.outcome }}
       sink_wal_cluster: ${{ steps.sink_wal_cluster.outcome }}
+      sink_alter_in_place: ${{ steps.sink_alter_in_place.outcome }}
       udf: ${{ steps.udf.outcome }}
       snapshot_backfill_recovery: ${{ steps.snapshot_backfill_recovery.outcome }}
     steps:
@@ -238,6 +239,11 @@ jobs:
         id: sink_wal_cluster
         if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
         run: scripts/selective_barriers/ci_validate.sh sink-wal-cluster
+
+      - name: Sinks downstream of an in-place alteration (SLT)
+        id: sink_alter_in_place
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: scripts/selective_barriers/ci_validate.sh sink-alter-in-place
 
       - name: User-defined functions and their purity options (SLT)
         id: udf
@@ -442,6 +448,7 @@ jobs:
           SINK_CHAOS: ${{ needs.connectors.outputs.sink_chaos || 'skipped' }}
           SINK_FINAL_DELETE: ${{ needs.connectors.outputs.sink_final_delete || 'skipped' }}
           SINK_WAL_CLUSTER: ${{ needs.connectors.outputs.sink_wal_cluster || 'skipped' }}
+          SINK_ALTER_IN_PLACE: ${{ needs.connectors.outputs.sink_alter_in_place || 'skipped' }}
           SUITE: ${{ needs.suite.outputs.suite || 'skipped' }}
           STREAMING_JOBS: ${{ needs.streaming.result }}
           STREAMING_MERGE: ${{ steps.streaming.outcome }}
@@ -471,6 +478,7 @@ jobs:
             echo "| Decoupled sink chaos | $SINK_CHAOS |"
             echo "| Final delete of a Postgres upsert sink | $SINK_FINAL_DELETE |"
             echo "| WAL limit of a Postgres sink, two compute nodes | $SINK_WAL_CLUSTER |"
+            echo "| Sinks downstream of an in-place alteration | $SINK_ALTER_IN_PLACE |"
             echo "| Suite with chaos | $SUITE |"
             echo "| Streaming SLT ($STREAMING_SHARDS shards) | $(joined "$STREAMING_JOBS" "$STREAMING_MERGE") |"
             echo "| Batch SLT ($BATCH_SHARDS shards) | $(joined "$BATCH_JOBS" "$BATCH_MERGE") |"

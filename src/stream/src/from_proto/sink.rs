@@ -45,7 +45,7 @@ use crate::common::log_store_impl::in_mem::BoundedInMemLogStoreFactory;
 use crate::common::log_store_impl::kv_log_store::{
     KV_LOG_STORE_V2_INFO, KvLogStoreFactory, KvLogStoreMetrics, KvLogStorePkInfo,
 };
-use crate::executor::{SinkExecutor, StreamExecutorError};
+use crate::executor::{SinkExecutor, StreamExecutorError, WaitEpochCommitted};
 
 /// Build [`SinkParam`] from a [`PbSinkDesc`], along with the full [`ColumnCatalog`] list for
 /// downstream use. `connector` is the resolved connector name (e.g. `ICEBERG_SINK`), used for
@@ -370,6 +370,26 @@ impl ExecutorBuilder for SinkExecutorBuilder {
                 let input_schema = input_executor.schema();
                 let pk_info = resolve_pk_info(input_schema, &table)?;
 
+                // Fork: the reader holds the switch epoch of an in-place alteration until the
+                // epoch is committed in the table of the log store.
+                let wait_epoch_committed: WaitEpochCommitted = {
+                    let state_store = state_store.clone();
+                    let table_id = table.id;
+                    Arc::new(move |epoch| {
+                        let state_store = state_store.clone();
+                        async move {
+                            state_store
+                                .try_wait_epoch(
+                                    HummockReadEpoch::Committed(epoch),
+                                    TryWaitEpochOptions { table_id },
+                                )
+                                .await?;
+                            Ok::<_, anyhow::Error>(())
+                        }
+                        .boxed()
+                    })
+                };
+
                 // TODO: support setting max row count in config
                 let factory = KvLogStoreFactory::new(
                     state_store,
@@ -396,6 +416,7 @@ impl ExecutorBuilder for SinkExecutorBuilder {
                     input_data_types,
                     node.rate_limit.map(|x| x as _),
                 )?
+                .with_wait_epoch_committed(wait_epoch_committed)
                 .boxed()
             }
         };

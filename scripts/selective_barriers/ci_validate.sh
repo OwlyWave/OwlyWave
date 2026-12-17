@@ -29,6 +29,7 @@
 #   sink-chaos            crash/restart test of decoupled sinks
 #   sink-final-delete     SLT of the final delete of a Postgres upsert sink that lags or recovers
 #   sink-wal-cluster      SLT of the WAL limit of a Postgres sink held by the slot of a CDC source
+#   sink-alter-in-place   SLT of sinks downstream of the switch-over of an in-place alteration
 #                         that runs on another compute node, across a restart of the cluster
 #                         (profile selbar-on-2cn)
 #   suite                 SLT and chaos tests with the feature off, on, and on with
@@ -505,6 +506,25 @@ step_sink_final_delete() {
   return $rc
 }
 
+# Sinks downstream of the switch-over of an in-place alteration: an HTTP sink posts to a local
+# mock server, started here outside `risedev slt` and stopped after, so that nothing it keeps
+# open outlives the file.
+step_sink_alter_in_place() {
+  local rc=0 log="$OUT/slt-sink-alter-in-place.log" body=/tmp/rw_alter_in_place_sinks_body.txt pid
+  fresh selbar-on || return 1
+  : >"$body"
+  python3 e2e_test/sink/http_sink_mock_server.py "$body" 18093 </dev/null >"$OUT/http-mock-alter-in-place.log" 2>&1 &
+  pid=$!
+  run_slt sink-alter-in-place "$log" -p $PORT -d dev './e2e_test/sink/alter_in_place_sinks.slt' || rc=1
+  # The SIGTERM handler of the mock server can hang: kill it outright.
+  kill -9 "$pid" 2>/dev/null || true
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs sink-alter-in-place
+  no_panic || rc=1
+  return $rc
+}
+
 # A Postgres sink on one compute node, held by the slot of a CDC source on the other one: the
 # first file, a restart of the whole cluster on the same data (the compute nodes get the slots
 # from the meta node again), then the second file.
@@ -573,6 +593,7 @@ case "$step" in
   sink-chaos) step_sink_chaos ;;
   sink-final-delete) step_sink_final_delete ;;
   sink-wal-cluster) step_sink_wal_cluster ;;
+  sink-alter-in-place) step_sink_alter_in_place ;;
   suite) step_suite ;;
   *) sed -n '2,41p' "$0"; exit 2 ;;
 esac

@@ -55,6 +55,10 @@ use crate::common::compact_chunk::{
 use crate::executor::prelude::*;
 
 mod compaction_spill;
+mod hold_until_committed;
+
+pub use hold_until_committed::WaitEpochCommitted;
+use hold_until_committed::{HeldEpochs, HoldUntilCommittedLogReader};
 
 pub struct SinkExecutor<F: LogStoreFactory> {
     actor_context: ActorContextRef,
@@ -76,6 +80,9 @@ pub struct SinkExecutor<F: LogStoreFactory> {
     /// downstream, since only its `DELETE` is dropped.
     compact_before_ignore_delete: bool,
     rate_limit: Option<u32>,
+    /// Fork: set for a decoupled log store, which can then hold the switch epoch of an in-place
+    /// alteration until it is committed (`hold_until_committed`).
+    wait_epoch_committed: Option<WaitEpochCommitted>,
 }
 
 const SINK_RETRY_BACKOFF_RESET_INTERVAL: Duration = Duration::from_secs(60);
@@ -353,7 +360,16 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
             non_append_only_behavior,
             compact_before_ignore_delete,
             rate_limit,
+            wait_epoch_committed: None,
         })
+    }
+
+    /// Lets the log store reader hold the switch epoch of an in-place alteration until the epoch
+    /// is committed, as the install barrier of the switch-over asks. Only for a decoupled log
+    /// store: the in-memory one waits for the reader on each checkpoint barrier.
+    pub fn with_wait_epoch_committed(mut self, wait_epoch_committed: WaitEpochCommitted) -> Self {
+        self.wait_epoch_committed = Some(wait_epoch_committed);
+        self
     }
 
     fn execute_inner(self) -> BoxedMessageStream {
@@ -444,9 +460,22 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
 
             let (rebuild_sink_tx, rebuild_sink_rx) = unbounded_channel();
 
+            // Epochs held until committed: filled by the writer side on the install barrier of
+            // a switch-over, if the log store can wait for commits.
+            let held_epochs = self
+                .wait_epoch_committed
+                .as_ref()
+                .map(|_| HeldEpochs::default());
+            let wait_epoch_committed = self.wait_epoch_committed;
+
             self.log_store_factory
                 .build()
                 .map(move |(log_reader, log_writer)| {
+                    let log_reader = HoldUntilCommittedLogReader::new(
+                        log_reader,
+                        held_epochs.clone().unwrap_or_default(),
+                        wait_epoch_committed,
+                    );
                     let write_log_stream = Self::execute_write_log(
                         processed_input,
                         log_writer.monitored(log_writer_metrics),
@@ -455,6 +484,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                         sink_id,
                         rate_limit_tx,
                         rebuild_sink_tx,
+                        held_epochs,
                     );
 
                     let consume_log_stream_future = dispatch_sink!(self.sink, sink, {
@@ -484,6 +514,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     #[try_stream(ok = Message, error = StreamExecutorError)]
     async fn execute_write_log<W: LogWriter>(
         input: impl MessageStream,
@@ -493,6 +524,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
         sink_id: SinkId,
         rate_limit_tx: UnboundedSender<RateLimit>,
         rebuild_sink_tx: UnboundedSender<RebuildSinkMessage>,
+        held_epochs: Option<HeldEpochs>,
     ) {
         pin_mut!(input);
         let barrier = expect_first_barrier(&mut input).await?;
@@ -526,6 +558,23 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                     }
                     if wait_log_store_flush {
                         info!(%sink_id, "sink wait for log store flush");
+                    }
+                    // The install barrier of a switch-over: the epoch it starts is held before
+                    // any chunk of it reaches the log store.
+                    if barrier.holds_sink_epoch_until_committed(sink_id) {
+                        if let Some(held_epochs) = &held_epochs {
+                            info!(
+                                %sink_id,
+                                epoch = barrier.epoch.curr,
+                                "sink holds the switch epoch until it is committed"
+                            );
+                            held_epochs.hold(barrier.epoch.curr);
+                        } else {
+                            warn!(
+                                %sink_id,
+                                "sink asked to hold the switch epoch without a decoupled log store"
+                            );
+                        }
                     }
                     let post_flush = log_writer
                         .flush_current_epoch(

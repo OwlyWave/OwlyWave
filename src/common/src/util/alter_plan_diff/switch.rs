@@ -47,11 +47,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use risingwave_pb::catalog::{PbSinkType, PbTable};
+use risingwave_pb::id::SinkId;
 use risingwave_pb::meta::list_table_fragments_response::{FragmentInfo, TableFragmentInfo};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
     DispatchStrategy, DispatcherType, MergeNode, PbStreamFragmentGraph, ReconcileNode,
-    ReconcileSide, StreamNode,
+    ReconcileSide, SinkLogStoreType, SinkNode, StreamNode,
 };
 
 use super::canonical::{is_cleaned, is_time_dependent};
@@ -1013,28 +1014,15 @@ pub fn downstream_refusal(node: &StreamNode) -> Option<String> {
                 "Changelog keeps the chunks of an epoch until the barrier, without a bound"
                     .to_owned(),
             ),
-            Some(NodeBody::Sink(sink)) => sink.sink_desc.as_ref().and_then(|desc| {
-                #[expect(deprecated)]
-                let append_only = desc.sink_type == PbSinkType::AppendOnly as i32
-                    || desc.sink_type == PbSinkType::ForceAppendOnly as i32;
-                if append_only {
-                    return None;
-                }
-                let force_compaction = desc
-                    .properties
-                    .get("force_compaction")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                let pk_matched = !desc.downstream_pk.is_empty()
-                    && n.stream_key.iter().all(|i| desc.downstream_pk.contains(i));
-                (force_compaction || !pk_matched).then(|| {
-                    format!(
-                        "sink {} reorders each epoch in memory (its primary key does not cover \
-                         the stream key, or force_compaction is set): the switch epoch would \
-                         not be bounded",
-                        desc.name
-                    )
-                })
-            }),
+            Some(NodeBody::Sink(sink)) => {
+                sink_reorder_refusal(n, sink).or_else(|| sink_delivery_refusal(sink))
+            }
+            Some(NodeBody::SyncLogStore(_)) => Some(
+                "a synced log store (decoupled sink into table, or unaligned join) lets the \
+                 changes of the switch epoch trail into later epochs: the diff would not be \
+                 published atomically"
+                    .to_owned(),
+            ),
             _ => None,
         };
         if refusal.is_none() {
@@ -1052,6 +1040,128 @@ pub fn downstream_refusal(node: &StreamNode) -> Option<String> {
         }
     });
     refusal
+}
+
+/// Why `sink` cannot receive the diff of a switch-over, if it keeps each epoch in memory to
+/// reorder it.
+fn sink_reorder_refusal(node: &StreamNode, sink: &SinkNode) -> Option<String> {
+    let desc = sink.sink_desc.as_ref()?;
+    #[expect(deprecated)]
+    let append_only = desc.sink_type == PbSinkType::AppendOnly as i32
+        || desc.sink_type == PbSinkType::ForceAppendOnly as i32;
+    let force_compaction = desc
+        .properties
+        .get("force_compaction")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if append_only {
+        // An append-only sink that drops deletes buffers each epoch to emit only its net
+        // inserts when `force_compaction` is set (`compact_before_ignore_delete` of the sink
+        // executor), without spill.
+        return (desc.ignore_delete() && force_compaction).then(|| {
+            format!(
+                "sink {} buffers each epoch in memory to drop its retracted inserts \
+                 (force_append_only with force_compaction): the switch epoch would not be \
+                 bounded",
+                desc.name
+            )
+        });
+    }
+    let pk_matched = !desc.downstream_pk.is_empty()
+        && node
+            .stream_key
+            .iter()
+            .all(|i| desc.downstream_pk.contains(i));
+    (force_compaction || !pk_matched).then(|| {
+        format!(
+            "sink {} reorders each epoch in memory (its primary key does not cover the stream \
+             key, or force_compaction is set): the switch epoch would not be bounded",
+            desc.name
+        )
+    })
+}
+
+/// How a sink downstream of a switch-over delivers the switch epoch to its target, which decides
+/// whether the target can see changes of that epoch before it is committed (section 7.3 of the
+/// design, decision of 2026-12-15: a sink without transaction delivers after the commit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkDelivery {
+    /// Nothing leaves the database: a sink into a table, absorbed by the graph within the epoch
+    /// and committed with it, or a blackhole sink, which delivers nothing.
+    Internal,
+    /// Decoupled by the kv log store: the switch-over makes its reader hold the switch epoch
+    /// until the epoch is committed (`sinks_held_until_committed` of the update mutation), so a
+    /// rollback has delivered nothing.
+    Decoupled,
+    /// Not decoupled, and commits one transaction per checkpoint at its target: the whole diff
+    /// becomes visible at once, with the commit of the checkpoint that ends the switch epoch.
+    CheckpointTransactional,
+    /// Not decoupled, and without a transaction per checkpoint: it would send the changes of the
+    /// switch epoch as they come, before the epoch is committed, and keep them after a rollback.
+    Unsafe,
+}
+
+/// Connectors whose sink, when not decoupled, makes the data of each checkpoint visible in one
+/// commit at its target: the coordinated sinks whose coordinator commits a table snapshot per
+/// checkpoint (`commit_checkpoint_interval` is forced to 1 without decoupling). Other
+/// coordinated sinks (Snowflake, Redshift) are not listed: their atomicity per checkpoint is not
+/// verified, so they must be decoupled.
+const CHECKPOINT_TRANSACTIONAL_CONNECTORS: &[&str] = &["iceberg", "deltalake"];
+
+/// Connectors whose sink delivers nothing outside the database.
+const INTERNAL_SINK_CONNECTORS: &[&str] = &["blackhole", "table"];
+
+/// Classifies how `sink` delivers the switch epoch (see [`SinkDelivery`]).
+pub fn sink_delivery(sink: &SinkNode) -> SinkDelivery {
+    let Some(desc) = sink.sink_desc.as_ref() else {
+        return SinkDelivery::Unsafe;
+    };
+    let connector = desc
+        .properties
+        .get("connector")
+        .map(|c| c.to_lowercase())
+        .unwrap_or_default();
+    if desc.target_table.is_some() || INTERNAL_SINK_CONNECTORS.contains(&connector.as_str()) {
+        SinkDelivery::Internal
+    } else if sink.log_store_type() == SinkLogStoreType::KvLogStore {
+        SinkDelivery::Decoupled
+    } else if CHECKPOINT_TRANSACTIONAL_CONNECTORS.contains(&connector.as_str()) {
+        SinkDelivery::CheckpointTransactional
+    } else {
+        SinkDelivery::Unsafe
+    }
+}
+
+/// Why `sink` cannot receive the diff of a switch-over, if it delivers the switch epoch before
+/// its commit.
+fn sink_delivery_refusal(sink: &SinkNode) -> Option<String> {
+    (sink_delivery(sink) == SinkDelivery::Unsafe).then(|| {
+        let desc = sink.sink_desc.as_ref();
+        format!(
+            "sink {} (connector {}) is not decoupled and does not commit one transaction per \
+             checkpoint: it would deliver changes of the switch epoch before the epoch is \
+             committed, and keep them after a rollback. Recreate the sink after \
+             `SET sink_decouple = true`, then retry",
+            desc.map(|d| d.name.as_str()).unwrap_or_default(),
+            desc.and_then(|d| d.properties.get("connector"))
+                .map(String::as_str)
+                .unwrap_or("unknown")
+        )
+    })
+}
+
+/// Ids of the decoupled sinks of a fragment downstream of a switch-over: their log store reader
+/// must hold the switch epoch until it is committed.
+pub fn sinks_held_until_committed(node: &StreamNode) -> Vec<SinkId> {
+    let mut sinks = vec![];
+    visit_stream_node(node, |n| {
+        if let Some(NodeBody::Sink(sink)) = n.node_body.as_ref()
+            && sink_delivery(sink) == SinkDelivery::Decoupled
+            && let Some(desc) = sink.sink_desc.as_ref()
+        {
+            sinks.push(desc.id);
+        }
+    });
+    sinks
 }
 
 /// Ids of the fragments of `job` reachable from `from` through the edges of the job,
