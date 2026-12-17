@@ -68,7 +68,7 @@ Décision prise le 2026-12-16 :
 
 | Sujet | Décision | Réalisation au 2026-12-16 |
 |---|---|---|
-| `now()` dans la zone recalculée | **Accepter** l'opérateur `Now` et le filtre dynamique qu'il alimente (filtres temporels `ts > now() - X`, `ts < now()`) : l'ombre et l'ancien fragment évaluent le filtre avec le même `now()`, celui de la barrière, et l'ombre recalcule depuis une entrée complète. Restent refusés : watermark d'événement, EOWC, `Sort`, entrée sans historique complet, consommateur qui purge son état par watermark. Activation conditionnée à des SLT qui comparent ligne à ligne à une MV recréée au même instant, avant et après l'écoulement du temps. | À faire, en tête de file. Aujourd'hui refusé (`is_time_dependent`). |
+| `now()` dans la zone recalculée | **Accepter** l'opérateur `Now` et le filtre dynamique qu'il alimente (filtres temporels `ts > now() - X`, `ts < now()`) : l'ombre et l'ancien fragment évaluent le filtre avec le même `now()`, celui de la barrière, et l'ombre recalcule depuis une entrée complète. Restent refusés : watermark d'événement, EOWC, `Sort`, entrée sans historique complet, consommateur qui purge son état par watermark. Activation conditionnée à des SLT qui comparent ligne à ligne à une MV recréée au même instant, avant et après l'écoulement du temps. | Fait le 2026-12-17 (`work/alter-view-in-place-now`, 14.3.3) : filtre dynamique nettoyé par le watermark d'une borne calculée depuis un `Now` de l'heure de barrière, et ce `Now`, acceptés dans la zone. Un filtre temporel n'absorbe jamais de différentiel : il est recalculé. Restent refusés : `Now` en `generate_series`, `Now` qui alimente autre chose que la borne d'un filtre temporel, et le reste de la liste. Validé par `temporal_filter.slt`. |
 
 ## 2. Vocabulaire
 
@@ -962,11 +962,11 @@ d'après la bascule.
 | Cas | Raison | Réalisation |
 |---|---|---|
 | Coupe basse impossible : source sans table, ou dont la rétention a expiré | L'ombre ne peut pas relire l'historique. | Refusé au plan d'impact : source, backfill de source, CDC ou fichier dans la zone, scan sans backfill. |
-| Fragment recalculé qui nettoie son état par watermark, TTL ou filtre temporel | Le recalcul ne retrouve pas le même historique que l'ancien fragment. Le différentiel émettrait des corrections sur des clés que l'aval a déjà oubliées. | Refusé au plan d'impact : `Now`, filtre de watermark, EOWC, `Sort`, état nettoyé par watermark ou TTL. |
+| Fragment recalculé qui nettoie son état par watermark, TTL ou filtre temporel | Le recalcul ne retrouve pas le même historique que l'ancien fragment. Le différentiel émettrait des corrections sur des clés que l'aval a déjà oubliées. | Refusé au plan d'impact : filtre de watermark, EOWC, `Sort`, état nettoyé par watermark ou TTL, `Now` en `generate_series`. **Accepté depuis le 2026-12-17** : filtre temporel (`ts > now() - X`, `ts + X < now()`) et le `Now` de l'heure de barrière qui le pilote, recalculés ensemble (décision du 2026-12-16, 14.3.3). |
 | Coupe haute append-only dont le différentiel contient des suppressions ou des mises à jour | Le consommateur utilise des opérateurs append-only. Il faut remonter la coupe, ou refuser. | La zone remonte. Si elle atteint la table de la MV, c'est un remplacement (section 8). Un opérateur qui absorberait un différentiel et produit un flux append-only est refusé. |
 | Consommateur qui nettoie son état par watermark sur une colonne touchée par le différentiel | Les corrections sous son watermark seraient ignorées : résultat faux. Il faut détecter ce cas et étendre la zone recalculée. | Refusé, dans le job comme en aval, que la colonne soit touchée ou non. La zone n'est pas étendue. |
 | Sink, index ou souscription dont le **plan** doit changer | Pas d'état à comparer pour un sink. Une version ultérieure pourra traiter une simple projection ou un filtre. | Refusé : une vue simple lue directement par un sink ou un index ne peut pas être modifiée. |
-| Fonctions non déterministes (`now()`, `proctime()`, `random()`) dans la zone recalculée | Le différentiel contiendra des écarts dus au seul recalcul. On les accepte avec un avertissement. | `proctime()`, `random()`, `gen_random_uuid()` et `pg_sleep()` : acceptées, avec un avertissement visible dans `EXPLAIN ALTER` seulement. `now()` donne un opérateur `Now` : **refusé** (deuxième ligne). Les UDF ne sont pas détectées. |
+| Fonctions non déterministes (`now()`, `proctime()`, `random()`) dans la zone recalculée | Le différentiel contiendra des écarts dus au seul recalcul. On les accepte avec un avertissement. | `proctime()`, `random()`, `gen_random_uuid()` et `pg_sleep()` : acceptées, avec un avertissement visible dans `EXPLAIN ALTER` seulement. `now()` donne un opérateur `Now` : accepté quand il ne sert que de borne à des filtres temporels, sans avertissement (même heure de barrière dans l'ombre et en place), avec une ligne « Temporal filters recomputed with the barrier time » dans `EXPLAIN ALTER` ; refusé sinon (`generate_series(…, now(), …)`, `now()` comparé par égalité). Les UDF ne sont pas détectées. |
 | MV en rafraîchissement batch (`refresh_interval_sec`) | Déjà refusé par `ALTER MATERIALIZED VIEW`. | Refusé. |
 | Objet touché dans une autre base | Une bascule ne couvre qu'une base. | `ALTER VIEW` : une MV lectrice dans une autre base est refusée. **Non couvert** : une MV d'une autre base qui lit la table de la MV modifiée n'est pas vue (14.3.1). |
 
@@ -1503,14 +1503,16 @@ Formes couvertes par les tests de bout en bout (section 14.3.3) : filtre sous un
 filtre chaîné dans le fragment de la jointure, changement d'agrégat, filtre directement sous la
 table de la MV, agrégat reconstruit sous une coupe basse, CTE partagée gardée en double, index
 et sink vers une table en aval, chaînes de MV en aval, quatre modifications successives de la
-même MV, insertions continues pendant la bascule, pannes à chaque étape de la bascule.
+même MV, insertions continues pendant la bascule, pannes à chaque étape de la bascule, filtres
+temporels `ts > now() - X` et `ts + X < now()` (borne changée, filtre en dessous changé,
+agrégat au-dessus changé ; section 14.3.3).
 
 **Ce qui est refusé.** Un refus ne change jamais rien. La colonne « Quand » dit ce qui a déjà
 été construit au moment du refus.
 
 | Quand | Refus |
 |---|---|
-| Plan d'impact (frontend, visible dans `EXPLAIN ALTER`) : rien n'est construit | Source, backfill de source, CDC ou fichier dans la zone. Scan sans backfill. Opérateur de la zone, ou opérateur qui absorbe le différentiel, dépendant du temps (`Now`, filtre de watermark, EOWC, `Sort`) ou à état nettoyé par watermark ou TTL. Opérateur qui absorbe un différentiel et produit un flux append-only. Entrée de la zone qui ne peut pas être lue en entier. Opérateurs gardés répartis autrement qu'un fragment partiel au plus (« not laid out as one fragment in place », « come from several fragments in place »). |
+| Plan d'impact (frontend, visible dans `EXPLAIN ALTER`) : rien n'est construit | Source, backfill de source, CDC ou fichier dans la zone. Scan sans backfill. Opérateur de la zone, ou opérateur qui absorbe le différentiel, dépendant du temps (filtre de watermark, EOWC, `Sort`, `Now` en `generate_series` ou qui alimente autre chose que la borne d'un filtre temporel, filtre dynamique nettoyé par un watermark qui ne vient pas de `now()`) ou à état nettoyé par watermark ou TTL. Un filtre temporel piloté par `now()` est accepté dans la zone, jamais comme opérateur qui absorbe. Opérateur qui absorbe un différentiel et produit un flux append-only. Entrée de la zone qui ne peut pas être lue en entier. Opérateurs gardés répartis autrement qu'un fragment partiel au plus (« not laid out as one fragment in place », « come from several fragments in place »). |
 | Construction de l'ombre (frontend) : rien n'est construit | Plusieurs coupes hautes. Copie stockée distribuée par colonne de vnode. Sortie du producteur qui ne correspond pas colonne à colonne à la copie stockée. Opérateur à reconstruire sous une coupe basse qui est lui-même refusé (source, watermark…). `ALTER` d'une ombre. Modification en place déjà en cours sur la MV (son ombre existe). |
 | Essai à blanc (meta, `ALTER MATERIALIZED VIEW` seulement) : rien n'est construit | Forme de la bascule : fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
 | Bascule (meta) : l'ombre est construite, puis supprimée | Tout ce que l'essai à blanc vérifie, revérifié sous le verrou. En plus : flux en pause, ombre avec abonnés ou dépendants, catalogue changé pendant le rattrapage (l'ombre n'est plus celle du plan), job qui n'est plus `Created`. Pour `ALTER VIEW`, les refus de l'essai à blanc n'arrivent qu'ici. |
@@ -2454,6 +2456,65 @@ Code : [propagate.rs](../../src/common/src/util/alter_plan_diff/propagate.rs),
   reconstruit (le nouveau plan y voit un `NoShuffle`), alors que rebrancher l'échange hash déjà en
   place suffirait et éviterait de recréer ses acteurs.
 
+
+##### Filtres temporels `now()` dans la zone recalculée (2026-12-17)
+
+Branche `work/alter-view-in-place-now`. Code :
+[canonical.rs](../../src/common/src/util/alter_plan_diff/canonical.rs),
+[propagate.rs](../../src/common/src/util/alter_plan_diff/propagate.rs). Tests :
+[temporal_filter.slt](../../e2e_test/streaming/alter_in_place/temporal_filter.slt).
+
+- **Vérification de la décision du 2026-12-16, par lecture du code.** `Now` (mode heure courante)
+  émet `curr_epoch` de chaque barrière, sans autre état que la dernière valeur émise
+  (`src/stream/src/executor/now.rs`) ; dans un job neuf, la phase de snapshot remplace les fausses
+  époques par l'époque du snapshot (`snapshot_backfill_epoch`), puis les vraies époques reprennent.
+  Le filtre dynamique applique la nouvelle borne à la barrière qui ferme l'époque
+  (`src/stream/src/executor/dynamic_filter.rs`) : à la fin de l'époque `e`, sa sortie vaut
+  `{l | l.clé cmp borne(ts(e))}`, fonction de l'entrée et de l'époque seulement. Les lignes que le
+  filtre en place a oubliées sous le watermark sont hors fenêtre (`>`) ou déjà émises et passées
+  sans stockage (`<`) : l'ombre, qui relit l'entrée en entier, donne la même sortie à `B.prev`.
+  Exceptions : `streaming.developer.now_progress_ratio > 1` (le `Now` en place peut retarder sur
+  l'heure de barrière, pas celui de l'ombre ; valeur par défaut : non défini) et les barrières
+  sélectives (désactivées par défaut ; avec un `date_trunc`, l'ancien `Now` et celui de l'ombre
+  donnent la même valeur arrondie dans le même intervalle).
+- **Ce qui est accepté.** Un filtre dynamique `cleaned_by_watermark` dont la borne vient d'un
+  `Now` de l'heure de barrière par des projections seulement, et ce `Now` s'il ne sert que de
+  borne à de tels filtres. Le filtre temporel n'absorbe **jamais** de différentiel : sa table de
+  gauche oublie des lignes, donc une coupe haute sur elle ou sur sa borne (borne abaissée) est
+  refusée et le filtre est recalculé. Sa table de gauche compte comme nettoyée : ni coupe basse,
+  ni copie dans l'ombre. Les trois positions de coupe marchent : borne changée (le filtre et
+  `Now` recalculés), filtre en dessous changé, agrégat au-dessus changé (filtre et `Now`
+  reconstruits dans l'ombre). `EXPLAIN ALTER` ajoute « Temporal filters recomputed with the
+  barrier time ».
+- **Ce qui reste refusé.** `Now` en `generate_series(…, now(), …)` (non prouvé), `now()` qui
+  alimente autre chose qu'une borne (égalité `date_trunc(…) = date_trunc(…, now())`, jointure),
+  filtre dynamique nettoyé par un watermark qui ne vient pas de `now()`, filtre de watermark,
+  EOWC, `Sort`, état nettoyé par watermark ou TTL, et tous les refus de l'aval. `ALTER
+  MATERIALIZED VIEW … AS` n'accepte pas `EMIT ON WINDOW CLOSE` : le refus EOWC se teste par une
+  vue simple.
+- **Correction en chemin.** Le meta écrit l'époque du snapshot dans le `Now` d'un job créé par
+  snapshot backfill : l'ombre déployée ne correspondait jamais à son plan, et la bascule était
+  refusée (« the shadow job in place is not the shadow of this definition »). Ce champ est
+  maintenant ignoré par l'empreinte, comme celui des scans.
+- **Tests.** Unitaires (`cargo test -p risingwave_common --lib alter_plan_diff`, 45 tests) :
+  borne changée, entrée de gauche changée (avec construction de l'ombre), changement au-dessus,
+  formes refusées, filtre dynamique sans nettoyage qui absorbe comme avant, opérateurs d'heure
+  d'événement, empreinte de `Now`. Planner `alter_in_place` : borne changée, `ts + X < now()`
+  avec un filtre en dessous, `generate_series` refusé. SLT `temporal_filter.slt` : `ts > now() - X`
+  et `ts + X < now()`, lignes relatives à `now()` à l'insertion, chaque `ALTER` comparé ligne à
+  ligne (multiplicités comprises) à une MV recréée, dans la même requête, puis à nouveau après
+  quelques secondes (lignes sorties ou entrées, vérifié par comparaison à un relevé) et après des
+  suppressions et insertions ; MV en aval égales et sans redémarrage d'acteur ; refus EOWC (par
+  `ALTER VIEW`) et `generate_series`, sans ombre restante.
+- **Résultats locaux (2026-12-17).** 45 tests `alter_plan_diff` ; planner vert ;
+  `temporal_filter.slt` 64 s ; `switch.slt` 117 s, `shadow.slt` 33 s, `views.slt` 116 s,
+  `switch_recovery.slt` 92 s, `successive.slt` 292 s (passés avant la correction de l'empreinte de
+  `Now`, qu'aucun ne contient).
+- **Points ouverts.** `now_progress_ratio` n'est pas détectable au frontend : à refuser côté meta
+  si on veut le couvrir. `EXPLAIN` montre une coupe basse et une copie de la table
+  `DynamicFilterRight`, alors que l'ombre reconstruit `Now` (comportement commun à tous les
+  filtres dynamiques). `generate_series` avec `now()` est probablement équivalent (même série
+  jusqu'à la même heure de barrière) mais sans SLT.
 
 ### 14.4 Lot 0 : ce qui est en place
 

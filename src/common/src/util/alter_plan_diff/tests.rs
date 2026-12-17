@@ -1081,7 +1081,10 @@ fn temporal_filter_plan(p: TemporalPlan) -> PbStreamFragmentGraph {
     let now = b.now(p.series);
     let bound = b.project(
         now,
-        vec![call(ExprType::Subtract, vec![input_ref(0), constant(p.interval)])],
+        vec![call(
+            ExprType::Subtract,
+            vec![input_ref(0), constant(p.interval)],
+        )],
     );
     b.fragment(2, bound);
     let filter_fragment = if p.above.is_some() { 3 } else { 0 };
@@ -1176,7 +1179,10 @@ fn test_temporal_filter_left_input_change_recomputes_the_filter() {
     );
     assert!(d.is_supported(), "{:?}", d.refusals());
     let names = recomputed_names(&d);
-    assert!(names.contains(&"DynamicFilter@f0/0".to_owned()), "{names:?}");
+    assert!(
+        names.contains(&"DynamicFilter@f0/0".to_owned()),
+        "{names:?}"
+    );
     assert_eq!(temporal_filter_names(&d), vec!["DynamicFilter@f0/0"]);
     // The shadow can be built: `Now` is rebuilt in it, below the low cut on the bound.
     let new = temporal_filter_plan(TemporalPlan {
@@ -1268,7 +1274,10 @@ fn test_temporal_filter_refused_shapes() {
         let now = b.now(false);
         let p = b.project(
             now,
-            vec![call(ExprType::Subtract, vec![input_ref(0), constant(shift)])],
+            vec![call(
+                ExprType::Subtract,
+                vec![input_ref(0), constant(shift)],
+            )],
         );
         b.fragment(2, p);
         let l = b.exchange(1, 0, DispatcherType::Hash, 2);
@@ -1282,9 +1291,9 @@ fn test_temporal_filter_refused_shapes() {
     let d = diff(&now_join(1), &mv_table(2), &now_join(2), &mv_table(2));
     assert!(!d.is_supported());
     assert!(
-        d.refusals()
-            .iter()
-            .any(|r| r.reason.contains("now() feeds an operator other than a temporal filter")),
+        d.refusals().iter().any(|r| r
+            .reason
+            .contains("now() feeds an operator other than a temporal filter")),
         "{:?}",
         d.refusals()
     );

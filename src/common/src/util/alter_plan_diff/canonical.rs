@@ -79,8 +79,7 @@ pub(super) fn canonicalize(node: &StreamNode, embed_inputs: bool) -> CanonicalOp
             role: role.to_owned(),
             id: table.id.as_raw_id(),
             format: canonical_table(table, role == MATERIALIZE_ROLE).encode_to_vec(),
-            cleaned: is_cleaned(table)
-                || (temporal_filter && role == TEMPORAL_FILTER_LEFT_ROLE),
+            cleaned: is_cleaned(table) || (temporal_filter && role == TEMPORAL_FILTER_LEFT_ROLE),
             table: table.clone(),
         });
         *table = PbTable::default();
