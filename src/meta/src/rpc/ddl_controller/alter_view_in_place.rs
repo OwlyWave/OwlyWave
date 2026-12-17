@@ -378,7 +378,7 @@ impl DdlController {
     }
 
     /// The outcome of switch-overs of one statement resolved by a recovery (see
-    /// `alter_in_place_switch_outcome`). They were switched by the same barriers, so they are
+    /// `decide_alter_in_place_switch`). They were switched by the same barriers, so they are
     /// all rolled forward or all rolled back; `recover` asks for a recovery at once.
     async fn alter_in_place_switches_outcome(
         &self,

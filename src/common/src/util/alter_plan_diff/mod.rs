@@ -53,7 +53,7 @@ pub use shadow::{
     relocate, staging_table_catalog,
 };
 pub use switch::{
-    RebuiltConsumer, SinkDelivery, SwitchPlan, downstream_refusal, reachable_in_job,
+    RebuiltConsumer, SinkDelivery, SwitchPlan, cross_db_downstream_refusal, downstream_refusal, reachable_in_job,
     sink_delivery, sinks_held_until_committed,
 };
 

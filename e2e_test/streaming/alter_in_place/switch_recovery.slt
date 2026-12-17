@@ -4,6 +4,10 @@
 # followed by a recovery:
 #
 # - `before_install`: the intent is persisted, no barrier has run: rolled back;
+# - `missing_staging_before_install`: same point, and the recovery finds the staging table
+#   missing from Hummock, an unexpected state: rolled back all the same (the old shape is intact
+#   and nothing proves that the switch epoch was committed), instead of failing the recovery
+#   again and again;
 # - `between_barriers`: the barrier that ends the switch-over fails after the one that starts it:
 #   rolled back, the merge in progress is lost but the old shape is complete;
 # - `before_catalog_commit`: both barriers are committed in Hummock, the catalog is not: the
@@ -102,6 +106,48 @@ select (select c from sr_mv_l2) = (select c from sr_old_l2),
        (select s from sr_mv_l2) is not distinct from (select s from sr_old_l2);
 ----
 t t
+
+# 1b. Same point, and the recovery finds the staging table missing from Hummock: an unexpected
+# state. The old shape is intact, so the recovery rolls it back (and logs an error) instead of
+# failing forever: the cluster comes back, the view is unchanged.
+statement ok
+set alter_in_place_test_failure = 'missing_staging_before_install';
+
+statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
+alter materialized view sr_mv_join as
+select sr_t1.k, sr_t1.a, s.b from sr_t1 join (select k, b from sr_t2 where b > 300) s on sr_t1.k = s.k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+sleep 3s
+
+query TT
+show create materialized view sr_mv_join;
+----
+public.sr_mv_join CREATE MATERIALIZED VIEW sr_mv_join AS SELECT sr_t1.k, sr_t1.a, s.b FROM sr_t1 JOIN (SELECT k, b FROM sr_t2 WHERE b > 100) AS s ON sr_t1.k = s.k
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+insert into sr_t2 select x % 50, x from generate_series(10001, 10050) t(x);
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from sr_mv_join group by k, a, b) x
+  full join (select k, a, b, count(*) as n from sr_old_join group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from sr_mv_l1 x full join sr_old_l1 y on x.k = y.k and x.n = y.n and x.sb = y.sb
+where x.k is null or y.k is null;
+----
+0
 
 # 2. The barrier that ends the switch-over fails after the one that starts it: rolled back.
 statement ok

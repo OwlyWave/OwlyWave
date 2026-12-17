@@ -1,0 +1,274 @@
+# Readers in another database of a materialized view altered in place (`alter_in_place`,
+# docs/fork/alter-view-in-place.md, sections 9.1 and 9.2). A materialized view of another
+# database reads the table of the view through its change log in Hummock (cross-database
+# snapshot backfill, which needs a subscription on the view), without any fragment edge:
+# - the switch-over finds it all the same: its operators must pass the checks of the downstream
+#   (a temporal filter is refused, with the reason), and it is never held by the switch-over;
+# - once the switch epoch is committed, it reads the diff from the change log like any epoch, in
+#   the epochs of its own database: it ends up holding what a reader created afresh holds;
+# - while the shadow exists, a new reader in another database is refused, like any new reader;
+# - a replacement (output signature changed) is refused and names the reader of the other
+#   database.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create database aip_xdb1;
+
+statement ok
+create database aip_xdb2;
+
+statement ok
+set database to aip_xdb1;
+
+statement ok
+create table xdb_t (k int, a int);
+
+statement ok
+insert into xdb_t select x % 10, x from generate_series(1, 20000) t(x);
+
+statement ok
+create materialized view xdb_mv as select k, count(*) as n, sum(a) as sa from xdb_t where a > 0 group by k;
+
+# A filter directly under the table of the view: the switch-over rebuilds the fragment of the
+# table.
+statement ok
+create table xdb_t3 (k int, a int, ts timestamptz);
+
+statement ok
+insert into xdb_t3 select x % 10, x, '2026-01-01 00:00:00+00:00'::timestamptz + x * interval '1 minute' from generate_series(1, 2000) t(x);
+
+statement ok
+create materialized view xdb_mv3 as select k, a, ts from xdb_t3 where a > 1;
+
+# Cross-database readers need the change log of the table they read.
+statement ok
+create subscription xdb_sub from xdb_mv with (retention = '1D');
+
+statement ok
+create subscription xdb_sub3 from xdb_mv3 with (retention = '1D');
+
+statement ok
+set database to aip_xdb2;
+
+statement ok
+create materialized view xdb_r as select k, n, sa from aip_xdb1.public.xdb_mv;
+
+statement ok
+create materialized view xdb_r_agg as select count(*) as c, sum(n) as sn, sum(sa) as ssa from aip_xdb1.public.xdb_mv;
+
+# A reader of another database with a temporal filter: it cleans its state by time.
+statement ok
+create materialized view xdb_r_now as select k, a from aip_xdb1.public.xdb_mv3 where ts > now() - interval '100 years';
+
+######## A reader of another database that cannot absorb the diff: refused, with the reason.
+
+statement ok
+set database to aip_xdb1;
+
+statement ok
+set alter_in_place = true;
+
+statement error (?s)in another database.*(depends on time|watermark)
+alter materialized view xdb_mv3 as select k, a, ts from xdb_t3 where a > 500;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query TT
+show create materialized view xdb_mv3;
+----
+public.xdb_mv3 CREATE MATERIALIZED VIEW xdb_mv3 AS SELECT k, a, ts FROM xdb_t3 WHERE a > 1
+
+######## The same view with a plain reader: switched, the reader converges.
+
+statement ok
+set database to aip_xdb2;
+
+statement ok
+drop materialized view xdb_r_now;
+
+statement ok
+create materialized view xdb_r3 as select k, a from aip_xdb1.public.xdb_mv3;
+
+statement ok
+set database to aip_xdb1;
+
+statement ok
+alter materialized view xdb_mv3 as select k, a, ts from xdb_t3 where a > 500;
+
+query TT
+show create materialized view xdb_mv3;
+----
+public.xdb_mv3 CREATE MATERIALIZED VIEW xdb_mv3 AS SELECT k, a, ts FROM xdb_t3 WHERE a > 500
+
+statement ok
+insert into xdb_t3 select x % 10, x, now() from generate_series(2001, 2100) t(x);
+
+statement ok
+set database to aip_xdb2;
+
+# The reader reads the change log asynchronously: wait until it holds the rows of the view.
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_xdb2 -U root -tAc "select count(*) from xdb_r3")" = 1600 ]; do sleep 0.5; done'
+
+statement ok
+create materialized view xdb_r3_fresh as select k, a from aip_xdb1.public.xdb_mv3;
+
+query I
+select count(*) from
+  (select k, a, count(*) as c from xdb_r3 group by k, a) x
+  full join (select k, a, count(*) as c from xdb_r3_fresh group by k, a) y
+  on x.k = y.k and x.a = y.a and x.c = y.c
+where x.c is null or y.c is null;
+----
+0
+
+query II
+select count(*), min(a) from xdb_r3;
+----
+1600 501
+
+######## A filter under an aggregation, with two readers in another database.
+
+statement ok
+set database to aip_xdb1;
+
+statement ok
+alter materialized view xdb_mv as select k, count(*) as n, sum(a) as sa from xdb_t where a > 5000 group by k;
+
+query TT
+show create materialized view xdb_mv;
+----
+public.xdb_mv CREATE MATERIALIZED VIEW xdb_mv AS SELECT k, count(*) AS n, sum(a) AS sa FROM xdb_t WHERE a > 5000 GROUP BY k
+
+statement ok
+insert into xdb_t select x % 10, x from generate_series(20001, 20100) t(x);
+
+statement ok
+set database to aip_xdb2;
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_xdb2 -U root -tAc "select sn from xdb_r_agg")" = 15100 ]; do sleep 0.5; done'
+
+statement ok
+create materialized view xdb_r_fresh as select k, n, sa from aip_xdb1.public.xdb_mv;
+
+statement ok
+create materialized view xdb_r_agg_fresh as select count(*) as c, sum(n) as sn, sum(sa) as ssa from aip_xdb1.public.xdb_mv;
+
+query I
+select count(*) from xdb_r x full join xdb_r_fresh y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query BBB
+select (select c from xdb_r_agg) = (select c from xdb_r_agg_fresh),
+       (select sn from xdb_r_agg) = (select sn from xdb_r_agg_fresh),
+       (select ssa from xdb_r_agg) = (select ssa from xdb_r_agg_fresh);
+----
+t t t
+
+query II
+select c, sn from xdb_r_agg;
+----
+10 15100
+
+######## While the shadow exists, a new reader in another database is refused.
+
+statement ok
+set database to aip_xdb1;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_xdb_alter.out /tmp/rw_xdb_alter.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_xdb1 -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set backfill_rate_limit = 500" -c "alter materialized view xdb_mv as select k, count(*) as n, sum(a) as sa from xdb_t where a > 6000 group by k" > /tmp/rw_xdb_alter.out 2>&1; echo "exit=$?" >> /tmp/rw_xdb_alter.out; touch /tmp/rw_xdb_alter.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_xdb1 -U root -tAc "select count(*) from rw_ddl_progress where ddl_statement like \$\$%xdb_mv__alter_in_place_shadow%\$\$")" = 1 ]; do sleep 0.5; done'
+
+statement ok
+set database to aip_xdb2;
+
+skipif madsim
+statement error is being altered in place
+create materialized view xdb_r_new as select k, n from aip_xdb1.public.xdb_mv;
+
+skipif madsim
+system ok
+timeout 300 bash -c 'until [ -f /tmp/rw_xdb_alter.done ]; do sleep 0.5; done'
+
+skipif madsim
+system ok
+grep -q "exit=0" /tmp/rw_xdb_alter.out || { cat /tmp/rw_xdb_alter.out; exit 1; }
+
+######## A replacement (output signature changed) is refused and names the reader of the other
+######## database.
+
+statement ok
+set database to aip_xdb1;
+
+statement error (?s)changing the output signature.*xdb_r.*aip_xdb2
+alter materialized view xdb_mv as select k, count(*) as n, sum(a) as sa, max(a) as ma from xdb_t where a > 5000 group by k;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+######## Clean up.
+
+statement ok
+set database to aip_xdb2;
+
+statement ok
+drop materialized view xdb_r;
+
+statement ok
+drop materialized view xdb_r_fresh;
+
+statement ok
+drop materialized view xdb_r_agg;
+
+statement ok
+drop materialized view xdb_r_agg_fresh;
+
+statement ok
+drop materialized view xdb_r3;
+
+statement ok
+drop materialized view xdb_r3_fresh;
+
+statement ok
+set database to aip_xdb1;
+
+statement ok
+drop subscription xdb_sub;
+
+statement ok
+drop subscription xdb_sub3;
+
+statement ok
+drop materialized view xdb_mv;
+
+statement ok
+drop materialized view xdb_mv3;
+
+statement ok
+drop table xdb_t;
+
+statement ok
+drop table xdb_t3;
+
+statement ok
+set database to dev;
+
+statement ok
+drop database aip_xdb1;
+
+statement ok
+drop database aip_xdb2;
