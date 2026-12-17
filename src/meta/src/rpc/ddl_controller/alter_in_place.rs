@@ -36,7 +36,7 @@
 //! - nothing was injected: the intent is removed, the view is unchanged;
 //! - both barriers are committed: the catalog is committed, here or by a recovery;
 //! - any other failure goes through a recovery, which rolls the switch-over forward or back
-//!   from the epochs committed in Hummock (`alter_in_place_switch_outcome`); the statement
+//!   from the epochs committed in Hummock (`decide_alter_in_place_switch`); the statement
 //!   waits for it and reports its outcome.
 //!
 //! The work runs in a task spawned by the ddl controller: cancelling the statement does not
@@ -55,8 +55,8 @@ use risingwave_common::catalog::FragmentTypeMask;
 use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{
-    AlterPlanDiff, PlanGraph, ShadowOptions, SwitchPlan, downstream_refusal,
-    sinks_held_until_committed,
+    AlterPlanDiff, PlanGraph, ShadowOptions, SwitchPlan, cross_db_downstream_refusal,
+    downstream_refusal, sinks_held_until_committed,
 };
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::{JobStatus, ObjectId, TableId};
@@ -74,6 +74,7 @@ use crate::barrier::{
 };
 use crate::controller::alter_in_place::{
     AlterInPlaceCatalogSwitch, SHADOW_NAME_SUFFIX, commit_alter_in_place_switch,
+    test_hide_staging_table,
 };
 use crate::controller::id::IdCategory;
 use crate::manager::{IGNORED_NOTIFICATION_VERSION, NotificationVersion};
@@ -92,6 +93,10 @@ pub(super) enum TestFailure {
     BeforeInstall,
     /// Same point, then the statement never returns: a test restarts the cluster.
     HangBeforeInstall,
+    /// Same point as [`Self::BeforeInstall`], and the recovery treats the staging table as
+    /// missing from Hummock: an unexpected state, which the recovery must roll back without
+    /// looping.
+    MissingStagingBeforeInstall,
     /// `ALTER VIEW` only: same point, then the switch-over goes on after [`Self::DELAY`], for a
     /// test that runs another DDL meanwhile.
     DelayBeforeInstall,
@@ -120,6 +125,7 @@ impl TestFailure {
             "" => return Ok(Self::None),
             "before_install" => Self::BeforeInstall,
             "hang_before_install" => Self::HangBeforeInstall,
+            "missing_staging_before_install" => Self::MissingStagingBeforeInstall,
             "delay_before_install" => Self::DelayBeforeInstall,
             "between_barriers" => Self::BetweenBarriers,
             "before_catalog_commit" => Self::BeforeCatalogCommit,
@@ -326,35 +332,52 @@ impl DdlController {
             consumer = plan.consumer_fragment,
             downstream = ?downstream
                 .iter()
-                .map(|(fragment_id, job_id, _, status)| (*fragment_id, *job_id, *status))
+                .map(|f| (f.fragment_id, f.job_id, f.status, f.through_cross_db))
                 .collect::<Vec<_>>(),
             "fragments that receive the diff of an in-place alteration"
         );
         let mut held_sinks = vec![];
-        for (fragment_id, job_id, node, status) in &downstream {
+        for fragment in &downstream {
+            let (fragment_id, job_id) = (fragment.fragment_id, fragment.job_id);
             // A rebuilt consumer is checked with its new node: the subtree below the cut goes.
             let node = match &plan.rebuilt_consumer {
                 Some(rebuilt) if rebuilt.fragment_id == fragment_id.as_raw_id() => &rebuilt.node,
-                _ => node,
+                _ => &fragment.node,
             };
-            if *status != JobStatus::Created {
+            // A job of another database reads the table of the view, or of a job downstream,
+            // through its change log: it receives the diff after the switch epoch is committed,
+            // as one more epoch of the change log, spread over the epochs of its own database.
+            // Nothing can roll the diff back by then, but its operators must absorb the diff like
+            // any operator downstream (same checks, same reasons).
+            let place = if fragment.through_cross_db {
+                "in another database, reading the change log of a table downstream of the change"
+            } else {
+                "downstream of the change"
+            };
+            if fragment.status != JobStatus::Created {
                 return Err(refused(format!(
-                    "job {job_id} downstream of the view is still being created"
+                    "job {job_id} {place} is still being created"
                 )));
             }
-            if let Some(reason) = downstream_refusal(node) {
+            let refusal = if fragment.through_cross_db {
+                cross_db_downstream_refusal(node)
+            } else {
+                downstream_refusal(node)
+            };
+            if let Some(reason) = refusal {
                 return Err(refused(format!(
-                    "fragment {fragment_id} of job {job_id} downstream of the change: {reason}"
+                    "fragment {fragment_id} of job {job_id} {place}: {reason}"
                 )));
             }
-            held_sinks.extend(sinks_held_until_committed(node));
+            // A decoupled sink of another database only sees the diff once it is committed: it
+            // has nothing to hold, and its actors do not receive the barriers of the switch-over.
+            if !fragment.through_cross_db {
+                held_sinks.extend(sinks_held_until_committed(node));
+            }
         }
         held_sinks.sort_unstable();
         held_sinks.dedup();
-        Ok((
-            downstream.iter().map(|(_, job_id, _, _)| *job_id).collect(),
-            held_sinks,
-        ))
+        Ok((downstream.iter().map(|f| f.job_id).collect(), held_sinks))
     }
 
     /// The edges of a rebuilt consumer with the kept fragments around it, checked against the
@@ -559,7 +582,17 @@ impl DdlController {
             tracing::warn!("simulated hang before the install barrier of a switch-over");
             return std::future::pending().await;
         }
-        if test_failure == TestFailure::BeforeInstall {
+        if test_failure == TestFailure::MissingStagingBeforeInstall {
+            tracing::warn!(
+                "simulated crash before the install barrier of a switch-over, with the staging \
+                 table missing from Hummock for the recovery"
+            );
+            test_hide_staging_table(shadow_job_id);
+        }
+        if matches!(
+            test_failure,
+            TestFailure::BeforeInstall | TestFailure::MissingStagingBeforeInstall
+        ) {
             tracing::warn!("simulated crash before the install barrier of a switch-over");
             return self
                 .alter_in_place_switch_outcome(

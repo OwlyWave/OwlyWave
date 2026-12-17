@@ -19,15 +19,16 @@
 //! the staging fragment of the shadow job ([`CatalogController::begin_alter_in_place_switch`]).
 //! The intent is removed either by the catalog commit itself, which drops the staging fragment,
 //! or by a rollback. A recovery that finds an intent decides from the committed epochs in
-//! Hummock ([`alter_in_place_switch_outcome`]): once the epoch opened by the first barrier is
+//! Hummock ([`decide_alter_in_place_switch`]): once the epoch opened by the first barrier is
 //! committed, the tables of the old shape lag behind and only the new shape is consistent, so the
 //! switch-over is rolled forward; before, every table of the old shape is committed up to the
 //! recovered epoch, so it is rolled back, and the shadow job is dropped by the same recovery.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use risingwave_common::catalog::{FragmentTypeFlag, FragmentTypeMask};
 use risingwave_common::id::JobId;
-use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
+use risingwave_common::util::stream_graph_visitor::{visit_stream_node, visit_stream_node_mut};
 use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::{
     DatabaseId, FragmentId, JobStatus, ObjectId, StreamNode, TableId, UserId, fragment,
@@ -42,6 +43,7 @@ use risingwave_pb::stream_plan::alter_in_place_switch_intent::PbRebuiltConsumer;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_pb::stream_plan::{
     PbAlterInPlaceSwitchIntent, PbAlterInPlaceViewUpdate, PbDispatchStrategy, PbStreamNode,
+    PbStreamScanType,
 };
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::SimpleExpr;
@@ -49,10 +51,12 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
     TransactionTrait,
 };
+use thiserror_ext::AsReport;
 
 use crate::controller::ObjectModel;
 use crate::controller::alter_view_in_place::apply_view_update_in_txn;
 use crate::controller::catalog::CatalogController;
+use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, insert_fragment_relations, list_user_info_by_ids,
 };
@@ -178,6 +182,68 @@ impl AlterInPlaceCatalogSwitch {
     }
 }
 
+/// Environment variable of the meta node: when set to `true` (or `1`), a recovery rolls back a
+/// switch-over in progress whose state is not the expected one, instead of failing, as long as
+/// the old shape can be loaded (section 6.5 of the design). The escape hatch of an operator.
+pub const FORCE_ROLLBACK_ENV: &str = "RW_ALTER_IN_PLACE_FORCE_ROLLBACK";
+
+/// Whether [`FORCE_ROLLBACK_ENV`] is set on this meta node.
+pub fn force_rollback_from_env() -> bool {
+    std::env::var(FORCE_ROLLBACK_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// The epochs committed in Hummock for the tables of a switch-over in progress, read during a
+/// recovery, while no epoch of their database can be committed. `None`: the table is not in
+/// Hummock.
+#[derive(Debug, Clone, Default)]
+pub struct AlterInPlaceSwitchEpochs {
+    /// The table of the view.
+    pub view: Option<u64>,
+    /// The staging table of the shadow.
+    pub staging: Option<u64>,
+    /// Every state table of the view in the catalog, the table of the view included: the old
+    /// shape, which the catalog still describes and a rollback restarts.
+    pub old_shape: Vec<(TableId, Option<u64>)>,
+    /// The tables the view adopts from the shadow: the new shape, besides the tables it keeps.
+    pub adopted: Vec<(TableId, Option<u64>)>,
+}
+
+impl AlterInPlaceSwitchEpochs {
+    /// Why the old shape cannot be restarted, if it cannot: a recovery restarts a job only if
+    /// all its tables are committed up to the same epoch, and the old shape is consistent only
+    /// if none of them lost an epoch.
+    pub fn old_shape_issue(&self) -> Option<String> {
+        let Some(view) = self.view else {
+            return Some("the table of the view is not in Hummock".to_owned());
+        };
+        self.old_shape
+            .iter()
+            .find_map(|(table_id, epoch)| match epoch {
+                None => Some(format!("table {table_id} of the view is not in Hummock")),
+                Some(epoch) if *epoch != view => Some(format!(
+                    "table {table_id} of the view is committed up to epoch {epoch}, the table of \
+                 the view up to epoch {view}"
+                )),
+                Some(_) => None,
+            })
+    }
+
+    /// Why the new shape cannot be started, if it cannot: the adopted tables must be committed
+    /// up to the epoch of the table of the view.
+    fn adopted_issue(&self, view: u64) -> Option<String> {
+        self.adopted
+            .iter()
+            .find_map(|(table_id, epoch)| match epoch {
+                None => Some(format!("adopted table {table_id} is not in Hummock")),
+                Some(epoch) if *epoch != view => Some(format!(
+                    "adopted table {table_id} is committed up to epoch {epoch}, the table of the \
+                 view up to epoch {view}"
+                )),
+                Some(_) => None,
+            })
+    }
+}
+
 /// What to do with a switch-over found in progress by a recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlterInPlaceSwitchOutcome {
@@ -187,29 +253,111 @@ pub enum AlterInPlaceSwitchOutcome {
     RollBack,
 }
 
-/// Decides the fate of a switch-over in progress from the epochs committed in Hummock for the
-/// table of the view and for the staging table, read while no epoch of their database can be
-/// committed (during a recovery).
+/// The decision of a recovery on a switch-over in progress
+/// ([`decide_alter_in_place_switch`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterInPlaceSwitchDecision {
+    /// The expected state: the epochs prove the outcome.
+    Proven(AlterInPlaceSwitchOutcome),
+    /// An unexpected state (`reason`), rolled back because the old shape is intact and nothing
+    /// proves that the switch epoch was committed, or because the operator forced it
+    /// (`forced`, [`FORCE_ROLLBACK_ENV`]). Logged as an error.
+    RollBackAnyway { reason: String, forced: bool },
+    /// An unexpected state where neither shape is known to be usable: the recovery fails, with
+    /// `reason`.
+    Unresolvable { reason: String },
+}
+
+/// Decides the fate of a switch-over in progress from the epochs committed in Hummock.
 ///
-/// Both tables are committed by every checkpoint until the first barrier `B` of the switch-over.
-/// `B` stops the staging fragment (and the replaced fragments), whose tables are committed one
-/// last time with the epoch that `B` closes. The first commit of the epoch that `B` opens, which
-/// holds the diff absorbed downstream, therefore advances the table of the view past the staging
-/// table: from then on the old shape has lost epochs and only the new shape is consistent.
-/// Before, both are committed up to the same epoch, and the old shape is entirely consistent at
-/// it (the replaced fragments and the staging fragment wrote everything up to `B`).
-pub fn alter_in_place_switch_outcome(
-    view_table_epoch: Option<u64>,
-    staging_table_epoch: Option<u64>,
-) -> MetaResult<AlterInPlaceSwitchOutcome> {
-    match (view_table_epoch, staging_table_epoch) {
-        (Some(view), Some(staging)) if view > staging => Ok(AlterInPlaceSwitchOutcome::RollForward),
-        (Some(view), Some(staging)) if view == staging => Ok(AlterInPlaceSwitchOutcome::RollBack),
-        (view, staging) => Err(MetaError::from(anyhow::anyhow!(
-            "cannot decide the switch-over in progress: committed epoch {view:?} for the table of \
-             the view, {staging:?} for the staging table"
-        ))),
+/// Every table of the database is committed by every checkpoint until the first barrier `B` of
+/// the switch-over. `B` stops the staging fragment (and the replaced fragments), whose tables are
+/// committed one last time with the epoch that `B` closes. The first commit of the epoch that `B`
+/// opens, which holds the diff absorbed downstream, therefore advances the table of the view past
+/// the staging table: from then on the old shape has lost epochs and only the new shape is
+/// consistent. Before, both are committed up to the same epoch, and the old shape is entirely
+/// consistent at it (the replaced fragments and the staging fragment wrote everything up to `B`).
+///
+/// Any other state is unexpected. It never makes the recovery loop when a shape is usable: it is
+/// rolled back when every table of the old shape is still committed up to the epoch of the table
+/// of the view (the shape a recovery can restart) and the staging table does not prove that the
+/// switch epoch was committed; with `force_rollback`, it is rolled back whenever the old shape
+/// can be restarted, even if the view may then hold rows of the new definition. Otherwise the
+/// recovery fails, and says why.
+pub fn decide_alter_in_place_switch(
+    epochs: &AlterInPlaceSwitchEpochs,
+    force_rollback: bool,
+) -> AlterInPlaceSwitchDecision {
+    use AlterInPlaceSwitchDecision::*;
+    use AlterInPlaceSwitchOutcome::*;
+    let old_issue = epochs.old_shape_issue();
+    let reason = match (epochs.view, epochs.staging) {
+        (Some(view), Some(staging)) if view > staging => match epochs.adopted_issue(view) {
+            None => return Proven(RollForward),
+            Some(issue) => format!(
+                "the switch epoch is committed (table of the view at epoch {view}, staging table \
+                 at {staging}), but {issue}"
+            ),
+        },
+        (Some(view), Some(staging)) if view == staging => match &old_issue {
+            None => return Proven(RollBack),
+            Some(issue) => format!(
+                "the switch epoch is not committed (table of the view and staging table at epoch \
+                 {view}), but {issue}"
+            ),
+        },
+        (Some(view), Some(staging)) => format!(
+            "the table of the view (epoch {view}) is behind the staging table (epoch {staging})"
+        ),
+        (None, staging) => {
+            format!("the table of the view is not in Hummock (staging table at epoch {staging:?})")
+        }
+        (Some(view), None) => {
+            format!("the staging table is not in Hummock (table of the view at epoch {view})")
+        }
+    };
+    let switch_epoch_committed = matches!(
+        (epochs.view, epochs.staging),
+        (Some(view), Some(staging)) if view > staging
+    );
+    match old_issue {
+        None if !switch_epoch_committed => RollBackAnyway {
+            reason,
+            forced: false,
+        },
+        None if force_rollback => RollBackAnyway {
+            reason,
+            forced: true,
+        },
+        None => Unresolvable {
+            reason: format!(
+                "{reason}. The old shape could be restarted, but the view may hold rows of the \
+                 new definition: set {FORCE_ROLLBACK_ENV}=true on the meta node and restart it \
+                 to roll back anyway, then recreate the view"
+            ),
+        },
+        Some(issue) => Unresolvable {
+            reason: format!("{reason}. The old shape cannot be restarted either: {issue}"),
+        },
     }
+}
+
+/// Shadow jobs whose staging table the next recovery treats as missing from Hummock: a
+/// controlled unexpected state, set by the debug-only test failure
+/// `missing_staging_before_install` (`alter_in_place_test_failure`).
+static TEST_HIDDEN_STAGING: std::sync::Mutex<Vec<JobId>> = std::sync::Mutex::new(Vec::new());
+
+/// Makes the next recovery treat the staging table of `shadow_job_id` as missing from Hummock.
+/// Only called by debug builds (test failures are refused otherwise).
+pub fn test_hide_staging_table(shadow_job_id: JobId) {
+    TEST_HIDDEN_STAGING.lock().unwrap().push(shadow_job_id);
+}
+
+fn test_hidden_staging_take(shadow_job_id: JobId) -> bool {
+    let mut hidden = TEST_HIDDEN_STAGING.lock().unwrap();
+    let before = hidden.len();
+    hidden.retain(|id| *id != shadow_job_id);
+    hidden.len() != before
 }
 
 /// The intent held by the root `Materialize` of a node, if any.
@@ -720,67 +868,178 @@ impl CatalogController {
     }
 
     /// Resolves, during a recovery, the switch-overs in progress in one database or in all: each
-    /// is rolled forward or back according to [`alter_in_place_switch_outcome`]. Must run before
-    /// the recovery loads the catalog, while no epoch of the database can be committed.
+    /// is rolled forward or back according to [`decide_alter_in_place_switch`]. Must run before
+    /// the recovery loads the catalog, while no epoch of the database can be committed. Fails
+    /// only when neither shape of a switch-over is usable, or on an error of the meta store.
     pub async fn resolve_alter_in_place_switches(
         &self,
         hummock_manager: &HummockManager,
         database_id: Option<DatabaseId>,
     ) -> MetaResult<()> {
+        let force_rollback = force_rollback_from_env();
         for switch in self.list_alter_in_place_switches(database_id).await? {
-            let view_table = switch.view_job_id.as_mv_table_id();
-            let staging_table = switch.shadow_job_id.as_mv_table_id();
-            let (view_epoch, staging_epoch) = hummock_manager
-                .on_current_version(|version| {
-                    let info = version.state_table_info.info();
-                    (
-                        info.get(&view_table).map(|i| i.committed_epoch),
-                        info.get(&staging_table).map(|i| i.committed_epoch),
-                    )
-                })
-                .await;
-            let outcome = alter_in_place_switch_outcome(view_epoch, staging_epoch)?;
-            tracing::warn!(
-                ?switch,
-                ?view_epoch,
-                ?staging_epoch,
-                ?outcome,
-                "resolve the switch-over of an in-place alteration interrupted by a recovery"
-            );
-            match outcome {
-                AlterInPlaceSwitchOutcome::RollForward => {
-                    commit_alter_in_place_switch(
+            let epochs = self
+                .alter_in_place_switch_epochs(hummock_manager, &switch)
+                .await?;
+            let decision = decide_alter_in_place_switch(&epochs, force_rollback);
+            match &decision {
+                AlterInPlaceSwitchDecision::Proven(_) => tracing::warn!(
+                    ?switch,
+                    ?epochs,
+                    ?decision,
+                    "resolve the switch-over of an in-place alteration interrupted by a recovery"
+                ),
+                _ => tracing::error!(
+                    ?switch,
+                    ?epochs,
+                    ?decision,
+                    "unexpected state of the switch-over of an in-place alteration interrupted \
+                     by a recovery"
+                ),
+            }
+            match decision {
+                AlterInPlaceSwitchDecision::Proven(AlterInPlaceSwitchOutcome::RollForward) => {
+                    if let Err(e) = commit_alter_in_place_switch(
                         self,
                         hummock_manager,
                         switch.shadow_job_id,
                         switch.staging_fragment,
                     )
-                    .await?;
+                    .await
+                    {
+                        // The catalog commit is one transaction: nothing changed. The old shape
+                        // lost the switch epoch, unless it can still be restarted and the
+                        // operator forces the rollback.
+                        let old_issue = epochs.old_shape_issue();
+                        if force_rollback && old_issue.is_none() {
+                            tracing::error!(
+                                ?switch,
+                                error = %e.as_report(),
+                                "the catalog commit of a switch-over failed: rolled back as \
+                                 forced by {FORCE_ROLLBACK_ENV}; the view may hold rows of the \
+                                 new definition, recreate it"
+                            );
+                            self.roll_back_alter_in_place_switch_in_recovery(
+                                switch.shadow_job_id,
+                                switch.staging_fragment,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        let hint = match old_issue {
+                            None => format!(
+                                "set {FORCE_ROLLBACK_ENV}=true on the meta node and restart it to \
+                                 roll back anyway, then recreate the view"
+                            ),
+                            Some(issue) => {
+                                format!("the old shape cannot be restarted either: {issue}")
+                            }
+                        };
+                        return Err(MetaError::from(anyhow::anyhow!(
+                            "cannot roll forward the switch-over of the in-place alteration of \
+                             the materialized view {} (shadow {}): its catalog commit failed: \
+                             {}. {hint}",
+                            switch.view_job_id,
+                            switch.shadow_job_id,
+                            e.as_report()
+                        )));
+                    }
                 }
-                AlterInPlaceSwitchOutcome::RollBack => {
+                AlterInPlaceSwitchDecision::Proven(AlterInPlaceSwitchOutcome::RollBack)
+                | AlterInPlaceSwitchDecision::RollBackAnyway { .. } => {
                     self.roll_back_alter_in_place_switch_in_recovery(
                         switch.shadow_job_id,
                         switch.staging_fragment,
                     )
                     .await?;
                 }
+                AlterInPlaceSwitchDecision::Unresolvable { reason } => {
+                    return Err(MetaError::from(anyhow::anyhow!(
+                        "cannot decide the switch-over in progress of the in-place alteration \
+                         of the materialized view {} (shadow {}): {reason}",
+                        switch.view_job_id,
+                        switch.shadow_job_id
+                    )));
+                }
             }
         }
         Ok(())
     }
 
+    /// The epochs committed in Hummock for the tables of a switch-over in progress.
+    async fn alter_in_place_switch_epochs(
+        &self,
+        hummock_manager: &HummockManager,
+        switch: &AlterInPlaceSwitchInProgress,
+    ) -> MetaResult<AlterInPlaceSwitchEpochs> {
+        let view_table = switch.view_job_id.as_mv_table_id();
+        let staging_table = switch.shadow_job_id.as_mv_table_id();
+        let (old_shape, adopted) = {
+            let inner = self.inner.read().await;
+            let mut old_shape: Vec<TableId> = Table::find()
+                .select_only()
+                .column(table::Column::TableId)
+                .filter(table::Column::BelongsToJobId.eq(switch.view_job_id))
+                .into_tuple()
+                .all(&inner.db)
+                .await?;
+            old_shape.push(view_table);
+            old_shape.sort_unstable();
+            old_shape.dedup();
+            let adopted: Vec<TableId> =
+                load_staging_node(&inner.db, switch.shadow_job_id, switch.staging_fragment)
+                    .await?
+                    .as_ref()
+                    .and_then(intent_of)
+                    .map(|intent| {
+                        intent
+                            .adopted_table_ids
+                            .iter()
+                            .copied()
+                            .map(TableId::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            (old_shape, adopted)
+        };
+        let hide_staging = test_hidden_staging_take(switch.shadow_job_id);
+        Ok(hummock_manager
+            .on_current_version(|version| {
+                let info = version.state_table_info.info();
+                let epoch = |table_id: &TableId| info.get(table_id).map(|i| i.committed_epoch);
+                AlterInPlaceSwitchEpochs {
+                    view: epoch(&view_table),
+                    staging: if hide_staging {
+                        None
+                    } else {
+                        epoch(&staging_table)
+                    },
+                    old_shape: old_shape.iter().map(|t| (*t, epoch(t))).collect(),
+                    adopted: adopted.iter().map(|t| (*t, epoch(t))).collect(),
+                }
+            })
+            .await)
+    }
+
     /// The fragments reachable from `fragment_id` (included) through the fragment edges,
-    /// across jobs, with their job, node and job status: the fragments that receive the diff
-    /// of a switch-over.
+    /// across jobs, and through the cross-database reads of the tables they materialize, with
+    /// their job, node and job status: the fragments that receive the diff of a switch-over.
+    ///
+    /// A job of another database reads a table through its change log in Hummock
+    /// (`CrossDbSnapshotBackfill` scan), without any fragment edge: each fragment that
+    /// materializes a table leads to the fragments that read that table this way. Those, and
+    /// everything reached from them, are marked `through_cross_db`: they receive the diff from
+    /// the committed change log, after the switch epoch, in the epochs of their own database.
     pub async fn alter_in_place_downstream_fragments(
         &self,
         fragment_id: FragmentId,
-    ) -> MetaResult<Vec<(FragmentId, JobId, PbStreamNode, JobStatus)>> {
+    ) -> MetaResult<Vec<AlterInPlaceDownstreamFragment>> {
         let inner = self.inner.read().await;
+        let cross_db_readers = cross_db_readers_by_table(&inner.db).await?;
         let mut visited = HashSet::from([fragment_id]);
-        let mut queue = vec![fragment_id];
+        let mut queue = vec![(fragment_id, false)];
         let mut result = vec![];
-        while let Some(fragment_id) = queue.pop() {
+        while let Some((fragment_id, through_cross_db)) = queue.pop() {
             let (job_id, node): (JobId, StreamNode) = Fragment::find_by_id(fragment_id)
                 .select_only()
                 .columns([fragment::Column::JobId, fragment::Column::StreamNode])
@@ -795,7 +1054,7 @@ impl CatalogController {
                 .one(&inner.db)
                 .await?
                 .ok_or_else(|| MetaError::catalog_id_not_found("streaming job", job_id))?;
-            result.push((fragment_id, job_id, node.to_protobuf(), status));
+            let node = node.to_protobuf();
             let downstreams: Vec<FragmentId> = FragmentRelation::find()
                 .select_only()
                 .column(fragment_relation::Column::TargetFragmentId)
@@ -805,12 +1064,88 @@ impl CatalogController {
                 .await?;
             for downstream in downstreams {
                 if visited.insert(downstream) {
-                    queue.push(downstream);
+                    queue.push((downstream, through_cross_db));
                 }
             }
+            for table_id in materialized_tables(&node) {
+                for reader in cross_db_readers.get(&table_id).into_iter().flatten() {
+                    if visited.insert(*reader) {
+                        queue.push((*reader, true));
+                    }
+                }
+            }
+            result.push(AlterInPlaceDownstreamFragment {
+                fragment_id,
+                job_id,
+                node,
+                status,
+                through_cross_db,
+            });
         }
         Ok(result)
     }
+}
+
+/// A fragment that receives the diff of a switch-over
+/// ([`CatalogController::alter_in_place_downstream_fragments`]).
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceDownstreamFragment {
+    pub fragment_id: FragmentId,
+    pub job_id: JobId,
+    pub node: PbStreamNode,
+    pub status: JobStatus,
+    /// Reached through a cross-database read of a table (the change log of the table, after the
+    /// switch epoch), not through fragment edges within the switch epoch.
+    pub through_cross_db: bool,
+}
+
+/// The tables materialized by the nodes of a fragment (tables and materialized views).
+fn materialized_tables(node: &PbStreamNode) -> Vec<TableId> {
+    let mut tables = vec![];
+    visit_stream_node(node, |n| {
+        if let Some(PbNodeBody::Materialize(m)) = &n.node_body
+            && let Some(table) = &m.table
+        {
+            tables.push(table.id);
+        }
+    });
+    tables
+}
+
+/// The upstream tables read by the cross-database scans of a fragment.
+fn cross_db_scanned_tables(node: &PbStreamNode) -> Vec<TableId> {
+    let mut tables = vec![];
+    visit_stream_node(node, |n| {
+        if let Some(PbNodeBody::StreamScan(scan)) = &n.node_body
+            && scan.stream_scan_type() == PbStreamScanType::CrossDbSnapshotBackfill
+        {
+            tables.push(scan.table_id);
+        }
+    });
+    tables
+}
+
+/// For each table read by jobs of another database, the fragments that read it (their
+/// `CrossDbSnapshotBackfill` scans).
+async fn cross_db_readers_by_table<C: ConnectionTrait>(
+    db: &C,
+) -> MetaResult<HashMap<TableId, Vec<FragmentId>>> {
+    let fragments: Vec<(FragmentId, StreamNode)> = Fragment::find()
+        .select_only()
+        .columns([fragment::Column::FragmentId, fragment::Column::StreamNode])
+        .filter(FragmentTypeMask::intersects(
+            FragmentTypeFlag::CrossDbSnapshotBackfillStreamScan,
+        ))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut readers: HashMap<TableId, Vec<FragmentId>> = HashMap::new();
+    for (fragment_id, node) in fragments {
+        for table_id in cross_db_scanned_tables(&node.to_protobuf()) {
+            readers.entry(table_id).or_default().push(fragment_id);
+        }
+    }
+    Ok(readers)
 }
 
 /// Sets the definition and the dependencies of the view `view_job_id`. `excluded` (the shadow
@@ -954,27 +1289,107 @@ mod tests {
 
     use super::*;
 
+    /// Epochs of a view with two tables besides its own (`21` kept, `22` of a replaced
+    /// fragment), one adopted table (`31`) and the staging table.
+    fn epochs(
+        view: Option<u64>,
+        staging: Option<u64>,
+        kept: Option<u64>,
+        replaced: Option<u64>,
+        adopted: Option<u64>,
+    ) -> AlterInPlaceSwitchEpochs {
+        AlterInPlaceSwitchEpochs {
+            view,
+            staging,
+            old_shape: vec![
+                (TableId::from(10), view),
+                (TableId::from(21), kept),
+                (TableId::from(22), replaced),
+            ],
+            adopted: vec![(TableId::from(31), adopted)],
+        }
+    }
+
     #[test]
-    fn test_switch_outcome() {
+    fn test_switch_decision_expected_states() {
+        use AlterInPlaceSwitchDecision::*;
         use AlterInPlaceSwitchOutcome::*;
-        // Nothing committed since the first barrier, or only the epoch it closes.
-        assert_eq!(
-            alter_in_place_switch_outcome(Some(7), Some(7)).unwrap(),
-            RollBack
-        );
-        // The epoch it opens is committed: the staging table lags behind.
-        assert_eq!(
-            alter_in_place_switch_outcome(Some(8), Some(7)).unwrap(),
-            RollForward
-        );
-        assert_eq!(
-            alter_in_place_switch_outcome(Some(42), Some(7)).unwrap(),
-            RollForward
-        );
-        // Impossible states are errors, never a guess.
-        assert!(alter_in_place_switch_outcome(Some(6), Some(7)).is_err());
-        assert!(alter_in_place_switch_outcome(None, Some(7)).is_err());
-        assert!(alter_in_place_switch_outcome(Some(7), None).is_err());
+        for force in [false, true] {
+            // Nothing committed since the first barrier, or only the epoch it closes.
+            let e = epochs(Some(7), Some(7), Some(7), Some(7), Some(7));
+            assert_eq!(decide_alter_in_place_switch(&e, force), Proven(RollBack));
+            // The epoch it opens is committed: the staging and replaced tables lag behind.
+            let e = epochs(Some(8), Some(7), Some(8), Some(7), Some(8));
+            assert_eq!(decide_alter_in_place_switch(&e, force), Proven(RollForward));
+            let e = epochs(Some(42), Some(7), Some(42), Some(7), Some(42));
+            assert_eq!(decide_alter_in_place_switch(&e, force), Proven(RollForward));
+        }
+    }
+
+    #[test]
+    fn test_switch_decision_unexpected_states() {
+        use AlterInPlaceSwitchDecision::*;
+        let decide = |e: &AlterInPlaceSwitchEpochs, force: bool| {
+            let decision = decide_alter_in_place_switch(e, force);
+            match &decision {
+                Proven(_) => panic!("unexpected state decided as expected: {decision:?}"),
+                RollBackAnyway { reason, .. } | Unresolvable { reason } => {
+                    assert!(!reason.is_empty())
+                }
+            }
+            decision
+        };
+        let rolled_back = |d: AlterInPlaceSwitchDecision, forced: bool| {
+            assert!(
+                matches!(d, RollBackAnyway { forced: f, .. } if f == forced),
+                "{d:?}"
+            )
+        };
+        let unresolvable = |d: AlterInPlaceSwitchDecision, needle: &str| match d {
+            Unresolvable { reason } => assert!(reason.contains(needle), "{reason}"),
+            d => panic!("{d:?}"),
+        };
+
+        // Staging table missing, the old shape intact: rolled back, forced or not.
+        for force in [false, true] {
+            let e = epochs(Some(7), None, Some(7), Some(7), Some(7));
+            rolled_back(decide(&e, force), false);
+        }
+        // Staging table missing, the replaced table behind (the switch epoch was committed):
+        // the old shape cannot be restarted, even forced.
+        for force in [false, true] {
+            let e = epochs(Some(8), None, Some(8), Some(7), Some(8));
+            unresolvable(decide(&e, force), "cannot be restarted either");
+        }
+        // The view behind the staging table, the old shape intact: rolled back.
+        let e = epochs(Some(6), Some(7), Some(6), Some(6), Some(7));
+        rolled_back(decide(&e, false), false);
+        // The view behind the staging table, a table of the old shape elsewhere: unresolvable.
+        let e = epochs(Some(6), Some(7), Some(6), Some(7), Some(7));
+        unresolvable(decide(&e, true), "cannot be restarted either");
+        // Table of the view missing: unresolvable, even forced.
+        for force in [false, true] {
+            let e = epochs(None, Some(7), Some(7), Some(7), Some(7));
+            unresolvable(decide(&e, force), "table of the view is not in Hummock");
+        }
+        // Equal epochs, but a table of the old shape missing or behind: the old shape cannot be
+        // restarted, and nothing proves the new one.
+        for replaced in [None, Some(6)] {
+            let e = epochs(Some(7), Some(7), Some(7), replaced, Some(7));
+            unresolvable(decide(&e, true), "the switch epoch is not committed");
+        }
+        // The switch epoch committed, but an adopted table missing or behind: the new shape
+        // cannot be started; the old shape lost the switch epoch.
+        for adopted in [None, Some(7)] {
+            let e = epochs(Some(8), Some(7), Some(8), Some(7), adopted);
+            unresolvable(decide(&e, true), "adopted table 31");
+        }
+        // Same, with no table of the old shape behind (only stateless fragments replaced): the
+        // old shape can be restarted, but holds rows of the new definition. Refused unless
+        // forced.
+        let e = epochs(Some(8), Some(7), Some(8), Some(8), None);
+        unresolvable(decide(&e, false), FORCE_ROLLBACK_ENV);
+        rolled_back(decide(&e, true), true);
     }
 
     fn switch(rebuilt: bool) -> AlterInPlaceCatalogSwitch {

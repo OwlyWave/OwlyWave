@@ -987,6 +987,21 @@ impl SwitchPlan {
 /// keep an epoch in memory without spilling, or that clean their state and would drop
 /// corrections, are refused.
 pub fn downstream_refusal(node: &StreamNode) -> Option<String> {
+    downstream_refusal_impl(node, false)
+}
+
+/// [`downstream_refusal`] for a fragment of another database that reads the diff from the
+/// change log of a table, once the switch epoch is committed (section 9.1 of the design).
+///
+/// Its operators are checked the same way, except for what only matters before the commit of
+/// the switch epoch or for its atomicity, which a reader of another database never gets: a sink
+/// that delivers as it goes cannot deliver a diff that a rollback would undo, and a synced log
+/// store may spread the diff over several epochs of its database.
+pub fn cross_db_downstream_refusal(node: &StreamNode) -> Option<String> {
+    downstream_refusal_impl(node, true)
+}
+
+fn downstream_refusal_impl(node: &StreamNode, after_commit: bool) -> Option<String> {
     let mut refusal = None;
     visit_stream_node(node, |n| {
         if refusal.is_some() {
@@ -1014,10 +1029,12 @@ pub fn downstream_refusal(node: &StreamNode) -> Option<String> {
                 "Changelog keeps the chunks of an epoch until the barrier, without a bound"
                     .to_owned(),
             ),
-            Some(NodeBody::Sink(sink)) => {
-                sink_reorder_refusal(n, sink).or_else(|| sink_delivery_refusal(sink))
-            }
-            Some(NodeBody::SyncLogStore(_)) => Some(
+            Some(NodeBody::Sink(sink)) => sink_reorder_refusal(n, sink).or_else(|| {
+                (!after_commit)
+                    .then(|| sink_delivery_refusal(sink))
+                    .flatten()
+            }),
+            Some(NodeBody::SyncLogStore(_)) if !after_commit => Some(
                 "a synced log store (decoupled sink into table, or unaligned join) lets the \
                  changes of the switch epoch trail into later epochs: the diff would not be \
                  published atomically"

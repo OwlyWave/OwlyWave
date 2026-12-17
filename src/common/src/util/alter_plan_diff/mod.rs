@@ -53,8 +53,8 @@ pub use shadow::{
     relocate, staging_table_catalog,
 };
 pub use switch::{
-    RebuiltConsumer, SinkDelivery, SwitchPlan, downstream_refusal, reachable_in_job,
-    sink_delivery, sinks_held_until_committed,
+    RebuiltConsumer, SinkDelivery, SwitchPlan, cross_db_downstream_refusal, downstream_refusal,
+    reachable_in_job, sink_delivery, sinks_held_until_committed,
 };
 
 /// Position of an operator in a fragment graph: the fragment, then the path of input indices
