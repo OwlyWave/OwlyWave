@@ -1548,7 +1548,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `0e8ad82fe9` (« Fork Validation » 50122738650, section 14.3.2).
+Dernière pointe validée : `68399ee372` (« Fork Validation » 50163629482, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -1693,6 +1693,7 @@ est poussée telle quelle.
 | 2026-12-17 | lecteurs dans d'autres bases, reprise qui ne boucle jamais | `15683dde0d` | 50051364554, échec : `postgres_wal_retention_cluster.slt` (3) et `switch_recovery.slt` (4) | sans objet |
 | 2026-12-17 | filtres temporels sur `now()` recalculés, correctif du sink Postgres retenu, attente après un retour arrière | `0007f7a2bc` | 50089176603, vert du premier coup | sans objet |
 | 2026-12-17 | lot 6, jobs en aval d'une MV remplacée (descendance reconstruite en ombres, une seule transaction de catalogue) | `0e8ad82fe9` | 50122738650, vert du premier coup | sans objet |
+| 2026-12-17 | plusieurs coupes hautes par modification | `68399ee372` | 50163629482, vert du premier coup | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
