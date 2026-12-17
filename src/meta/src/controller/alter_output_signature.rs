@@ -16,8 +16,8 @@
 //! changes (section 8 of `docs/fork/alter-view-in-place.md`).
 //!
 //! The frontend builds a complete new materialized view under the name
-//! `<view>__alter_in_place_shadow`, and a shadow of each index of the view on it. Then one
-//! catalog transaction ([`CatalogController::commit_alter_in_place_replacement`]) makes each
+//! `<view>__alter_in_place_shadow`, the same for each materialized view downstream of it (planned
+//! on the new views), and a shadow of each of their indexes. Then one catalog transaction ([`CatalogController::commit_alter_in_place_replacement`]) makes each
 //! shadow take the place of the object it replaces:
 //!
 //! - the privileges, the owner and the comments of the replaced object move to its shadow;
@@ -57,8 +57,9 @@ use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
 use crate::controller::catalog::{CatalogController, load_object_models};
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, get_belong_objects_by_ids,
-    get_fragments_for_jobs, get_referring_objects, list_object_dependencies_by_object_id,
-    list_user_info_by_ids, rename_relation, rename_relation_refer,
+    get_fragments_for_jobs, get_referring_objects, get_referring_objects_cascade,
+    list_object_dependencies_by_object_id, list_user_info_by_ids, rename_relation,
+    rename_relation_refer,
 };
 use crate::manager::NotificationVersion;
 use crate::{MetaError, MetaResult};
@@ -212,9 +213,10 @@ async fn load_replacement(
 
 impl CatalogController {
     /// Replaces each object of `replacements` (old, new) by its shadow in one transaction, then
-    /// notifies the frontends. Refused, with nothing changed, if an object is not what the
+    /// notifies the frontends: the altered view, the materialized views downstream of it and
+    /// their indexes switch together. Refused, with nothing changed, if an object is not what the
     /// frontend planned, or if anything but a simple view or a replaced object reads a replaced
-    /// object. The returned version is the one of a catalog notification.
+    /// object, directly or through simple views. The returned version is the one of a catalog notification.
     ///
     /// For tests (`error_after_catalog_commit`), `notification_delay` sends the notifications
     /// that long after the commit, in the background, as a frontend that lost its connection to
@@ -292,6 +294,25 @@ impl CatalogController {
                     "\"{}\" has a subscription, whose change log would change schema",
                     pair.old_name
                 )));
+            }
+        }
+
+        // A job that reads a replaced view through simple views reads it after the switch by
+        // name, through the views that stay: it must be replaced too. (The binder records the
+        // tables read through a view as dependencies, so this only guards the frontend's walk.)
+        for &(view, _, _) in &retargeted_views {
+            for reader in get_referring_objects_cascade(view, &txn).await? {
+                if reader.obj_type != ObjectType::View
+                    && !olds.contains(&reader.oid)
+                    && !news.contains(&reader.oid)
+                {
+                    return Err(refused(format!(
+                        "the {} {} reads a replaced view through the view {view}, and is not \
+                         replaced",
+                        reader.obj_type.as_str(),
+                        reader.oid
+                    )));
+                }
             }
         }
 
