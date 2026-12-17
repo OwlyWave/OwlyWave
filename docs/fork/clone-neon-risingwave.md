@@ -693,6 +693,7 @@ servies, la fraîcheur des vues prend quelques secondes de retard puis rattrape.
 | Pause d'un sink avec conservation des résultats dans son log store | ✅ existe | `ALTER SINK … SET SINK_RATE_LIMIT = 0` (sinks découplés) |
 | **Détection de la fin des écritures d'un sink en pause** | ✅ construit | `rw_catalog.rw_sink_pause_status` (`quiesced`) |
 | **Coupure CDC à un LSN donné** | ✅ construit | option de source `cdc.fence.lsn`, `scripts/fork/clone_cut.py` ; **moteur natif uniquement** : toutes les sources `postgres-cdc` clonées doivent avoir `cdc.engine = 'native'` |
+| **Échéance de la barrière et de la pause** (coupure abandonnée) | ✅ construit | `cdc.fence.deadline`, `ALTER SINK … SET SINK_RATE_LIMIT = 0 UNTIL '…'` : le meta node lève la barrière et reprend le sink à l'échéance, l'expiration se lit dans `rw_cdc_fence_status` et `rw_sink_pause_status` ; `clone_cut.py --deadline-seconds` ([détail](evolutions/environment-clone-cut-deadline.md)) |
 | **Changement du nom de slot** à la reprise | ✅ construit | `slot.name`, `publication.name`, `username` modifiables par `ALTER SOURCE … CONNECTOR WITH` |
 | **Garde-fou position du slot / position de reprise** | ✅ construit | refus de démarrer, coupure certifiée par `cdc.resume.cut.lsn` |
 | **Stockage superposé (copie sur écriture)** | ✅ construit | `restore-meta --as-clone`, paramètres `clone_base_*` |

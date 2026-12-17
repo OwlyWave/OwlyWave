@@ -1515,6 +1515,7 @@ impl FrontendMetaClient for MockFrontendMetaClient {
         _throttle_type: risingwave_pb::common::PbThrottleType,
         _id: u32,
         _rate_limit: Option<u32>,
+        _deadline_ms: Option<u64>,
     ) -> RpcResult<()> {
         unimplemented!()
     }

@@ -557,13 +557,15 @@ impl MetadataManager {
             .await
     }
 
+    /// With `deadline_ms`, the rate limit of before is restored at the deadline.
     pub async fn update_sink_rate_limit_by_sink_id(
         &self,
         sink_id: SinkId,
         rate_limit: Option<u32>,
+        deadline_ms: Option<u64>,
     ) -> MetaResult<HashMap<FragmentId, PbStreamNode>> {
         self.catalog_controller
-            .update_sink_rate_limit_by_job_id(sink_id, rate_limit)
+            .update_sink_rate_limit_by_job_id(sink_id, rate_limit, deadline_ms)
             .await
     }
 

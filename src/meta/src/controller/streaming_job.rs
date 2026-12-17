@@ -38,6 +38,9 @@ use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::error::ConnectorError;
 use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::{CONNECTOR_TYPE_KEY, SinkError};
+use risingwave_connector::source::cdc::native::{
+    CDC_FENCE_DEADLINE_KEY, CDC_FENCE_EXPIRED_KEY, CDC_FENCE_LSN_KEY, fence_deadline,
+};
 use risingwave_connector::source::{
     ConnectorProperties, UPSTREAM_SOURCE_KEY, pb_connection_type_to_connection_type,
 };
@@ -66,7 +69,9 @@ use risingwave_pb::plan_common::source_refresh_mode::{
 use risingwave_pb::secret::PbSecretRef;
 use risingwave_pb::stream_plan::stream_fragment_graph::Parallelism;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use risingwave_pb::stream_plan::{PbSinkLogStoreType, PbStreamNode, StreamScanType};
+use risingwave_pb::stream_plan::{
+    PbSinkLogStoreType, PbSinkRateLimitDeadline, PbStreamNode, StreamScanType,
+};
 use risingwave_pb::user::PbUserInfo;
 use risingwave_sqlparser::ast::{Engine, SqlOption, Statement};
 use risingwave_sqlparser::parser::{Parser, ParserError};
@@ -212,7 +217,14 @@ impl From<streaming_job::Model> for ReplaceOriginalJobInfo {
     }
 }
 
-fn update_sink_node_rate_limit(node: &mut PbNodeBody, rate_limit: Option<u32>) -> MetaResult<bool> {
+/// Sets the rate limit of a sink node. With `deadline_ms`, the rate limit is temporary: the
+/// meta node restores the rate limit of before at the deadline (see
+/// [`crate::stream::cut_deadline`]). Without, any temporary rate limit is cancelled.
+fn update_sink_node_rate_limit(
+    node: &mut PbNodeBody,
+    rate_limit: Option<u32>,
+    deadline_ms: Option<u64>,
+) -> MetaResult<bool> {
     let PbNodeBody::Sink(node) = node else {
         return Ok(false);
     };
@@ -221,8 +233,46 @@ fn update_sink_node_rate_limit(node: &mut PbNodeBody, rate_limit: Option<u32>) -
             "sink rate limit is only supported for kv log store, please SET sink_decouple = TRUE before CREATE SINK",
         ));
     }
+    node.rate_limit_deadline = deadline_ms.map(|deadline_ms| PbSinkRateLimitDeadline {
+        deadline_ms,
+        // A pending temporary rate limit keeps the rate limit it restores, so that pausing a
+        // paused sink again does not make the pause its rate limit of before.
+        resume_rate_limit: match &node.rate_limit_deadline {
+            Some(pending) if !pending.expired => pending.resume_rate_limit,
+            _ => node.rate_limit,
+        },
+        expired: false,
+    });
     node.rate_limit = rate_limit;
     Ok(true)
+}
+
+/// Restores the rate limit of before of a sink node whose temporary rate limit is past its
+/// deadline, marking it expired. Returns whether it expired; otherwise lowers
+/// `next_deadline_ms` to its pending deadline, if any.
+fn expire_sink_node_rate_limit(
+    node: &mut PbNodeBody,
+    now_ms: u64,
+    next_deadline_ms: &mut Option<u64>,
+) -> bool {
+    let PbNodeBody::Sink(node) = node else {
+        return false;
+    };
+    let Some(deadline) = node.rate_limit_deadline.as_mut() else {
+        return false;
+    };
+    if deadline.expired {
+        return false;
+    }
+    if deadline.deadline_ms > now_ms {
+        *next_deadline_ms = Some(
+            next_deadline_ms.map_or(deadline.deadline_ms, |next| next.min(deadline.deadline_ms)),
+        );
+        return false;
+    }
+    deadline.expired = true;
+    node.rate_limit = deadline.resume_rate_limit;
+    true
 }
 
 impl CatalogController {
@@ -2678,6 +2728,7 @@ impl CatalogController {
         &self,
         sink_id: SinkId,
         rate_limit: Option<u32>,
+        deadline_ms: Option<u64>,
     ) -> MetaResult<HashMap<FragmentId, PbStreamNode>> {
         let update_sink_rate_limit =
             |fragment_type_mask: FragmentTypeMask, stream_node: &mut PbStreamNode| {
@@ -2687,7 +2738,7 @@ impl CatalogController {
                         if found.is_err() {
                             return;
                         }
-                        match update_sink_node_rate_limit(node, rate_limit) {
+                        match update_sink_node_rate_limit(node, rate_limit, deadline_ms) {
                             Ok(true) => found = Ok(true),
                             Ok(false) => {}
                             Err(err) => found = Err(err),
@@ -2746,35 +2797,7 @@ impl CatalogController {
         )
         .await?;
 
-        let mut to_update_objs = Vec::with_capacity(2);
-        let (source, obj) = Source::find_by_id(source_id)
-            .find_also_related(Object)
-            .one(&txn)
-            .await?
-            .ok_or_else(|| {
-                MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id)
-            })?;
-        to_update_objs.push(PbObject {
-            object_info: Some(PbObjectInfo::Source(
-                ObjectModel(source, obj.unwrap(), None).into(),
-            )),
-        });
-
-        if let Some(associate_table_id) = associate_table_id {
-            let (table, obj) = Table::find_by_id(associate_table_id)
-                .find_also_related(Object)
-                .one(&txn)
-                .await?
-                .ok_or_else(|| MetaError::catalog_id_not_found("table", associate_table_id))?;
-            let streaming_job = streaming_job::Entity::find_by_id(table.job_id())
-                .one(&txn)
-                .await?;
-            to_update_objs.push(PbObject {
-                object_info: Some(PbObjectInfo::Table(
-                    ObjectModel(table, obj.unwrap(), streaming_job).into(),
-                )),
-            });
-        }
+        let to_update_objs = source_objects_to_notify(&txn, source_id, associate_table_id).await?;
 
         txn.commit().await?;
 
@@ -2788,6 +2811,157 @@ impl CatalogController {
         .await;
 
         Ok(options_with_secret)
+    }
+
+    /// Lifts the fence of every Postgres CDC source whose `cdc.fence.deadline` is at or before
+    /// `now_ms`, as `ALTER SOURCE ... CONNECTOR WITH (cdc.fence.lsn = '')` does, and records the
+    /// expired fence in `cdc.fence.expired`. The catalog write lock makes the check and the
+    /// update atomic with respect to a concurrent `ALTER SOURCE`, so that a new fence set
+    /// meanwhile is never lifted.
+    ///
+    /// Returns the new properties of each lifted source, to be sent to its readers, and the
+    /// earliest pending deadline.
+    pub async fn expire_cdc_fence_deadlines(
+        &self,
+        now_ms: i64,
+    ) -> MetaResult<(Vec<(SourceId, WithOptionsSecResolved)>, Option<i64>)> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let sources: Vec<(SourceId, Property)> = Source::find()
+            .select_only()
+            .columns([source::Column::SourceId, source::Column::WithProperties])
+            .into_tuple()
+            .all(&txn)
+            .await?;
+        let mut lifted = vec![];
+        let mut to_update_objs = vec![];
+        let mut next_deadline_ms: Option<i64> = None;
+        for (source_id, properties) in sources {
+            let properties = properties.into_inner();
+            let Some(fence) = properties
+                .get(CDC_FENCE_LSN_KEY)
+                .filter(|fence| !fence.trim().is_empty())
+            else {
+                continue;
+            };
+            let deadline = match fence_deadline(&properties) {
+                Ok(Some(deadline)) => deadline,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(%source_id, error = %e.as_report(), "ignore the invalid deadline of the fence");
+                    continue;
+                }
+            };
+            let deadline_ms = deadline.timestamp_millis();
+            if deadline_ms > now_ms {
+                next_deadline_ms =
+                    Some(next_deadline_ms.map_or(deadline_ms, |d| d.min(deadline_ms)));
+                continue;
+            }
+            tracing::warn!(
+                %source_id,
+                fence = %fence,
+                deadline = %deadline,
+                "the deadline of the CDC fence passed, lifting the fence"
+            );
+            let alter_props = BTreeMap::from([
+                (CDC_FENCE_LSN_KEY.to_owned(), String::new()),
+                (CDC_FENCE_EXPIRED_KEY.to_owned(), fence.clone()),
+                // Kept, to tell when the fence expired.
+                (
+                    CDC_FENCE_DEADLINE_KEY.to_owned(),
+                    properties[CDC_FENCE_DEADLINE_KEY].clone(),
+                ),
+            ]);
+            let (options_with_secret, associate_table_id) =
+                apply_source_props_in_txn(&txn, source_id, alter_props, BTreeMap::new(), true)
+                    .await?;
+            to_update_objs
+                .extend(source_objects_to_notify(&txn, source_id, associate_table_id).await?);
+            lifted.push((source_id, options_with_secret));
+        }
+        txn.commit().await?;
+        if !to_update_objs.is_empty() {
+            self.notify_frontend(
+                NotificationOperation::Update,
+                NotificationInfo::ObjectGroup(PbObjectGroup {
+                    objects: to_update_objs,
+                    dependencies: vec![],
+                }),
+            )
+            .await;
+        }
+        Ok((lifted, next_deadline_ms))
+    }
+
+    /// Restores the rate limit of before of every sink whose temporary rate limit
+    /// (`SINK_RATE_LIMIT ... UNTIL`) is at or before `now_ms`, and marks it expired. Atomic with
+    /// respect to a concurrent change of the rate limit, like
+    /// [`Self::expire_cdc_fence_deadlines`].
+    ///
+    /// Returns, per sink, the restored rate limit and the updated fragments, to be applied with
+    /// a `Throttle` command, and the earliest pending deadline.
+    pub async fn expire_sink_rate_limit_deadlines(
+        &self,
+        now_ms: u64,
+    ) -> MetaResult<(Vec<ExpiredSinkRateLimit>, Option<u64>)> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let fragments: Vec<(FragmentId, JobId, StreamNode)> = Fragment::find()
+            .select_only()
+            .columns([
+                fragment::Column::FragmentId,
+                fragment::Column::JobId,
+                fragment::Column::StreamNode,
+            ])
+            .filter(FragmentTypeMask::intersects_any(
+                FragmentTypeFlag::sink_rate_limit_fragments(),
+            ))
+            .into_tuple()
+            .all(&txn)
+            .await?;
+        let mut expired: HashMap<SinkId, (Option<u32>, HashMap<FragmentId, PbStreamNode>)> =
+            HashMap::new();
+        let mut next_deadline_ms = None;
+        for (fragment_id, job_id, stream_node) in fragments {
+            let mut stream_node = stream_node.to_protobuf();
+            let mut restored = None;
+            visit_stream_node_mut(&mut stream_node, |node| {
+                if expire_sink_node_rate_limit(node, now_ms, &mut next_deadline_ms)
+                    && let PbNodeBody::Sink(sink) = node
+                {
+                    restored = Some(sink.rate_limit);
+                }
+            });
+            let Some(rate_limit) = restored else {
+                continue;
+            };
+            Fragment::update(fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                stream_node: Set(StreamNode::from(&stream_node)),
+                ..Default::default()
+            })
+            .exec(&txn)
+            .await?;
+            let sink_id = SinkId::new(job_id.as_raw_id());
+            tracing::warn!(
+                %sink_id,
+                %fragment_id,
+                ?rate_limit,
+                "the deadline of the sink rate limit passed, restoring the rate limit of before"
+            );
+            let entry = expired.entry(sink_id).or_default();
+            entry.0 = rate_limit;
+            entry.1.insert(fragment_id, stream_node);
+        }
+        txn.commit().await?;
+        Ok((
+            expired
+                .into_iter()
+                .map(|(sink_id, (rate_limit, fragments))| (sink_id, rate_limit, fragments))
+                .collect(),
+            next_deadline_ms,
+        ))
     }
 
     pub async fn update_sink_props_by_sink_id(
@@ -3441,7 +3615,7 @@ impl CatalogController {
                             if found.is_err() {
                                 return;
                             }
-                            match update_sink_node_rate_limit(node, rate_limit) {
+                            match update_sink_node_rate_limit(node, rate_limit, None) {
                                 Ok(true) => found = Ok(true),
                                 Ok(false) => {}
                                 Err(err) => found = Err(err),
@@ -3499,6 +3673,7 @@ impl CatalogController {
             visit_stream_node_body(&stream_node, |node| {
                 let mut rate_limit = None;
                 let mut node_name = None;
+                let mut sink_deadline = None;
 
                 match node {
                     // source rate limit
@@ -3530,17 +3705,19 @@ impl CatalogController {
                     PbNodeBody::Sink(node) => {
                         rate_limit = node.rate_limit;
                         node_name = Some("SINK");
+                        sink_deadline = node.rate_limit_deadline;
                     }
                     _ => {}
                 }
 
-                if let Some(rate_limit) = rate_limit {
+                if rate_limit.is_some() || sink_deadline.is_some() {
                     rate_limits.push(RateLimitInfo {
                         fragment_id,
                         job_id,
                         fragment_type_mask: fragment_type_mask as u32,
                         rate_limit,
                         node_name: node_name.unwrap().to_owned(),
+                        sink_deadline,
                     });
                 }
             });
@@ -3548,6 +3725,47 @@ impl CatalogController {
 
         Ok(rate_limits)
     }
+}
+
+/// A sink whose temporary rate limit expired: the restored rate limit and the updated sink
+/// fragments.
+pub type ExpiredSinkRateLimit = (SinkId, Option<u32>, HashMap<FragmentId, PbStreamNode>);
+
+/// The objects to notify to the frontends after a change of the properties of a source: the
+/// source and the table it is associated with, if any.
+async fn source_objects_to_notify(
+    txn: &DatabaseTransaction,
+    source_id: SourceId,
+    associate_table_id: Option<TableId>,
+) -> MetaResult<Vec<PbObject>> {
+    let mut to_update_objs = Vec::with_capacity(2);
+    let (source, obj) = Source::find_by_id(source_id)
+        .find_also_related(Object)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id))?;
+    to_update_objs.push(PbObject {
+        object_info: Some(PbObjectInfo::Source(
+            ObjectModel(source, obj.unwrap(), None).into(),
+        )),
+    });
+
+    if let Some(associate_table_id) = associate_table_id {
+        let (table, obj) = Table::find_by_id(associate_table_id)
+            .find_also_related(Object)
+            .one(txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("table", associate_table_id))?;
+        let streaming_job = streaming_job::Entity::find_by_id(table.job_id())
+            .one(txn)
+            .await?;
+        to_update_objs.push(PbObject {
+            object_info: Some(PbObjectInfo::Table(
+                ObjectModel(table, obj.unwrap(), streaming_job).into(),
+            )),
+        });
+    }
+    Ok(to_update_objs)
 }
 
 /// Validates altering `alter_props` of a sink. `altered_field_names` are all the keys being
@@ -3729,7 +3947,7 @@ pub struct FinishAutoRefreshSchemaSinkContext {
 pub(crate) async fn apply_source_props_in_txn(
     txn: &DatabaseTransaction,
     source_id: SourceId,
-    alter_props: BTreeMap<String, String>,
+    mut alter_props: BTreeMap<String, String>,
     alter_secret_refs: BTreeMap<String, PbSecretRef>,
     skip_alter_on_fly_check: bool,
 ) -> MetaResult<(WithOptionsSecResolved, Option<TableId>)> {
@@ -3763,6 +3981,22 @@ pub(crate) async fn apply_source_props_in_txn(
             "Cannot change connector type from '{}' to '{}'. Drop and recreate the source instead.",
             connector, new_connector
         )));
+    }
+
+    // A change of the fence of a Postgres CDC source drops the deadline and the expiry of the
+    // previous fence, unless given: they belong to the fence they were set with.
+    if alter_props.contains_key(CDC_FENCE_LSN_KEY) {
+        for key in [CDC_FENCE_DEADLINE_KEY, CDC_FENCE_EXPIRED_KEY] {
+            if !alter_props.contains_key(key)
+                && source
+                    .with_properties
+                    .0
+                    .get(key)
+                    .is_some_and(|value| !value.is_empty())
+            {
+                alter_props.insert(key.to_owned(), String::new());
+            }
+        }
     }
 
     // Only check alter-on-fly restrictions for SQL ALTER SOURCE, not for admin risectl operations
@@ -3986,7 +4220,7 @@ pub(crate) async fn apply_sink_rate_limit_in_txn(
             if found.is_err() {
                 return;
             }
-            match update_sink_node_rate_limit(node, rate_limit) {
+            match update_sink_node_rate_limit(node, rate_limit, None) {
                 Ok(true) => found = Ok(true),
                 Ok(false) => {}
                 Err(err) => found = Err(err),
@@ -4099,5 +4333,78 @@ mod tests {
             "properties.receive.\"message\".\"max\".bytes = 'new'"
         );
         assert_eq!(with_properties[1].to_string(), "connection = kafka_conn");
+    }
+}
+
+#[cfg(test)]
+mod sink_rate_limit_deadline_tests {
+    use risingwave_pb::stream_plan::{PbSinkLogStoreType, PbSinkNode};
+
+    use super::*;
+
+    fn sink_node(rate_limit: Option<u32>) -> PbNodeBody {
+        PbNodeBody::Sink(Box::new(PbSinkNode {
+            log_store_type: PbSinkLogStoreType::KvLogStore as i32,
+            rate_limit,
+            ..Default::default()
+        }))
+    }
+
+    fn state(node: &PbNodeBody) -> (Option<u32>, Option<PbSinkRateLimitDeadline>) {
+        let PbNodeBody::Sink(node) = node else {
+            unreachable!()
+        };
+        (node.rate_limit, node.rate_limit_deadline)
+    }
+
+    #[test]
+    fn test_sink_rate_limit_deadline() {
+        let mut node = sink_node(Some(100));
+        let mut next = None;
+
+        // A temporary pause restores the rate limit of before, also when paused again.
+        update_sink_node_rate_limit(&mut node, Some(0), Some(2000)).unwrap();
+        update_sink_node_rate_limit(&mut node, Some(0), Some(3000)).unwrap();
+        let deadline = |deadline_ms, expired| PbSinkRateLimitDeadline {
+            deadline_ms,
+            resume_rate_limit: Some(100),
+            expired,
+        };
+        assert_eq!(state(&node), (Some(0), Some(deadline(3000, false))));
+
+        // Before the deadline: pending, the next deadline is reported.
+        assert!(!expire_sink_node_rate_limit(&mut node, 2999, &mut next));
+        assert_eq!(next, Some(3000));
+        assert_eq!(state(&node), (Some(0), Some(deadline(3000, false))));
+
+        // At the deadline: the rate limit of before is back, the expiry is kept.
+        next = None;
+        assert!(expire_sink_node_rate_limit(&mut node, 3000, &mut next));
+        assert_eq!(next, None);
+        assert_eq!(state(&node), (Some(100), Some(deadline(3000, true))));
+        assert!(!expire_sink_node_rate_limit(&mut node, 5000, &mut next));
+
+        // After an expiry, a new temporary pause restores the current rate limit.
+        update_sink_node_rate_limit(&mut node, Some(0), Some(6000)).unwrap();
+        assert_eq!(state(&node), (Some(0), Some(deadline(6000, false))));
+
+        // Any other change of the rate limit removes the deadline.
+        update_sink_node_rate_limit(&mut node, None, None).unwrap();
+        assert_eq!(state(&node), (None, None));
+
+        // No rate limit to restore.
+        update_sink_node_rate_limit(&mut node, Some(0), Some(7000)).unwrap();
+        assert!(expire_sink_node_rate_limit(&mut node, 8000, &mut next));
+        assert_eq!(
+            state(&node),
+            (
+                None,
+                Some(PbSinkRateLimitDeadline {
+                    deadline_ms: 7000,
+                    resume_rate_limit: None,
+                    expired: true,
+                })
+            )
+        );
     }
 }

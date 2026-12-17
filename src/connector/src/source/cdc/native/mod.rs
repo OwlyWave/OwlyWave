@@ -34,7 +34,10 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use fence::CDC_FENCE_LSN_KEY;
+pub use fence::{
+    CDC_FENCE_DEADLINE_KEY, CDC_FENCE_EXPIRED_KEY, CDC_FENCE_LSN_KEY, fence_deadline,
+    parse_fence_deadline,
+};
 use parking_lot::Mutex;
 pub use reader::{NativeCdcReceiver, start_postgres_cdc_stream};
 pub use resume_guard::{CDC_RESUME_CUT_LSN_KEY, check_debezium_postgres_resume, parse_lsn_value};

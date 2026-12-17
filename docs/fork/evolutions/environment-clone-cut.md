@@ -74,6 +74,11 @@ therefore reads nothing beyond `L` until its tool switches the sources to the br
 `hostname`, `slot.name`, `cdc.resume.cut.lsn` = the LSN of the slot created on the branch, and
 `cdc.fence.lsn = ''`.
 
+With `--deadline-seconds N`, the pauses and the fences carry a deadline: if the script dies in
+the middle of the cut, the meta node resumes the sinks and lifts the fences by itself, and the
+`fence` step refuses a cut whose deadline passed. See
+[the deadline of the fence and of the sink pause](environment-clone-cut-deadline.md).
+
 ## The CDC fence (`cdc.fence.lsn`)
 
 Only the native engine supports the fence (`cdc.engine = 'native'`). `ALTER SOURCE` and the

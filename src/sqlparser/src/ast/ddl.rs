@@ -75,11 +75,18 @@ impl fmt::Display for AlterRateLimitType {
 pub struct AlterRateLimit {
     pub rate_limit_type: AlterRateLimitType,
     pub rate_limit: i32,
+    /// `UNTIL '<timestamptz>'`: a temporary rate limit, the rate limit of before is restored at
+    /// this time. Only supported for `SINK_RATE_LIMIT` of a sink.
+    pub until: Option<String>,
 }
 
 impl fmt::Display for AlterRateLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SET {} TO {}", self.rate_limit_type, self.rate_limit)
+        write!(f, "SET {} TO {}", self.rate_limit_type, self.rate_limit)?;
+        if let Some(until) = &self.until {
+            write!(f, " UNTIL {}", Value::SingleQuotedString(until.clone()))?;
+        }
+        Ok(())
     }
 }
 

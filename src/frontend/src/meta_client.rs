@@ -154,6 +154,7 @@ pub trait FrontendMetaClient: Send + Sync {
         throttle_type: risingwave_pb::common::PbThrottleType,
         id: u32,
         rate_limit: Option<u32>,
+        deadline_ms: Option<u64>,
     ) -> Result<()>;
 
     async fn alter_fragment_parallelism(
@@ -445,9 +446,10 @@ impl FrontendMetaClient for FrontendMetaClientImpl {
         throttle_type: risingwave_pb::common::PbThrottleType,
         id: u32,
         rate_limit: Option<u32>,
+        deadline_ms: Option<u64>,
     ) -> Result<()> {
         self.0
-            .apply_throttle(throttle_target, throttle_type, id, rate_limit)
+            .apply_throttle(throttle_target, throttle_type, id, rate_limit, deadline_ms)
             .await
             .map(|_| ())
     }

@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Context;
 use risingwave_common::catalog::FragmentTypeFlag;
 use risingwave_common::id::{ActorId, FragmentId, SinkId};
-use risingwave_common::types::Fields;
+use risingwave_common::types::{Fields, Timestamptz};
 use risingwave_frontend_macro::system_catalog;
 
 use crate::catalog::system_catalog::SysCatalogReaderImpl;
@@ -43,6 +43,12 @@ struct RwSinkPauseStatus {
     paused_actor_count: i32,
     idle_actor_count: i32,
     quiesced: bool,
+    /// The deadline of a temporary rate limit (`SINK_RATE_LIMIT ... UNTIL`), compared with the
+    /// clock of the meta node, `NULL` without one. Any other change of the rate limit removes it.
+    rate_limit_deadline: Option<Timestamptz>,
+    /// The deadline passed: the meta node restored the rate limit of before. A pause of a clone
+    /// cut that expired invalidates the cut.
+    rate_limit_expired: bool,
 }
 
 #[system_catalog(table, "rw_catalog.rw_sink_pause_status")]
@@ -90,6 +96,19 @@ async fn read_rw_sink_pause_status(
         }
     }
 
+    // The temporary rate limits, from the catalog of the meta node.
+    let mut deadlines: HashMap<SinkId, (Option<Timestamptz>, bool)> = HashMap::new();
+    for info in reader.meta_client.list_rate_limits().await? {
+        let sink_id = SinkId::new(info.job_id.as_raw_id());
+        if let Some(deadline) = info.sink_deadline
+            && sink_ids.contains(&sink_id)
+        {
+            let entry = deadlines.entry(sink_id).or_default();
+            entry.0 = Timestamptz::from_millis(deadline.deadline_ms as i64);
+            entry.1 |= deadline.expired;
+        }
+    }
+
     // The state of the sink actors, from every streaming node. A node that does not answer
     // fails the query rather than reporting a partial state.
     let mut reported: HashMap<ActorId, (SinkId, bool, bool, bool)> = HashMap::new();
@@ -124,6 +143,8 @@ async fn read_rw_sink_pause_status(
             let decoupled = (!actors.is_empty()).then(|| actors.iter().all(|(_, d, ..)| *d));
             let paused_actor_count = actors.iter().filter(|(_, _, p, _)| *p).count() as i32;
             let idle_actor_count = actors.iter().filter(|(_, _, p, i)| *p && *i).count() as i32;
+            let (rate_limit_deadline, rate_limit_expired) =
+                deadlines.get(&sink_id).copied().unwrap_or_default();
             RwSinkPauseStatus {
                 sink_id,
                 sink_name,
@@ -136,6 +157,8 @@ async fn read_rw_sink_pause_status(
                     && reported_actor_count == actor_count
                     && decoupled == Some(true)
                     && idle_actor_count == actor_count,
+                rate_limit_deadline,
+                rate_limit_expired,
             }
         })
         .collect())

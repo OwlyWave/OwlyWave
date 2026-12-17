@@ -464,6 +464,7 @@ CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_variant_reject.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_switch_slot.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_clone_cut.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_fence_deadline.slt
 )
 
 step_cdc_postgres() {

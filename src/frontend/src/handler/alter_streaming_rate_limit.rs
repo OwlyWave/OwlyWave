@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::str::FromStr;
+
 use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::bail;
+use risingwave_common::types::Timestamptz;
 use risingwave_pb::common::ThrottleType as PbThrottleType;
 use risingwave_pb::meta::ThrottleTarget as PbThrottleTarget;
 use risingwave_sqlparser::ast::ObjectName;
@@ -43,12 +46,25 @@ fn check_table_mismatch<'a>(
     Ok(table)
 }
 
+/// The deadline of `ALTER SINK ... SET SINK_RATE_LIMIT = n UNTIL '<timestamptz>'`, in Unix
+/// milliseconds. The time zone is required: the deadline is compared with the clock of the meta
+/// node.
+pub fn parse_rate_limit_deadline(until: &str) -> Result<u64> {
+    let deadline = Timestamptz::from_str(until.trim()).map_err(|e| {
+        ErrorCode::InvalidInputSyntax(format!("invalid deadline `{until}` after UNTIL: {e}"))
+    })?;
+    u64::try_from(deadline.timestamp_millis()).map_err(|_| {
+        ErrorCode::InvalidInputSyntax(format!("invalid deadline `{until}` after UNTIL")).into()
+    })
+}
+
 pub async fn handle_alter_streaming_rate_limit(
     handler_args: HandlerArgs,
     throttle_target: PbThrottleTarget,
     throttle_type: PbThrottleType,
     table_name: ObjectName,
     rate_limit: i32,
+    deadline_ms: Option<u64>,
 ) -> Result<RwPgResponse> {
     let session = handler_args.clone().session;
     let db_name = &session.database();
@@ -166,6 +182,7 @@ pub async fn handle_alter_streaming_rate_limit(
             throttle_type,
             id,
             rate_limit,
+            deadline_ms,
             stmt_type,
         ),
         &session,
@@ -181,6 +198,7 @@ pub async fn handle_alter_streaming_rate_limit_by_id(
     throttle_type: PbThrottleType,
     id: u32,
     rate_limit: i32,
+    deadline_ms: Option<u64>,
     stmt_type: StatementType,
 ) -> Result<RwPgResponse> {
     let meta_client = session.env().meta_client();
@@ -192,7 +210,7 @@ pub async fn handle_alter_streaming_rate_limit_by_id(
     };
 
     meta_client
-        .apply_throttle(throttle_target, throttle_type, id, rate_limit)
+        .apply_throttle(throttle_target, throttle_type, id, rate_limit, deadline_ms)
         .await?;
 
     Ok(PgResponse::empty_result(stmt_type))
