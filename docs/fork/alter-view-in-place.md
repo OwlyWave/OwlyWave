@@ -1483,7 +1483,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-16)
 
-Dernière pointe validée : `1321361ef3` (« Fork Validation » 49792242364, section 14.3.2).
+Dernière pointe validée : `c468626aa0` (« Fork Validation » 50002952600, section 14.3.2).
 
 **Par lot**
 
@@ -1611,6 +1611,7 @@ est poussée telle quelle.
 | 2026-12-16 | lot 5, cas complémentaires | `3925d62cf2` | 49758354668, vert | sans objet |
 | 2026-12-16 | lot 6, première tranche | `d7240fe5c5` | 49771694868, vert à la deuxième tentative (3) | sans objet |
 | 2026-12-16 | bascules successives | `1321361ef3` | 49792242364, vert du premier coup | sans objet |
+| 2026-12-17 | sinks en aval d'une bascule (livraison après commit), étape de validation dédiée | `c468626aa0` | 50002952600, vert à la deuxième tentative (3) ; nouvelle étape « Sinks downstream of an in-place alteration » verte dès la première | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
