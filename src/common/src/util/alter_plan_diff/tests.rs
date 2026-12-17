@@ -326,6 +326,50 @@ impl Builder {
         )
     }
 
+    /// A `Now` of the barrier time, or of a generated series with `series`.
+    fn now(&mut self, series: bool) -> StreamNode {
+        use risingwave_pb::stream_plan::now_node::PbMode;
+        let state_table = self.table(1, &[]);
+        let mode = if series {
+            PbMode::GenerateSeries(risingwave_pb::stream_plan::PbNowModeGenerateSeries::default())
+        } else {
+            PbMode::UpdateCurrent(Default::default())
+        };
+        let mut node = self.node(
+            NodeBody::Now(Box::new(risingwave_pb::stream_plan::NowNode {
+                state_table: Some(state_table),
+                mode: Some(mode),
+                snapshot_backfill_epoch: None,
+            })),
+            vec![],
+            1,
+        );
+        node.stream_key = vec![];
+        node
+    }
+
+    /// `left.c0 > right.c0`, cleaned by the watermark of the bound with `cleaned`.
+    fn dynamic_filter(&mut self, left: StreamNode, right: StreamNode, cleaned: bool) -> StreamNode {
+        let ncols = left.fields.len();
+        let left_table = self.table(ncols, &[0]);
+        let right_table = self.table(1, &[]);
+        self.node(
+            NodeBody::DynamicFilter(Box::new(risingwave_pb::stream_plan::DynamicFilterNode {
+                left_key: 0,
+                condition: Some(call(
+                    ExprType::GreaterThan,
+                    vec![input_ref(0), input_ref(ncols as u32)],
+                )),
+                left_table: Some(left_table),
+                right_table: Some(right_table),
+                cleaned_by_watermark: cleaned,
+                ..Default::default()
+            })),
+            vec![left, right],
+            ncols,
+        )
+    }
+
     fn build(self) -> PbStreamFragmentGraph {
         PbStreamFragmentGraph {
             fragments: self
@@ -998,6 +1042,356 @@ fn test_warn_non_deterministic_function_in_zone() {
         "{:?}",
         d.warnings()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Temporal filters (decision of 2026-12-16)
+// ---------------------------------------------------------------------------------------------
+
+/// `SELECT * FROM t1 WHERE c0 > c1_filter AND ts > now() - interval`, laid out as the frontend
+/// does: the scan (f1), `Now` and the projection of the bound (f2), and the temporal filter
+/// chained under the `Materialize` (f0). `above` adds an aggregation between the temporal filter
+/// (then moved to f3) and the view.
+#[derive(Clone, Copy)]
+struct TemporalPlan {
+    interval: i64,
+    threshold: i64,
+    above: Option<i64>,
+    cleaned: bool,
+    series: bool,
+}
+
+impl Default for TemporalPlan {
+    fn default() -> Self {
+        Self {
+            interval: 10,
+            threshold: 0,
+            above: None,
+            cleaned: true,
+            series: false,
+        }
+    }
+}
+
+fn temporal_filter_plan(p: TemporalPlan) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    let s = b.scan(T1, 2);
+    let f = b.filter_gt(s, p.threshold);
+    b.fragment(1, f);
+    let now = b.now(p.series);
+    let bound = b.project(
+        now,
+        vec![call(ExprType::Subtract, vec![input_ref(0), constant(p.interval)])],
+    );
+    b.fragment(2, bound);
+    let filter_fragment = if p.above.is_some() { 3 } else { 0 };
+    let left = b.exchange(1, filter_fragment, DispatcherType::Hash, 2);
+    let right = b.exchange(2, filter_fragment, DispatcherType::Broadcast, 1);
+    let df = b.dynamic_filter(left, right, p.cleaned);
+    let top = match p.above {
+        None => df,
+        Some(agg_filter) => {
+            b.fragment(3, df);
+            let x = b.exchange(3, 0, DispatcherType::Hash, 2);
+            b.hash_agg(x, Some(agg_filter))
+        }
+    };
+    let m = b.materialize(top);
+    b.fragment(0, m);
+    b.build()
+}
+
+fn temporal_diff(old: TemporalPlan, new: TemporalPlan) -> AlterPlanDiff {
+    diff(
+        &temporal_filter_plan(old),
+        &mv_table(2),
+        &temporal_filter_plan(new),
+        &mv_table(2),
+    )
+}
+
+fn temporal_filter_names(diff: &AlterPlanDiff) -> Vec<String> {
+    diff.temporal_filters()
+        .iter()
+        .map(|op| op.to_string())
+        .collect()
+}
+
+/// The bound of the temporal filter changes (`now() - 10` to `now() - 20`): the filter cannot
+/// absorb a diff on its bound (a lower bound would need the rows it forgot), so it is recomputed
+/// together with `Now`, and the view absorbs the diff.
+#[test]
+fn test_temporal_filter_bound_change_recomputes_the_filter() {
+    let d = temporal_diff(
+        TemporalPlan::default(),
+        TemporalPlan {
+            interval: 20,
+            ..Default::default()
+        },
+    );
+    assert!(d.is_supported(), "{:?}", d.refusals());
+    let names = recomputed_names(&d);
+    for op in ["DynamicFilter@f0/0", "Now@f2/0", "Project@f2"] {
+        assert!(names.contains(&op.to_owned()), "{op} in {names:?}");
+    }
+    assert_eq!(temporal_filter_names(&d), vec!["DynamicFilter@f0/0"]);
+    let [cut] = d.high_cuts() else {
+        panic!("one high cut: {:?}", d.high_cuts())
+    };
+    assert_eq!(cut.consumer.name, "Materialize");
+    assert!(
+        d.explain_lines()
+            .iter()
+            .any(|l| l.starts_with("Temporal filters recomputed with the barrier time")),
+        "{:?}",
+        d.explain_lines()
+    );
+    // The left table of the filter forgets rows: never a low cut, never reused in the shadow.
+    assert!(
+        d.low_cuts()
+            .iter()
+            .all(|c| !matches!(&c.source, LowCutSource::ConsumerOldState { role, .. } if role == "DynamicFilterLeft")),
+        "{:?}",
+        d.low_cuts()
+    );
+    assert!(
+        d.reused_tables()
+            .iter()
+            .all(|t| t.role != "DynamicFilterLeft" || t.reuse == TableReuse::InPlace),
+        "{:?}",
+        d.reused_tables()
+    );
+}
+
+/// A filter below the left input of the temporal filter changes (cut below the temporal
+/// filter): the temporal filter does not absorb the diff, it is recomputed.
+#[test]
+fn test_temporal_filter_left_input_change_recomputes_the_filter() {
+    let d = temporal_diff(
+        TemporalPlan::default(),
+        TemporalPlan {
+            threshold: 5,
+            ..Default::default()
+        },
+    );
+    assert!(d.is_supported(), "{:?}", d.refusals());
+    let names = recomputed_names(&d);
+    assert!(names.contains(&"DynamicFilter@f0/0".to_owned()), "{names:?}");
+    assert_eq!(temporal_filter_names(&d), vec!["DynamicFilter@f0/0"]);
+    // The shadow can be built: `Now` is rebuilt in it, below the low cut on the bound.
+    let new = temporal_filter_plan(TemporalPlan {
+        threshold: 5,
+        ..Default::default()
+    });
+    let job_table = mv_table(2);
+    let shadow = d.build_shadow(new, &shadow_options(&job_table)).unwrap();
+    let plan = check_shadow_graph(&shadow);
+    assert_eq!(plan.ops.iter().filter(|op| op.name == "Now").count(), 1);
+}
+
+/// The aggregation above the temporal filter changes (cut above the temporal filter): the
+/// unchanged temporal filter and `Now` are rebuilt in the shadow, since the aggregation needs
+/// its input in full and the filter does not store its output.
+#[test]
+fn test_temporal_filter_rebuilt_below_a_change_above_it() {
+    let old = TemporalPlan {
+        above: Some(1),
+        ..Default::default()
+    };
+    let new = TemporalPlan {
+        above: Some(2),
+        ..Default::default()
+    };
+    let d = temporal_diff(old, new);
+    assert!(d.is_supported(), "{:?}", d.refusals());
+    let names = recomputed_names(&d);
+    for op in ["HashAgg@f0/0", "DynamicFilter@f3"] {
+        assert!(names.contains(&op.to_owned()), "{op} in {names:?}");
+    }
+    assert_eq!(temporal_filter_names(&d), vec!["DynamicFilter@f3"]);
+    let job_table = mv_table(2);
+    let shadow = d
+        .build_shadow(temporal_filter_plan(new), &shadow_options(&job_table))
+        .unwrap();
+    check_shadow_graph(&shadow);
+    // Unchanged plan: nothing to recompute.
+    assert!(temporal_diff(old, old).is_unchanged());
+}
+
+/// Still refused in the zone: `Now` generating a series, `Now` feeding anything but the bound of
+/// a temporal filter, and a dynamic filter cleaned by a watermark that does not come from
+/// `now()`.
+#[test]
+fn test_temporal_filter_refused_shapes() {
+    // `generate_series(start, now(), step)`.
+    let d = temporal_diff(
+        TemporalPlan {
+            series: true,
+            ..Default::default()
+        },
+        TemporalPlan {
+            series: true,
+            interval: 20,
+            ..Default::default()
+        },
+    );
+    assert!(!d.is_supported());
+    assert!(
+        d.refusals()
+            .iter()
+            .any(|r| r.operator.as_ref().unwrap().name == "Now"),
+        "{:?}",
+        d.refusals()
+    );
+
+    // `Now` feeding a join (`date_trunc('day', ts) = date_trunc('day', now())`).
+    fn now_join(shift: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s = b.scan(T1, 2);
+        b.fragment(1, s);
+        let now = b.now(false);
+        let p = b.project(
+            now,
+            vec![call(ExprType::Subtract, vec![input_ref(0), constant(shift)])],
+        );
+        b.fragment(2, p);
+        let l = b.exchange(1, 0, DispatcherType::Hash, 2);
+        let r = b.exchange(2, 0, DispatcherType::Hash, 1);
+        let j = b.hash_join(l, r);
+        let p = b.project(j, vec![input_ref(0), input_ref(1)]);
+        let m = b.materialize(p);
+        b.fragment(0, m);
+        b.build()
+    }
+    let d = diff(&now_join(1), &mv_table(2), &now_join(2), &mv_table(2));
+    assert!(!d.is_supported());
+    assert!(
+        d.refusals()
+            .iter()
+            .any(|r| r.reason.contains("now() feeds an operator other than a temporal filter")),
+        "{:?}",
+        d.refusals()
+    );
+
+    // A dynamic filter whose bound carries a watermark that does not come from `now()`.
+    fn scan_bound(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s = b.scan(T1, 2);
+        let f = b.filter_gt(s, threshold);
+        b.fragment(1, f);
+        let s2 = b.scan(T2, 1);
+        b.fragment(2, s2);
+        let l = b.exchange(1, 0, DispatcherType::Hash, 2);
+        let r = b.exchange(2, 0, DispatcherType::Broadcast, 1);
+        let df = b.dynamic_filter(l, r, true);
+        let m = b.materialize(df);
+        b.fragment(0, m);
+        b.build()
+    }
+    let d = diff(&scan_bound(0), &mv_table(2), &scan_bound(5), &mv_table(2));
+    assert!(!d.is_supported());
+    assert!(
+        d.refusals()
+            .iter()
+            .any(|r| r.reason.contains("does not come from now()")),
+        "{:?}",
+        d.refusals()
+    );
+}
+
+/// A dynamic filter without watermark cleaning keeps a complete left table: it still absorbs a
+/// diff through a high cut on that table, as before.
+#[test]
+fn test_dynamic_filter_without_cleaning_absorbs_the_diff() {
+    let plain = TemporalPlan {
+        cleaned: false,
+        ..Default::default()
+    };
+    let d = temporal_diff(
+        plain,
+        TemporalPlan {
+            threshold: 5,
+            ..plain
+        },
+    );
+    assert!(d.is_supported(), "{:?}", d.refusals());
+    assert!(d.temporal_filters().is_empty());
+    let [cut] = d.high_cuts() else {
+        panic!("one high cut: {:?}", d.high_cuts())
+    };
+    assert_eq!(cut.consumer.name, "DynamicFilter");
+}
+
+/// Event-time operators stay refused in the zone: watermark filter and emit-on-window-close
+/// aggregation. A temporal filter downstream of a change stays refused too.
+#[test]
+fn test_event_time_operators_still_refused() {
+    fn eowc(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s = b.scan(T1, 2);
+        b.fragment(1, s);
+        let x = b.exchange(1, 0, DispatcherType::Hash, 2);
+        let f = b.filter_gt(x, threshold);
+        let mut agg = b.hash_agg(f, None);
+        if let Some(NodeBody::HashAgg(a)) = agg.node_body.as_mut() {
+            a.emit_on_window_close = true;
+        }
+        let m = b.materialize(agg);
+        b.fragment(0, m);
+        b.build()
+    }
+    let d = diff(&eowc(1), &mv_table(2), &eowc(2), &mv_table(2));
+    assert!(!d.is_supported());
+    assert!(
+        d.refusals()
+            .iter()
+            .any(|r| r.operator.as_ref().unwrap().name == "HashAgg"),
+        "{:?}",
+        d.refusals()
+    );
+
+    fn watermark_filter(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let s = b.scan(T1, 2);
+        let wm_table = b.table(2, &[0]);
+        let w = b.node(
+            NodeBody::WatermarkFilter(Box::new(risingwave_pb::stream_plan::WatermarkFilterNode {
+                tables: vec![wm_table],
+                ..Default::default()
+            })),
+            vec![s],
+            2,
+        );
+        b.fragment(1, w);
+        let x = b.exchange(1, 0, DispatcherType::Hash, 2);
+        let f = b.filter_gt(x, threshold);
+        let agg = b.hash_agg(f, None);
+        let m = b.materialize(agg);
+        b.fragment(0, m);
+        b.build()
+    }
+    // The filter changes above the watermark filter, which the zone rebuilds.
+    let d = diff(
+        &watermark_filter(1),
+        &mv_table(2),
+        &watermark_filter(2),
+        &mv_table(2),
+    );
+    assert!(!d.is_supported());
+    assert!(
+        d.refusals()
+            .iter()
+            .any(|r| r.operator.as_ref().unwrap().name == "WatermarkFilter"),
+        "{:?}",
+        d.refusals()
+    );
+
+    // Downstream of a switch-over, a temporal filter still refuses the diff.
+    let mut b = Builder::default();
+    let l = b.scan(T1, 2);
+    let now = b.now(false);
+    let df = b.dynamic_filter(l, now, true);
+    assert!(downstream_refusal(&df).is_some());
 }
 
 // ---------------------------------------------------------------------------------------------

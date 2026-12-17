@@ -236,6 +236,9 @@ pub struct AlterPlanDiff {
     pub(crate) reused_tables: Vec<ReusedTable>,
     pub(crate) refusals: Vec<Refusal>,
     pub(crate) warnings: Vec<String>,
+    /// Temporal filters of the recomputed zone (decision of 2026-12-16): their bound is
+    /// `now()`, the barrier time, which the shadow shares with the job in place.
+    pub(crate) temporal_filters: Vec<OperatorRef>,
     /// The output of the job is recomputed: its signature changes, and the job cannot keep its
     /// identifier (section 8 of the design document).
     pub(crate) output_changes: bool,
@@ -300,6 +303,11 @@ impl AlterPlanDiff {
     /// Accepted caveats, e.g. non-deterministic functions in the recomputed zone.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// Temporal filters of the recomputed zone, recomputed with the barrier time.
+    pub fn temporal_filters(&self) -> &[OperatorRef] {
+        &self.temporal_filters
     }
 
     /// Whether the alteration can be done in place.

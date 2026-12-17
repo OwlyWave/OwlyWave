@@ -203,6 +203,16 @@ impl AlterPlanDiff {
             }
         }
 
+        if !self.temporal_filters.is_empty() {
+            lines.push("Temporal filters recomputed with the barrier time:".to_owned());
+            for op in &self.temporal_filters {
+                lines.push(format!(
+                    "  {op}: now() is the time of the barriers, shared by the shadow and the job \
+                     in place"
+                ));
+            }
+        }
+
         if !self.warnings.is_empty() {
             lines.push("Warnings:".to_owned());
             for w in &self.warnings {

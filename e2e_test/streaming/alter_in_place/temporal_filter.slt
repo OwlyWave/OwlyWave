@@ -1,0 +1,442 @@
+# In-place alteration of materialized views with temporal filters (decision of 2026-12-16 in
+# docs/fork/alter-view-in-place.md): `now()` in streaming is the barrier time, which the shadow
+# shares with the job in place, so the recomputed temporal filter converges to the state of the
+# job in place at the switch epoch.
+#
+# Each altered view is compared with a view created with the new definition right after the
+# alteration, in the same query (one snapshot, hence one value of `now()` for both), row by row
+# with multiplicities. Then time passes, rows leave or enter the windows, and the views are
+# compared again. Nothing is compared with counts that depend on timing.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table tf_t (k int, v int, ts timestamptz);
+
+# Rows every 500 ms from 5 minutes before to 5 minutes after the insertion, each one twice, so
+# that the windows below always hold rows and always have rows to let in or out.
+statement ok
+insert into tf_t select x % 7, x % 50, now() + (x - 600) * interval '500 milliseconds'
+from generate_series(1, 1200) t(x), generate_series(1, 2) d(y);
+
+statement ok
+set alter_in_place = true;
+
+######## Rows leave the window: `ts > now() - X`.
+
+statement ok
+create materialized view tf_leave as
+select k, v, ts from tf_t where ts > now() - interval '5 seconds' and v > 0;
+
+statement ok
+create materialized view tf_leave_down as
+select k, count(*) as n, sum(v) as s, min(ts) as first_ts from tf_leave group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'tf_leave_down')" | LC_ALL=C sort > /tmp/rw_alter_in_place_tf_leave_down_before.txt
+
+# The impact plan says that the temporal filter is recomputed with the barrier time.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view tf_leave as select k, v, ts from tf_t where ts > now() - interval '8 seconds' and v > 0" | grep -c -E "^In-place alteration: supported|^Temporal filters recomputed with the barrier time"
+----
+2
+
+
+# The bound of the temporal filter changes: the filter and `Now` are recomputed.
+statement ok
+alter materialized view tf_leave as
+select k, v, ts from tf_t where ts > now() - interval '8 seconds' and v > 0;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create materialized view tf_fresh_leave as
+select k, v, ts from tf_t where ts > now() - interval '8 seconds' and v > 0;
+
+statement ok
+create materialized view tf_fresh_leave_down as
+select k, count(*) as n, sum(v) as s, min(ts) as first_ts from tf_fresh_leave group by k;
+
+query I
+select count(*) from
+  (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
+  full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
+  on x.k = y.k and x.v = y.v and x.ts = y.ts and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from tf_leave_down x full join tf_fresh_leave_down y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.first_ts = y.first_ts
+where x.k is null or y.k is null;
+----
+0
+
+# The downstream view did not restart.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'tf_leave_down')" | LC_ALL=C sort | diff /tmp/rw_alter_in_place_tf_leave_down_before.txt -
+
+statement ok
+create table tf_leave_first as select min(ts) as first_ts from tf_leave;
+
+sleep 3s
+
+# Rows left the window...
+query B
+select (select min(ts) from tf_leave) > (select first_ts from tf_leave_first);
+----
+t
+
+# ... in the same way in both views.
+query I
+select count(*) from
+  (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
+  full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
+  on x.k = y.k and x.v = y.v and x.ts = y.ts and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from tf_leave_down x full join tf_fresh_leave_down y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.first_ts = y.first_ts
+where x.k is null or y.k is null;
+----
+0
+
+# A filter below the temporal filter changes: the temporal filter does not absorb a diff (its
+# left state forgets rows), it is recomputed.
+statement ok
+alter materialized view tf_leave as
+select k, v, ts from tf_t where ts > now() - interval '8 seconds' and v > 10;
+
+statement ok
+drop materialized view tf_fresh_leave_down;
+
+statement ok
+drop materialized view tf_fresh_leave;
+
+statement ok
+create materialized view tf_fresh_leave as
+select k, v, ts from tf_t where ts > now() - interval '8 seconds' and v > 10;
+
+statement ok
+create materialized view tf_fresh_leave_down as
+select k, count(*) as n, sum(v) as s, min(ts) as first_ts from tf_fresh_leave group by k;
+
+query I
+select count(*) from
+  (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
+  full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
+  on x.k = y.k and x.v = y.v and x.ts = y.ts and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from tf_leave_down x full join tf_fresh_leave_down y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.first_ts = y.first_ts
+where x.k is null or y.k is null;
+----
+0
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'tf_leave_down')" | LC_ALL=C sort | diff /tmp/rw_alter_in_place_tf_leave_down_before.txt -
+
+sleep 3s
+
+query I
+select count(*) from
+  (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
+  full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
+  on x.k = y.k and x.v = y.v and x.ts = y.ts and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from tf_leave_down x full join tf_fresh_leave_down y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.first_ts = y.first_ts
+where x.k is null or y.k is null;
+----
+0
+
+######## Rows enter the window later: `ts + X < now()`.
+
+statement ok
+create materialized view tf_enter as
+select k, v, ts from tf_t where ts + interval '2 seconds' < now();
+
+statement ok
+create materialized view tf_enter_down as
+select k, count(*) as n, sum(v) as s, max(ts) as last_ts from tf_enter group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'tf_enter_down')" | LC_ALL=C sort > /tmp/rw_alter_in_place_tf_enter_down_before.txt
+
+# The delay changes (left side of the temporal filter).
+statement ok
+alter materialized view tf_enter as
+select k, v, ts from tf_t where ts + interval '1 seconds' < now();
+
+statement ok
+create materialized view tf_fresh_enter as
+select k, v, ts from tf_t where ts + interval '1 seconds' < now();
+
+statement ok
+create materialized view tf_fresh_enter_down as
+select k, count(*) as n, sum(v) as s, max(ts) as last_ts from tf_fresh_enter group by k;
+
+query I
+select count(*) from
+  (select k, v, ts, count(*) as n from tf_enter group by k, v, ts) x
+  full join (select k, v, ts, count(*) as n from tf_fresh_enter group by k, v, ts) y
+  on x.k = y.k and x.v = y.v and x.ts = y.ts and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from tf_enter_down x full join tf_fresh_enter_down y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.last_ts = y.last_ts
+where x.k is null or y.k is null;
+----
+0
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'tf_enter_down')" | LC_ALL=C sort | diff /tmp/rw_alter_in_place_tf_enter_down_before.txt -
+
+statement ok
+create table tf_enter_last as select max(ts) as last_ts from tf_enter;
+
+sleep 3s
+
+# Rows entered the window...
+query B
+select (select max(ts) from tf_enter) > (select last_ts from tf_enter_last);
+----
+t
+
+# ... in the same way in both views. Rows the filter in place passed through without storing
+# them (below its watermark) are still in both.
+query I
+select count(*) from
+  (select k, v, ts, count(*) as n from tf_enter group by k, v, ts) x
+  full join (select k, v, ts, count(*) as n from tf_fresh_enter group by k, v, ts) y
+  on x.k = y.k and x.v = y.v and x.ts = y.ts and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from tf_enter_down x full join tf_fresh_enter_down y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.last_ts = y.last_ts
+where x.k is null or y.k is null;
+----
+0
+
+# Changes after the alteration: deletions of rows already in the window, insertions of rows
+# that enter at once and later.
+statement ok
+delete from tf_t where v = 7;
+
+statement ok
+insert into tf_t select x % 7, 100 + x % 50, now() + (x - 20) * interval '500 milliseconds'
+from generate_series(1, 40) t(x);
+
+sleep 2s
+
+query I
+select count(*) from
+  (select k, v, ts, count(*) as n from tf_enter group by k, v, ts) x
+  full join (select k, v, ts, count(*) as n from tf_fresh_enter group by k, v, ts) y
+  on x.k = y.k and x.v = y.v and x.ts = y.ts and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
+  full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
+  on x.k = y.k and x.v = y.v and x.ts = y.ts and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+######## A change above the temporal filter: the aggregation changes, the unchanged temporal
+######## filter and `Now` are rebuilt in the shadow.
+
+statement ok
+create materialized view tf_agg as
+select k, count(*) as n, sum(v) as s from tf_t where ts > now() - interval '6 seconds' group by k;
+
+statement ok
+create materialized view tf_agg_down as select sum(n) as n, sum(s) as s from tf_agg;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'tf_agg_down')" | LC_ALL=C sort > /tmp/rw_alter_in_place_tf_agg_down_before.txt
+
+statement ok
+alter materialized view tf_agg as
+select k, count(*) as n, sum(v) filter (where v > 20) as s from tf_t
+where ts > now() - interval '6 seconds' group by k;
+
+statement ok
+create materialized view tf_fresh_agg as
+select k, count(*) as n, sum(v) filter (where v > 20) as s from tf_t
+where ts > now() - interval '6 seconds' group by k;
+
+statement ok
+create materialized view tf_fresh_agg_down as select sum(n) as n, sum(s) as s from tf_fresh_agg;
+
+query I
+select count(*) from tf_agg x full join tf_fresh_agg y
+  on x.k = y.k and x.n = y.n and x.s is not distinct from y.s
+where x.k is null or y.k is null;
+----
+0
+
+query B
+select (select n from tf_agg_down) is not distinct from (select n from tf_fresh_agg_down)
+   and (select s from tf_agg_down) is not distinct from (select s from tf_fresh_agg_down);
+----
+t
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'tf_agg_down')" | LC_ALL=C sort | diff /tmp/rw_alter_in_place_tf_agg_down_before.txt -
+
+sleep 3s
+
+query I
+select count(*) from tf_agg x full join tf_fresh_agg y
+  on x.k = y.k and x.n = y.n and x.s is not distinct from y.s
+where x.k is null or y.k is null;
+----
+0
+
+query B
+select (select n from tf_agg_down) is not distinct from (select n from tf_fresh_agg_down)
+   and (select s from tf_agg_down) is not distinct from (select s from tf_fresh_agg_down);
+----
+t
+
+######## Still refused: emit on window close (event-time watermark), and now() generating a
+######## series.
+
+statement ok
+create table tf_w (k int, ts timestamptz, watermark for ts as ts - interval '5 seconds') append only;
+
+statement ok
+insert into tf_w select x % 3, now() - x * interval '1 second' from generate_series(1, 30) t(x);
+
+# `ALTER MATERIALIZED VIEW ... AS` does not accept `EMIT ON WINDOW CLOSE`: the emit-on-window-close
+# aggregation is reached through a simple view that the view reads.
+statement ok
+create view tf_wv as select k, ts from tf_w where k >= 0;
+
+statement ok
+create materialized view tf_eowc as
+select window_start, count(*) as n from tumble(tf_wv, ts, interval '10 seconds')
+group by window_start emit on window close;
+
+statement error (?s)watermark
+alter view tf_wv as select k, ts from tf_w where k > 0;
+
+query T
+select definition like '%k >= 0%' from rw_views where name = 'tf_wv';
+----
+t
+
+statement ok
+create materialized view tf_series as
+select count(*) as n, max(ts) as last_ts from generate_series('2024-01-01 00:00:00+00:00'::timestamptz, now(), interval '1 hour') as s(ts)
+where ts > '2024-01-02 00:00:00+00:00'::timestamptz;
+
+statement error would not see the same history
+alter materialized view tf_series as
+select count(*) as n, max(ts) as last_ts from generate_series('2024-01-01 00:00:00+00:00'::timestamptz, now(), interval '1 hour') as s(ts)
+where ts > '2024-01-03 00:00:00+00:00'::timestamptz;
+
+query T
+select definition like '%2024-01-02%' from rw_materialized_views where name = 'tf_series';
+----
+t
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+######## Cleanup.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+drop materialized view tf_series;
+
+statement ok
+drop materialized view tf_eowc;
+
+statement ok
+drop view tf_wv;
+
+statement ok
+drop table tf_w;
+
+statement ok
+drop materialized view tf_fresh_agg_down;
+
+statement ok
+drop materialized view tf_fresh_agg;
+
+statement ok
+drop materialized view tf_agg_down;
+
+statement ok
+drop materialized view tf_agg;
+
+statement ok
+drop materialized view tf_fresh_enter_down;
+
+statement ok
+drop materialized view tf_fresh_enter;
+
+statement ok
+drop materialized view tf_enter_down;
+
+statement ok
+drop materialized view tf_enter;
+
+statement ok
+drop table tf_enter_last;
+
+statement ok
+drop materialized view tf_fresh_leave_down;
+
+statement ok
+drop materialized view tf_fresh_leave;
+
+statement ok
+drop materialized view tf_leave_down;
+
+statement ok
+drop materialized view tf_leave;
+
+statement ok
+drop table tf_leave_first;
+
+statement ok
+drop table tf_t;
