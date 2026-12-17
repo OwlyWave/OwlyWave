@@ -55,8 +55,8 @@ use risingwave_common::catalog::FragmentTypeMask;
 use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{
-    AlterPlanDiff, PlanGraph, ShadowOptions, SwitchPlan, cross_db_downstream_refusal,
-    downstream_refusal, sinks_held_until_committed,
+    AlterPlanDiff, PlanGraph, RebuiltConsumer, ShadowOptions, SwitchPlan,
+    cross_db_downstream_refusal, downstream_refusal, sinks_held_until_committed,
 };
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::{JobStatus, ObjectId, TableId};
@@ -70,11 +70,12 @@ use thiserror_ext::AsReport;
 
 use super::{DdlController, DropMode};
 use crate::barrier::{
-    AlterInPlaceRebuiltConsumer, AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep, Command,
+    AlterInPlaceCutSwitch, AlterInPlaceRebuiltConsumer, AlterInPlaceSwitchPlan,
+    AlterInPlaceSwitchStep, Command,
 };
 use crate::controller::alter_in_place::{
-    AlterInPlaceCatalogSwitch, SHADOW_NAME_SUFFIX, commit_alter_in_place_switch,
-    test_hide_staging_table,
+    AlterInPlaceCatalogCut, AlterInPlaceCatalogSwitch, SHADOW_NAME_SUFFIX,
+    commit_alter_in_place_switch, test_hide_staging_table,
 };
 use crate::controller::id::IdCategory;
 use crate::manager::{IGNORED_NOTIFICATION_VERSION, NotificationVersion};
@@ -288,7 +289,9 @@ impl DdlController {
             AlterPlanDiff::check_switch(&view_info, fragment_graph, &options).map_err(refused)?;
         self.check_alter_in_place_switch_targets(&plan, &view_in_place)
             .await?;
-        self.alter_in_place_rebuilt_consumer(&plan).await?;
+        for rebuilt in plan.rebuilt_consumers() {
+            self.alter_in_place_rebuilt_consumer(rebuilt).await?;
+        }
         tracing::info!(
             view = %view_in_place.name,
             "dry run of the switch-over of an in-place alteration accepted:\n{}",
@@ -313,9 +316,10 @@ impl DdlController {
         // The table of the view stays where it is: in a kept fragment, or in the rebuilt
         // fragment, which keeps its id and its state tables.
         let view_table_fragment = view_in_place.fragment_id.as_raw_id();
-        let rebuilt_fragment = plan.rebuilt_consumer.as_ref().map(|r| r.fragment_id);
         if !plan.kept_fragments.contains(&view_table_fragment)
-            && rebuilt_fragment != Some(view_table_fragment)
+            && !plan
+                .rebuilt_consumers()
+                .any(|r| r.fragment_id == view_table_fragment)
         {
             return Err(refused(
                 "the fragment of the table of the view is recomputed: not supported yet",
@@ -324,12 +328,22 @@ impl DdlController {
 
         // Every fragment that receives the diff must absorb it in one epoch (section 7.3 of the
         // design and audit of section 14.5).
-        let downstream = catalog
-            .alter_in_place_downstream_fragments(plan.consumer_fragment.into())
-            .await?;
+        // The fragments downstream of every consumer, each once.
+        let mut downstream = vec![];
+        let mut seen = HashSet::new();
+        for consumer in plan.consumer_fragments() {
+            for fragment in catalog
+                .alter_in_place_downstream_fragments(consumer.into())
+                .await?
+            {
+                if seen.insert(fragment.fragment_id) {
+                    downstream.push(fragment);
+                }
+            }
+        }
         tracing::info!(
             view = %view_in_place.name,
-            consumer = plan.consumer_fragment,
+            consumers = ?plan.consumer_fragments(),
             downstream = ?downstream
                 .iter()
                 .map(|f| (f.fragment_id, f.job_id, f.status, f.through_cross_db))
@@ -340,9 +354,12 @@ impl DdlController {
         for fragment in &downstream {
             let (fragment_id, job_id) = (fragment.fragment_id, fragment.job_id);
             // A rebuilt consumer is checked with its new node: the subtree below the cut goes.
-            let node = match &plan.rebuilt_consumer {
-                Some(rebuilt) if rebuilt.fragment_id == fragment_id.as_raw_id() => &rebuilt.node,
-                _ => &fragment.node,
+            let node = match plan
+                .rebuilt_consumers()
+                .find(|rebuilt| rebuilt.fragment_id == fragment_id.as_raw_id())
+            {
+                Some(rebuilt) => &rebuilt.node,
+                None => &fragment.node,
             };
             // A job of another database reads the table of the view, or of a job downstream,
             // through its change log: it receives the diff after the switch epoch is committed,
@@ -384,13 +401,10 @@ impl DdlController {
     /// plan.
     async fn alter_in_place_rebuilt_consumer(
         &self,
-        plan: &SwitchPlan,
-    ) -> MetaResult<Option<AlterInPlaceRebuiltConsumer>> {
+        rebuilt: &RebuiltConsumer,
+    ) -> MetaResult<AlterInPlaceRebuiltConsumer> {
         let catalog = &self.metadata_manager.catalog_controller;
         let fragments = |ids: &[u32]| ids.iter().copied().map(FragmentId::from).collect();
-        let Some(rebuilt) = &plan.rebuilt_consumer else {
-            return Ok(None);
-        };
         let consumer = FragmentId::from(rebuilt.fragment_id);
         let downstream_relations = catalog
             .get_fragment_downstream_relations(vec![consumer])
@@ -421,7 +435,7 @@ impl DdlController {
                 rebuilt.upstream_fragments
             )));
         }
-        Ok(Some(AlterInPlaceRebuiltConsumer {
+        Ok(AlterInPlaceRebuiltConsumer {
             node: rebuilt.node.clone(),
             fragment_type_mask: FragmentTypeMask::from(rebuilt.fragment_type_mask),
             state_table_ids: rebuilt
@@ -432,7 +446,7 @@ impl DdlController {
                 .collect(),
             upstream_relations,
             downstream_relations,
-        }))
+        })
     }
 
     /// Switches the materialized view `view` (its new catalog, as planned for the new
@@ -574,8 +588,8 @@ impl DdlController {
                 test_failure,
             )
             .await?;
-        let staging_fragment = catalog_switch.staging_fragment;
-        let producer_fragment = catalog_switch.producer_fragment;
+        let staging_fragment = catalog_switch.staging_fragment();
+        let producer_fragment = catalog_switch.producer_fragment();
         let database_id = catalog.get_object_database_id(view_job_id).await?;
         catalog.begin_alter_in_place_switch(&catalog_switch).await?;
         if test_failure == TestFailure::HangBeforeInstall {
@@ -790,11 +804,6 @@ impl DdlController {
             );
         }
 
-        let reconcile_fragment = FragmentId::from(
-            self.env
-                .id_gen_manager()
-                .generate::<{ IdCategory::Fragment }>() as u32,
-        );
         let ctx = view_info
             .ctx
             .as_ref()
@@ -803,29 +812,64 @@ impl DdlController {
         let fragment = |id: u32| FragmentId::from(id);
         let fragments = |ids: &[u32]| ids.iter().copied().map(FragmentId::from).collect();
 
-        // A rebuilt consumer keeps its edges with the kept fragments around it.
-        let rebuilt_consumer = self.alter_in_place_rebuilt_consumer(&plan).await?;
+        // One reconcile fragment per high cut. A rebuilt consumer keeps its edges with the kept
+        // fragments around it.
+        let mut cuts = Vec::with_capacity(plan.cuts.len());
+        let mut catalog_cuts = Vec::with_capacity(plan.cuts.len());
+        for cut in &plan.cuts {
+            let reconcile_fragment = FragmentId::from(
+                self.env
+                    .id_gen_manager()
+                    .generate::<{ IdCategory::Fragment }>() as u32,
+            );
+            let rebuilt_consumer = match &cut.rebuilt_consumer {
+                Some(rebuilt) => Some(self.alter_in_place_rebuilt_consumer(rebuilt).await?),
+                None => None,
+            };
+            cuts.push(AlterInPlaceCutSwitch {
+                staging_fragment: fragment(cut.staging_fragment),
+                producer_fragment: fragment(cut.producer_fragment),
+                consumer_fragment: fragment(cut.consumer_fragment),
+                old_producer_fragment: cut.old_producer_fragment.map(fragment),
+                rebuilt_consumer,
+                reconcile_fragment,
+                reconcile_node: cut.reconcile_node.clone(),
+                staging_strategy: cut.staging_strategy.clone(),
+                high_cut_strategy: cut.high_cut_strategy.clone(),
+            });
+            catalog_cuts.push(AlterInPlaceCatalogCut {
+                staging_fragment: fragment(cut.staging_fragment),
+                producer_fragment: fragment(cut.producer_fragment),
+                consumer_fragment: fragment(cut.consumer_fragment),
+                old_producer_fragment: cut.old_producer_fragment.map(fragment),
+                rebuilt_consumer: cut.rebuilt_consumer.as_ref().map(|rebuilt| {
+                    (
+                        rebuilt.node.clone(),
+                        rebuilt
+                            .state_table_ids
+                            .iter()
+                            .copied()
+                            .map(TableId::from)
+                            .collect(),
+                        rebuilt.fragment_type_mask as i32,
+                        fragments(&rebuilt.removed_upstream_fragments),
+                    )
+                }),
+                high_cut_strategy: cut.high_cut_strategy.clone(),
+            });
+        }
         let switch = AlterInPlaceSwitchPlan {
             view_job_id,
             shadow_job_id,
             replaced_fragments: fragments(&plan.replaced_fragments),
             adopted_fragments: fragments(&plan.adopted_fragments),
-            staging_fragment: fragment(plan.staging_fragment),
-            producer_fragment: fragment(plan.producer_fragment),
-            consumer_fragment: fragment(plan.consumer_fragment),
-            old_producer_fragment: plan.old_producer_fragment.map(fragment),
-            rebuilt_consumer,
-            reconcile_fragment,
-            reconcile_node: plan.reconcile_node.clone(),
-            staging_strategy: plan.staging_strategy.clone(),
-            high_cut_strategy: plan.high_cut_strategy.clone(),
+            cuts,
             ctx,
             fail_finish_for_test: test_failure == TestFailure::BetweenBarriers,
             held_sinks,
         };
 
         // The catalog commit, persisted as an intent before the first barrier.
-        let staging_fragment = fragment(plan.staging_fragment);
         let catalog_switch = AlterInPlaceCatalogSwitch {
             view_job_id,
             shadow_job_id,
@@ -839,30 +883,13 @@ impl DdlController {
                 .map(TableId::from)
                 .collect(),
             replaced_fragments: fragments(&plan.replaced_fragments),
-            staging_fragment,
             dropped_table_ids: plan
                 .dropped_state_table_ids
                 .iter()
                 .copied()
                 .map(TableId::from)
                 .collect(),
-            producer_fragment: fragment(plan.producer_fragment),
-            consumer_fragment: fragment(plan.consumer_fragment),
-            old_producer_fragment: plan.old_producer_fragment.map(fragment),
-            rebuilt_consumer: plan.rebuilt_consumer.as_ref().map(|rebuilt| {
-                (
-                    rebuilt.node.clone(),
-                    rebuilt
-                        .state_table_ids
-                        .iter()
-                        .copied()
-                        .map(TableId::from)
-                        .collect(),
-                    rebuilt.fragment_type_mask as i32,
-                    fragments(&rebuilt.removed_upstream_fragments),
-                )
-            }),
-            high_cut_strategy: plan.high_cut_strategy.clone(),
+            cuts: catalog_cuts,
             view_update: None,
         };
         Ok(PlannedSwitch {
@@ -873,7 +900,7 @@ impl DdlController {
     }
 
     /// The outcome of a switch-over resolved by a recovery: success if it was rolled forward
-    /// (the view adopted the producer of the high cut), an error if it was rolled back. Waits for the recovery to
+    /// (the view adopted the producer of the first high cut), an error if it was rolled back. Waits for the recovery to
     /// remove the intent; `recover` asks for a recovery at once, otherwise one is only asked for
     /// if the intent is still there after [`RECOVERY_WAIT`].
     pub(super) async fn alter_in_place_switch_outcome(

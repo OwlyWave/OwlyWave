@@ -1,0 +1,485 @@
+# In-place alterations whose recomputed zone has several high cuts (`alter_in_place`,
+# docs/fork/alter-view-in-place.md, section 14.3.3, "Plusieurs coupes hautes"): the shadow writes
+# one staging table per high cut, and every high cut gets its own reconciliation, all switched by
+# the same two barriers and the same catalog commit.
+#
+# Two shapes:
+#
+# - both sides of a join filtered, both filters changed: two high cuts into the same kept join;
+# - a filtered subquery read by two joins (a CTE read twice), its filter changed: two high cuts
+#   from the same recomputed producer into two kept joins.
+#
+# Acceptance criterion: after each alteration, and after more writes, every view holds what
+# dropping and recreating it with the definition in force would give, multiplicities included;
+# the kept fragments and the downstream jobs do not restart; a crash between the two barriers
+# rolls every high cut back, a crash before the catalog commit rolls every high cut forward.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table mc_t1 (k int, a int);
+
+statement ok
+create table mc_t2 (k int, b int);
+
+statement ok
+create table mc_t3 (k int, c int);
+
+statement ok
+insert into mc_t1 select x % 20, x from generate_series(1, 400) t(x);
+
+statement ok
+insert into mc_t2 select x % 20, x from generate_series(1, 400) t(x);
+
+statement ok
+insert into mc_t3 select x % 20, x from generate_series(1, 400) t(x);
+
+######## 1. Both sides of a join filtered: two high cuts into the same kept join.
+
+statement ok
+create materialized view mc_join as
+select l.k, l.a, r.b from (select k, a from mc_t1 where a > 100) l
+join (select k, b from mc_t2 where b > 100) r on l.k = r.k;
+
+statement ok
+create materialized view mc_join_down as select k, count(*) as n, sum(a + b) as s from mc_join group by k;
+
+# The view recreated with the old definition, for the rollback below.
+statement ok
+create materialized view mc_old_join as
+select l.k, l.a, r.b from (select k, a from mc_t1 where a > 100) l
+join (select k, b from mc_t2 where b > 100) r on l.k = r.k;
+
+statement ok
+create materialized view mc_old_join_down as select k, count(*) as n, sum(a + b) as s from mc_old_join group by k;
+
+statement ok
+set alter_in_place = true;
+
+# 1a. The barrier that ends the switch-over fails after the one that starts it: both high cuts
+# are rolled back, the view and its downstream keep the old definition.
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
+alter materialized view mc_join as
+select l.k, l.a, r.b from (select k, a from mc_t1 where a > 200) l
+join (select k, b from mc_t2 where b > 300) r on l.k = r.k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+# The rollback recovers the database after the error is returned: wait until it accepts DDL.
+system ok
+timeout 120 bash -c 'until psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -q -v ON_ERROR_STOP=1 -c "drop table if exists mc_ddl_probe" -c "create table mc_ddl_probe (x int)" -c "drop table mc_ddl_probe" >/dev/null 2>&1; do sleep 1; done'
+
+query TT
+show create materialized view mc_join;
+----
+public.mc_join CREATE MATERIALIZED VIEW mc_join AS SELECT l.k, l.a, r.b FROM (SELECT k, a FROM mc_t1 WHERE a > 100) AS l JOIN (SELECT k, b FROM mc_t2 WHERE b > 100) AS r ON l.k = r.k
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+insert into mc_t1 select x % 20, x from generate_series(401, 450) t(x);
+
+statement ok
+delete from mc_t2 where b between 150 and 170;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_join group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_old_join group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_join_down x full join mc_old_join_down y on x.k = y.k and x.n = y.n and x.s = y.s
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view mc_old_join_down;
+
+statement ok
+drop materialized view mc_old_join;
+
+# 1b. The alteration goes through. The actors in place, to check that the kept ones did not
+# restart.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_join')" | LC_ALL=C sort > /tmp/rw_alter_in_place_mc_join_before.txt
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_join_down')" | LC_ALL=C sort > /tmp/rw_alter_in_place_mc_down_before.txt
+
+statement ok
+alter materialized view mc_join as
+select l.k, l.a, r.b from (select k, a from mc_t1 where a > 200) l
+join (select k, b from mc_t2 where b > 300) r on l.k = r.k;
+
+query TT
+show create materialized view mc_join;
+----
+public.mc_join CREATE MATERIALIZED VIEW mc_join AS SELECT l.k, l.a, r.b FROM (SELECT k, a FROM mc_t1 WHERE a > 200) AS l JOIN (SELECT k, b FROM mc_t2 WHERE b > 300) AS r ON l.k = r.k
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# The downstream job did not restart.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_join_down')" | LC_ALL=C sort | diff /tmp/rw_alter_in_place_mc_down_before.txt -
+
+# The view has as many fragments as before; the two filter fragments are replaced, the fragments
+# of the join and of the materialize keep their actors.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_join')" | LC_ALL=C sort > /tmp/rw_alter_in_place_mc_join_after.txt
+
+skipif madsim
+system ok
+cut -d' ' -f2 /tmp/rw_alter_in_place_mc_join_before.txt | sort -u | wc -l
+----
+4
+
+
+skipif madsim
+system ok
+cut -d' ' -f2 /tmp/rw_alter_in_place_mc_join_after.txt | sort -u | wc -l
+----
+4
+
+
+skipif madsim
+system ok
+LC_ALL=C comm -12 /tmp/rw_alter_in_place_mc_join_before.txt /tmp/rw_alter_in_place_mc_join_after.txt | cut -d' ' -f2 | sort -u | wc -l
+----
+2
+
+
+# Every actor of the kept fragment is still there.
+skipif madsim
+system ok
+cd /tmp && cut -d' ' -f2 rw_alter_in_place_mc_join_before.txt | LC_ALL=C sort -u > rw_alter_in_place_mc_f_before.txt && cut -d' ' -f2 rw_alter_in_place_mc_join_after.txt | LC_ALL=C sort -u > rw_alter_in_place_mc_f_after.txt && LC_ALL=C comm -12 rw_alter_in_place_mc_f_before.txt rw_alter_in_place_mc_f_after.txt > rw_alter_in_place_mc_kept.txt && awk 'NR==FNR{k[$1];next} ($2 in k)' rw_alter_in_place_mc_kept.txt rw_alter_in_place_mc_join_before.txt > rw_alter_in_place_mc_kept_before.txt && awk 'NR==FNR{k[$1];next} ($2 in k)' rw_alter_in_place_mc_kept.txt rw_alter_in_place_mc_join_after.txt | diff rw_alter_in_place_mc_kept_before.txt -
+
+# Same contents as the view recreated with the new definition.
+statement ok
+create materialized view mc_fresh_join as
+select l.k, l.a, r.b from (select k, a from mc_t1 where a > 200) l
+join (select k, b from mc_t2 where b > 300) r on l.k = r.k;
+
+statement ok
+create materialized view mc_fresh_join_down as select k, count(*) as n, sum(a + b) as s from mc_fresh_join group by k;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_join group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_fresh_join group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_join_down x full join mc_fresh_join_down y on x.k = y.k and x.n = y.n and x.s = y.s
+where x.k is null or y.k is null;
+----
+0
+
+query B
+select (select count(*) from mc_join) > 0;
+----
+t
+
+# More writes on both sides, through the adopted producers.
+statement ok
+insert into mc_t1 select x % 20, x from generate_series(451, 600) t(x);
+
+statement ok
+insert into mc_t2 select x % 20, x from generate_series(401, 550) t(x);
+
+statement ok
+delete from mc_t1 where a between 250 and 280;
+
+statement ok
+update mc_t2 set b = b + 1000 where b between 350 and 360;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_join group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_fresh_join group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_join_down x full join mc_fresh_join_down y on x.k = y.k and x.n = y.n and x.s = y.s
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view mc_fresh_join_down;
+
+statement ok
+drop materialized view mc_fresh_join;
+
+# 1c. A second alteration of both sides, from the switched view.
+statement ok
+alter materialized view mc_join as
+select l.k, l.a, r.b from (select k, a from mc_t1 where a > 50) l
+join (select k, b from mc_t2 where b > 250) r on l.k = r.k;
+
+statement ok
+create materialized view mc_fresh_join as
+select l.k, l.a, r.b from (select k, a from mc_t1 where a > 50) l
+join (select k, b from mc_t2 where b > 250) r on l.k = r.k;
+
+statement ok
+create materialized view mc_fresh_join_down as select k, count(*) as n, sum(a + b) as s from mc_fresh_join group by k;
+
+statement ok
+insert into mc_t2 select x % 20, x from generate_series(551, 600) t(x);
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_join group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_fresh_join group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_join_down x full join mc_fresh_join_down y on x.k = y.k and x.n = y.n and x.s = y.s
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view mc_fresh_join_down;
+
+statement ok
+drop materialized view mc_fresh_join;
+
+statement ok
+drop materialized view mc_join_down;
+
+statement ok
+drop materialized view mc_join;
+
+######## 2. A filtered subquery read by two joins: two high cuts from one producer into two kept
+######## joins.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view mc_cte as
+with f as (select k, a from mc_t1 where a > 100)
+select x.k, x.b, y.c from
+  (select f.k, f.a, mc_t2.b from f join mc_t2 on f.k = mc_t2.k) x
+  join (select f.k, f.a, mc_t3.c from f join mc_t3 on f.k = mc_t3.k) y on x.b = y.c;
+
+statement ok
+create materialized view mc_cte_down as select k, count(*) as n, sum(b) as s from mc_cte group by k;
+
+statement ok
+set alter_in_place = true;
+
+# 2a. Both barriers are committed, then a crash before the catalog commit: the recovery rolls
+# every high cut forward.
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement ok
+alter materialized view mc_cte as
+with f as (select k, a from mc_t1 where a > 300)
+select x.k, x.b, y.c from
+  (select f.k, f.a, mc_t2.b from f join mc_t2 on f.k = mc_t2.k) x
+  join (select f.k, f.a, mc_t3.c from f join mc_t3 on f.k = mc_t3.k) y on x.b = y.c;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+system ok
+timeout 120 bash -c 'until psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -q -v ON_ERROR_STOP=1 -c "drop table if exists mc_ddl_probe" -c "create table mc_ddl_probe (x int)" -c "drop table mc_ddl_probe" >/dev/null 2>&1; do sleep 1; done'
+
+query TT
+show create materialized view mc_cte;
+----
+public.mc_cte CREATE MATERIALIZED VIEW mc_cte AS WITH f AS (SELECT k, a FROM mc_t1 WHERE a > 300) SELECT x.k, x.b, y.c FROM (SELECT f.k, f.a, mc_t2.b FROM f JOIN mc_t2 ON f.k = mc_t2.k) AS x JOIN (SELECT f.k, f.a, mc_t3.c FROM f JOIN mc_t3 ON f.k = mc_t3.k) AS y ON x.b = y.c
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view mc_fresh_cte as
+with f as (select k, a from mc_t1 where a > 300)
+select x.k, x.b, y.c from
+  (select f.k, f.a, mc_t2.b from f join mc_t2 on f.k = mc_t2.k) x
+  join (select f.k, f.a, mc_t3.c from f join mc_t3 on f.k = mc_t3.k) y on x.b = y.c;
+
+statement ok
+create materialized view mc_fresh_cte_down as select k, count(*) as n, sum(b) as s from mc_fresh_cte group by k;
+
+statement ok
+set alter_in_place = true;
+
+query I
+select count(*) from
+  (select k, b, c, count(*) as n from mc_cte group by k, b, c) x
+  full join (select k, b, c, count(*) as n from mc_fresh_cte group by k, b, c) y
+  on x.k = y.k and x.b = y.b and x.c = y.c and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_cte_down x full join mc_fresh_cte_down y on x.k = y.k and x.n = y.n and x.s = y.s
+where x.k is null or y.k is null;
+----
+0
+
+query B
+select (select count(*) from mc_cte) > 0;
+----
+t
+
+statement ok
+insert into mc_t1 select x % 20, x from generate_series(601, 700) t(x);
+
+statement ok
+delete from mc_t1 where a between 320 and 340;
+
+statement ok
+insert into mc_t3 select x % 20, x from generate_series(401, 500) t(x);
+
+query I
+select count(*) from
+  (select k, b, c, count(*) as n from mc_cte group by k, b, c) x
+  full join (select k, b, c, count(*) as n from mc_fresh_cte group by k, b, c) y
+  on x.k = y.k and x.b = y.b and x.c = y.c and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_cte_down x full join mc_fresh_cte_down y on x.k = y.k and x.n = y.n and x.s = y.s
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view mc_fresh_cte_down;
+
+statement ok
+drop materialized view mc_fresh_cte;
+
+# 2b. A second alteration, without failure: only the fragment of the shared filter and the two
+# fragments that forward it to the joins are replaced; the joins, the scans and the downstream
+# job keep their actors.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_cte')" | LC_ALL=C sort > /tmp/rw_alter_in_place_mc_cte_before.txt
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_cte_down')" | LC_ALL=C sort > /tmp/rw_alter_in_place_mc_cte_down_before.txt
+
+statement ok
+alter materialized view mc_cte as
+with f as (select k, a from mc_t1 where a > 150)
+select x.k, x.b, y.c from
+  (select f.k, f.a, mc_t2.b from f join mc_t2 on f.k = mc_t2.k) x
+  join (select f.k, f.a, mc_t3.c from f join mc_t3 on f.k = mc_t3.k) y on x.b = y.c;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_cte_down')" | LC_ALL=C sort | diff /tmp/rw_alter_in_place_mc_cte_down_before.txt -
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_cte')" | LC_ALL=C sort > /tmp/rw_alter_in_place_mc_cte_after.txt
+
+# Three fragments replaced (the shared filter and its two forwarders), all the others kept with
+# the same actors.
+skipif madsim
+system ok
+cd /tmp && b=$(cut -d' ' -f2 rw_alter_in_place_mc_cte_before.txt | sort -u | wc -l) && a=$(cut -d' ' -f2 rw_alter_in_place_mc_cte_after.txt | sort -u | wc -l) && k=$(LC_ALL=C comm -12 rw_alter_in_place_mc_cte_before.txt rw_alter_in_place_mc_cte_after.txt | cut -d' ' -f2 | sort -u | wc -l) && echo "$((b - a)) $((b - k))"
+----
+0 3
+
+
+skipif madsim
+system ok
+cd /tmp && cut -d' ' -f2 rw_alter_in_place_mc_cte_before.txt | LC_ALL=C sort -u > rw_alter_in_place_mc_cte_f_before.txt && cut -d' ' -f2 rw_alter_in_place_mc_cte_after.txt | LC_ALL=C sort -u > rw_alter_in_place_mc_cte_f_after.txt && LC_ALL=C comm -12 rw_alter_in_place_mc_cte_f_before.txt rw_alter_in_place_mc_cte_f_after.txt > rw_alter_in_place_mc_cte_kept.txt && awk 'NR==FNR{k[$1];next} ($2 in k)' rw_alter_in_place_mc_cte_kept.txt rw_alter_in_place_mc_cte_before.txt > rw_alter_in_place_mc_cte_kept_before.txt && awk 'NR==FNR{k[$1];next} ($2 in k)' rw_alter_in_place_mc_cte_kept.txt rw_alter_in_place_mc_cte_after.txt | diff rw_alter_in_place_mc_cte_kept_before.txt -
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view mc_fresh_cte as
+with f as (select k, a from mc_t1 where a > 150)
+select x.k, x.b, y.c from
+  (select f.k, f.a, mc_t2.b from f join mc_t2 on f.k = mc_t2.k) x
+  join (select f.k, f.a, mc_t3.c from f join mc_t3 on f.k = mc_t3.k) y on x.b = y.c;
+
+statement ok
+create materialized view mc_fresh_cte_down as select k, count(*) as n, sum(b) as s from mc_fresh_cte group by k;
+
+statement ok
+insert into mc_t2 select x % 20, x from generate_series(601, 650) t(x);
+
+statement ok
+delete from mc_t1 where a between 160 and 170;
+
+query I
+select count(*) from
+  (select k, b, c, count(*) as n from mc_cte group by k, b, c) x
+  full join (select k, b, c, count(*) as n from mc_fresh_cte group by k, b, c) y
+  on x.k = y.k and x.b = y.b and x.c = y.c and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_cte_down x full join mc_fresh_cte_down y on x.k = y.k and x.n = y.n and x.s = y.s
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view mc_fresh_cte_down;
+
+statement ok
+drop materialized view mc_fresh_cte;
+
+statement ok
+drop materialized view mc_cte_down;
+
+statement ok
+drop materialized view mc_cte;
+
+statement ok
+drop table mc_t1;
+
+statement ok
+drop table mc_t2;
+
+statement ok
+drop table mc_t3;

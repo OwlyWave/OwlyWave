@@ -39,7 +39,9 @@ use risingwave_pb::meta::subscribe_response::{
     Info as NotificationInfo, Operation as NotificationOperation,
 };
 use risingwave_pb::meta::{PbObject, PbObjectGroup};
-use risingwave_pb::stream_plan::alter_in_place_switch_intent::PbRebuiltConsumer;
+use risingwave_pb::stream_plan::alter_in_place_switch_intent::{
+    Cut as PbIntentCut, PbRebuiltConsumer,
+};
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_pb::stream_plan::{
     PbAlterInPlaceSwitchIntent, PbAlterInPlaceViewUpdate, PbDispatchStrategy, PbStreamNode,
@@ -68,6 +70,83 @@ use crate::{MetaError, MetaResult};
 /// Suffix of the name of the shadow job (`SHADOW_NAME_SUFFIX` in the frontend).
 pub const SHADOW_NAME_SUFFIX: &str = "__alter_in_place_shadow";
 
+/// The catalog changes of one high cut of a switch-over.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceCatalogCut {
+    /// The staging fragment of the high cut, dropped with the shadow job.
+    pub staging_fragment: FragmentId,
+    pub producer_fragment: FragmentId,
+    pub consumer_fragment: FragmentId,
+    /// The replaced fragment that fed a kept consumer, whose `Merge` is rewritten.
+    pub old_producer_fragment: Option<FragmentId>,
+    /// A rebuilt consumer: its new node, state tables, fragment type mask, and the fragments
+    /// whose edges to it are removed (they only fed the subtree below the cut).
+    pub rebuilt_consumer: Option<(PbStreamNode, Vec<TableId>, i32, Vec<FragmentId>)>,
+    /// Edge from the producer to the consumer.
+    pub high_cut_strategy: PbDispatchStrategy,
+}
+
+impl AlterInPlaceCatalogCut {
+    fn rebuilt_to_intent(&self) -> Option<PbRebuiltConsumer> {
+        self.rebuilt_consumer.as_ref().map(
+            |(node, state_table_ids, fragment_type_mask, removed_upstreams)| PbRebuiltConsumer {
+                node: prost::Message::encode_to_vec(node),
+                state_table_ids: state_table_ids.iter().map(|id| id.as_raw_id()).collect(),
+                fragment_type_mask: *fragment_type_mask as u32,
+                removed_upstream_fragments: removed_upstreams
+                    .iter()
+                    .map(|id| id.as_raw_id())
+                    .collect(),
+            },
+        )
+    }
+
+    fn from_intent_parts(
+        staging_fragment: u32,
+        producer_fragment: u32,
+        consumer_fragment: u32,
+        old_producer_fragment: Option<u32>,
+        rebuilt_consumer: Option<&PbRebuiltConsumer>,
+        high_cut_strategy: Option<&PbDispatchStrategy>,
+    ) -> MetaResult<Self> {
+        let rebuilt_consumer = match rebuilt_consumer {
+            None => None,
+            Some(rebuilt) => Some((
+                <PbStreamNode as prost::Message>::decode(rebuilt.node.as_slice()).map_err(|e| {
+                    MetaError::from(anyhow::anyhow!(
+                        "cannot decode the node of the rebuilt consumer of a switch-over: {e}"
+                    ))
+                })?,
+                rebuilt
+                    .state_table_ids
+                    .iter()
+                    .copied()
+                    .map(TableId::from)
+                    .collect(),
+                rebuilt.fragment_type_mask as i32,
+                rebuilt
+                    .removed_upstream_fragments
+                    .iter()
+                    .copied()
+                    .map(FragmentId::from)
+                    .collect(),
+            )),
+        };
+        Ok(Self {
+            staging_fragment: FragmentId::from(staging_fragment),
+            producer_fragment: FragmentId::from(producer_fragment),
+            consumer_fragment: FragmentId::from(consumer_fragment),
+            old_producer_fragment: old_producer_fragment.map(FragmentId::from),
+            rebuilt_consumer,
+            high_cut_strategy: high_cut_strategy.cloned().ok_or_else(|| {
+                MetaError::from(anyhow::anyhow!(
+                    "the intent of a switch-over has no high cut strategy"
+                ))
+            })?,
+        })
+    }
+}
+
 /// What the catalog commit of a switch-over changes.
 #[derive(Debug, Clone)]
 pub struct AlterInPlaceCatalogSwitch {
@@ -80,24 +159,27 @@ pub struct AlterInPlaceCatalogSwitch {
     pub adopted_fragments: Vec<FragmentId>,
     pub adopted_table_ids: Vec<TableId>,
     pub replaced_fragments: Vec<FragmentId>,
-    pub staging_fragment: FragmentId,
-    /// Internal tables of the replaced fragments, and the staging table.
+    /// Internal tables of the replaced fragments, and the staging tables.
     pub dropped_table_ids: Vec<TableId>,
-    pub producer_fragment: FragmentId,
-    pub consumer_fragment: FragmentId,
-    /// The replaced fragment that fed a kept consumer, whose `Merge` is rewritten.
-    pub old_producer_fragment: Option<FragmentId>,
-    /// A rebuilt consumer: its new node, state tables, fragment type mask, and the fragments
-    /// whose edges to it are removed (they only fed the subtree below the cut).
-    pub rebuilt_consumer: Option<(PbStreamNode, Vec<TableId>, i32, Vec<FragmentId>)>,
-    /// Edge from the producer to the consumer.
-    pub high_cut_strategy: PbDispatchStrategy,
+    /// The high cuts, never empty. The staging fragment of the first one holds the table of the
+    /// shadow job, and the intent.
+    pub cuts: Vec<AlterInPlaceCatalogCut>,
     /// The catalog changes of the simple view of an `ALTER VIEW`, committed with this
     /// switch-over (set on one switch-over of the statement).
     pub view_update: Option<PbAlterInPlaceViewUpdate>,
 }
 
 impl AlterInPlaceCatalogSwitch {
+    /// The staging fragment of the first high cut, which holds the intent.
+    pub fn staging_fragment(&self) -> FragmentId {
+        self.cuts[0].staging_fragment
+    }
+
+    /// The producer of the first high cut, adopted by the view once rolled forward.
+    pub fn producer_fragment(&self) -> FragmentId {
+        self.cuts[0].producer_fragment
+    }
+
     /// The intent persisted on the staging fragment before the first barrier.
     pub fn to_intent(&self) -> PbAlterInPlaceSwitchIntent {
         let raw_fragments =
@@ -106,6 +188,7 @@ impl AlterInPlaceCatalogSwitch {
         let mut dependencies: Vec<u32> =
             self.dependencies.iter().map(|id| id.as_raw_id()).collect();
         dependencies.sort_unstable();
+        let first = &self.cuts[0];
         PbAlterInPlaceSwitchIntent {
             view_job_id: self.view_job_id.as_raw_id(),
             definition: self.definition.clone(),
@@ -113,23 +196,25 @@ impl AlterInPlaceCatalogSwitch {
             adopted_fragments: raw_fragments(&self.adopted_fragments),
             adopted_table_ids: raw_tables(&self.adopted_table_ids),
             replaced_fragments: raw_fragments(&self.replaced_fragments),
-            staging_fragment: self.staging_fragment.as_raw_id(),
+            staging_fragment: first.staging_fragment.as_raw_id(),
             dropped_table_ids: raw_tables(&self.dropped_table_ids),
-            producer_fragment: self.producer_fragment.as_raw_id(),
-            consumer_fragment: self.consumer_fragment.as_raw_id(),
-            old_producer_fragment: self.old_producer_fragment.map(|id| id.as_raw_id()),
-            rebuilt_consumer: self.rebuilt_consumer.as_ref().map(
-                |(node, state_table_ids, fragment_type_mask, removed_upstreams)| {
-                    PbRebuiltConsumer {
-                        node: prost::Message::encode_to_vec(node),
-                        state_table_ids: raw_tables(state_table_ids),
-                        fragment_type_mask: *fragment_type_mask as u32,
-                        removed_upstream_fragments: raw_fragments(removed_upstreams),
-                    }
-                },
-            ),
-            high_cut_strategy: Some(self.high_cut_strategy.clone()),
+            producer_fragment: first.producer_fragment.as_raw_id(),
+            consumer_fragment: first.consumer_fragment.as_raw_id(),
+            old_producer_fragment: first.old_producer_fragment.map(|id| id.as_raw_id()),
+            rebuilt_consumer: first.rebuilt_to_intent(),
+            high_cut_strategy: Some(first.high_cut_strategy.clone()),
             view_update: self.view_update.clone(),
+            extra_cuts: self.cuts[1..]
+                .iter()
+                .map(|cut| PbIntentCut {
+                    staging_fragment: cut.staging_fragment.as_raw_id(),
+                    producer_fragment: cut.producer_fragment.as_raw_id(),
+                    consumer_fragment: cut.consumer_fragment.as_raw_id(),
+                    old_producer_fragment: cut.old_producer_fragment.map(|id| id.as_raw_id()),
+                    rebuilt_consumer: cut.rebuilt_to_intent(),
+                    high_cut_strategy: Some(cut.high_cut_strategy.clone()),
+                })
+                .collect(),
         }
     }
 
@@ -140,19 +225,24 @@ impl AlterInPlaceCatalogSwitch {
     ) -> MetaResult<Self> {
         let fragments = |ids: &[u32]| ids.iter().copied().map(FragmentId::from).collect();
         let tables = |ids: &[u32]| ids.iter().copied().map(TableId::from).collect();
-        let rebuilt_consumer = match &intent.rebuilt_consumer {
-            None => None,
-            Some(rebuilt) => Some((
-                <PbStreamNode as prost::Message>::decode(rebuilt.node.as_slice()).map_err(|e| {
-                    MetaError::from(anyhow::anyhow!(
-                        "cannot decode the node of the rebuilt consumer of a switch-over: {e}"
-                    ))
-                })?,
-                tables(&rebuilt.state_table_ids),
-                rebuilt.fragment_type_mask as i32,
-                fragments(&rebuilt.removed_upstream_fragments),
-            )),
-        };
+        let mut cuts = vec![AlterInPlaceCatalogCut::from_intent_parts(
+            intent.staging_fragment,
+            intent.producer_fragment,
+            intent.consumer_fragment,
+            intent.old_producer_fragment,
+            intent.rebuilt_consumer.as_ref(),
+            intent.high_cut_strategy.as_ref(),
+        )?];
+        for cut in &intent.extra_cuts {
+            cuts.push(AlterInPlaceCatalogCut::from_intent_parts(
+                cut.staging_fragment,
+                cut.producer_fragment,
+                cut.consumer_fragment,
+                cut.old_producer_fragment,
+                cut.rebuilt_consumer.as_ref(),
+                cut.high_cut_strategy.as_ref(),
+            )?);
+        }
         Ok(Self {
             view_job_id: JobId::from(intent.view_job_id),
             shadow_job_id,
@@ -166,17 +256,8 @@ impl AlterInPlaceCatalogSwitch {
             adopted_fragments: fragments(&intent.adopted_fragments),
             adopted_table_ids: tables(&intent.adopted_table_ids),
             replaced_fragments: fragments(&intent.replaced_fragments),
-            staging_fragment: FragmentId::from(intent.staging_fragment),
             dropped_table_ids: tables(&intent.dropped_table_ids),
-            producer_fragment: FragmentId::from(intent.producer_fragment),
-            consumer_fragment: FragmentId::from(intent.consumer_fragment),
-            old_producer_fragment: intent.old_producer_fragment.map(FragmentId::from),
-            rebuilt_consumer,
-            high_cut_strategy: intent.high_cut_strategy.clone().ok_or_else(|| {
-                MetaError::from(anyhow::anyhow!(
-                    "the intent of a switch-over has no high cut strategy"
-                ))
-            })?,
+            cuts,
             view_update: intent.view_update.clone(),
         })
     }
@@ -199,8 +280,12 @@ pub fn force_rollback_from_env() -> bool {
 pub struct AlterInPlaceSwitchEpochs {
     /// The table of the view.
     pub view: Option<u64>,
-    /// The staging table of the shadow.
+    /// The staging table of the shadow (that of the first high cut: the table of the shadow
+    /// job).
     pub staging: Option<u64>,
+    /// The staging tables of the other high cuts, internal tables of the shadow job. Stopped by
+    /// the same barrier, they are committed up to the epoch of the first one.
+    pub other_stagings: Vec<(TableId, Option<u64>)>,
     /// Every state table of the view in the catalog, the table of the view included: the old
     /// shape, which the catalog still describes and a rollback restarts.
     pub old_shape: Vec<(TableId, Option<u64>)>,
@@ -223,6 +308,22 @@ impl AlterInPlaceSwitchEpochs {
                 Some(epoch) if *epoch != view => Some(format!(
                     "table {table_id} of the view is committed up to epoch {epoch}, the table of \
                  the view up to epoch {view}"
+                )),
+                Some(_) => None,
+            })
+    }
+
+    /// Why the staging tables of the high cuts are not all committed up to the same epoch, if
+    /// they are not.
+    fn stagings_issue(&self) -> Option<String> {
+        self.other_stagings
+            .iter()
+            .find_map(|(table_id, epoch)| match epoch {
+                None => Some(format!("staging table {table_id} is not in Hummock")),
+                Some(epoch) if Some(*epoch) != self.staging => Some(format!(
+                    "staging table {table_id} is committed up to epoch {epoch}, the first \
+                     staging table up to epoch {:?}",
+                    self.staging
                 )),
                 Some(_) => None,
             })
@@ -291,7 +392,10 @@ pub fn decide_alter_in_place_switch(
     use AlterInPlaceSwitchDecision::*;
     use AlterInPlaceSwitchOutcome::*;
     let old_issue = epochs.old_shape_issue();
+    // Every staging table stops at the first barrier: one apart is unexpected.
+    let stagings_issue = epochs.stagings_issue();
     let reason = match (epochs.view, epochs.staging) {
+        (_, Some(_)) if stagings_issue.is_some() => stagings_issue.unwrap_or_default(),
         (Some(view), Some(staging)) if view > staging => match epochs.adopted_issue(view) {
             None => return Proven(RollForward),
             Some(issue) => format!(
@@ -452,21 +556,17 @@ impl CatalogController {
             adopted_fragments,
             adopted_table_ids,
             replaced_fragments,
-            staging_fragment,
             dropped_table_ids,
-            producer_fragment,
-            consumer_fragment,
-            old_producer_fragment,
-            rebuilt_consumer,
-            high_cut_strategy,
+            cuts,
             view_update,
         } = switch;
+        let staging_fragments: Vec<FragmentId> = cuts.iter().map(|c| c.staging_fragment).collect();
         let view_table_id = view_job_id.as_mv_table_id();
         let view_oid = view_job_id.as_object_id();
         let shadow_oid = shadow_job_id.as_object_id();
 
-        // Objects dropped: the internal tables of the replaced fragments and the shadow job,
-        // whose table is the staging table.
+        // Objects dropped: the internal tables of the replaced fragments, the internal staging
+        // tables, and the shadow job, whose table is the staging table of the first high cut.
         let dropped_objects: Vec<PartialObject> = Object::find()
             .filter(
                 object::Column::Oid.is_in(
@@ -536,8 +636,12 @@ impl CatalogController {
             .await?;
         Fragment::delete_many()
             .filter(
-                fragment::Column::FragmentId
-                    .is_in(replaced_fragments.iter().copied().chain([staging_fragment])),
+                fragment::Column::FragmentId.is_in(
+                    replaced_fragments
+                        .iter()
+                        .copied()
+                        .chain(staging_fragments.iter().copied()),
+                ),
             )
             .exec(&txn)
             .await?;
@@ -555,74 +659,82 @@ impl CatalogController {
             )));
         }
 
-        // 3. The consumer reads the producer: a kept consumer gets its `Merge` rewritten, a
-        //    rebuilt consumer gets its new node, without the subtree below the cut.
-        match rebuilt_consumer {
-            Some((node, state_table_ids, fragment_type_mask, removed_upstreams)) => {
-                FragmentRelation::delete_many()
-                    .filter(
-                        fragment_relation::Column::TargetFragmentId
-                            .eq(consumer_fragment)
-                            .and(
-                                fragment_relation::Column::SourceFragmentId
-                                    .is_in(removed_upstreams),
-                            ),
-                    )
+        // 3. Each consumer reads its producer: a kept consumer gets its `Merge` rewritten (once
+        //    per high cut it consumes), a rebuilt consumer gets its new node, without the subtree
+        //    below the cut.
+        let mut relations = FragmentDownstreamRelation::new();
+        for cut in &cuts {
+            let consumer_fragment = cut.consumer_fragment;
+            match &cut.rebuilt_consumer {
+                Some((node, state_table_ids, fragment_type_mask, removed_upstreams)) => {
+                    FragmentRelation::delete_many()
+                        .filter(
+                            fragment_relation::Column::TargetFragmentId
+                                .eq(consumer_fragment)
+                                .and(
+                                    fragment_relation::Column::SourceFragmentId
+                                        .is_in(removed_upstreams.iter().copied()),
+                                ),
+                        )
+                        .exec(&txn)
+                        .await?;
+                    Fragment::update(fragment::ActiveModel {
+                        fragment_id: Set(consumer_fragment),
+                        stream_node: Set(StreamNode::from(node)),
+                        state_table_ids: Set(state_table_ids.clone().into()),
+                        fragment_type_mask: Set(*fragment_type_mask),
+                        ..Default::default()
+                    })
                     .exec(&txn)
                     .await?;
-                Fragment::update(fragment::ActiveModel {
-                    fragment_id: Set(consumer_fragment),
-                    stream_node: Set(StreamNode::from(&node)),
-                    state_table_ids: Set(state_table_ids.into()),
-                    fragment_type_mask: Set(fragment_type_mask),
-                    ..Default::default()
-                })
-                .exec(&txn)
-                .await?;
-            }
-            None => {
-                let old_producer_fragment = old_producer_fragment.ok_or_else(|| {
-                    MetaError::from(anyhow::anyhow!(
-                        "the kept consumer {consumer_fragment} has no old producer"
-                    ))
-                })?;
-                let consumer_node: StreamNode = Fragment::find_by_id(consumer_fragment)
-                    .select_only()
-                    .column(fragment::Column::StreamNode)
-                    .into_tuple()
-                    .one(&txn)
-                    .await?
-                    .ok_or_else(|| {
-                        MetaError::catalog_id_not_found("fragment", consumer_fragment)
-                    })?;
-                let mut consumer_node = consumer_node.to_protobuf();
-                let mut replaced_merges = 0;
-                visit_stream_node_mut(&mut consumer_node, |body| {
-                    if let PbNodeBody::Merge(m) = body
-                        && m.upstream_fragment_id == old_producer_fragment
-                    {
-                        m.upstream_fragment_id = producer_fragment;
-                        replaced_merges += 1;
-                    }
-                });
-                if replaced_merges != 1 {
-                    return Err(MetaError::from(anyhow::anyhow!(
-                        "fragment {consumer_fragment} has {replaced_merges} inputs from fragment \
-                         {old_producer_fragment}, expected 1"
-                    )));
                 }
-                Fragment::update(fragment::ActiveModel {
-                    fragment_id: Set(consumer_fragment),
-                    stream_node: Set(StreamNode::from(&consumer_node)),
-                    ..Default::default()
-                })
-                .exec(&txn)
-                .await?;
+                None => {
+                    let old_producer_fragment = cut.old_producer_fragment.ok_or_else(|| {
+                        MetaError::from(anyhow::anyhow!(
+                            "the kept consumer {consumer_fragment} has no old producer"
+                        ))
+                    })?;
+                    let consumer_node: StreamNode = Fragment::find_by_id(consumer_fragment)
+                        .select_only()
+                        .column(fragment::Column::StreamNode)
+                        .into_tuple()
+                        .one(&txn)
+                        .await?
+                        .ok_or_else(|| {
+                            MetaError::catalog_id_not_found("fragment", consumer_fragment)
+                        })?;
+                    let mut consumer_node = consumer_node.to_protobuf();
+                    let mut replaced_merges = 0;
+                    visit_stream_node_mut(&mut consumer_node, |body| {
+                        if let PbNodeBody::Merge(m) = body
+                            && m.upstream_fragment_id == old_producer_fragment
+                        {
+                            m.upstream_fragment_id = cut.producer_fragment;
+                            replaced_merges += 1;
+                        }
+                    });
+                    if replaced_merges != 1 {
+                        return Err(MetaError::from(anyhow::anyhow!(
+                            "fragment {consumer_fragment} has {replaced_merges} inputs from \
+                             fragment {old_producer_fragment}, expected 1"
+                        )));
+                    }
+                    Fragment::update(fragment::ActiveModel {
+                        fragment_id: Set(consumer_fragment),
+                        stream_node: Set(StreamNode::from(&consumer_node)),
+                        ..Default::default()
+                    })
+                    .exec(&txn)
+                    .await?;
+                }
             }
+            relations.entry(cut.producer_fragment).or_default().push(
+                DownstreamFragmentRelation::from((
+                    consumer_fragment,
+                    cut.high_cut_strategy.clone(),
+                )),
+            );
         }
-        let high_cut = DownstreamFragmentRelation::from((consumer_fragment, high_cut_strategy));
-        let relations: FragmentDownstreamRelation =
-            [(producer_fragment, vec![high_cut])].into_iter().collect();
         insert_fragment_relations(&txn, &relations).await?;
 
         // 4. The new definition and dependencies of the view.
@@ -668,16 +780,17 @@ impl CatalogController {
             replaced_fragments
                 .iter()
                 .copied()
-                .chain([staging_fragment])
+                .chain(staging_fragments.iter().copied())
                 .collect(),
         );
-        notification_manager.notify_serving_fragment_mapping_update(
-            adopted_fragments
-                .iter()
-                .copied()
-                .chain([consumer_fragment])
-                .collect(),
-        );
+        let mut updated_fragments: Vec<FragmentId> = adopted_fragments
+            .iter()
+            .copied()
+            .chain(cuts.iter().map(|c| c.consumer_fragment))
+            .collect();
+        updated_fragments.sort_unstable();
+        updated_fragments.dedup();
+        notification_manager.notify_serving_fragment_mapping_update(updated_fragments);
 
         self.notify_users_update(user_infos).await;
         if let Some(view_update) = view_update {
@@ -715,12 +828,13 @@ impl CatalogController {
     ) -> MetaResult<()> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        let mut node = load_staging_node(&txn, switch.shadow_job_id, switch.staging_fragment)
+        let staging_fragment = switch.staging_fragment();
+        let mut node = load_staging_node(&txn, switch.shadow_job_id, staging_fragment)
             .await?
             .ok_or_else(|| {
                 MetaError::from(anyhow::anyhow!(
                     "fragment {} is not a fragment of the shadow job {}",
-                    switch.staging_fragment,
+                    staging_fragment,
                     switch.shadow_job_id
                 ))
             })?;
@@ -736,12 +850,11 @@ impl CatalogController {
             }
             _ => {
                 return Err(MetaError::from(anyhow::anyhow!(
-                    "the staging fragment {} is not a materialize fragment",
-                    switch.staging_fragment
+                    "the staging fragment {staging_fragment} is not a materialize fragment"
                 )));
             }
         }
-        store_staging_node(&txn, switch.staging_fragment, &node).await?;
+        store_staging_node(&txn, staging_fragment, &node).await?;
         txn.commit().await?;
         Ok(())
     }
@@ -974,7 +1087,7 @@ impl CatalogController {
     ) -> MetaResult<AlterInPlaceSwitchEpochs> {
         let view_table = switch.view_job_id.as_mv_table_id();
         let staging_table = switch.shadow_job_id.as_mv_table_id();
-        let (old_shape, adopted) = {
+        let (old_shape, adopted, other_stagings) = {
             let inner = self.inner.read().await;
             let mut old_shape: Vec<TableId> = Table::find()
                 .select_only()
@@ -986,21 +1099,36 @@ impl CatalogController {
             old_shape.push(view_table);
             old_shape.sort_unstable();
             old_shape.dedup();
-            let adopted: Vec<TableId> =
+            let intent =
                 load_staging_node(&inner.db, switch.shadow_job_id, switch.staging_fragment)
                     .await?
                     .as_ref()
                     .and_then(intent_of)
-                    .map(|intent| {
-                        intent
-                            .adopted_table_ids
-                            .iter()
-                            .copied()
-                            .map(TableId::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            (old_shape, adopted)
+                    .cloned();
+            let adopted: Vec<TableId> = intent
+                .iter()
+                .flat_map(|intent| intent.adopted_table_ids.iter().copied())
+                .map(TableId::from)
+                .collect();
+            // The staging tables of the other high cuts: the state tables of their staging
+            // fragments.
+            let extra_staging_fragments: Vec<FragmentId> = intent
+                .iter()
+                .flat_map(|intent| intent.extra_cuts.iter())
+                .map(|cut| FragmentId::from(cut.staging_fragment))
+                .collect();
+            let mut other_stagings: Vec<TableId> = vec![];
+            if !extra_staging_fragments.is_empty() {
+                let tables: Vec<risingwave_meta_model::TableIdArray> = Fragment::find()
+                    .select_only()
+                    .column(fragment::Column::StateTableIds)
+                    .filter(fragment::Column::FragmentId.is_in(extra_staging_fragments))
+                    .into_tuple()
+                    .all(&inner.db)
+                    .await?;
+                other_stagings.extend(tables.into_iter().flat_map(|t| t.into_inner()));
+            }
+            (old_shape, adopted, other_stagings)
         };
         let hide_staging = test_hidden_staging_take(switch.shadow_job_id);
         Ok(hummock_manager
@@ -1014,6 +1142,7 @@ impl CatalogController {
                     } else {
                         epoch(&staging_table)
                     },
+                    other_stagings: other_stagings.iter().map(|t| (*t, epoch(t))).collect(),
                     old_shape: old_shape.iter().map(|t| (*t, epoch(t))).collect(),
                     adopted: adopted.iter().map(|t| (*t, epoch(t))).collect(),
                 }
@@ -1301,6 +1430,7 @@ mod tests {
         AlterInPlaceSwitchEpochs {
             view,
             staging,
+            other_stagings: vec![],
             old_shape: vec![
                 (TableId::from(10), view),
                 (TableId::from(21), kept),
@@ -1390,20 +1520,42 @@ mod tests {
         let e = epochs(Some(8), Some(7), Some(8), Some(8), None);
         unresolvable(decide(&e, false), FORCE_ROLLBACK_ENV);
         rolled_back(decide(&e, true), true);
+
+        // Several high cuts: every staging table stops at the first barrier. One of them
+        // missing or at another epoch is unexpected: rolled back when the old shape is intact
+        // and the switch epoch is not proven committed, unresolvable otherwise.
+        for other in [None, Some(6)] {
+            let mut e = epochs(Some(7), Some(7), Some(7), Some(7), Some(7));
+            e.other_stagings = vec![(TableId::from(40), other)];
+            rolled_back(decide(&e, false), false);
+            let mut e = epochs(Some(8), Some(7), Some(8), Some(7), Some(8));
+            e.other_stagings = vec![(TableId::from(40), other)];
+            unresolvable(decide(&e, true), "staging table 40");
+        }
     }
 
-    fn switch(rebuilt: bool) -> AlterInPlaceCatalogSwitch {
-        AlterInPlaceCatalogSwitch {
-            view_job_id: JobId::from(10),
-            shadow_job_id: JobId::from(20),
-            definition: "CREATE MATERIALIZED VIEW v AS SELECT 1".to_owned(),
-            dependencies: [ObjectId::from(3), ObjectId::from(1)].into_iter().collect(),
-            adopted_fragments: vec![FragmentId::from(21), FragmentId::from(22)],
-            adopted_table_ids: vec![TableId::from(23)],
-            replaced_fragments: vec![FragmentId::from(11)],
-            staging_fragment: FragmentId::from(24),
-            dropped_table_ids: vec![TableId::from(12), TableId::from(20)],
-            producer_fragment: FragmentId::from(22),
+    #[test]
+    fn test_switch_decision_several_stagings() {
+        use AlterInPlaceSwitchDecision::*;
+        use AlterInPlaceSwitchOutcome::*;
+        let with = |e: AlterInPlaceSwitchEpochs, other: u64| AlterInPlaceSwitchEpochs {
+            other_stagings: vec![
+                (TableId::from(40), Some(other)),
+                (TableId::from(41), Some(other)),
+            ],
+            ..e
+        };
+        let e = with(epochs(Some(7), Some(7), Some(7), Some(7), Some(7)), 7);
+        assert_eq!(decide_alter_in_place_switch(&e, false), Proven(RollBack));
+        let e = with(epochs(Some(8), Some(7), Some(8), Some(7), Some(8)), 7);
+        assert_eq!(decide_alter_in_place_switch(&e, false), Proven(RollForward));
+    }
+
+    fn cut(rebuilt: bool, base: u32) -> AlterInPlaceCatalogCut {
+        let f = |offset: u32| FragmentId::from(base + offset);
+        AlterInPlaceCatalogCut {
+            staging_fragment: f(4),
+            producer_fragment: f(2),
             consumer_fragment: FragmentId::from(13),
             old_producer_fragment: (!rebuilt).then_some(FragmentId::from(11)),
             rebuilt_consumer: rebuilt.then(|| {
@@ -1423,6 +1575,20 @@ mod tests {
                 dist_key_indices: vec![0, 2],
                 output_mapping: None,
             },
+        }
+    }
+
+    fn switch(rebuilt: bool) -> AlterInPlaceCatalogSwitch {
+        AlterInPlaceCatalogSwitch {
+            view_job_id: JobId::from(10),
+            shadow_job_id: JobId::from(20),
+            definition: "CREATE MATERIALIZED VIEW v AS SELECT 1".to_owned(),
+            dependencies: [ObjectId::from(3), ObjectId::from(1)].into_iter().collect(),
+            adopted_fragments: vec![FragmentId::from(21), FragmentId::from(22)],
+            adopted_table_ids: vec![TableId::from(23)],
+            replaced_fragments: vec![FragmentId::from(11)],
+            dropped_table_ids: vec![TableId::from(12), TableId::from(20)],
+            cuts: vec![cut(rebuilt, 20)],
             view_update: rebuilt.then(|| PbAlterInPlaceViewUpdate {
                 view: Some(risingwave_pb::catalog::PbView {
                     id: 30.into(),
@@ -1438,8 +1604,15 @@ mod tests {
     /// The intent persisted before the first barrier describes exactly the catalog commit.
     #[test]
     fn test_intent_round_trip() {
-        for rebuilt in [false, true] {
-            let switch = switch(rebuilt);
+        // A second high cut into the same kept consumer, and a third into a rebuilt one.
+        let mut several = switch(false);
+        let mut second = cut(false, 40);
+        second.old_producer_fragment = Some(FragmentId::from(41));
+        several.cuts.push(second);
+        let mut third = cut(true, 50);
+        third.consumer_fragment = FragmentId::from(53);
+        several.cuts.push(third);
+        for switch in [switch(false), switch(true), several] {
             let intent = switch.to_intent();
             // Through the bytes of the catalog, as a recovery reads it.
             let intent: PbAlterInPlaceSwitchIntent =

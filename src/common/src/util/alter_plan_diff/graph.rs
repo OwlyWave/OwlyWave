@@ -310,11 +310,20 @@ impl Builder<'_> {
                 self.ops[from].consumers.push(idx);
             }
         }
-        let roots: Vec<_> = fragment_roots
+        let mut roots: Vec<_> = fragment_roots
             .iter()
             .filter(|(f, _)| !has_consumer_in_job.contains(*f))
             .map(|(_, op)| *op)
             .collect();
+        // The shadow job of an alteration with several high cuts also ends with the staging
+        // fragments of its internal staging tables (`Arrange`): its root is the `Materialize`.
+        if roots.len() > 1
+            && roots
+                .iter()
+                .all(|&op| matches!(self.ops[op].name.as_str(), "Materialize" | "Arrange"))
+        {
+            roots.retain(|&op| self.ops[op].name == "Materialize");
+        }
         let [root] = roots[..] else {
             return Err(graph_err!(
                 "expected one fragment without downstream in the job, found {}",
