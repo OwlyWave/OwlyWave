@@ -2811,6 +2811,11 @@ Branche de travail `work/alter-view-in-place-madsim`, sur `8305f8ec1d`. Tests :
   « rolled back by the recovery »), et ombres supprimées au démarrage du meta seulement dans les
   deux cas sans intention. La construction pour madsim occupe 17 Go
   (`/workspaces/risingwave/target-madsim`).
+- **Validation GitHub.** « Fork Validation » 50134273167 sur `f124330cd2`, verte à la deuxième
+  tentative. La première a échoué sur `views_more.slt` seul : le `Ctrl-C` envoyé pendant
+  l'ombre de `vm_c2` est arrivé après la fin de l'`ALTER VIEW` (réussi), une course de temps du
+  test sur un runner chargé, sans rapport avec ces changements (le nettoyage ne joue qu'au
+  démarrage du meta, et les points d'arrêt n'existent pas hors simulation).
 - **Points ouverts.** Les points d'arrêt ne couvrent que `ALTER MATERIALIZED VIEW` ; la bascule
   de plusieurs MV d'un `ALTER VIEW` passe par le même code de reprise mais n'est pas tuée dans
   ces tests. La validation GitHub (« Fork Validation ») n'exécute pas les tests de simulation :
