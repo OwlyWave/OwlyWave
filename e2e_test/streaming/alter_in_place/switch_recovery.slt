@@ -494,6 +494,11 @@ set alter_in_place_test_failure = 'between_barriers';
 statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
 alter materialized view sr_mv_gen as select k, b from sr_tg where b % 3 = 1;
 
+# The rollback recovers the database after the error is returned: wait until it accepts DDL
+# again, or the next ALTER can be refused with "database 1 unavailable".
+system ok
+timeout 120 bash -c 'until psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -q -v ON_ERROR_STOP=1 -c "drop table if exists sr_ddl_probe" -c "create table sr_ddl_probe (x int)" -c "drop table sr_ddl_probe" >/dev/null 2>&1; do sleep 1; done'
+
 # 7. Rolled forward while rows keep coming.
 statement ok
 set alter_in_place_test_failure = 'before_catalog_commit';
