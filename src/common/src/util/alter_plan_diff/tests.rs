@@ -1218,6 +1218,22 @@ fn test_temporal_filter_rebuilt_below_a_change_above_it() {
     assert!(temporal_diff(old, old).is_unchanged());
 }
 
+/// The snapshot epoch that the meta service writes into a `Now` of a job created with snapshot
+/// backfill does not change the fingerprint: the shadow job in place still matches its plan.
+#[test]
+fn test_fingerprint_ignores_now_snapshot_epoch() {
+    let mut b = Builder::default();
+    let planned = b.now(false);
+    let mut deployed = planned.clone();
+    if let Some(NodeBody::Now(n)) = deployed.node_body.as_mut() {
+        n.snapshot_backfill_epoch = Some(42);
+    }
+    assert_eq!(
+        canonicalize(&planned, false).local,
+        canonicalize(&deployed, false).local
+    );
+}
+
 /// Still refused in the zone: `Now` generating a series, `Now` feeding anything but the bound of
 /// a temporal filter, and a dynamic filter cleaned by a watermark that does not come from
 /// `now()`.

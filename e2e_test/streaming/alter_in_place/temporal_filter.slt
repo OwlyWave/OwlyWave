@@ -14,11 +14,11 @@ SET RW_IMPLICIT_FLUSH TO true;
 statement ok
 create table tf_t (k int, v int, ts timestamptz);
 
-# Rows every 500 ms from 5 minutes before to 5 minutes after the insertion, each one twice, so
+# Rows every second from 5 minutes before to 5 minutes after the insertion, each one twice, so
 # that the windows below always hold rows and always have rows to let in or out.
 statement ok
-insert into tf_t select x % 7, x % 50, now() + (x - 600) * interval '500 milliseconds'
-from generate_series(1, 1200) t(x), generate_series(1, 2) d(y);
+insert into tf_t select x % 7, x % 50, now() + (x - 300) * interval '1 second'
+from generate_series(1, 600) t(x), generate_series(1, 2) d(y);
 
 statement ok
 set alter_in_place = true;
@@ -251,7 +251,7 @@ statement ok
 delete from tf_t where v = 7;
 
 statement ok
-insert into tf_t select x % 7, 100 + x % 50, now() + (x - 20) * interval '500 milliseconds'
+insert into tf_t select x % 7, 100 + x % 50, now() + (x - 20) * interval '1 second'
 from generate_series(1, 40) t(x);
 
 sleep 2s

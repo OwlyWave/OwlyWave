@@ -144,6 +144,11 @@ fn normalize_body(node: &mut StreamNode) {
                 *t = canonical_table(t, true);
             }
         }
+        Some(NodeBody::Now(n)) => {
+            // Filled by the meta service for a job created with snapshot backfill: it only
+            // replaces the fake epochs of the snapshot phase.
+            n.snapshot_backfill_epoch = None;
+        }
         Some(NodeBody::HashAgg(a)) => {
             // Tables already collected in key order; the map has no stable encoding order.
             a.distinct_dedup_tables.clear();
