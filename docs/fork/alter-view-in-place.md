@@ -669,9 +669,39 @@ flowchart TD
 |---|---|---|
 | Égales | `B+1` n'a pas été committée. Toutes les tables de l'ancienne forme sont à la même époque : elle est complète et cohérente. | **Retour en arrière.** L'intention est effacée et l'ombre est supprimée par la même reprise. L'ancienne forme repart. Le différentiel déjà calculé est perdu. |
 | Vue en avance | `B+1` a été committée : l'aval a absorbé le différentiel. Seule la nouvelle forme est cohérente. | **Avancée.** Le commit de catalogue de l'intention est appliqué, les tables supprimées sont retirées de Hummock, la reprise charge la nouvelle forme. |
-| Table absente, ou vue en retard | État inattendu. | **Erreur**, jamais une supposition. La reprise échoue et sera retentée. |
+| Autre cas (table absente, vue en retard, table de l'ancienne forme ou table adoptée à une autre époque) | État inattendu. | Voir la règle ci-dessous : jamais une supposition, mais jamais de reprise qui boucle quand une forme est utilisable. |
 
 Pendant une reprise, aucune époque de la base n'est committée : la décision est définitive.
+
+**Vérifications et états inattendus** (`decide_alter_in_place_switch`, depuis le 2026-12-17).
+La reprise lit aussi l'époque de **toutes les tables de la vue** dans le catalogue (l'ancienne
+forme, que le catalogue décrit encore) et celle des **tables adoptées** (la nouvelle forme). Une
+reprise ne sait redémarrer un job que si toutes ses tables sont à la même époque : l'ancienne
+forme est *intacte* si toutes ses tables sont à l'époque de la table de la vue.
+
+| Cas | Issue |
+|---|---|
+| Vue et staging égaux, ancienne forme intacte | Retour en arrière (cas attendu). |
+| Vue en avance sur le staging, tables adoptées à l'époque de la vue | Avancée (cas attendu). |
+| Tout autre état, ancienne forme intacte, et le staging ne prouve pas que `B+1` est committée (staging absent, vue en retard sur le staging) | **Retour en arrière quand même**, avec une erreur au journal qui donne la raison. |
+| Vue en avance sur le staging, mais une table adoptée absente ou à une autre époque, ancienne forme intacte (seuls des fragments sans état remplacés) | Refus, sauf issue forcée (ci-dessous) : l'ancienne forme repartirait, mais la vue contient déjà des lignes de la nouvelle définition. |
+| Ancienne forme non intacte (table de la vue absente, table d'un fragment remplacé absente ou en retard) et nouvelle forme non prouvée | **Refus** : la reprise échoue avec la raison, même forcée. |
+| Avancée décidée, mais le commit du catalogue échoue | Refus avec la raison (la transaction n'a rien changé), sauf issue forcée et ancienne forme intacte. |
+
+Seul un refus fait échouer la reprise, et seulement quand aucune forme n'est utilisable : le
+message le dit et nomme l'issue forcée quand elle peut servir.
+
+**Issue forcée (secours de l'exploitant).** Variable d'environnement du nœud meta
+`RW_ALTER_IN_PLACE_FORCE_ROLLBACK=true` (ou `1`), lue à chaque reprise : un état inattendu, ou
+une avancée dont le commit de catalogue échoue, est ramené en arrière (intention effacée, ombre
+supprimée) **dès que l'ancienne forme peut repartir**, avec une erreur au journal. Les cas
+attendus ne changent pas. Mode d'emploi : redémarrer le meta avec la variable, attendre que le
+cluster reparte, recréer la MV concernée (elle peut contenir des lignes de la nouvelle
+définition), puis retirer la variable. Quand l'ancienne forme ne peut pas repartir (une table
+d'un fragment remplacé a perdu l'époque de bascule), la reprise refuserait de charger ce job
+(époques différentes dans un même job) : la variable n'y peut rien, il faut réparer le
+catalogue à la main. Une variable d'environnement plutôt qu'une commande `risectl` : le meta
+qui boucle doit de toute façon être redémarré, et elle ne demande ni RPC ni réglage nouveau.
 
 **Selon le moment de la panne ou de l'échec :**
 
@@ -702,14 +732,21 @@ simple voyage dans la première intention.
   cause**, même sans rapport (un nœud de calcul qui tombe). L'ombre est alors supprimée et tout
   son rattrapage est à refaire : c'est la décision « une seule tentative » de la section 1.
   Plus l'époque de bascule est longue, plus ce risque pèse.
-- Dans le cas d'erreur, la reprise échoue et recommence sans fin. Il n'existe pas de commande
-  pour forcer une issue.
+- Un état inattendu est ramené en arrière quand l'ancienne forme est intacte. Quand aucune
+  forme n'est utilisable, la reprise échoue et recommence ; l'issue forcée
+  (`RW_ALTER_IN_PLACE_FORCE_ROLLBACK`) en sort dès que l'ancienne forme peut repartir. Le seul
+  cas sans issue est une ancienne forme qui a perdu l'époque de bascule alors que la nouvelle
+  ne peut pas être committée : réparation du catalogue à la main.
+- Une intention à refuser bloque toute la reprise globale, donc toutes les bases, pas seulement
+  la sienne.
 - Tant qu'une intention n'est pas tranchée, le meta refuse de supprimer la vue ou son ombre.
 - Une ombre dont d'autres objets dépendent n'est pas supprimée par le retour en arrière (un
   avertissement est journalisé). Elle reste à supprimer à la main.
 - Tests : les pannes sont simulées dans le processus meta par la variable
   `alter_in_place_test_failure`, que seul un build debug accepte
-  ([switch_recovery.slt](../../e2e_test/streaming/alter_in_place/switch_recovery.slt)), plus
+  ([switch_recovery.slt](../../e2e_test/streaming/alter_in_place/switch_recovery.slt) ; la
+  valeur `missing_staging_before_install` fait voir à la reprise une table de staging absente
+  de Hummock), plus
   deux redémarrages complets faits à la main. Les tests de simulation qui tuent le meta ou un
   nœud de calcul restent à écrire (section 12, lot 4).
 
@@ -957,7 +994,7 @@ Ce qui diffère de la cible décrite ci-dessus :
 | Sink sans transaction | normal | découplé : rien n'est livré avant le commit de l'époque de bascule, puis le différentiel est livré ; rien après un retour en arrière. Non découplé : la modification est refusée avant l'ombre (section 7.3, 14.3.3). |
 | Sink `force_append_only` en aval | normal | les suppressions du différentiel sont ignorées et chaque mise à jour devient une insertion, comme pour tout changement que ce sink reçoit (le différentiel ne contient que les lignes changées). Avec `force_compaction`, la modification est refusée (époque gardée en mémoire). |
 | Sink qui réordonne l'époque en mémoire | normal | sans objet : la modification est refusée (section 7.3). |
-| Lecteur d'une autre base | normal | reçoit le différentiel par le change log de la table, après l'époque de bascule et hors des contrôles de l'aval (point relevé à la relecture, 14.3.1). |
+| Lecteur d'une autre base | normal | reçoit le différentiel par le change log de la table (une souscription l'impose), comme une époque ordinaire, après le commit de l'époque de bascule et étalé sur les époques de sa propre base : pas d'atomicité entre bases. Ses opérateurs passent les contrôles de l'aval, sauf ceux qui ne valent qu'avant le commit (sink sans transaction, log store synchronisé) ; sinon la modification est refusée avant l'ombre (14.3.3, « Lecteurs d'une autre base »). |
 
 Aucun lecteur batch ne voit d'état intermédiaire : il lit un snapshot committé, d'avant ou
 d'après la bascule.
@@ -973,7 +1010,7 @@ d'après la bascule.
 | Sink, index ou souscription dont le **plan** doit changer | Pas d'état à comparer pour un sink. Une version ultérieure pourra traiter une simple projection ou un filtre. | Refusé : une vue simple lue directement par un sink ou un index ne peut pas être modifiée. |
 | Fonctions non déterministes (`now()`, `proctime()`, `random()`) dans la zone recalculée | Le différentiel contiendra des écarts dus au seul recalcul. On les accepte avec un avertissement. | `proctime()`, `random()`, `gen_random_uuid()` et `pg_sleep()` : acceptées, avec un avertissement visible dans `EXPLAIN ALTER` seulement. `now()` donne un opérateur `Now` : **refusé** (deuxième ligne). Les UDF ne sont pas détectées. |
 | MV en rafraîchissement batch (`refresh_interval_sec`) | Déjà refusé par `ALTER MATERIALIZED VIEW`. | Refusé. |
-| Objet touché dans une autre base | Une bascule ne couvre qu'une base. | `ALTER VIEW` : une MV lectrice dans une autre base est refusée. **Non couvert** : une MV d'une autre base qui lit la table de la MV modifiée n'est pas vue (14.3.1). |
+| Objet touché dans une autre base | Une bascule ne couvre qu'une base. | `ALTER VIEW` : une MV lectrice dans une autre base est refusée. Une MV d'une autre base qui lit la table de la MV modifiée, ou d'un job en aval, est trouvée par le parcours de l'aval (son scan de change log) : acceptée si ses opérateurs passent les contrôles de l'aval, refusée sinon ; un remplacement (section 8) la nomme dans son refus. |
 
 La réalisation refuse d'autres cas, liés à la forme des fragments ou à l'état du cluster. La
 liste complète, rangée par moment du refus, est en section 14.3.1.
@@ -1098,6 +1135,8 @@ chargée.
 | **Gel de la base** | Entre `B` et `B+1`, aucune donnée de la base n'est committée (section 7.3). La durée est celle de la fusion plus celle de l'absorption du différentiel par tout l'aval. Les sources prennent du retard pendant ce temps, et la latence de barrière monte sans que rien ne la signale comme attendue. |
 | **DDL de streaming en attente, dans tout le cluster** | La bascule tient en écriture le verrou de reschedule du meta, de sa planification jusqu'au commit du catalogue. Ce verrou est global. Créer, supprimer ou remplacer un job de streaming, ou changer un parallélisme, attend donc la fin de la bascule, **dans toutes les bases**. |
 | **Une reprise défait la bascule** | Toute reprise de la base pendant l'époque de bascule, quelle qu'en soit la cause, ramène à l'ancienne forme et supprime l'ombre. Le rattrapage est à refaire (section 6.5). |
+| **Reprise bloquée par une intention** | Si une intention trouve un état où aucune forme n'est utilisable, la reprise échoue (globale : toutes les bases) en donnant la raison. Secours : `RW_ALTER_IN_PLACE_FORCE_ROLLBACK=true` sur le meta, puis redémarrage, puis recréer la MV (section 6.5). |
+| **Lecteurs d'une autre base** | Ils reçoivent le différentiel après le commit, étalé sur leurs propres époques, et non dans une seule époque. Ils ne sont pas gelés pendant la bascule. |
 | **Coût de l'ombre** | Calcul, mémoire et stockage de la zone recalculée en double pendant la construction. Pour un remplacement, la MV entière et ses index. |
 | **Taille de l'époque de bascule** | Non éprouvée au-delà de la mémoire d'un nœud de calcul : le test d'époque géante reste à faire (section 14.5). |
 | **Une modification à la fois par MV** | Tant qu'une ombre existe, toute autre modification de la MV est refusée. |
@@ -1564,10 +1603,14 @@ Voici ce qui en diffère aujourd'hui :
   que le meta avait committé, le frontend supprimait en cascade, d'après son catalogue en
   retard, l'ombre devenue la MV : MV, index et vues simples perdus (reproduit). Le meta supprime
   désormais l'ombre lui-même, et seulement si elle porte encore son nom d'ombre.
-- **Consommateurs dans une autre base.** Une MV d'une autre base lit la table d'une MV par son
-  change log, sans arête entre fragments. Le parcours de l'aval
-  (`alter_in_place_downstream_fragments`) ne la voit pas : ses opérateurs ne passent pas les
-  refus de l'aval, et elle absorbe le différentiel hors de l'époque de bascule.
+- ~~**Consommateurs dans une autre base.**~~ **Corrigé le 2026-12-17** (14.3.3, « Lecteurs
+  d'une autre base »). Confirmé par lecture du code : le parcours de l'aval ne suivait que
+  `fragment_relation`, or le scan `CrossDbSnapshotBackfill` n'a pas d'arête amont. Il suit
+  désormais aussi ces scans, et leurs opérateurs passent les contrôles de l'aval.
+- ~~**Reprise qui boucle.**~~ **Corrigé le 2026-12-17** (même entrée). Toute erreur de la
+  décision (table absente, vue en retard sur le staging) faisait échouer la reprise sans fin.
+  Un état inattendu est maintenant ramené en arrière quand l'ancienne forme est intacte, et une
+  issue forcée existe (section 6.5).
 - ~~**Sink append-only avec `force_append_only` et `force_compaction`.**~~ Refusé depuis le
   2026-12-16 (14.3.3, « Sinks en aval d'une bascule »).
 - **Sink `force_append_only` en aval.** Il reçoit le différentiel : les suppressions sont

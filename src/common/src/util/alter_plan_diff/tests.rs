@@ -2336,12 +2336,12 @@ fn test_sink_delivery() {
     );
 
     // A reader of another database gets the diff from the change log once it is committed: a
-    // sink that delivers as it goes and a synced log store are accepted there, the operators that
-    // keep an epoch in memory or clean their state are not.
+    // sink that delivers as it goes is accepted there (a synced log store too, not built here: a
+    // real one carries its state tables), the operators that keep an epoch in memory or clean
+    // their state are not.
     let unsafe_sink = sink(7, Some("http"), InMemoryLogStore, None);
     assert!(downstream_refusal(&unsafe_sink).is_some());
     assert_eq!(cross_db_downstream_refusal(&unsafe_sink), None);
-    assert_eq!(cross_db_downstream_refusal(&sync), None);
     assert!(
         cross_db_downstream_refusal(&reorder)
             .unwrap()
