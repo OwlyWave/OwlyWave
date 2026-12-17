@@ -244,7 +244,7 @@
       Materialize@f0: operator changed
     Low cuts:
       StreamScan@f1 backfills table 4
-- name: refused, temporal filter in the recomputed zone
+- name: temporal filter in the recomputed zone, its bound changes
   sql: |
     create table t (k int, ts timestamptz);
     create materialized view mv as
@@ -252,26 +252,87 @@
     explain alter materialized view mv as
       select k, count(*) as n from t where ts > now() - interval '2 hour' and k > 0 group by k;
   explain_output: |
-    In-place alteration: refused
-    Refused because:
-      Now@f2/0: recomputed operator cleans its state by watermark, TTL or temporal filter: the recomputation would not see the same history
-      DynamicFilter@f1/0: receives a diff but cleans its state by watermark or TTL: corrections below the watermark would be lost
+    In-place alteration: supported
     Fragments:
-      f0: kept as fragment 5000, absorbs the diff
-      f1: kept as fragment 5001, absorbs the diff
+      f0: split from fragment 5000: part recomputed, part kept, absorbs the diff
+      f1: recomputed, replaces fragment 5001
       f2: recomputed, replaces fragment 5002
-    Fragments in place replaced: 5002
+    Fragments in place replaced: 5000, 5001, 5002
     Recomputed zone:
+      StreamScan@f1/0/0/0: unchanged, rebuilt for Filter@f1/0/0 (output not stored)
+      Filter@f1/0/0: unchanged, rebuilt for DynamicFilter@f1/0 (output not stored)
       Now@f2/0: unchanged, rebuilt for Project@f2 (output not stored)
       Project@f2: operator changed
+      DynamicFilter@f1/0: temporal filter: it cannot absorb a diff, it is recomputed with the barrier time
+      Project@f1: input 0: stream not stored
+      HashAgg@f0/0: input 0: stream not stored
+    Low cuts:
+      StreamScan@f1/0/0/0 backfills table 4
     High cuts:
-      DynamicFilter@f1/0 input 1 from Project@f2: diff against consumer state table 5502 (DynamicFilterRight)
+      Materialize@f0 input 0 from HashAgg@f0/0: diff against consumer state table 5 (Materialize)
+    NoShuffle insertions:
+      below f0 input 0
     Reused state tables:
-      StreamScan@f1/0/0/0 StreamScan: table 5503 kept in place
-      DynamicFilter@f1/0 DynamicFilterLeft: table 5501 kept in place
-      DynamicFilter@f1/0 DynamicFilterRight: table 5502 kept in place
-      HashAgg@f0/0 HashAggState: table 5500 kept in place
       Materialize@f0 Materialize: table 5 kept in place
+    Temporal filters recomputed with the barrier time:
+      DynamicFilter@f1/0: now() is the time of the barriers, shared by the shadow and the job in place
+- name: temporal filter letting rows in later, a filter below it changes
+  sql: |
+    create table t (k int, v int, ts timestamptz);
+    create materialized view mv as
+      select k, v, ts from t where ts + interval '1 minute' < now() and v > 0;
+    explain alter materialized view mv as
+      select k, v, ts from t where ts + interval '1 minute' < now() and v > 10;
+  explain_output: |
+    In-place alteration: supported
+    Fragments:
+      f0: split from fragment 5000: part recomputed, part kept, absorbs the diff
+      f1: kept as fragment 5001
+    Fragments in place replaced: 5000
+    Recomputed zone:
+      StreamScan@f0/0/0/0/0/0: unchanged, rebuilt for Filter@f0/0/0/0/0 (output not stored)
+      Filter@f0/0/0/0/0: operator changed
+      Project@f0/0/0/0: input 0: stream not stored
+      DynamicFilter@f0/0/0: temporal filter: it cannot absorb a diff, it is recomputed with the barrier time
+      Project@f0/0: input 0: stream not stored
+    Low cuts:
+      StreamScan@f0/0/0/0/0/0 backfills table 4
+      DynamicFilter@f0/0/0 input 1 reads old consumer state table 5501 (DynamicFilterRight)
+    High cuts:
+      Materialize@f0 input 0 from Project@f0/0: diff against consumer state table 5 (Materialize)
+    NoShuffle insertions:
+      below f0 input 0
+    Reused state tables:
+      Now@f1 Now: table 5503 kept in place
+      DynamicFilter@f0/0/0 DynamicFilterRight: table 5501 copied into the shadow
+      Materialize@f0 Materialize: table 5 kept in place
+    Temporal filters recomputed with the barrier time:
+      DynamicFilter@f0/0/0: now() is the time of the barriers, shared by the shadow and the job in place
+- name: refused, now() generating a series in the recomputed zone
+  sql: |
+    create materialized view mv as
+      select count(*) as n, max(ts) as last_ts from generate_series('2024-01-01 00:00:00+00:00'::timestamptz, now(), interval '1 hour') as s(ts)
+      where ts > '2024-01-02 00:00:00+00:00'::timestamptz;
+    explain alter materialized view mv as
+      select count(*) as n, max(ts) as last_ts from generate_series('2024-01-01 00:00:00+00:00'::timestamptz, now(), interval '1 hour') as s(ts)
+      where ts > '2024-01-03 00:00:00+00:00'::timestamptz;
+  explain_output: |
+    In-place alteration: refused
+    Refused because:
+      Now@f0/0/0/0: recomputed operator cleans its state by watermark, TTL or temporal filter: the recomputation would not see the same history
+    Fragments:
+      f0: split from fragment 4000: part recomputed, part kept, absorbs the diff
+    Fragments in place replaced: 4000
+    Recomputed zone:
+      Now@f0/0/0/0: unchanged, rebuilt for Filter@f0/0/0 (output not stored)
+      Filter@f0/0/0: operator changed
+      SimpleAgg@f0/0: input 0: append-only stream cannot receive a diff
+    High cuts:
+      Materialize@f0 input 0 from SimpleAgg@f0/0: diff against consumer state table 4 (Materialize)
+    NoShuffle insertions:
+      below f0 input 0
+    Reused state tables:
+      Materialize@f0 Materialize: table 4 kept in place
 - name: not a materialized view
   sql: |
     create table t (k int, a int);
