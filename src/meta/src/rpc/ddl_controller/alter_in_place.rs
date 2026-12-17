@@ -104,10 +104,16 @@ pub(super) enum TestFailure {
     /// Replacement of a view whose output signature changes: the catalog is committed, then
     /// the meta service "crashes" before the replaced jobs are stopped.
     AfterCatalogCommit,
+    /// Replacement of a view whose output signature changes: the catalog is committed and the
+    /// replaced jobs are stopped, but the statement gets an error and the frontends receive the
+    /// new catalog only [`Self::NOTIFICATION_DELAY`] later, as when the connection to the meta
+    /// service is lost right after the commit.
+    ErrorAfterCatalogCommit,
 }
 
 impl TestFailure {
     pub(super) const DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+    pub(super) const NOTIFICATION_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
     pub(super) fn parse(value: &str) -> MetaResult<Self> {
         let failure = match value {
@@ -119,6 +125,7 @@ impl TestFailure {
             "before_catalog_commit" => Self::BeforeCatalogCommit,
             "hang_before_catalog_commit" => Self::HangBeforeCatalogCommit,
             "after_catalog_commit" => Self::AfterCatalogCommit,
+            "error_after_catalog_commit" => Self::ErrorAfterCatalogCommit,
             other => {
                 return Err(MetaError::invalid_parameter(format!(
                     "unknown alter_in_place_test_failure \"{other}\""

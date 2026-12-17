@@ -120,18 +120,14 @@ async fn relation_name(
     obj: &object::Model,
 ) -> MetaResult<Option<String>> {
     Ok(match obj.obj_type {
-        ObjectType::Table => {
-            Table::find_by_id(obj.oid.as_table_id())
-                .one(txn)
-                .await?
-                .map(|t| t.name)
-        }
-        ObjectType::Index => {
-            Index::find_by_id(obj.oid.as_index_id())
-                .one(txn)
-                .await?
-                .map(|i| i.name)
-        }
+        ObjectType::Table => Table::find_by_id(obj.oid.as_table_id())
+            .one(txn)
+            .await?
+            .map(|t| t.name),
+        ObjectType::Index => Index::find_by_id(obj.oid.as_index_id())
+            .one(txn)
+            .await?
+            .map(|i| i.name),
         _ => None,
     })
 }
@@ -187,9 +183,10 @@ async fn load_replacement(
             )));
         }
     }
-    let (Some(old_name), Some(new_name)) =
-        (relation_name(txn, &old).await?, relation_name(txn, &new).await?)
-    else {
+    let (Some(old_name), Some(new_name)) = (
+        relation_name(txn, &old).await?,
+        relation_name(txn, &new).await?,
+    ) else {
         return Err(refused(format!("objects {old_id} or {new_id} not found")));
     };
     if new_name != format!("{old_name}{SHADOW_NAME_SUFFIX}")
@@ -218,9 +215,14 @@ impl CatalogController {
     /// notifies the frontends. Refused, with nothing changed, if an object is not what the
     /// frontend planned, or if anything but a simple view or a replaced object reads a replaced
     /// object. The returned version is the one of a catalog notification.
+    ///
+    /// For tests (`error_after_catalog_commit`), `notification_delay` sends the notifications
+    /// that long after the commit, in the background, as a frontend that lost its connection to
+    /// the meta service would see them; the returned version is then not to be waited for.
     pub async fn commit_alter_in_place_replacement(
         &self,
         replacements: &[(ObjectId, ObjectId)],
+        notification_delay: Option<std::time::Duration>,
     ) -> MetaResult<(ReplacementRelease, NotificationVersion)> {
         let mut inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
@@ -448,9 +450,10 @@ impl CatalogController {
         let mut updated_infos = load_object_models(&txn, &updated_objects).await?;
         for view in View::find()
             .find_also_related(Object)
-            .filter(risingwave_meta_model::view::Column::ViewId.is_in(
-                view_ids.iter().map(|v| v.as_view_id()),
-            ))
+            .filter(
+                risingwave_meta_model::view::Column::ViewId
+                    .is_in(view_ids.iter().map(|v| v.as_view_id())),
+            )
             .all(&txn)
             .await?
         {
@@ -463,39 +466,63 @@ impl CatalogController {
 
         txn.commit().await?;
 
-        inner.dropped_tables.extend(
-            removed_catalog_models
-                .into_iter()
-                .filter_map(|info| match info {
-                    risingwave_pb::meta::object::PbObjectInfo::Table(t) => Some((t.id, t)),
-                    _ => None,
-                }),
-        );
+        inner
+            .dropped_tables
+            .extend(
+                removed_catalog_models
+                    .into_iter()
+                    .filter_map(|info| match info {
+                        risingwave_pb::meta::object::PbObjectInfo::Table(t) => Some((t.id, t)),
+                        _ => None,
+                    }),
+            );
         drop(inner);
 
-        // Deletions first: a frontend never sees two relations with the same name.
-        self.notify_frontend(
-            NotificationOperation::Delete,
-            build_object_group_for_delete(
-                removed_objects.into_iter().map(PartialObject::from).collect(),
-            ),
-        )
-        .await;
-        self.notify_users_update(user_infos).await;
-        let version = self
-            .notify_frontend(
-                NotificationOperation::Update,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects: updated_infos
-                        .into_iter()
-                        .map(|info| PbObject {
-                            object_info: Some(info),
-                        })
-                        .collect(),
-                    dependencies,
-                }),
-            )
-            .await;
+        let env = self.env.clone();
+        let notify = async move {
+            let notification_manager = env.notification_manager();
+            // Deletions first: a frontend never sees two relations with the same name.
+            notification_manager
+                .notify_frontend(
+                    NotificationOperation::Delete,
+                    build_object_group_for_delete(
+                        removed_objects
+                            .into_iter()
+                            .map(PartialObject::from)
+                            .collect(),
+                    ),
+                )
+                .await;
+            for info in user_infos {
+                notification_manager
+                    .notify_frontend(NotificationOperation::Update, NotificationInfo::User(info))
+                    .await;
+            }
+            notification_manager
+                .notify_frontend(
+                    NotificationOperation::Update,
+                    NotificationInfo::ObjectGroup(PbObjectGroup {
+                        objects: updated_infos
+                            .into_iter()
+                            .map(|info| PbObject {
+                                object_info: Some(info),
+                            })
+                            .collect(),
+                        dependencies,
+                    }),
+                )
+                .await
+        };
+        let version = match notification_delay {
+            None => notify.await,
+            Some(delay) => {
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    notify.await;
+                });
+                crate::manager::IGNORED_NOTIFICATION_VERSION
+            }
+        };
 
         Ok((
             ReplacementRelease {
@@ -528,7 +555,11 @@ mod tests {
             Some("__internal_mv_12_hashaggstate_34")
         );
         assert_eq!(
-            renamed_internal_table("__internal_other_12_x_34", "mv__alter_in_place_shadow", "mv"),
+            renamed_internal_table(
+                "__internal_other_12_x_34",
+                "mv__alter_in_place_shadow",
+                "mv"
+            ),
             None
         );
     }

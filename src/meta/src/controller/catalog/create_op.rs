@@ -185,6 +185,15 @@ impl CatalogController {
         ensure_object_id(ObjectType::Database, pb_subscription.database_id, &txn).await?;
         ensure_object_id(ObjectType::Schema, pb_subscription.schema_id, &txn).await?;
         check_subscription_name_duplicate(pb_subscription, &txn).await?;
+        // Fork: no subscription may start on a materialized view being altered in place.
+        self.check_no_reader_of_object_altered_in_place(
+            &txn,
+            &pb_subscription.name,
+            pb_subscription.schema_id,
+            false,
+            &HashSet::from([pb_subscription.dependent_table_id.into()]),
+        )
+        .await?;
 
         let obj = Self::create_object(
             &txn,
@@ -609,6 +618,15 @@ impl CatalogController {
         ensure_object_id(ObjectType::Schema, pb_view.schema_id, &txn).await?;
         check_relation_name_duplicate(&pb_view.name, pb_view.database_id, pb_view.schema_id, &txn)
             .await?;
+        // Fork: no simple view may start reading a materialized view being altered in place.
+        self.check_no_reader_of_object_altered_in_place(
+            &txn,
+            &pb_view.name,
+            pb_view.schema_id,
+            false,
+            &dependencies,
+        )
+        .await?;
 
         let view_obj = Self::create_object(
             &txn,

@@ -515,6 +515,10 @@ impl CatalogWriter for MockCatalogWriter {
         unreachable!()
     }
 
+    async fn drop_replacement_shadow(&self, _table: PbTable, _shadow: ObjectId) -> Result<()> {
+        unreachable!()
+    }
+
     async fn alter_view_in_place(
         &self,
         _view: PbView,

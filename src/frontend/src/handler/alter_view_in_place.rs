@@ -51,6 +51,7 @@ use super::util::{LongRunningNotificationAction, execute_with_long_running_notif
 use super::{HandlerArgs, RwPgResponse};
 use crate::TableCatalog;
 use crate::binder::Binder;
+use crate::catalog::catalog_service::AlterInPlaceStep;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::table_catalog::TableType;
 use crate::catalog::view_catalog::ViewCatalog;
@@ -382,6 +383,37 @@ pub async fn handle_alter_view_in_place(
     }
     if !refusals.is_empty() {
         return Err(refuse(refusals.join("\n")));
+    }
+
+    // Refuse before building any shadow: for each materialized view that switches, the meta
+    // service plans its switch-over against its shadow as it would be deployed, and checks the
+    // fragments downstream (the dry run of `ALTER MATERIALIZED VIEW`). Building the shadows can
+    // take hours, only to be refused at the end. The switch-over checks everything again, with
+    // what concerns several materialized views at once. Kept shadows are never switched to.
+    if !keep_shadow {
+        let catalog_writer = session.catalog_writer()?;
+        for (plan, _) in &shadows {
+            if let Err(e) = catalog_writer
+                .alter_materialized_view_in_place(
+                    plan.table.clone(),
+                    plan.graph.clone(),
+                    plan.dependencies.clone(),
+                    AlterInPlaceStep::DryRun,
+                )
+                .await
+            {
+                return Err(not_supported(
+                    "switching to the new definition of the view in place",
+                    format!(
+                        "materialized view \"{}\": {e}\nNothing was built; the view \"{}\" and \
+                         the materialized views that read it are unchanged.\n{}",
+                        plan.original.name,
+                        view.name,
+                        plan_text(plan)
+                    ),
+                ));
+            }
+        }
     }
 
     // Build the shadows, one after the other. A failure drops the ones already built.

@@ -120,6 +120,9 @@ impl CatalogController {
             .await?
             .ok_or_else(|| MetaError::catalog_id_not_found(object_type.as_str(), object_id))?;
         assert_eq!(obj.obj_type, object_type);
+        // Fork: the objects of an in-place alteration in progress keep their names.
+        self.check_rename_not_altered_in_place(&txn, object_id)
+            .await?;
         check_relation_name_duplicate(
             object_name,
             obj.database_id.unwrap(),
@@ -159,6 +162,11 @@ impl CatalogController {
     ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
+        // Fork: the objects of an in-place alteration in progress keep their names.
+        self.check_rename_not_altered_in_place(&txn, object_id)
+            .await?;
+        self.check_rename_not_altered_in_place(&txn, dst_object_id)
+            .await?;
         let dst_name: String = match object_type {
             ObjectType::Table => Table::find_by_id(dst_object_id.as_table_id())
                 .select_only()
