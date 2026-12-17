@@ -1,7 +1,8 @@
 # Changing the output signature of a materialized view in place (`alter_in_place`, lot 6 of
 # docs/fork/alter-view-in-place.md, section 8): columns added, a type or the primary key changed.
 # The view keeps its name and gets a new identifier: a new materialized view is built under a
-# temporary name, with a shadow of each index, then one catalog transaction gives them the names,
+# temporary name, with a shadow of each index (and of each materialized view downstream, see
+# replacement_downstream.slt), then one catalog transaction gives them the names,
 # privileges, owner and comments of the objects they replace, and the simple views that read the
 # view read the new one. Each result must equal a view created from scratch with the new
 # definition, multiplicities included, before and after new writes.
@@ -248,11 +249,18 @@ drop materialized view os_fresh;
 
 ######## Refusals: nothing changes and no shadow is left.
 
+# A materialized view downstream is rebuilt with the view (replacement_downstream.slt), unless it
+# no longer plans on the new definition: here it reads the dropped column n.
 statement ok
-create materialized view os_down as select count(*) as c from os_mv;
+create materialized view os_down as select k, n from os_mv;
 
-statement error is read by materialized view "os_down"
+statement error the materialized view "os_down" reads "os_mv", directly or not, and cannot be planned again
 alter materialized view os_mv as select k, sum(a) as sa from os_t group by k;
+
+query I
+select count(*) from rw_relations where name like '%alter_in_place_shadow%';
+----
+0
 
 statement ok
 drop materialized view os_down;
