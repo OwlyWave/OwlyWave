@@ -24,14 +24,18 @@
 //!   on an internal state table. The fragment in place of such a rebuilt fragment is replaced
 //!   when it only fed replaced fragments; otherwise it keeps running for the kept fragments it
 //!   feeds, next to its adopted copy (it is *duplicated*);
-//! - the staging fragment stops, and a reconcile fragment ([`SwitchPlan::reconcile_node`]),
-//!   distributed like the staging fragment, is put on the edge of the high cut: it merges the
-//!   stored copy with the staging table and emits the diff to the kept consumer, then passes
-//!   the live stream of the adopted producer through;
-//! - a second barrier replaces the reconcile fragment with the direct edge of the new plan
+//! - for each high cut ([`CutSwitch`]), the staging fragment stops, and a reconcile fragment
+//!   ([`CutSwitch::reconcile_node`]), distributed like the staging fragment, is put on the edge
+//!   of the high cut: it merges the stored copy with the staging table and emits the diff to the
+//!   kept consumer, then passes the live stream of the adopted producer through;
+//! - a second barrier replaces each reconcile fragment with the direct edge of the new plan
 //!   from the producer to the consumer.
 //!
-//! The kept fragments never restart, with one exception: when the high cut falls inside a
+//! All the high cuts of an alteration are switched by the same two barriers. A kept consumer
+//! may absorb several diffs (e.g. on both inputs of a join): each input receives the diff of
+//! its own stored copy, then its live stream.
+//!
+//! The kept fragments never restart, with one exception: when a high cut falls inside a
 //! fragment in place, or on a `NoShuffle` edge, the fragment of the consumer is *rebuilt*
 //! ([`RebuiltConsumer`]). Its operators above the cut are unchanged and keep their state tables
 //! (same ids, same vnodes): only its actors are recreated, with the same workers and vnode
@@ -62,6 +66,7 @@ use super::shadow::{ShadowFragmentRole, ShadowOptions, ShadowPlan, ShadowRefusal
 use super::{AlterPlanDiff, FragmentStatus, PlanGraph};
 use crate::catalog::TableDesc;
 use crate::hash::VnodeCountCompat;
+use crate::util::iter_util::ZipEqFast;
 use crate::util::stream_graph_visitor::{visit_stream_node, visit_stream_node_tables_inner};
 
 type Result<T> = std::result::Result<T, ShadowRefusal>;
@@ -88,15 +93,30 @@ pub struct SwitchPlan {
     /// kept fragments, and the adopted copy feeds the adopted fragments. A subset of
     /// [`Self::kept_fragments`].
     pub duplicated_fragments: Vec<u32>,
-    /// Fragments of the shadow job adopted by the view (the staging fragment excluded).
+    /// Fragments of the shadow job adopted by the view (the staging fragments excluded).
     pub adopted_fragments: Vec<u32>,
-    /// The fragment of the shadow job that materializes the staging table. It stops at the
-    /// switch barrier.
+    /// The high cuts, in the order of the shadow ([`ShadowPlan::cuts`]). All of them are
+    /// switched by the same two barriers.
+    pub cuts: Vec<CutSwitch>,
+    /// State tables of the replaced fragments, dropped once the switch is committed. A stored
+    /// copy on the producer side is among them: it is read by the reconciliation, then dropped.
+    /// The staging tables are among them too.
+    pub dropped_state_table_ids: Vec<u32>,
+    /// State tables of the adopted fragments, which now belong to the view.
+    pub adopted_state_table_ids: Vec<u32>,
+}
+
+/// The switch-over of one high cut.
+#[derive(Debug, Clone)]
+pub struct CutSwitch {
+    /// The fragment of the shadow job that materializes the staging table of the high cut. It
+    /// stops at the switch barrier.
     pub staging_fragment: u32,
     /// The adopted fragment whose output is the high cut.
     pub producer_fragment: u32,
     /// The fragment that consumes the high cut and absorbs the diff: a kept fragment, or the
-    /// rebuilt fragment ([`Self::rebuilt_consumer`]).
+    /// rebuilt fragment ([`Self::rebuilt_consumer`]). Several high cuts may share a kept
+    /// consumer (e.g. both inputs of a join), never a rebuilt one.
     pub consumer_fragment: u32,
     /// The replaced fragment that fed the consumer before the switch, if the high cut was an
     /// edge between fragments in place (`None` when it falls inside a fragment).
@@ -112,21 +132,44 @@ pub struct SwitchPlan {
     /// consumer, which receives a hash exchange instead of the `NoShuffle` of the new plan.
     pub high_cut_strategy: DispatchStrategy,
     /// Root node of the reconcile fragment: the node of the staging fragment, with the
-    /// `Materialize` of the staging table replaced by a `Reconcile` of the stored copy and of
-    /// the staging table.
+    /// `Materialize` (or `Arrange`) of the staging table replaced by a `Reconcile` of the
+    /// stored copy and of the staging table.
     pub reconcile_node: StreamNode,
     /// The table holding the old version of the stream of the high cut.
     pub stored_copy_table_id: u32,
-    /// The staging table: the table of the shadow job.
+    /// The staging table: the table of the shadow job for the first high cut, an internal
+    /// table of the shadow job for the others.
     pub staging_table_id: u32,
-    /// State tables of the replaced fragments, dropped once the switch is committed. A stored
-    /// copy on the producer side is among them: it is read by the reconciliation, then dropped.
-    pub dropped_state_table_ids: Vec<u32>,
-    /// State tables of the adopted fragments, which now belong to the view.
-    pub adopted_state_table_ids: Vec<u32>,
 }
 
-/// The fragment of the consumer of the high cut, rebuilt by the switch-over.
+impl SwitchPlan {
+    /// The staging fragment of the first high cut, which holds the table of the shadow job (and
+    /// the intent of the switch-over in the catalog).
+    pub fn staging_fragment(&self) -> u32 {
+        self.cuts[0].staging_fragment
+    }
+
+    /// The producer of the first high cut: adopted by the view once the switch-over is
+    /// committed.
+    pub fn producer_fragment(&self) -> u32 {
+        self.cuts[0].producer_fragment
+    }
+
+    /// The rebuilt consumers of the high cuts.
+    pub fn rebuilt_consumers(&self) -> impl Iterator<Item = &RebuiltConsumer> {
+        self.cuts.iter().filter_map(|c| c.rebuilt_consumer.as_ref())
+    }
+
+    /// The distinct consumer fragments of the high cuts.
+    pub fn consumer_fragments(&self) -> Vec<u32> {
+        let mut consumers: Vec<u32> = self.cuts.iter().map(|c| c.consumer_fragment).collect();
+        consumers.sort_unstable();
+        consumers.dedup();
+        consumers
+    }
+}
+
+/// The fragment of the consumer of a high cut, rebuilt by the switch-over.
 ///
 /// The operators of the fragment above the cut are unchanged: they keep their state tables
 /// (same ids, same vnodes) and only get new actors, placed like the old ones (same workers,
@@ -425,7 +468,7 @@ impl AlterPlanDiff {
             }
         }
         let real = |local: u32| offset + local;
-        let staging_fragment = real(shadow.staging_fragment_id);
+        let staging_fragment = real(shadow.staging_fragment_id());
 
         // Same shapes are not enough: every operator of the shadow job in place must be the
         // operator planned for this definition (same fingerprint), at the same place.
@@ -458,8 +501,7 @@ impl AlterPlanDiff {
                  since the shadow was built"
             ));
         }
-        let producer_fragment = real(shadow.producer_fragment_id);
-        // Every fragment of the shadow job but the staging fragment is adopted by the view: the
+        // Every fragment of the shadow job but the staging fragments is adopted by the view: the
         // recomputed fragments, and the unchanged fragments rebuilt below a low cut on an
         // internal state table, which feed the recomputed ones.
         let adopted_fragments: Vec<u32> = shadow
@@ -484,28 +526,33 @@ impl AlterPlanDiff {
             .collect();
 
         // Fragments of the view: every fragment is kept as is, replaced, or, for the fragment
-        // of the consumer of the high cut, rebuilt. A fragment of the new plan that splits a
-        // fragment in place is either the kept part of that fragment above the cut, which must
+        // of the consumer of a high cut, rebuilt. A fragment of the new plan that splits a
+        // fragment in place is either the kept part of that fragment above a cut, which must
         // hold the consumer with the cut as the only exchange inserted into it, or a fragment
         // whose parts are all built in the shadow.
         //
         // A fragment in place whose operators are all built in the shadow, part of them as
         // unchanged operators rebuilt below a low cut (its *counterpart*), is replaced when it
-        // only fed replaced fragments, or the consumer through the edge that the cut removes: the
+        // only fed replaced fragments, or a consumer through an edge that a cut removes: the
         // adopted copy takes its place. Otherwise it also feeds kept fragments, and it keeps
         // running for them next to the adopted copy, which feeds the adopted fragments. The
-        // stream it gives a kept fragment other than the consumer is unchanged by the new
-        // definition (a changed stream would be a second high cut), so each chain stays
+        // stream it gives a kept fragment other than a consumer is unchanged by the new
+        // definition (a changed stream would be another high cut), so each chain stays
         // consistent with the copy it reads.
         let mut kept = BTreeSet::new();
         let mut counterparts = BTreeSet::new();
         let mut replaced: BTreeSet<u32> = diff.replaced_fragments().iter().copied().collect();
-        let mut split = None;
+        // For each high cut, the fragment in place split at the cut, if any.
+        let mut split: Vec<Option<u32>> = vec![None; shadow.cuts.len()];
         let mut split_in_shadow = BTreeSet::new();
-        // The fragment in place that holds the consumer of the high cut. After an earlier
+        // The fragment in place that holds the consumer of each high cut. After an earlier
         // switch-over that rebuilt a consumer, it may be another fragment than the one holding
         // the root of the new fragment of the consumer (`chained_old_fragments`).
-        let consumer_in_place = shadow.high_cut.consumer_in_place.fragment_id;
+        let consumers_in_place: Vec<u32> = shadow
+            .cuts
+            .iter()
+            .map(|c| c.high_cut.consumer_in_place.fragment_id)
+            .collect();
         for fragment in diff.fragments() {
             let id = fragment.new_fragment_id;
             match &fragment.status {
@@ -538,12 +585,21 @@ impl AlterPlanDiff {
                         )
                         .collect();
                     let insertions = parts.len() - 1;
-                    if id == shadow.consumer_fragment_id && insertions == 1 {
+                    let cuts_here: Vec<usize> = shadow
+                        .cuts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.consumer_fragment_id == id)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if let [cut] = cuts_here[..]
+                        && insertions == 1
+                    {
                         // The whole fragments in place keep running; the split one, if any,
                         // must be the one of the consumer, rebuilt below.
                         kept.extend(chained_old_fragments.iter().copied());
                         match old_fragment_id {
-                            Some(old) if *old == consumer_in_place => split = Some(*old),
+                            Some(old) if *old == consumers_in_place[cut] => split[cut] = Some(*old),
                             None => {}
                             Some(old) => {
                                 return Err(refuse!(
@@ -553,6 +609,13 @@ impl AlterPlanDiff {
                                 ));
                             }
                         }
+                    } else if cuts_here.len() > 1 {
+                        return Err(refuse!(
+                            "{} high cuts go into fragment {id} of the new plan, which splits a \
+                             fragment in place: a rebuilt fragment can receive only one high cut \
+                             for now",
+                            cuts_here.len()
+                        ));
                     } else if (old_fragment_id.is_some() || !chained_old_fragments.is_empty())
                         && parts.iter().all(|p| in_shadow.contains(p))
                     {
@@ -561,7 +624,7 @@ impl AlterPlanDiff {
                     } else {
                         return Err(refuse!(
                             "fragment {} of the new plan splits a fragment in place \
-                             elsewhere than at the high cut: rebuilding it is not supported \
+                             elsewhere than at a high cut: rebuilding it is not supported \
                              by the switch-over yet",
                             fragment.new_fragment_id
                         ));
@@ -570,25 +633,50 @@ impl AlterPlanDiff {
             }
         }
 
-        // The consumer of the high cut. It is rebuilt when the cut falls inside its fragment
+        // The consumer of each high cut. It is rebuilt when the cut falls inside its fragment
         // in place, or when the edge of the cut is a `NoShuffle`: the adopted producer is not
         // placed like the consumer, so its output must be shuffled.
-        let (consumer_fragment, rebuild) = match split {
-            Some(old) => (old, true),
-            None if kept.contains(&consumer_in_place) => (
-                consumer_in_place,
-                shadow.high_cut_strategy.r#type() == DispatcherType::NoShuffle,
-            ),
-            None => {
+        let mut consumers: Vec<(u32, bool)> = Vec::with_capacity(shadow.cuts.len());
+        for (i, cut) in shadow.cuts.iter().enumerate() {
+            consumers.push(match split[i] {
+                Some(old) => (old, true),
+                None if kept.contains(&consumers_in_place[i]) => (
+                    consumers_in_place[i],
+                    cut.high_cut_strategy.r#type() == DispatcherType::NoShuffle,
+                ),
+                None => {
+                    return Err(refuse!(
+                        "the consumer of the high cut {} -> {} is neither a kept fragment nor \
+                         the kept part of a fragment in place: not supported by the switch-over \
+                         yet",
+                        cut.high_cut.producer,
+                        cut.high_cut.consumer
+                    ));
+                }
+            });
+        }
+        // A rebuilt fragment gets one new node: it receives one high cut only.
+        for (i, &(consumer, rebuild)) in consumers.iter().enumerate() {
+            if rebuild
+                && consumers
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &(other, _))| j != i && other == consumer)
+            {
                 return Err(refuse!(
-                    "the consumer of the high cut is neither a kept fragment nor the kept \
-                     part of a fragment in place: not supported by the switch-over yet"
+                    "fragment {consumer} in place is rebuilt for one high cut and consumes \
+                     another one: a rebuilt fragment can receive only one high cut for now"
                 ));
             }
-        };
-        if rebuild {
-            kept.remove(&consumer_fragment);
-            replaced.remove(&consumer_fragment);
+        }
+        let rebuilt_fragments: BTreeSet<u32> = consumers
+            .iter()
+            .filter(|(_, rebuild)| *rebuild)
+            .map(|(f, _)| *f)
+            .collect();
+        for f in &rebuilt_fragments {
+            kept.remove(f);
+            replaced.remove(f);
         }
         // A split fragment all built in the shadow holds rebuilt operators or not: it is decided
         // below with the counterparts.
@@ -596,10 +684,12 @@ impl AlterPlanDiff {
             replaced.remove(old);
         }
         counterparts.extend(split_in_shadow.iter().copied());
-        if counterparts.contains(&consumer_fragment) {
-            return Err(refuse!(
-                "the consumer {consumer_fragment} of the high cut is rebuilt in the shadow"
-            ));
+        for &(consumer, _) in &consumers {
+            if counterparts.contains(&consumer) {
+                return Err(refuse!(
+                    "the consumer {consumer} of a high cut is rebuilt in the shadow"
+                ));
+            }
         }
         let view_edges = job_edges(view);
 
@@ -608,49 +698,92 @@ impl AlterPlanDiff {
             .iter()
             .map(|f| (f.id.as_raw_id(), f))
             .collect();
-        let consumer_node = fragment_node(view_fragments[&consumer_fragment])?;
-        let high_cut = &shadow.high_cut;
-        let below_cut = node_at(consumer_node, &high_cut.consumer_in_place.path)
-            .and_then(|n| n.input.get(high_cut.input as usize))
-            .ok_or_else(|| {
-                refuse!(
-                    "{} has no input {} in place",
-                    high_cut.consumer,
-                    high_cut.input
-                )
-            })?;
-        // The fragment that fed the consumer before the switch, if the cut is an edge.
-        let old_producer_fragment = match below_cut.node_body.as_ref() {
-            Some(NodeBody::Merge(merge)) => Some(merge.upstream_fragment_id.as_raw_id()),
-            _ if rebuild => None,
-            _ => {
-                return Err(refuse!(
-                    "input {} of {} in place is not an exchange",
-                    high_cut.input,
-                    high_cut.consumer
-                ));
-            }
-        };
-        // Inputs of the rebuilt fragment: those below the cut disappear, those above it stay.
-        let (inputs_below_cut, inputs_above_cut) = if rebuild {
-            let below: Vec<u32> = merge_upstreams(below_cut);
-            let mut above = merge_upstreams(consumer_node);
-            for u in &below {
-                if let Some(i) = above.iter().position(|a| a == u) {
-                    above.remove(i);
+
+        // For each high cut: the fragment that fed the consumer before the switch, if the cut is
+        // an edge; for a rebuilt consumer, its inputs below the cut, which disappear, and those
+        // above it, which stay.
+        struct CutInPlace<'a> {
+            consumer: u32,
+            rebuild: bool,
+            consumer_node: &'a StreamNode,
+            old_producer: Option<u32>,
+            inputs_below_cut: Vec<u32>,
+            inputs_above_cut: Vec<u32>,
+        }
+        let mut in_place_cuts = Vec::with_capacity(shadow.cuts.len());
+        for (cut, &(consumer, rebuild)) in shadow.cuts.iter().zip_eq_fast(&consumers) {
+            let high_cut = &cut.high_cut;
+            let consumer_node = fragment_node(view_fragments[&consumer])?;
+            let below_cut = node_at(consumer_node, &high_cut.consumer_in_place.path)
+                .and_then(|n| n.input.get(high_cut.input as usize))
+                .ok_or_else(|| {
+                    refuse!(
+                        "{} has no input {} in place",
+                        high_cut.consumer,
+                        high_cut.input
+                    )
+                })?;
+            let old_producer = match below_cut.node_body.as_ref() {
+                Some(NodeBody::Merge(merge)) => Some(merge.upstream_fragment_id.as_raw_id()),
+                _ if rebuild => None,
+                _ => {
+                    return Err(refuse!(
+                        "input {} of {} in place is not an exchange",
+                        high_cut.input,
+                        high_cut.consumer
+                    ));
+                }
+            };
+            let (inputs_below_cut, inputs_above_cut) = if rebuild {
+                let below: Vec<u32> = merge_upstreams(below_cut);
+                let mut above = merge_upstreams(consumer_node);
+                for u in &below {
+                    if let Some(i) = above.iter().position(|a| a == u) {
+                        above.remove(i);
+                    }
+                }
+                (below, above)
+            } else {
+                (vec![], vec![])
+            };
+            in_place_cuts.push(CutInPlace {
+                consumer,
+                rebuild,
+                consumer_node,
+                old_producer,
+                inputs_below_cut,
+                inputs_above_cut,
+            });
+        }
+        // Two high cuts never share an edge in place.
+        for (i, a) in in_place_cuts.iter().enumerate() {
+            for b in &in_place_cuts[i + 1..] {
+                if a.old_producer.is_some()
+                    && (a.old_producer, a.consumer) == (b.old_producer, b.consumer)
+                {
+                    return Err(refuse!(
+                        "two high cuts replace the edge from fragment {} to fragment {} in place: \
+                         not supported",
+                        a.old_producer.unwrap_or_default(),
+                        a.consumer
+                    ));
                 }
             }
-            (below, above)
-        } else {
-            (vec![], vec![])
-        };
+        }
 
-        // Counterparts that only feed replaced fragments, or the consumer through the edge that
-        // the cut removes, are replaced, from the top down.
-        let feeds_removed_cut_edge = |c: u32| {
-            Some(c) == old_producer_fragment
-                || (rebuild && inputs_below_cut.contains(&c) && !inputs_above_cut.contains(&c))
+        // Whether the edge `u -> d` in place is removed by a high cut: from the old producer to
+        // the consumer, or into the subtree below the cut of a rebuilt consumer.
+        let feeds_removed_cut_edge = |u: u32, d: u32| {
+            in_place_cuts.iter().any(|c| {
+                d == c.consumer
+                    && (Some(u) == c.old_producer
+                        || (c.rebuild
+                            && c.inputs_below_cut.contains(&u)
+                            && !c.inputs_above_cut.contains(&u)))
+            })
         };
+        // Counterparts that only feed replaced fragments, or a consumer through an edge that a
+        // cut removes, are replaced, from the top down.
         let mut downstreams: HashMap<u32, Vec<u32>> = HashMap::new();
         for &(upstream, downstream) in view_edges.keys() {
             downstreams.entry(upstream).or_default().push(downstream);
@@ -662,10 +795,8 @@ impl AlterPlanDiff {
                 .filter(|c| !replaced.contains(c))
                 .filter(|c| {
                     downstreams.get(c).is_some_and(|ds| {
-                        ds.iter().all(|d| {
-                            replaced.contains(d)
-                                || (*d == consumer_fragment && feeds_removed_cut_edge(*c))
-                        })
+                        ds.iter()
+                            .all(|d| replaced.contains(d) || feeds_removed_cut_edge(*c, *d))
                     })
                 })
                 .collect();
@@ -678,44 +809,41 @@ impl AlterPlanDiff {
         kept.extend(duplicated.iter().copied());
         let in_place: BTreeSet<u32> = view.fragments.iter().map(|f| f.id.as_raw_id()).collect();
         let mut accounted: BTreeSet<u32> = kept.union(&replaced).copied().collect();
-        accounted.insert(consumer_fragment);
+        accounted.extend(consumers.iter().map(|(f, _)| *f));
         if !kept.is_disjoint(&replaced)
-            || kept.len() + replaced.len() + usize::from(rebuild) != accounted.len()
+            || kept.len() + replaced.len() + rebuilt_fragments.len() != accounted.len()
             || accounted != in_place
         {
             return Err(refuse!(
                 "the fragments in place are not split into kept {kept:?}, replaced {replaced:?} \
-                 and consumer {consumer_fragment} fragments"
+                 and rebuilt consumer {rebuilt_fragments:?} fragments"
             ));
         }
 
-        if let Some(old_producer) = old_producer_fragment
-            && !replaced.contains(&old_producer)
-        {
-            return Err(refuse!(
-                "the fragment {old_producer} that feeds the consumer of the high cut is not \
-                 replaced"
-            ));
+        for c in &in_place_cuts {
+            if let Some(old_producer) = c.old_producer
+                && !replaced.contains(&old_producer)
+            {
+                return Err(refuse!(
+                    "the fragment {old_producer} that feeds the consumer {} of a high cut is not \
+                     replaced",
+                    c.consumer
+                ));
+            }
         }
 
-        // Edges in place: the replaced fragments only feed each other and the consumer (through
-        // the old producer, or below the cut of a rebuilt consumer), and the kept fragments
+        // Edges in place: the replaced fragments only feed each other and the consumers (through
+        // the old producers, or below the cut of a rebuilt consumer), and the kept fragments
         // never feed a replaced fragment, nor the part of a rebuilt consumer below the cut,
         // except a duplicated counterpart, whose edges to them go with them.
         for &(upstream, downstream) in view_edges.keys() {
             let up_replaced = replaced.contains(&upstream);
             let down_replaced = replaced.contains(&downstream);
             if up_replaced && !down_replaced {
-                let feeds_old_cut =
-                    Some(upstream) == old_producer_fragment && downstream == consumer_fragment;
-                let feeds_below_cut = rebuild
-                    && downstream == consumer_fragment
-                    && inputs_below_cut.contains(&upstream)
-                    && !inputs_above_cut.contains(&upstream);
-                if !feeds_old_cut && !feeds_below_cut {
+                if !feeds_removed_cut_edge(upstream, downstream) {
                     return Err(refuse!(
                         "the replaced fragment {upstream} feeds fragment {downstream}, which is \
-                         not the consumer of the high cut"
+                         not the consumer of a high cut"
                     ));
                 }
             } else if duplicated.contains(&upstream) {
@@ -725,9 +853,9 @@ impl AlterPlanDiff {
                     "the kept fragment {upstream} feeds the replaced fragment {downstream}"
                 ));
             } else if !up_replaced
-                && rebuild
-                && downstream == consumer_fragment
-                && inputs_below_cut.contains(&upstream)
+                && in_place_cuts.iter().any(|c| {
+                    c.rebuild && downstream == c.consumer && c.inputs_below_cut.contains(&upstream)
+                })
             {
                 return Err(refuse!(
                     "the kept fragment {upstream} feeds fragment {downstream} below the high cut"
@@ -735,127 +863,7 @@ impl AlterPlanDiff {
             }
         }
 
-        // The stored copy and the staging table.
-        let stored_copy_table_id = high_cut.stored_copy.old_table_id();
-        let stored_copy = view
-            .fragments
-            .iter()
-            .filter_map(|f| fragment_node(f).ok())
-            .flat_map(|node| tables_of(node, false))
-            .find(|t| t.id.as_raw_id() == stored_copy_table_id)
-            .ok_or_else(|| refuse!("stored copy {stored_copy_table_id} not found in place"))?;
-        let staging_node = fragment_node(shadow_in_place[&staging_fragment])?;
-        let Some(NodeBody::Materialize(materialize)) = staging_node.node_body.as_ref() else {
-            return Err(refuse!(
-                "the staging fragment {staging_fragment} is not a Materialize"
-            ));
-        };
-        let staging = materialize
-            .table
-            .clone()
-            .ok_or_else(|| refuse!("the staging fragment has no table"))?;
-        check_mergeable(&stored_copy, &staging)?;
-        let staging_strategy = job_edges(shadow_job)
-            .remove(&(producer_fragment, staging_fragment))
-            .ok_or_else(|| refuse!("no edge from the producer to the staging fragment"))?;
-        if staging_strategy.r#type() == DispatcherType::NoShuffle {
-            return Err(refuse!(
-                "the staging fragment is fed by a NoShuffle edge: not supported"
-            ));
-        }
-        // The reconcile fragment emits the columns of the staging table, which must be the
-        // output of the producer as is: the edge of the high cut then applies to them as to
-        // the output of the producer.
-        let identity = staging_strategy.output_mapping.as_ref().is_some_and(|m| {
-            m.types.is_empty()
-                && m.indices.len() == staging.columns.len()
-                && m.indices.iter().enumerate().all(|(i, &j)| i as u32 == j)
-        });
-        if !identity {
-            return Err(refuse!(
-                "the edge from the producer to the staging fragment projects or casts columns: \
-                 not supported"
-            ));
-        }
-        if shadow.high_cut_strategy.output_mapping.is_none() {
-            return Err(refuse!("the edge of the high cut has no output mapping"));
-        }
-
-        // The rebuilt consumer reads the producer through an exchange that partitions rows by
-        // the distribution key of the stored copy, which is that of the staging table: its
-        // columns are the output of the producer as is (checked above).
-        let mut high_cut_strategy = shadow.high_cut_strategy.clone();
-        let mut dropped_below_cut = vec![];
-        let rebuilt_consumer = if rebuild {
-            high_cut_strategy.r#type = staging_strategy.r#type;
-            high_cut_strategy.dist_key_indices = staging_strategy.dist_key_indices.clone();
-            let mut node = consumer_node.clone();
-            let below = node_at_mut(&mut node, &high_cut.consumer_in_place.path)
-                .and_then(|n| n.input.get_mut(high_cut.input as usize))
-                .ok_or_else(|| refuse!("no input below the high cut in place"))?;
-            dropped_below_cut = tables_of(below, true)
-                .into_iter()
-                .map(|t| t.id.as_raw_id())
-                .collect();
-            // The plan chains the operators there, or links them by a `NoShuffle` that forwards
-            // all columns, which the fingerprints treat as a chain. The exchange is marked so
-            // that a later alteration matches it with that chain.
-            let identity = CHAIN_MERGE_IDENTITY;
-            *below = StreamNode {
-                operator_id: below.operator_id,
-                input: vec![],
-                stream_key: below.stream_key.clone(),
-                stream_kind: below.stream_kind,
-                identity: identity.to_owned(),
-                fields: below.fields.clone(),
-                node_body: Some(NodeBody::Merge(Box::new(MergeNode {
-                    upstream_fragment_id: producer_fragment.into(),
-                    upstream_dispatcher_type: high_cut_strategy.r#type,
-                    ..Default::default()
-                }))),
-            };
-            if let Some(reason) = rebuild_refusal(&node) {
-                return Err(refuse!("{reason}"));
-            }
-            let mut upstream_fragments: Vec<u32> = inputs_above_cut
-                .iter()
-                .copied()
-                .filter(|&u| u != producer_fragment)
-                .collect();
-            upstream_fragments.sort_unstable();
-            upstream_fragments.dedup();
-            let mut removed_upstream_fragments: Vec<u32> = inputs_below_cut
-                .iter()
-                .copied()
-                .filter(|u| !inputs_above_cut.contains(u))
-                .collect();
-            removed_upstream_fragments.sort_unstable();
-            removed_upstream_fragments.dedup();
-            Some(RebuiltConsumer {
-                fragment_id: consumer_fragment,
-                fragment_type_mask: mask_of(tree_flags(&node)),
-                state_table_ids: tables_of(&node, false)
-                    .into_iter()
-                    .map(|t| t.id.as_raw_id())
-                    .collect(),
-                node,
-                upstream_fragments,
-                removed_upstream_fragments,
-            })
-        } else {
-            None
-        };
-
-        // The reconcile node: the staging fragment with a `Reconcile` instead of the
-        // `Materialize`, reading its input from the same exchange.
-        let mut reconcile_node = staging_node.clone();
-        reconcile_node.identity = "StreamReconcile".to_owned();
-        reconcile_node.node_body = Some(NodeBody::Reconcile(Box::new(ReconcileNode {
-            old_copy: Some(reconcile_side(&stored_copy)?),
-            new_copy: Some(reconcile_side(&staging)?),
-            merge_at_first_barrier: true,
-        })));
-
+        let shadow_edges = job_edges(shadow_job);
         let mut dropped_state_table_ids: Vec<u32> = replaced
             .iter()
             .map(|id| fragment_node(view_fragments[id]))
@@ -864,8 +872,159 @@ impl AlterPlanDiff {
             .flat_map(|node| tables_of(node, true))
             .map(|t| t.id.as_raw_id())
             .collect();
-        dropped_state_table_ids.extend(dropped_below_cut);
-        dropped_state_table_ids.push(staging.id.as_raw_id());
+        let mut staging_table_ids = vec![];
+        let mut cuts = Vec::with_capacity(shadow.cuts.len());
+        for (cut, c) in shadow.cuts.iter().zip_eq_fast(&in_place_cuts) {
+            let high_cut = &cut.high_cut;
+            let producer_fragment = real(cut.producer_fragment_id);
+            let staging_fragment = real(cut.staging_fragment_id);
+
+            // The stored copy and the staging table.
+            let stored_copy_table_id = high_cut.stored_copy.old_table_id();
+            let stored_copy = view
+                .fragments
+                .iter()
+                .filter_map(|f| fragment_node(f).ok())
+                .flat_map(|node| tables_of(node, false))
+                .find(|t| t.id.as_raw_id() == stored_copy_table_id)
+                .ok_or_else(|| refuse!("stored copy {stored_copy_table_id} not found in place"))?;
+            let staging_node = fragment_node(shadow_in_place[&staging_fragment])?;
+            let staging = match staging_node.node_body.as_ref() {
+                Some(NodeBody::Materialize(m)) => m.table.clone(),
+                Some(NodeBody::Arrange(a)) => a.table.clone(),
+                _ => {
+                    return Err(refuse!(
+                        "the staging fragment {staging_fragment} is neither a Materialize nor an \
+                         Arrange"
+                    ));
+                }
+            }
+            .ok_or_else(|| refuse!("the staging fragment {staging_fragment} has no table"))?;
+            check_mergeable(&stored_copy, &staging)?;
+            let staging_strategy = shadow_edges
+                .get(&(producer_fragment, staging_fragment))
+                .cloned()
+                .ok_or_else(|| {
+                    refuse!(
+                        "no edge from the producer {producer_fragment} to the staging fragment \
+                         {staging_fragment}"
+                    )
+                })?;
+            if staging_strategy.r#type() == DispatcherType::NoShuffle {
+                return Err(refuse!(
+                    "the staging fragment {staging_fragment} is fed by a NoShuffle edge: not \
+                     supported"
+                ));
+            }
+            // The reconcile fragment emits the columns of the staging table, which must be the
+            // output of the producer as is: the edge of the high cut then applies to them as to
+            // the output of the producer.
+            let identity = staging_strategy.output_mapping.as_ref().is_some_and(|m| {
+                m.types.is_empty()
+                    && m.indices.len() == staging.columns.len()
+                    && m.indices.iter().enumerate().all(|(i, &j)| i as u32 == j)
+            });
+            if !identity {
+                return Err(refuse!(
+                    "the edge from the producer to the staging fragment {staging_fragment} \
+                     projects or casts columns: not supported"
+                ));
+            }
+            if cut.high_cut_strategy.output_mapping.is_none() {
+                return Err(refuse!("the edge of the high cut has no output mapping"));
+            }
+
+            // The rebuilt consumer reads the producer through an exchange that partitions rows by
+            // the distribution key of the stored copy, which is that of the staging table: its
+            // columns are the output of the producer as is (checked above).
+            let mut high_cut_strategy = cut.high_cut_strategy.clone();
+            let rebuilt_consumer = if c.rebuild {
+                high_cut_strategy.r#type = staging_strategy.r#type;
+                high_cut_strategy.dist_key_indices = staging_strategy.dist_key_indices.clone();
+                let mut node = c.consumer_node.clone();
+                let below = node_at_mut(&mut node, &high_cut.consumer_in_place.path)
+                    .and_then(|n| n.input.get_mut(high_cut.input as usize))
+                    .ok_or_else(|| refuse!("no input below the high cut in place"))?;
+                dropped_state_table_ids
+                    .extend(tables_of(below, true).into_iter().map(|t| t.id.as_raw_id()));
+                // The plan chains the operators there, or links them by a `NoShuffle` that
+                // forwards all columns, which the fingerprints treat as a chain. The exchange is
+                // marked so that a later alteration matches it with that chain.
+                *below = StreamNode {
+                    operator_id: below.operator_id,
+                    input: vec![],
+                    stream_key: below.stream_key.clone(),
+                    stream_kind: below.stream_kind,
+                    identity: CHAIN_MERGE_IDENTITY.to_owned(),
+                    fields: below.fields.clone(),
+                    node_body: Some(NodeBody::Merge(Box::new(MergeNode {
+                        upstream_fragment_id: producer_fragment.into(),
+                        upstream_dispatcher_type: high_cut_strategy.r#type,
+                        ..Default::default()
+                    }))),
+                };
+                if let Some(reason) = rebuild_refusal(&node) {
+                    return Err(refuse!("{reason}"));
+                }
+                let mut upstream_fragments: Vec<u32> = c
+                    .inputs_above_cut
+                    .iter()
+                    .copied()
+                    .filter(|&u| u != producer_fragment)
+                    .collect();
+                upstream_fragments.sort_unstable();
+                upstream_fragments.dedup();
+                let mut removed_upstream_fragments: Vec<u32> = c
+                    .inputs_below_cut
+                    .iter()
+                    .copied()
+                    .filter(|u| !c.inputs_above_cut.contains(u))
+                    .collect();
+                removed_upstream_fragments.sort_unstable();
+                removed_upstream_fragments.dedup();
+                Some(RebuiltConsumer {
+                    fragment_id: c.consumer,
+                    fragment_type_mask: mask_of(tree_flags(&node)),
+                    state_table_ids: tables_of(&node, false)
+                        .into_iter()
+                        .map(|t| t.id.as_raw_id())
+                        .collect(),
+                    node,
+                    upstream_fragments,
+                    removed_upstream_fragments,
+                })
+            } else {
+                None
+            };
+
+            // The reconcile node: the staging fragment with a `Reconcile` instead of the
+            // `Materialize` (or `Arrange`), reading its input from the same exchange.
+            let mut reconcile_node = staging_node.clone();
+            reconcile_node.identity = "StreamReconcile".to_owned();
+            reconcile_node.node_body = Some(NodeBody::Reconcile(Box::new(ReconcileNode {
+                old_copy: Some(reconcile_side(&stored_copy)?),
+                new_copy: Some(reconcile_side(&staging)?),
+                merge_at_first_barrier: true,
+            })));
+
+            staging_table_ids.push(staging.id.as_raw_id());
+            cuts.push(CutSwitch {
+                staging_fragment,
+                producer_fragment,
+                consumer_fragment: c.consumer,
+                old_producer_fragment: c.old_producer,
+                rebuilt_consumer,
+                staging_strategy,
+                high_cut_strategy,
+                reconcile_node,
+                stored_copy_table_id,
+                staging_table_id: staging.id.as_raw_id(),
+            });
+        }
+        dropped_state_table_ids.extend(staging_table_ids);
+        // Two high cuts may read the same stored copy on the producer side.
+        let mut seen = HashSet::new();
+        dropped_state_table_ids.retain(|id| seen.insert(*id));
         let adopted_state_table_ids = adopted_fragments
             .iter()
             .map(|id| fragment_node(shadow_in_place[id]))
@@ -876,22 +1035,13 @@ impl AlterPlanDiff {
             .collect();
 
         Ok(SwitchPlan {
-            high_cut_strategy,
-            rebuilt_consumer,
             diff,
             shadow,
             replaced_fragments: replaced.into_iter().collect(),
             kept_fragments: kept.into_iter().collect(),
             duplicated_fragments: duplicated.into_iter().collect(),
             adopted_fragments,
-            staging_fragment,
-            producer_fragment,
-            consumer_fragment,
-            old_producer_fragment,
-            staging_strategy,
-            reconcile_node,
-            stored_copy_table_id,
-            staging_table_id: staging.id.as_raw_id(),
+            cuts,
             dropped_state_table_ids,
             adopted_state_table_ids,
         })
@@ -945,38 +1095,39 @@ impl AlterPlanDiff {
 impl SwitchPlan {
     /// Human-readable description of the switch-over, for logs.
     pub fn explain_lines(&self) -> Vec<String> {
-        let was = match (self.old_producer_fragment, &self.rebuilt_consumer) {
-            (_, Some(rebuilt)) => format!(
-                "rebuilt with new actors, the cut falling inside it or on a NoShuffle edge; \
-                 kept upstream fragments {:?}",
-                rebuilt.upstream_fragments
-            ),
-            (Some(old), None) => format!("was fed by {old}"),
-            (None, None) => "no producer in place".to_owned(),
-        };
-        vec![
-            format!(
-                "Switch-over: replaced fragments {:?}, kept fragments {:?} (duplicated {:?}), \
-                 adopted fragments {:?}",
-                self.replaced_fragments,
-                self.kept_fragments,
-                self.duplicated_fragments,
-                self.adopted_fragments
-            ),
-            format!(
+        let mut lines = vec![format!(
+            "Switch-over: replaced fragments {:?}, kept fragments {:?} (duplicated {:?}), \
+             adopted fragments {:?}",
+            self.replaced_fragments,
+            self.kept_fragments,
+            self.duplicated_fragments,
+            self.adopted_fragments
+        )];
+        for cut in &self.cuts {
+            let was = match (cut.old_producer_fragment, &cut.rebuilt_consumer) {
+                (_, Some(rebuilt)) => format!(
+                    "rebuilt with new actors, the cut falling inside it or on a NoShuffle edge; \
+                     kept upstream fragments {:?}",
+                    rebuilt.upstream_fragments
+                ),
+                (Some(old), None) => format!("was fed by {old}"),
+                (None, None) => "no producer in place".to_owned(),
+            };
+            lines.push(format!(
                 "  high cut: producer {} -> consumer {} ({was}), staging fragment {} replaced \
                  by a reconcile of table {} with staging table {}",
-                self.producer_fragment,
-                self.consumer_fragment,
-                self.staging_fragment,
-                self.stored_copy_table_id,
-                self.staging_table_id
-            ),
-            format!(
-                "  dropped state tables {:?}, adopted state tables {:?}",
-                self.dropped_state_table_ids, self.adopted_state_table_ids
-            ),
-        ]
+                cut.producer_fragment,
+                cut.consumer_fragment,
+                cut.staging_fragment,
+                cut.stored_copy_table_id,
+                cut.staging_table_id
+            ));
+        }
+        lines.push(format!(
+            "  dropped state tables {:?}, adopted state tables {:?}",
+            self.dropped_state_table_ids, self.adopted_state_table_ids
+        ));
+        lines
     }
 }
 

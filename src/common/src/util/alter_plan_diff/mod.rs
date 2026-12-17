@@ -49,12 +49,12 @@ mod tests;
 
 pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment};
 pub use shadow::{
-    LowCutRead, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan, ShadowRefusal,
-    relocate, staging_table_catalog,
+    LowCutRead, ShadowCut, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan,
+    ShadowRefusal, relocate, staging_table_catalog,
 };
 pub use switch::{
-    RebuiltConsumer, SinkDelivery, SwitchPlan, cross_db_downstream_refusal, downstream_refusal,
-    reachable_in_job, sink_delivery, sinks_held_until_committed,
+    CutSwitch, RebuiltConsumer, SinkDelivery, SwitchPlan, cross_db_downstream_refusal,
+    downstream_refusal, reachable_in_job, sink_delivery, sinks_held_until_committed,
 };
 
 /// Position of an operator in a fragment graph: the fragment, then the path of input indices
