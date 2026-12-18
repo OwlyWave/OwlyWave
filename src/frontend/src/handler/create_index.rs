@@ -726,3 +726,34 @@ pub async fn handle_create_index(
 
     Ok(PgResponse::empty_result(StatementType::CREATE_INDEX))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::test_utils::LocalFrontend;
+
+    /// An index is built on a table or a materialized view only: a simple view cannot be
+    /// indexed, so no index ever reads a simple view directly (relied upon by the in-place
+    /// `ALTER VIEW` of the fork, section 10 of `docs/fork/alter-view-in-place.md`).
+    #[tokio::test]
+    async fn test_create_index_on_simple_view_is_refused() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend
+            .run_sql("create table t (k int primary key, a int)")
+            .await
+            .unwrap();
+        frontend
+            .run_sql("create view v as select k, a from t where a > 0")
+            .await
+            .unwrap();
+        let err = frontend
+            .run_sql("create index v_idx on v (a)")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found"), "{err}");
+        frontend
+            .run_sql("create index t_idx on t (a)")
+            .await
+            .unwrap();
+    }
+}
