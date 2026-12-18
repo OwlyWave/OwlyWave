@@ -61,7 +61,7 @@ Décisions prises le 2026-12-15 (questions ouvertes de la section 13) :
 |---|---|---|
 | Sinks sans transaction en aval | **Livraison après commit imposée** par le log store découplé : un tel sink ne livre rien de l'époque de bascule avant son commit (section 7.3). | Fait le 2026-12-16 (`work/alter-view-in-place-sinks`, 14.3.3 « Sinks en aval d'une bascule ») : le lecteur d'un sink découplé retient l'époque de bascule jusqu'à son commit ; un sink ni découplé ni transactionnel par checkpoint est refusé avant l'ombre. |
 | Échec de la bascule | **Une seule tentative.** Un échec ou un retour en arrière par la reprise fait échouer l'`ALTER`, l'ombre est supprimée, et l'utilisateur relance s'il le souhaite. Une nouvelle tentative automatique referait le même travail pour, le plus souvent, le même échec. | Fait (lot 4b et jalon 1, section 6.5). |
-| Nouveaux consommateurs pendant l'opération | **Refusés**, ou **mis en attente** jusqu'à la fin de la bascule quand c'est possible (section 9.4). Jamais intégrés dynamiquement à la zone recalculée. | Partiel : des refus, pas de mise en attente, et pas sur toute la durée de l'opération (section 9.4). |
+| Nouveaux consommateurs pendant l'opération | **Refusés**, ou **mis en attente** jusqu'à la fin de la bascule quand c'est possible (section 9.4). Jamais intégrés dynamiquement à la zone recalculée. | Partiel : des refus, pas de mise en attente, et pas sur toute la durée de l'opération (section 9.4). Une création planifiée avant le commit d'une modification et enregistrée après est refusée depuis le 2026-12-17 (14.3.3, « Création planifiée avant le commit »). |
 | Deux phases (V2) | **Plus tard** : idée retenue, mais hors de la V2 initiale. | À faire. |
 
 Décision prise le 2026-12-16 :
@@ -1056,7 +1056,7 @@ Réalisation : la protection est plus étroite que le premier point.
 | Moment | Ce qui est protégé | Ce qui ne l'est pas |
 |---|---|---|
 | Ombre et rattrapage | La MV modifiée : pas de `DROP` sans `CASCADE` (l'ombre dépend d'elle), et tout `ALTER MATERIALIZED VIEW … AS` est refusé tant que son ombre existe. Tout nouveau job de streaming, vue simple ou souscription qui lit la MV, directement ou à travers les objets en aval d'elle, est **refusé** (« is being altered in place … retry once the alteration is finished »). Renommage (`RENAME TO`, `SWAP WITH`) refusé pour la MV, son ombre et les objets que lit la nouvelle définition. L'ombre n'est créée que si aucun job en aval de la MV n'est en création. | Les autres `ALTER` (propriétaire, schéma, parallélisme) des objets en aval. La fenêtre entre l'essai à blanc et la création de l'ombre est couverte par la vérification à la création de l'ombre. |
-| Ombres d'un `ALTER VIEW` | Les mêmes refus pour chaque MV lectrice qui bascule (elle a une ombre). Renommage de la vue refusé (l'ombre en dépend). Une MV créée sur la vue elle-même pendant la construction des ombres fait refuser l'opération. | Il reste une courte fenêtre à la création d'un lecteur de la vue, pendant le commit (14.3.3, lot 5, cas complémentaires). |
+| Ombres d'un `ALTER VIEW` | Les mêmes refus pour chaque MV lectrice qui bascule (elle a une ombre). Renommage de la vue refusé (l'ombre en dépend). Une MV créée sur la vue elle-même pendant la construction des ombres fait refuser l'opération. | Rien : la courte fenêtre à la création d'un lecteur de la vue, pendant le commit, est fermée depuis le 2026-12-17. La création transporte ce que sa planification a lu du catalogue, et le meta la refuse si cela a changé (14.3.3, « Création planifiée avant le commit »). |
 | Bascule | Toute création, suppression ou remplacement d'un job de streaming **attend** la fin de la bascule (section 9.6). Pour `ALTER VIEW`, la création d'un lecteur de la vue est refusée. | |
 | Intention non tranchée après une panne | `DROP` de la vue ou de son ombre refusé, jusqu'à ce qu'une reprise tranche (section 6.5). | |
 
@@ -1547,7 +1547,7 @@ Dernière pointe validée : `0e8ad82fe9` (« Fork Validation » 50122738650, sec
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | partiel, fait le 2026-12-14 (14.5) | Test d'époque géante sous mémoire contrainte. Débordement du sink non activé par la bascule : ces sinks sont refusés. Corrections de `TemporalJoin` et `Changelog` (refusés). Audit des connecteurs de sink. |
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery` | fait le 2026-12-15 | Tests de simulation (madsim) qui tuent le meta ou un nœud de calcul. |
 | Jalon 1 | `work/alter-view-in-place-milestone-one` | atteint le 2026-12-15 : essai à blanc avant l'ombre, ombre supprimée par le meta après tout échec, fragments reconstruits sous une coupe basse adoptés | Les restes des lots 1 et 4 ci-dessus. |
-| 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks et index qui lisent la vue directement. Fenêtre résiduelle d'une MV créée pendant le commit. |
+| 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks et index qui lisent la vue directement. (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
 | 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle | Rebranchement des consommateurs compatibles avec un différentiel projeté (aujourd'hui tout est reconstruit). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. `SELECT *` dans une vue simple. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
@@ -1585,6 +1585,7 @@ bascule, pannes à chaque étape de la bascule, filtres temporels `ts > now() - 
 | Bascule (meta) : l'ombre est construite, puis supprimée | Tout ce que l'essai à blanc vérifie, revérifié sous le verrou. En plus : flux en pause, ombre avec abonnés ou dépendants, catalogue changé pendant le rattrapage (l'ombre n'est plus celle du plan), job qui n'est plus `Created`. Pour `ALTER VIEW`, ce qui concerne plusieurs MV à la fois (plans disjoints). |
 | Création de l'ombre (meta) : rien n'est construit | Job en aval de la MV encore en création. MV renommée depuis la planification. |
 | Pendant l'opération, pour les autres sessions (meta) | Nouveau job de streaming, vue simple ou souscription qui lit la MV modifiée, directement ou à travers l'aval. Renommage (`RENAME TO`, `SWAP WITH`) de la MV, de son ombre, d'un objet lu par la nouvelle définition, ou de la vue d'un `ALTER VIEW`. L'opération continue. |
+| Après l'opération, pour les autres sessions (meta, dans la transaction qui enregistre l'objet) | MV, sink ou vue simple planifiés avant le commit d'une modification et enregistrés après : vue liée dont la définition a changé (`ALTER VIEW`, `CREATE OR REPLACE VIEW`, renommage d'un objet qu'elle nomme), ou objet lu qui n'existe plus (MV remplacée, avec un nouvel identifiant). Rien n'est créé ; le message invite à relancer l'instruction. |
 | `ALTER VIEW` (frontend puis meta) | Lecteur qui n'est ni une MV ni une vue simple. Colonnes de la vue changées alors qu'elle a des lecteurs. Nouvelle requête qui lit la vue ou un de ses lecteurs. MV lectrice en création, ou déjà en cours de modification. Chaîne de MV à basculer. MV lectrice dont la sortie serait recalculée (pas de remplacement par cette voie). MV dans une autre base que la vue. MV créée sur la vue pendant la construction des ombres. Pendant la bascule, c'est la **création** d'un nouveau lecteur qui est refusée. |
 | Remplacement (sortie modifiée) : rien n'est construit | En aval, directement ou non : sink, table, souscription, lecteur d'une autre base, job ou index en création, ombre d'une autre modification en place. MV en aval qui ne se planifie plus sur les nouvelles MV (colonne supprimée qu'elle lit, type qu'elle n'absorbe pas), ou dont la définition désigne d'autres objets dans la session (chemin de recherche). Vue simple lectrice, de la MV ou d'une MV en aval, dont les colonnes changeraient, ou qui contient `SELECT *`. Index impossible sur la nouvelle définition. `alter_in_place_keep_shadow`. MV en rafraîchissement batch, en aval comprise. |
 
@@ -1639,7 +1640,8 @@ Voici ce qui en diffère aujourd'hui :
 2. ~~Lot 6, suite : jobs en aval d'une MV dont la sortie change~~ (étape intermédiaire faite le
    2026-12-17 : descendance reconstruite). Reste le rebranchement avec différentiel projeté.
 3. Lot 4 : test d'époque géante sous mémoire contrainte, tests de simulation des pannes.
-4. Lot 5 : chaînes de MV, fenêtre résiduelle à la création d'un lecteur.
+4. Lot 5 : chaînes de MV (~~fenêtre résiduelle à la création d'un lecteur~~ : fermée le
+   2026-12-17).
 5. Plusieurs coupes hautes par modification.
 6. Lots 7 à 9.
 
@@ -2350,10 +2352,11 @@ Limites et suites du lot 5 :
 - Chaînes de MV à basculer : refusées. Pistes : ombre aval qui lit le staging de l'ombre amont
   et ne reçoit pas le différentiel amont pendant la bascule, ou lot 7 (transactions DDL).
 - Sinks et index qui lisent `v` directement : refusés.
-- Fenêtre résiduelle de la course : une MV planifiée par un frontend avec l'ancienne définition
-  avant le commit, mais dont le catalogue est écrit par le meta après le commit (quelques
-  millisecondes entre la planification et l'appel au meta), n'est ni refusée ni basculée. La fermer
-  demande que la création transporte la version des vues liées (ajout de protobuf).
+- ~~Fenêtre résiduelle de la course~~ : **fermée le 2026-12-17**. Une MV planifiée par un
+  frontend avec l'ancienne définition avant le commit, mais dont le catalogue est écrit par le meta
+  après le commit (quelques millisecondes entre la planification et l'appel au meta), n'était ni
+  refusée ni basculée. La création transporte désormais la définition de chaque vue liée, et le
+  meta la refuse si l'une a changé (« Création planifiée avant le commit » ci-dessous).
 - Une MV déjà basculée une fois dont la nouvelle bascule touchait un fragment découpé par la
   précédente était refusée par l'appariement : levé, voir « Bascules successives » ci-dessous.
 - Les MV sont replanifiées avec le `search_path` de la session courante, comme l'`ALTER
@@ -2908,6 +2911,81 @@ Ce qui reste pour le lot 6 :
   un `DROP … CASCADE`). À trancher si l'on veut l'exiger.
 - **Réglages** (parallélisme, groupe de ressources, limites de débit) des MV en aval non
   recopiés, comme pour la MV modifiée. `SELECT *` dans une vue simple : refusé.
+
+##### Création planifiée avant le commit (2026-12-17)
+
+Branche de travail `work/alter-view-in-place-create-race`. Code :
+`check_bound_catalog_snapshot` dans
+[alter_in_place_guard.rs](../../src/meta/src/controller/alter_in_place_guard.rs), appelée par
+`create_job_catalog` ([streaming_job.rs](../../src/meta/src/controller/streaming_job.rs)) et
+`create_view` ([create_op.rs](../../src/meta/src/controller/catalog/create_op.rs)) ;
+`Binder::bound_catalog_snapshot` dans [mod.rs](../../src/frontend/src/binder/mod.rs).
+
+- **La course.** Un frontend planifie un nouvel objet avec son propre catalogue, puis l'envoie au
+  meta. Entre les deux (quelques millisecondes, davantage sous charge), une modification en place
+  peut committer. La garde des nouveaux lecteurs ne couvre que la durée de l'opération (14.3.3,
+  lot 5, cas complémentaires) : une MV planifiée sur l'ancienne définition d'une vue simple et
+  enregistrée après le commit n'était ni refusée ni basculée, et calculait l'ancienne définition
+  sans le dire. Même course pour un sink ou une vue simple qui lit la vue (une vue simple garde ses
+  colonnes, calculées avec l'ancienne définition), et pour un lecteur d'une MV remplacée (section
+  8) : la MV a un nouvel identifiant, et le lecteur visait l'ancien.
+- **Règle.** La création transporte ce que sa planification a lu du catalogue : nouveau message
+  `BoundCatalogSnapshot` (définition stockée, `View.sql`, de chaque vue simple liée, vues système
+  exceptées), champ `bound_catalog = 1001` de `CreateMaterializedViewRequest`,
+  `CreateSinkRequest` et `CreateViewRequest`. Le binder l'enregistre au moment où il lie chaque
+  vue (`resolve_view_relation`), avec la définition de son catalogue, même quand une surcharge
+  d'`ALTER VIEW` est liée à la place. Le meta refuse la création, dans la transaction qui
+  l'enregistre (verrou `inner` en écriture, comme le commit d'une modification) :
+  - si un objet lu n'existe plus (supprimé, ou remplacé avec un nouvel identifiant) ; les
+    catalogues système, que le meta ne stocke pas, sont exclus ;
+  - si une vue liée a une autre définition (`ALTER VIEW`, `CREATE OR REPLACE VIEW`, ou renommage
+    d'un objet qu'elle nomme, qui réécrit sa définition) ;
+  - si une vue lue manque à l'instantané, ou si une vue de l'instantané n'existe plus.
+
+  Message : « the view "v" that the new object reads was altered … since the statement was
+  planned with its former definition: nothing was created; retry the statement, which binds the
+  current catalog » (ou « the object N … was dropped or replaced »). Une relance lie la nouvelle
+  définition. Comme la vérification et le commit d'une modification prennent le même verrou, une
+  création est soit enregistrée avant le commit (et vue comme lecteur, donc basculée ou
+  refusant l'opération), soit refusée.
+- **Pourquoi la définition et pas une version.** Le catalogue n'a pas de version par vue, et en
+  ajouter une demande une migration. Comparer la définition stockée suffit : c'est elle que le
+  binder relit. Une modification qui garde le même texte ne change rien au plan. Aucun état en
+  mémoire : la vérification marche aussi après un redémarrage du meta.
+- **Compatibilité.** Sans le champ (frontend plus ancien), rien n'est vérifié : comportement
+  d'avant. Un frontend de cette version l'envoie toujours, y compris pour une instruction
+  préparée (`BoundResult.bound_catalog`, lié à la préparation : une instruction préparée avant une
+  modification est refusée à l'exécution, ce qui est juste).
+- **Crochet de test.** Nouvelle valeur `delay_create_after_planning` de
+  `alter_in_place_test_failure`, honorée par les builds debug du frontend
+  (`delay_creation_after_planning_for_test`) : 20 secondes d'attente entre la planification d'une
+  MV, d'un sink ou d'une vue simple et l'appel au meta. Refusée par un build release. Le meta
+  l'ignore.
+- **Tests.** Unitaire : `test_bound_catalog_snapshot` (`cargo test -p risingwave_meta --lib`) :
+  définition courante ou requête sans instantané acceptées, catalogue système ignoré, définition
+  ancienne, vue absente de l'instantané, objet lu supprimé, vue de l'instantané supprimée
+  refusés, puis les mêmes refus par `create_view`. SLT
+  [create_race.slt](../../e2e_test/streaming/alter_in_place/create_race.slt) : trois créations
+  retenues après leur planification (vérifié par `SHOW PROCESSLIST`), et l'`ALTER` qui rend la
+  main pendant qu'elles sont encore retenues : vue sans lecteur (MV, sink et vue simple refusés),
+  vue lue par une MV basculée (MV refusée, lectrice basculée), MV remplacée par une sortie
+  modifiée (MV refusée, « dropped or replaced ») ; à chaque fois, la relance lit la nouvelle
+  définition (contenu vérifié).
+- **Résultats locaux (2026-12-18, build debug, un nœud).** Tests unitaires du meta
+  `test_bound_catalog_snapshot`, `test_create_view` et les 5 tests `alter_in_place` verts ;
+  `create_race.slt` 75 s, `views_more.slt` 119 s, `views.slt` 113 s, `output_signature.slt` 55 s,
+  `concurrent_ddl.slt` 46 s, `shadow.slt` 33 s, tous verts ; clippy (`--tests`, lints déjà en échec ailleurs autorisés) sans avertissement sur meta, frontend, rpc_client et meta_service.
+- **Points ouverts.**
+  - Les ombres d'une modification en place (`ALTER MATERIALIZED VIEW`, remplacement,
+    `ALTER VIEW`) sont créées sans instantané : leur planification peut lire une autre vue
+    simple modifiée entre-temps par une autre session. La bascule d'un `ALTER VIEW` ne revérifie
+    pas non plus les autres vues lues par les MV qu'elle replanifie.
+  - `CREATE OR REPLACE SINK` (remplacement d'un sink, `replace_job`), `CREATE INDEX`, `CREATE
+    SUBSCRIPTION` et `CREATE TABLE … AS` n'envoient pas d'instantané. Les trois derniers ne lisent
+    pas de vue simple ; un index ou une souscription sur une MV remplacée entre la planification
+    et l'appel vise un identifiant supprimé, qui échoue plus loin sans le message de relance.
+  - Pas de mise en attente : la création est refusée, l'utilisateur relance (décision du
+    2026-12-15 ; une relance automatique par le frontend sur cette erreur serait possible).
 
 ### 14.4 Lot 0 : ce qui est en place
 
