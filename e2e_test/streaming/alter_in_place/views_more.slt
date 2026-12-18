@@ -455,10 +455,18 @@ create materialized view vm_c2 as select k, count(*) as n, sum(b) as sb from vm_
 
 ######## Ctrl-C (a cancel request from psql) while the second shadow is being built: the build is
 ######## cancelled, the first shadow, already built, is dropped, nothing changes.
+########
+######## Both shadows only backfill `vm_cs` (40 rows): the join of `vm_c2` is kept and the cut is
+######## below it. With a rate limit of 1 row per second and per actor, each shadow takes about
+######## ten seconds. A cancel request is fire-and-forget (psql does not wait for its outcome, and
+######## the frontend does not report the outcome of the cancel RPC of a creating job): one that
+######## reaches the meta service in a transition of the job (a loaded runner, a shadow of two
+######## seconds) is lost, and the alteration then succeeds. Ctrl-C is therefore sent again every
+######## two seconds until psql exits, all within the build of the second shadow.
 
 skipif madsim
 system ok
-rm -f /tmp/rw_vm_cancel.out /tmp/rw_vm_cancel.pid /tmp/rw_vm_cancel.done; nohup bash -c 'psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -c "set alter_in_place = true" -c "set backfill_rate_limit = 20" -c "alter view vm_cv as select k, a from vm_cs where a > 10" > /tmp/rw_vm_cancel.out 2>&1 & echo $! > /tmp/rw_vm_cancel.pid; wait; touch /tmp/rw_vm_cancel.done' > /dev/null 2>&1 &
+rm -f /tmp/rw_vm_cancel.out /tmp/rw_vm_cancel.pid /tmp/rw_vm_cancel.done; nohup bash -c 'psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -c "set alter_in_place = true" -c "set backfill_rate_limit = 1" -c "alter view vm_cv as select k, a from vm_cs where a > 10" > /tmp/rw_vm_cancel.out 2>&1 & echo $! > /tmp/rw_vm_cancel.pid; wait; touch /tmp/rw_vm_cancel.done' > /dev/null 2>&1 &
 
 # Wait until the shadow of `vm_c2` is being built (that of `vm_c1` is then built), then Ctrl-C.
 skipif madsim
@@ -472,11 +480,7 @@ vm_c1__alter_in_place_shadow
 
 skipif madsim
 system ok
-kill -INT "$(cat /tmp/rw_vm_cancel.pid)"
-
-skipif madsim
-system ok
-timeout 120 bash -c 'until [ -f /tmp/rw_vm_cancel.done ]; do sleep 0.5; done' || { kill -9 "$(cat /tmp/rw_vm_cancel.pid)"; cat /tmp/rw_vm_cancel.out; exit 1; }
+timeout 120 bash -c 'until [ -f /tmp/rw_vm_cancel.done ]; do kill -INT "$(cat /tmp/rw_vm_cancel.pid)" 2> /dev/null; sleep 2; done' || { kill -9 "$(cat /tmp/rw_vm_cancel.pid)"; cat /tmp/rw_vm_cancel.out; exit 1; }
 
 skipif madsim
 system ok
