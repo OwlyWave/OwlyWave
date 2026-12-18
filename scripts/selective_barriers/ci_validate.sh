@@ -32,6 +32,9 @@
 #   sink-alter-in-place   SLT of sinks downstream of the switch-over of an in-place alteration
 #                         that runs on another compute node, across a restart of the cluster
 #                         (profile selbar-on-2cn)
+#   alter-giant-epoch     SLT of a giant switch epoch of an in-place alteration on a compute
+#                         node of 1 GiB (profile alter-giant-epoch; GIANT_EPOCH_ROWS rows,
+#                         default 2500000 here, peak memory limit GIANT_EPOCH_MAX_RSS_MB)
 #   suite                 SLT and chaos tests with the feature off, on, and on with
 #                         checkpoint_frequency = 30 (run_tests.sh)
 #
@@ -525,6 +528,24 @@ step_sink_alter_in_place() {
   return $rc
 }
 
+# A switch epoch whose diff is larger than the memory of the compute node (1 GiB in the profile
+# alter-giant-epoch). The file runs for a long time without output: a longer stall limit.
+step_alter_giant_epoch() {
+  local rc=0 log="$OUT/slt-alter-giant-epoch.log" SLT_STALL_MINUTES=$((SLT_STALL_MINUTES > 90 ? SLT_STALL_MINUTES : 90))
+  export GIANT_EPOCH_ROWS=${GIANT_EPOCH_ROWS:-2500000}
+  fresh alter-giant-epoch || return 1
+  echo "rows: $GIANT_EPOCH_ROWS"
+  run_slt alter-giant-epoch "$log" -p $PORT -d dev './e2e_test/alter_in_place_giant_epoch/giant_epoch.slt' || rc=1
+  cat /tmp/rw_giant_epoch_report.txt 2>/dev/null
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs alter-giant-epoch
+  cp /tmp/rw_giant_epoch_report.txt "$OUT/" 2>/dev/null || true
+  rm -rf /tmp/rw_giant_epoch_sink
+  no_panic || rc=1
+  return $rc
+}
+
 # A Postgres sink on one compute node, held by the slot of a CDC source on the other one: the
 # first file, a restart of the whole cluster on the same data (the compute nodes get the slots
 # from the meta node again), then the second file.
@@ -594,8 +615,9 @@ case "$step" in
   sink-final-delete) step_sink_final_delete ;;
   sink-wal-cluster) step_sink_wal_cluster ;;
   sink-alter-in-place) step_sink_alter_in_place ;;
+  alter-giant-epoch) step_alter_giant_epoch ;;
   suite) step_suite ;;
-  *) sed -n '2,41p' "$0"; exit 2 ;;
+  *) sed -n '2,44p' "$0"; exit 2 ;;
 esac
 rc=$?
 ./risedev k >/dev/null 2>&1 || true
