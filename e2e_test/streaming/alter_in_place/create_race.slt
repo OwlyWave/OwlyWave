@@ -27,7 +27,7 @@
 #   shadows dropped, the retry works;
 # - CREATE INDEX and CREATE SUBSCRIPTION on a materialized view replaced meanwhile (new id):
 #   refused with the retry message;
-# - CREATE OR REPLACE SINK (REPLACE SINK) planned on a simple view altered meanwhile: refused.
+# - REPLACE SINK planned on a simple view altered meanwhile: refused.
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
@@ -388,7 +388,7 @@ drop subscription cr_bsub;
 statement ok
 drop materialized view cr_ba;
 
-######## CREATE OR REPLACE SINK planned on a simple view altered meanwhile.
+######## REPLACE SINK planned on a simple view altered meanwhile.
 
 statement ok
 create view cr_bsv as select k, a from cr_t where a > 0;
@@ -398,7 +398,7 @@ create sink cr_bs from cr_t with (connector = 'blackhole');
 
 skipif madsim
 system ok
-rm -f /tmp/rw_cr_bs.out /tmp/rw_cr_bs.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place_test_failure = delay_create_after_planning" -c "create or replace sink cr_bs from cr_bsv with (connector = '\''blackhole'\'')" > /tmp/rw_cr_bs.out 2>&1; echo "exit=$?" >> /tmp/rw_cr_bs.out; touch /tmp/rw_cr_bs.done' > /dev/null 2>&1 &
+rm -f /tmp/rw_cr_bs.out /tmp/rw_cr_bs.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place_test_failure = delay_create_after_planning" -c "replace sink cr_bs from cr_bsv with (connector = '\''blackhole'\'')" > /tmp/rw_cr_bs.out 2>&1; echo "exit=$?" >> /tmp/rw_cr_bs.out; touch /tmp/rw_cr_bs.done' > /dev/null 2>&1 &
 
 skipif madsim
 system ok
@@ -426,7 +426,7 @@ select r.name from rw_depend d join rw_relations r on d.refobjid = r.id join rw_
 cr_t
 
 statement ok
-create or replace sink cr_bs from cr_bsv with (connector = 'blackhole');
+replace sink cr_bs from cr_bsv with (connector = 'blackhole');
 
 query T
 select r.name from rw_depend d join rw_relations r on d.refobjid = r.id join rw_sinks s on d.objid = s.id where s.name = 'cr_bs' order by 1;
