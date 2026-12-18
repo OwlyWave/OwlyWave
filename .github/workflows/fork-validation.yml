@@ -6,8 +6,9 @@
 # SLT, SLT of Postgres CDC with the Debezium based engine and the native one, and the recovery of
 # a snapshot backfill job caught up with its upstream. Another job upgrades in place: it creates
 # sources, sinks and functions with the binary of the deployed commit, restarts on the same data
-# with the binary of the commit under test and checks every object. A last job runs the unit
-# tests of the main crates.
+# with the binary of the commit under test and checks every object. A job runs the unit
+# tests of the main crates, and another one the crash tests of in-place alterations under the
+# deterministic simulation (madsim), on a few seeds.
 #
 # One job compiles (through sccache, whose cache is carried from run to run as an artifact, see
 # scripts/fork/sccache-artifact.sh) and uploads the binaries; the test jobs run them on clusters
@@ -440,11 +441,96 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  # The crash tests of in-place alterations (`recovery::alter_` of the deterministic simulation
+  # tests, src/tests/simulation/tests/integration_tests/recovery/alter_*.rs): the meta node or a
+  # compute node is killed at each phase of a switch-over. Built and run as upstream CI does
+  # (ci/scripts/build-simulation.sh, ci/scripts/deterministic-it-test.sh): the simulation crate
+  # with `--cfg madsim`, cargo nextest with one process per test, the seed in MADSIM_TEST_SEED.
+  # It compiles on its own runner (the build of the other jobs is not a simulation build), with a
+  # compiler cache of its own, in parallel with the build job.
+  alter-crash-tests:
+    name: Crash tests of in-place alterations (madsim)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      MADSIM_SEEDS: '1 2 3'
+      MADSIM_JOBS: '4'
+    outputs:
+      crash_tests: ${{ steps.crash_tests.outcome }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+        with:
+          compile: 'true'
+
+      - name: Install cargo-nextest
+        run: cargo binstall -y --locked cargo-nextest
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.19.0
+          disable_annotations: 'true'
+
+      - name: Restore the compiler cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/fork/sccache-artifact.sh setup
+          SCCACHE_DIR="$RUNNER_TEMP/sccache" \
+            scripts/fork/sccache-artifact.sh restore sccache-madsim-dev-amd64
+
+      - name: Compile the simulation tests
+        id: compile
+        run: scripts/selective_barriers/ci_validate.sh madsim-compile
+
+      - name: Pack the compiler cache
+        # The cache only saves time: failing to save it does not fail the job.
+        continue-on-error: true
+        id: sccache_pack
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: |
+          sccache --show-stats | tee "$RUNNER_TEMP/sccache-stats.txt"
+          {
+            echo "### Compiler cache (simulation build)"
+            echo '```'
+            cat "$RUNNER_TEMP/sccache-stats.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          scripts/fork/sccache-artifact.sh pack "$RUNNER_TEMP/sccache.tar"
+
+      - name: Save the compiler cache
+        # The cache only saves time: failing to save it does not fail the job.
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.sccache_pack.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sccache-madsim-dev-amd64
+          path: ${{ runner.temp }}/sccache.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Crash tests of in-place alterations, seeds ${{ env.MADSIM_SEEDS }}
+        id: crash_tests
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        timeout-minutes: 90
+        run: scripts/selective_barriers/ci_validate.sh madsim-alter
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-alter-crash-tests
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
   # Joins the outputs of the test jobs into the artifacts of a whole run (`fork-validation`, and
   # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
   report:
     name: Summary
-    needs: [build, connectors, suite, giant-epoch, streaming, batch]
+    needs: [build, connectors, suite, giant-epoch, streaming, batch, alter-crash-tests]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -459,7 +545,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: fv-{build,connectors,suite,giant-epoch,batch-*}
+          pattern: fv-{build,connectors,suite,giant-epoch,alter-crash-tests,batch-*}
           path: selbar-out
           merge-multiple: true
 
@@ -497,6 +583,7 @@ jobs:
           BATCH_MERGE: ${{ steps.batch.outcome }}
           UDF: ${{ needs.connectors.outputs.udf || 'skipped' }}
           SNAPSHOT_BACKFILL_RECOVERY: ${{ needs.connectors.outputs.snapshot_backfill_recovery || 'skipped' }}
+          ALTER_CRASH_TESTS: ${{ needs.alter-crash-tests.outputs.crash_tests || 'skipped' }}
         run: |
           # A suite is a success when all its shards and the checks of the whole run are.
           joined() {
@@ -526,12 +613,22 @@ jobs:
             echo "| Batch SLT ($BATCH_SHARDS shards) | $(joined "$BATCH_JOBS" "$BATCH_MERGE") |"
             echo "| User-defined functions (SLT) | $UDF |"
             echo "| Recovery of a caught-up snapshot backfill job | $SNAPSHOT_BACKFILL_RECOVERY |"
+            echo "| Crash tests of in-place alterations (madsim) | $ALTER_CRASH_TESTS |"
             for f in "$OUT"/matrix-*.log "$OUT"/snapshot-backfill-recovery/summary.txt "$OUT"/rw_giant_epoch_report.txt; do
               [ -f "$f" ] || continue
               echo ""
               echo "### $(basename "$f")"
               echo '```'
               cut -c1-400 "$f"
+              echo '```'
+            done
+            # The summary line and the failed tests of each seed of the crash tests.
+            for f in "$OUT"/madsim-alter-seed-*.log; do
+              [ -f "$f" ] || continue
+              echo ""
+              echo "### $(basename "$f")"
+              echo '```'
+              sed 's/\x1b\[[0-9;]*m//g' "$f" | grep -a -E '^ *(FAIL|SIGSEGV|SIGABRT|TIMEOUT) |^ *Summary' | cut -c1-300
               echo '```'
             done
           } >> "$GITHUB_STEP_SUMMARY"

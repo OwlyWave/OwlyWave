@@ -37,6 +37,11 @@
 #                         default 2500000 here, peak memory limit GIANT_EPOCH_MAX_RSS_MB)
 #   suite                 SLT and chaos tests with the feature off, on, and on with
 #                         checkpoint_frequency = 30 (run_tests.sh)
+#   madsim-compile        build the deterministic simulation tests (crate risingwave_simulation
+#                         with `--cfg madsim`, as upstream CI does) into MADSIM_TARGET_DIR
+#   madsim-alter [seed..] run the crash tests of in-place alterations (`recovery::alter_` of the
+#                         simulation tests) on each seed (default: MADSIM_SEEDS, else 1 2 3);
+#                         needs cargo-nextest
 #
 # Environment:
 #   OUT                   directory of the outputs and of the copied logs (default: ./selbar-out)
@@ -46,6 +51,10 @@
 #   ROUNDS, SEED          chaos rounds (default 8) and seed (default 4242)
 #   SLT_STALL_MINUTES     an SLT run whose output stays unchanged this long is stopped, with
 #                         the state of the cluster saved in $OUT/stall-<step> (default 40)
+#   MADSIM_TARGET_DIR     target directory of the simulation build (default: ./target/sim)
+#   MADSIM_JOBS           simulation tests run at once, each in its own process (default 4)
+#   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 59): a filter that matches
+#                         nothing, or a stale binary, fails the step instead of passing it
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 OUT=${OUT:-$PWD/selbar-out}
@@ -586,6 +595,42 @@ step_sink_wal_cluster() {
   return $rc
 }
 
+# The simulation tests are built and run as upstream CI does (ci/scripts/build-simulation.sh,
+# ci/scripts/deterministic-it-test.sh, `sit-test` in Makefile.toml): cargo nextest on the crate
+# risingwave_simulation with `--cfg madsim`, one process per test (the fail points are global to
+# a process), the seed in MADSIM_TEST_SEED. The dev profile of the other jobs is used instead of
+# `ci-sim`: the compiler cache of the other jobs keeps its settings and debug assertions stay on.
+MADSIM_TARGET_DIR=${MADSIM_TARGET_DIR:-$PWD/target/sim}
+madsim_nextest() {
+  CARGO_TARGET_DIR=$MADSIM_TARGET_DIR cargo nextest run \
+    --config "target.'cfg(all())'.rustflags = ['--cfg=madsim']" \
+    -p risingwave_simulation --test integration_tests "$@"
+}
+
+step_madsim_compile() {
+  madsim_nextest --no-run
+}
+
+step_madsim_alter() {
+  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-59}
+  for seed in $seeds; do
+    log="$OUT/madsim-alter-seed-$seed.log"
+    echo "== seed $seed"
+    MADSIM_TEST_SEED=$seed RUST_LOG=${RUST_LOG:-info} madsim_nextest --profile ci-sim \
+      --no-fail-fast -j "${MADSIM_JOBS:-4}" -E 'test(/^recovery::alter_/)' >"$log" 2>&1 || rc=1
+    # The lines of the tests (PASS, FAIL, SLOW...) and the summary; the output of the failed
+    # tests stays in the log.
+    sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -E '^ *(PASS|FAIL|SIGSEGV|SIGABRT|TIMEOUT|LEAK) |^ *Summary|^error' | cut -c1-200
+    ran=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -oE '[0-9]+ tests? run' | tail -1 | grep -oE '^[0-9]+')
+    if [[ "${ran:-0}" -lt "$min" ]]; then
+      echo "seed $seed: ${ran:-0} tests run, expected at least $min"
+      rc=1
+    fi
+    echo "seed $seed: tests run ${ran:-0}, failed $(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -cE '^ *(FAIL|SIGSEGV|SIGABRT|TIMEOUT) ')"
+  done
+  return $rc
+}
+
 step_suite() {
   local rc=0
   drop_slots
@@ -617,7 +662,9 @@ case "$step" in
   sink-alter-in-place) step_sink_alter_in_place ;;
   alter-giant-epoch) step_alter_giant_epoch ;;
   suite) step_suite ;;
-  *) sed -n '2,44p' "$0"; exit 2 ;;
+  madsim-compile) step_madsim_compile; exit $? ;;
+  madsim-alter) step_madsim_alter "$@"; exit $? ;;
+  *) sed -n '2,57p' "$0"; exit 2 ;;
 esac
 rc=$?
 ./risedev k >/dev/null 2>&1 || true
