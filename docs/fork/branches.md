@@ -38,31 +38,32 @@ the last column names the branch it continues (it changes the same lines).
 | 7 | `fork/fix-webhook-unready-worker` |  |
 | 8 | `fork/fix-e2e-compaction-group-race` |  |
 | 9 | `fork/fix-system-params-lock-deadlock` |  |
-| 10 | `fork/upstream-sink-fixes` |  |
-| 11 | `fork/fix-noop-update-equal-values` | `fork/upstream-sink-fixes` |
-| 12 | `fork/upstream-backports` |  |
-| 13 | `fork/selective-barriers` |  |
-| 14 | `fork/hash-agg-new-group-state-reads` | `fork/fix-last-seen-value-null` |
-| 15 | `fork/pg-cdc-native-engine` |  |
-| 16 | `fork/cdc-slot-advance-defaults` | `fork/pg-cdc-native-engine` |
-| 17 | `fork/postgres-sink-group` |  |
-| 18 | `fork/postgres-sink-wal-retention-budget` | `fork/postgres-sink-group` |
-| 19 | `fork/sink-append-only-force-compaction` | `fork/upstream-sink-fixes` |
-| 20 | `fork/upstream-udf-purity` |  |
-| 21 | `fork/batch-resource-governance` |  |
-| 22 | `fork/batch-hash-join-empty-build-side` | `fork/batch-resource-governance` |
-| 23 | `fork/conditional-expand` |  |
-| 24 | `fork/resource-journal-and-nofile-limit` |  |
-| 25 | `fork/barrier-stall-warning` |  |
-| 26 | `fork/block-cache-exact-buffers` |  |
-| 27 | `fork/memory-manager-exhausted-warning` |  |
-| 28 | `fork/cdc-split-outside-ddl-lock` |  |
-| 29 | `fork/cdc-backfill-collation-safe-order` |  |
-| 30 | `fork/cdc-split-bounds-from-statistics` | `fork/cdc-backfill-collation-safe-order` |
-| 31 | `fork/cdc-initial-load-conflict-check` |  |
-| 32 | `fork/ci-multiarch-image` |  |
-| 33 | `fork/ci-validation` |  |
-| 34 | `fork/docs` |  |
+| 10 | `fork/fix-shared-buffer-pending-imms` |  |
+| 11 | `fork/upstream-sink-fixes` |  |
+| 12 | `fork/fix-noop-update-equal-values` | `fork/upstream-sink-fixes` |
+| 13 | `fork/upstream-backports` |  |
+| 14 | `fork/selective-barriers` |  |
+| 15 | `fork/hash-agg-new-group-state-reads` | `fork/fix-last-seen-value-null` |
+| 16 | `fork/pg-cdc-native-engine` |  |
+| 17 | `fork/cdc-slot-advance-defaults` | `fork/pg-cdc-native-engine` |
+| 18 | `fork/postgres-sink-group` |  |
+| 19 | `fork/postgres-sink-wal-retention-budget` | `fork/postgres-sink-group` |
+| 20 | `fork/sink-append-only-force-compaction` | `fork/upstream-sink-fixes` |
+| 21 | `fork/upstream-udf-purity` |  |
+| 22 | `fork/batch-resource-governance` |  |
+| 23 | `fork/batch-hash-join-empty-build-side` | `fork/batch-resource-governance` |
+| 24 | `fork/conditional-expand` |  |
+| 25 | `fork/resource-journal-and-nofile-limit` |  |
+| 26 | `fork/barrier-stall-warning` |  |
+| 27 | `fork/block-cache-exact-buffers` |  |
+| 28 | `fork/memory-manager-exhausted-warning` |  |
+| 29 | `fork/cdc-split-outside-ddl-lock` |  |
+| 30 | `fork/cdc-backfill-collation-safe-order` |  |
+| 31 | `fork/cdc-split-bounds-from-statistics` | `fork/cdc-backfill-collation-safe-order` |
+| 32 | `fork/cdc-initial-load-conflict-check` |  |
+| 33 | `fork/ci-multiarch-image` |  |
+| 34 | `fork/ci-validation` |  |
+| 35 | `fork/docs` |  |
 
 The content of each branch is described in the [list of evolutions](README.md) and in the notes
 of [`corrections/`](corrections/) and [`evolutions/`](evolutions/).
