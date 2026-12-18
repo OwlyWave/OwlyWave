@@ -1618,7 +1618,8 @@ et sink vers une table en aval, chaînes de MV en aval (basculées, ou reconstru
 remplacement), quatre modifications successives de la même MV, insertions continues pendant la
 bascule, pannes à chaque étape de la bascule (simulées dans le meta par les SLT, réelles dans les
 tests de simulation : meta ou nœud de calcul tué, première et deuxième bascule de la même MV,
-deux coupes hautes, `ALTER VIEW` de deux MV, remplacement avec rebranchement ou simple),
+deux coupes hautes, `ALTER VIEW` de deux MV, remplacement avec rebranchement ou simple, index
+sur la MV remplacée et sur les MV rebranchées, reconstruites ou lectrices de la vue modifiée),
 filtres temporels `ts > now() - X` et `ts + X < now()` (borne changée, filtre en dessous changé,
 agrégat au-dessus changé ; section 14.3.3).
 
@@ -1659,7 +1660,7 @@ Voici ce qui en diffère aujourd'hui :
 | 9.2 | Fonctions non déterministes : avertissement. | L'avertissement n'apparaît que dans `EXPLAIN ALTER`, pas à l'exécution de l'`ALTER`. |
 | 9.4 | `DROP` et `ALTER` refusés sur tous les objets touchés. Nouveaux consommateurs refusés ou mis en attente. | Nouveaux consommateurs et renommages refusés ; les autres `ALTER` de l'aval passent (section 9.4). Pas de mise en attente. |
 | 10 | Sinks et index qui lisent la vue replanifiés avec elle. | Sinks refusés, décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). Aucun index ne peut lire une vue simple. |
-| 12 | Tests de récupération madsim. | Faits (2026-12-17, étendus le 2026-12-18 à `ALTER VIEW`, aux deux coupes hautes et aux remplacements) : meta ou nœud de calcul tué à chaque étape, à l'aide de points d'arrêt de test (`fail`) qui mettent la bascule en pause. Le rattrapage de l'ombre n'est pas interrompu au milieu d'un vrai gros backfill, mais sous `backfill_rate_limit`. |
+| 12 | Tests de récupération madsim. | Faits (2026-12-17, étendus le 2026-12-18 à `ALTER VIEW`, aux deux coupes hautes, aux remplacements et aux formes avec index ; exécutés par « Fork Validation » sur les graines 1 à 3 depuis le 2026-12-18) : meta ou nœud de calcul tué à chaque étape, à l'aide de points d'arrêt de test (`fail`) qui mettent la bascule en pause. Le rattrapage de l'ombre n'est pas interrompu au milieu d'un vrai gros backfill, mais sous `backfill_rate_limit`. |
 
 **Points relevés à la relecture du 2026-12-16**, par lecture du code, à confirmer par un test :
 
@@ -1790,6 +1791,11 @@ validation les exécute, variable activée par les tests eux-mêmes. Les pannes 
 (`alter_in_place_test_failure`) demandent un binaire de débogage, ce qui est le cas de la
 validation.
 
+Depuis le 2026-12-18, la validation exécute aussi les tests de simulation des pannes
+(`recovery::alter_`, 59 tests, madsim) sur les graines 1 à 3, un runner par graine : job « Crash
+tests of in-place alterations (madsim, seed N) », dont dépend « Summary » (14.3.3, « Tests de
+simulation des pannes avec index, et job de validation »).
+
 Tests locaux sur la dernière pointe (2026-12-16, un nœud, build debug) :
 
 | Test | Résultat |
@@ -1806,6 +1812,7 @@ Tests locaux sur la dernière pointe (2026-12-16, un nœud, build debug) :
 | `switch_recovery.slt`, `output_signature.slt`, `shadow.slt` | 93 s, 44 s, 33 s |
 | Tests de simulation `recovery::alter_in_place::` (madsim, 2026-12-17) | 17 tests, graines 1 à 5, de 11 à 43 s chacun |
 | Tests de simulation `recovery::alter_view_in_place::`, `recovery::alter_in_place_replacement::` et `two_cuts` (madsim, 2026-12-18) | 32 tests, graines 1 à 3, de 8 à 24 s chacun ; les 17 tests précédents rejoués sur les mêmes graines |
+| Tests de simulation `recovery::alter_` avec les formes à index (madsim, 2026-12-18) | 59 tests (10 nouveaux), graines 1 à 3, de 16 à 51 s chacun, quatre à la fois ; exécutés aussi par le job « Crash tests of in-place alterations (madsim) » de la validation |
 
 Les passes précédentes avaient en plus, en local : 206 tests du planner (2026-12-14), et les
 tests de la compaction du sink avec débordement et de `MaterializedExprs` (27 tests le
@@ -3148,9 +3155,9 @@ Branche de travail `work/alter-view-in-place-madsim`, sur `8305f8ec1d`. Tests :
 - **Points ouverts.** Les points d'arrêt ne couvrent que `ALTER MATERIALIZED VIEW` ; la bascule
   de plusieurs MV d'un `ALTER VIEW` passe par le même code de reprise mais n'est pas tuée dans
   ces tests. (Couvert depuis le 2026-12-18 : voir « Tests de simulation des pannes :
-  `ALTER VIEW`, coupes multiples et remplacements ».) La validation GitHub (« Fork Validation ») n'exécute pas les tests de simulation :
-  ils tournent en local (`cargo build` avec `--cfg madsim`, puis le binaire `integration_tests`
-  filtré sur `recovery::alter_in_place::`).
+  `ALTER VIEW`, coupes multiples et remplacements ».) La validation GitHub (« Fork Validation ») n'exécutait pas les tests de simulation
+  (exécutés depuis le 2026-12-18 par le job « Crash tests of in-place alterations (madsim) »,
+  voir « Tests de simulation des pannes avec index, et job de validation »).
 
 ##### Création planifiée avant le commit (2026-12-17)
 
@@ -3586,9 +3593,62 @@ Correction : `abandon_alter_in_place_shadows_at_startup` dans
   autre branche dans le même répertoire l'avait remplacé pendant une première série, dont les
   tests ne tournaient plus (« 0 passed »).
 - **Points ouverts.** Le rattrapage des ombres d'un remplacement n'est pas interrompu (même code
-  que pour une MV, déjà couvert). Les index des MV reconstruites ne sont pas dans la forme testée
-  (leurs ombres sont maintenant abandonnées avec la MV, sans test de panne). Le point d'arrêt
+  que pour une MV, déjà couvert). ~~Les index des MV reconstruites ne sont pas dans la forme
+  testée~~ (couverts depuis le 2026-12-18, bloc suivant). Le point d'arrêt
   d'après le commit d'un `ALTER VIEW` ne s'arrête qu'après la première MV.
+
+##### Tests de simulation des pannes avec index, et job de validation (2026-12-18)
+
+Branche de travail `work/alter-view-in-place-madsim-ci`, sur `ab23106a5b`. Tests :
+[alter_in_place_replacement.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place_replacement.rs)
+et [alter_view_in_place.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_view_in_place.rs).
+Job : « Crash tests of in-place alterations (madsim) » de
+[fork-validation.yml](../../.github/workflows/fork-validation.yml), étapes `madsim-compile` et
+`madsim-alter` de [ci_validate.sh](../../scripts/selective_barriers/ci_validate.sh).
+
+- **Remplacement avec index** (6 tests). La forme du remplacement (`ma` lue par `mb` et `mc`, `md`
+  sur `mb`) reçoit trois index : `ma_idx` sur `ma`, `mb_idx` sur `mb`, `mc_idx` sur `mc`. Mixte
+  (type de `mx` changé : `mb` rebranchée, `mc` reconstruite ; les index de `ma` et de `mc` ont
+  leurs ombres, celui de `mb` absorbe le différentiel de sa MV) : meta tué avant la planification,
+  meta et nœud de calcul entre `B` et `B+1`, meta avant le commit. Remplacement simple (tout
+  reconstruit, les trois index en ombres dans la même transaction) : meta tué avant et après le
+  commit. Vérifié en plus des contrôles existants : chaque index existe, garde son identifiant
+  ou en change avec sa MV (en arrière rien ne change ; en avant `ma_idx` et les index des MV
+  reconstruites changent, `mb_idx` d'une MV rebranchée garde le sien ; après la modification
+  suivante, seuls `ma` et `ma_idx` changent), et son contenu, lu directement comme une table,
+  est égal à la MV recréée, avant et après de nouvelles écritures.
+- **`ALTER VIEW` avec index** (4 tests). Un index sur chaque MV lectrice de la vue (`v1_idx` sur
+  `v1(b2)`, `v2_idx` sur `v2(s2)`). Le chemin diffère de celui d'un remplacement : les MV gardent
+  leur identifiant, il n'y a pas d'ombre d'index, l'index absorbe le différentiel de sa MV à la
+  barrière de bascule comme une MV en aval. Meta tué avant la planification, meta et nœud de
+  calcul entre `B` et `B+1`, meta avant le commit. Vérifié : identifiants des MV et des index
+  inchangés, contenu des index égal aux MV recréées.
+- **Résultats locaux (2026-12-18, profil `dev`, `--cfg madsim`).** Les 10 nouveaux tests verts
+  (graine 1), puis les 59 tests `recovery::alter_` verts sur les graines 1 à 3 (177 exécutions,
+  de 16 à 51 s chacune, quatre à la fois). Les journaux montrent les ombres d'index abandonnées
+  au démarrage du meta avec celles de leurs MV : `ma`, `mc`, `ma_idx`, `mc_idx` (mixte, meta tué
+  avant la planification) ; `ma`, `mb`, `mc`, `md`, `ma_idx`, `mb_idx`, `mc_idx` (remplacement
+  simple, meta tué avant le commit). Aucun défaut trouvé.
+- **Job de validation.** Construit et exécute les tests comme la CI amont
+  (`ci/scripts/build-simulation.sh`, `ci/scripts/deterministic-it-test.sh`, tâche `sit-test` de
+  `Makefile.toml`) : `cargo nextest` sur `risingwave_simulation` avec `--cfg madsim`, un processus
+  par test (les points d'arrêt `fail` sont globaux au processus), la graine dans
+  `MADSIM_TEST_SEED`, profil nextest `ci-sim`, quatre tests à la fois. Profil cargo `dev` (et non
+  `ci-sim`) : mêmes réglages que les autres jobs, assertions de débogage actives. Un runner par
+  graine (matrice 1, 2, 3), qui compile en parallèle du job de construction, avec un cache sccache
+  propre à ces jobs (artefact `sccache-madsim-dev-amd64`, `scripts/fork/sccache-artifact.sh`,
+  sauvé par le runner de la graine 1). Une graine qui exécute moins de 59 tests échoue (filtre
+  vide ou binaire périmé). Le job « Summary » en dépend (succès si toutes les graines passent)
+  et reprend la ligne de résumé de chaque graine ; les journaux sont dans les artefacts
+  `fv-alter-crash-tests-<graine>` (et `fork-validation`). En local :
+  `MADSIM_TARGET_DIR=<répertoire> scripts/selective_barriers/ci_validate.sh madsim-compile`, puis
+  `madsim-alter 1 2 3`.
+- **Exécutions GitHub** (`validate/alter-view-in-place-madsim-ci`). « Fork Validation »
+  50355877586 (`d26ad25585`, un seul job pour les trois graines) : 59 tests verts sur chacune des
+  graines 1 à 3, mais 62 min (compilation sans cache 13 min, environ 14,6 min par graine), d'où la
+  matrice. 50367618052 (`6aeabb020b`, un runner par graine) : 59 tests verts sur chaque graine,
+  jobs de 17 à 20 min (cache restauré, 100 % de succès, compilation en 3 min ; tests de 10 à
+  13,5 min par graine).
 
 ##### Sinks qui lisent une vue simple : analyse (2026-12-18)
 
