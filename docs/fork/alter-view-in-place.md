@@ -3243,7 +3243,14 @@ validation.
   Test unitaire `test_buffer_may_flush_forwards_pending_imms` ; fiche
   [shared-buffer-pending-imms-deadlock.md](corrections/shared-buffer-pending-imms-deadlock.md).
 - **En CI.** 2,5 millions de lignes (différentiel d'environ 1,3 Gio), sur son propre runner. Le
-  fichier reste longtemps sans sortie : l'étape porte la limite d'inactivité à 90 minutes.
+  fichier reste longtemps sans sortie : l'étape porte la limite d'inactivité à 90 minutes. Avec
+  le correctif (run 50303456596, tous les jobs verts) : `ALTER` en 1 922 s, mémoire résidente du
+  nœud de calcul 543 Mio avant, pic de 1 354 Mio ; 42 attentes de mémoire du shared buffer, toutes
+  servies.
+- **Test unitaire de Hummock instable, hors correctif.**
+  `test_clear_one_table_preserves_other_table_uploads` reste parfois bloqué quand tout le module
+  `hummock::event_handler` tourne en parallèle (6 fois sur 20 sur la base sans le correctif, 4 sur
+  20 avec ; jamais seul, 0 sur 40). Test d'upstream, cause non cherchée.
 - **Points ouverts.**
   - L'époque de bascule est longue : environ 2 100 lignes de différentiel par seconde en debug sur
     ce petit nœud, caches vides, chaque mise à jour de la jointure et de l'agrégat lisant le
