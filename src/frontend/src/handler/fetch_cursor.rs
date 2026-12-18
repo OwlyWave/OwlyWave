@@ -127,6 +127,7 @@ pub async fn handle_parse(
             dependent_relations: binder.included_relations().clone(),
             dependent_udfs: binder.included_udfs().clone(),
             dependent_secrets: binder.included_secrets().clone(),
+            bound_catalog: binder.bound_catalog_snapshot(),
         };
         let result = PreparedResult {
             statement,

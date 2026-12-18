@@ -397,6 +397,7 @@ impl DdlService for DdlServiceImpl {
                         refresh_interval_sec: None,
                         replace_sink: None,
                         since_timestamp_epoch: None,
+                        bound_catalog: None,
                     })
                     .await?;
                 Ok(Response::new(CreateSourceResponse {
@@ -477,6 +478,7 @@ impl DdlService for DdlServiceImpl {
             refresh_interval_sec: None,
             replace_sink: None,
             since_timestamp_epoch,
+            bound_catalog: req.bound_catalog,
         };
 
         let version = self.ddl_controller.run_command(command).await?;
@@ -575,6 +577,7 @@ impl DdlService for DdlServiceImpl {
                 refresh_interval_sec: req.refresh_interval_sec,
                 replace_sink: None,
                 since_timestamp_epoch: None,
+                bound_catalog: req.bound_catalog,
             })
             .await?;
 
@@ -635,6 +638,7 @@ impl DdlService for DdlServiceImpl {
                 replace_sink: None,
                 refresh_interval_sec: None,
                 since_timestamp_epoch: None,
+                bound_catalog: None,
             })
             .await?;
 
@@ -728,6 +732,7 @@ impl DdlService for DdlServiceImpl {
                 refresh_interval_sec: None,
                 replace_sink: None,
                 since_timestamp_epoch: None,
+                bound_catalog: None,
             })
             .await?;
 
@@ -774,7 +779,11 @@ impl DdlService for DdlServiceImpl {
 
         let version = self
             .ddl_controller
-            .run_command(DdlCommand::CreateView(view, dependencies))
+            .run_command(DdlCommand::CreateView(
+                view,
+                dependencies,
+                req.bound_catalog,
+            ))
             .await?;
 
         Ok(Response::new(CreateViewResponse {
@@ -893,6 +902,7 @@ impl DdlService for DdlServiceImpl {
                     refresh_interval_sec: None,
                     replace_sink: Some(old_sink_id),
                     since_timestamp_epoch: None,
+                    bound_catalog: None,
                 }
             }
             // Fork: switch-over of an in-place alteration to its shadow job.
@@ -1909,6 +1919,7 @@ impl DdlService for DdlServiceImpl {
                 refresh_interval_sec: None,
                 replace_sink: None,
                 since_timestamp_epoch: None,
+                bound_catalog: None,
             })
             .await?;
 
@@ -1996,6 +2007,7 @@ impl DdlService for DdlServiceImpl {
                 refresh_interval_sec: None,
                 replace_sink: None,
                 since_timestamp_epoch: None,
+                bound_catalog: None,
             })
             .await;
 

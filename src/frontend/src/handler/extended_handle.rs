@@ -175,6 +175,7 @@ pub fn handle_bind(
                 dependent_relations,
                 dependent_udfs,
                 dependent_secrets,
+                bound_catalog,
                 ..
             } = bound_result;
 
@@ -187,6 +188,7 @@ pub fn handle_bind(
                 dependent_relations,
                 dependent_udfs,
                 dependent_secrets,
+                bound_catalog,
                 bound: new_bound,
             };
             Ok(Portal::Portal(PortalResult {

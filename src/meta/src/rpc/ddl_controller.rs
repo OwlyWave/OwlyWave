@@ -54,8 +54,8 @@ use risingwave_pb::catalog::{
 };
 use risingwave_pb::ddl_service::alter_owner_request::Object;
 use risingwave_pb::ddl_service::{
-    DdlProgress, TableJobType, WaitVersion, alter_name_request, alter_set_schema_request,
-    alter_swap_rename_request, streaming_job_resource_type,
+    DdlProgress, PbBoundCatalogSnapshot, TableJobType, WaitVersion, alter_name_request,
+    alter_set_schema_request, alter_swap_rename_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::table_fragments::fragment::FragmentDistributionType as PbFragmentDistributionType;
 use risingwave_pb::plan_common::{PbColumnCatalog, PbExternalTableDesc};
@@ -162,7 +162,9 @@ pub enum DdlCommand {
     ResetSource(SourceId),
     CreateFunction(Function),
     DropFunction(FunctionId, DropMode),
-    CreateView(View, HashSet<ObjectId>),
+    /// Fork: the last field is what the frontend bound the view against (see
+    /// `PbBoundCatalogSnapshot`).
+    CreateView(View, HashSet<ObjectId>, Option<PbBoundCatalogSnapshot>),
     DropView(ViewId, DropMode),
     CreateStreamingJob {
         stream_job: StreamingJob,
@@ -173,6 +175,8 @@ pub enum DdlCommand {
         refresh_interval_sec: Option<u64>,
         replace_sink: Option<SinkId>,
         since_timestamp_epoch: Option<u64>,
+        /// Fork: what the frontend bound the job against (see `PbBoundCatalogSnapshot`).
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     },
     DropStreamingJob {
         job_id: StreamingJobId,
@@ -242,7 +246,7 @@ impl DdlCommand {
             DdlCommand::ResetSource(id) => Right(id.as_object_id()),
             DdlCommand::CreateFunction(function) => Left(function.name.clone()),
             DdlCommand::DropFunction(id, _) => Right(id.as_object_id()),
-            DdlCommand::CreateView(view, _) => Left(view.name.clone()),
+            DdlCommand::CreateView(view, _, _) => Left(view.name.clone()),
             DdlCommand::DropView(id, _) => Right(id.as_object_id()),
             DdlCommand::CreateStreamingJob { stream_job, .. } => Left(stream_job.name()),
             DdlCommand::DropStreamingJob { job_id, .. } => Right(job_id.id().as_object_id()),
@@ -288,7 +292,7 @@ impl DdlCommand {
             | DdlCommand::CreateDatabase(_)
             | DdlCommand::CreateSchema(_)
             | DdlCommand::CreateFunction(_)
-            | DdlCommand::CreateView(_, _)
+            | DdlCommand::CreateView(_, _, _)
             | DdlCommand::CreateConnection(_)
             | DdlCommand::CommentOn(_)
             | DdlCommand::CreateSecret(_)
@@ -501,8 +505,8 @@ impl DdlController {
                 DdlCommand::DropFunction(function_id, drop_mode) => {
                     ctrl.drop_function(function_id, drop_mode).await
                 }
-                DdlCommand::CreateView(view, dependencies) => {
-                    ctrl.create_view(view, dependencies).await
+                DdlCommand::CreateView(view, dependencies, bound_catalog) => {
+                    ctrl.create_view(view, dependencies, bound_catalog).await
                 }
                 DdlCommand::DropView(view_id, drop_mode) => {
                     ctrl.drop_view(view_id, drop_mode).await
@@ -516,6 +520,7 @@ impl DdlController {
                     refresh_interval_sec,
                     replace_sink,
                     since_timestamp_epoch,
+                    bound_catalog,
                 } => {
                     ctrl.create_streaming_job(
                         stream_job,
@@ -526,6 +531,7 @@ impl DdlController {
                         refresh_interval_sec,
                         replace_sink,
                         since_timestamp_epoch,
+                        bound_catalog,
                     )
                     .await
                 }
@@ -868,10 +874,11 @@ impl DdlController {
         &self,
         view: View,
         dependencies: HashSet<ObjectId>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         self.metadata_manager
             .catalog_controller
-            .create_view(view, dependencies)
+            .create_view(view, dependencies, bound_catalog.as_ref())
             .await
     }
 
@@ -1218,6 +1225,7 @@ impl DdlController {
         refresh_interval_sec: Option<u64>,
         replace_sink: Option<SinkId>,
         since_timestamp_epoch: Option<u64>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         let replace_sink_info = if let Some(old_sink_id) = replace_sink {
             let StreamingJob::Sink(sink, _) = &streaming_job else {
@@ -1289,6 +1297,7 @@ impl DdlController {
                 backfill_adaptive_parallelism_strategy,
                 replace_sink_info.as_ref(),
                 refresh_interval_sec,
+                bound_catalog.as_ref(),
             )
             .await
         {

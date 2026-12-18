@@ -122,7 +122,8 @@ impl TestFailure {
 
     pub(super) fn parse(value: &str) -> MetaResult<Self> {
         let failure = match value {
-            "" => return Ok(Self::None),
+            // Honored by the frontend, at the creation of a new object.
+            "" | "delay_create_after_planning" => return Ok(Self::None),
             "before_install" => Self::BeforeInstall,
             "hang_before_install" => Self::HangBeforeInstall,
             "missing_staging_before_install" => Self::MissingStagingBeforeInstall,

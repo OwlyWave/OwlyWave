@@ -16,10 +16,12 @@ use risingwave_common::cast::datetime_to_timestamp_millis;
 use risingwave_common::system_param::{OverrideValidate, Validate};
 use risingwave_common::util::epoch::Epoch;
 use risingwave_pb::common::PbObjectType;
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::meta::PbObjectDependency;
 
 use super::*;
 use crate::barrier::SnapshotBackfillInfo;
+use crate::controller::alter_in_place_guard::check_bound_catalog_snapshot;
 
 impl CatalogController {
     pub(crate) async fn create_object(
@@ -606,6 +608,7 @@ impl CatalogController {
         &self,
         mut pb_view: PbView,
         dependencies: HashSet<ObjectId>,
+        bound_catalog: Option<&PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.write().await;
         let owner_id = pb_view.owner as _;
@@ -627,6 +630,8 @@ impl CatalogController {
             &dependencies,
         )
         .await?;
+        // Fork: nor one planned against a catalog that changed since.
+        check_bound_catalog_snapshot(&txn, &dependencies, bound_catalog).await?;
 
         let view_obj = Self::create_object(
             &txn,

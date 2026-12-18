@@ -376,6 +376,8 @@ pub async fn handle_alter_mv_in_place(
                 streaming_job_resource_type::ResourceType::Regular(true),
                 false,
                 None,
+                // Fork: the bound catalog of a shadow is not checked (open point of the design doc).
+                None,
             ),
             &session,
             "ALTER MATERIALIZED VIEW (in place, shadow)",

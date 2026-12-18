@@ -22,13 +22,16 @@ use risingwave_common::catalog::Field;
 use risingwave_common::id::ObjectId;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::catalog::PbView;
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
 
 use super::RwPgResponse;
 use crate::binder::Binder;
 use crate::error::Result;
 use crate::handler::HandlerArgs;
-use crate::handler::util::reject_internal_table_dependencies;
+use crate::handler::util::{
+    delay_creation_after_planning_for_test, reject_internal_table_dependencies,
+};
 use crate::optimizer::OptimizerContext;
 
 pub async fn handle_create_view(
@@ -54,7 +57,7 @@ pub async fn handle_create_view(
         return Ok(resp);
     }
 
-    let (dependencies, columns) = plan_view_query(handler_args, columns, &query)?;
+    let (dependencies, columns, bound_catalog) = plan_view_query(handler_args, columns, &query)?;
 
     let (properties, secret_refs, connection_refs) = properties.into_parts();
     if !secret_refs.is_empty() || !connection_refs.is_empty() {
@@ -78,38 +81,47 @@ pub async fn handle_create_view(
         created_at_cluster_version: None,
     };
 
+    delay_creation_after_planning_for_test(&session).await?;
     let catalog_writer = session.catalog_writer()?;
-    catalog_writer.create_view(view, dependencies).await?;
+    catalog_writer
+        .create_view(view, dependencies, Some(bound_catalog))
+        .await?;
 
     Ok(PgResponse::empty_result(StatementType::CREATE_VIEW))
 }
 
 /// Plans the query of a view to validate it: returns the objects it depends on (relations and
-/// secrets) and the columns of the view, named after `columns` if given.
+/// secrets), the columns of the view, named after `columns` if given, and what the binding read
+/// of the catalog (fork, see `PbBoundCatalogSnapshot`).
 pub(super) fn plan_view_query(
     handler_args: HandlerArgs,
     columns: Vec<Ident>,
     query: &Query,
-) -> Result<(HashSet<ObjectId>, Vec<Field>)> {
+) -> Result<(HashSet<ObjectId>, Vec<Field>, PbBoundCatalogSnapshot)> {
     let session = handler_args.session.clone();
     // plan the query to validate it and resolve dependencies
-    let (dependent_relations, dependent_secrets, schema) = {
+    let (dependent_relations, dependent_secrets, schema, bound_catalog) = {
         let context = OptimizerContext::from_handler_args(handler_args);
+        let bound = super::query::gen_bound(
+            Binder::new_for_batch(&session),
+            Statement::Query(Box::new(query.clone())),
+        )?;
+        let bound_catalog = bound.bound_catalog.clone();
         let super::query::RwBatchQueryPlanResult {
             schema,
             dependent_relations,
             dependent_secrets,
             ..
-        } = super::query::gen_batch_plan_by_statement(
-            &session,
-            context.into(),
-            Statement::Query(Box::new(query.clone())),
-        )?
-        .unwrap_rw()?;
+        } = super::query::gen_batch_query_plan(&session, context.into(), bound)?.unwrap_rw()?;
 
         reject_internal_table_dependencies(&session, &dependent_relations, "CREATE VIEW")?;
 
-        (dependent_relations, dependent_secrets, schema)
+        (
+            dependent_relations,
+            dependent_secrets,
+            schema,
+            bound_catalog,
+        )
     };
 
     let columns = if columns.is_empty() {
@@ -141,5 +153,5 @@ pub(super) fn plan_view_query(
                 .map(|id| id.as_object_id()),
         )
         .collect();
-    Ok((dependencies, columns))
+    Ok((dependencies, columns, bound_catalog))
 }

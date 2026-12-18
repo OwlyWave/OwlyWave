@@ -1731,13 +1731,16 @@ pub struct SessionConfig {
     /// jobs are not dropped yet) and `error_after_catalog_commit` (the catalog is committed, but
     /// the statement gets an error and the frontends see the new catalog 5 seconds later, as
     /// after a lost connection to the meta service). Honored by debug builds of the meta service
-    /// only. Defaults to empty: no failure.
+    /// only. Apart from these, `delay_create_after_planning` makes a debug build of the frontend
+    /// wait 20 seconds between the planning of a new materialized view, sink or simple view and
+    /// its creation by the meta service (the alterations of the session ignore it). Defaults to
+    /// empty: no failure.
     #[parameter(default = "", check_hook = check_alter_in_place_test_failure)]
     alter_in_place_test_failure: String,
 }
 
 /// Values of the session variable `alter_in_place_test_failure`, the empty string included.
-pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 10] = [
+pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 11] = [
     "",
     "before_install",
     "hang_before_install",
@@ -1748,6 +1751,7 @@ pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 10] = [
     "hang_before_catalog_commit",
     "after_catalog_commit",
     "error_after_catalog_commit",
+    "delay_create_after_planning",
 ];
 
 fn check_alter_in_place_test_failure(val: &str) -> Result<(), String> {

@@ -423,6 +423,7 @@ impl MetaClient {
         resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
         refresh_interval_sec: Option<u64>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<WaitVersion> {
         let request = CreateMaterializedViewRequest {
             materialized_view: Some(table),
@@ -433,6 +434,7 @@ impl MetaClient {
             dependencies: dependencies.into_iter().collect(),
             if_not_exists,
             refresh_interval_sec,
+            bound_catalog,
         };
         let resp = self.inner.create_materialized_view(request).await?;
         // TODO: handle error in `resp.status` here
@@ -480,6 +482,7 @@ impl MetaClient {
         resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
         since_timestamp_epoch: Option<u64>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<WaitVersion> {
         let request = CreateSinkRequest {
             sink: Some(sink),
@@ -490,6 +493,7 @@ impl MetaClient {
                 resource_type: Some(resource_type),
             }),
             since_timestamp_epoch,
+            bound_catalog,
         };
 
         let resp = self.inner.create_sink(request).await?;
@@ -874,10 +878,12 @@ impl MetaClient {
         &self,
         view: PbView,
         dependencies: HashSet<ObjectId>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<WaitVersion> {
         let request = CreateViewRequest {
             view: Some(view),
             dependencies: dependencies.into_iter().collect(),
+            bound_catalog,
         };
         let resp = self.inner.create_view(request).await?;
         // TODO: handle error in `resp.status` here
