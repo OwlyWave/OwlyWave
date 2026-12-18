@@ -955,8 +955,12 @@ impl CatalogController {
     /// switch-over) or waits on it (the creation of the shadow): it can no longer switch to it,
     /// and a leftover shadow would block the next alteration of the view. A switch-over in
     /// progress has an intent and is resolved by [`Self::resolve_alter_in_place_switches`]. A
-    /// shadow kept for inspection by `alter_in_place_keep_shadow` is dropped as well; a shadow
-    /// that other objects depend on is kept (logged).
+    /// shadow kept for inspection by `alter_in_place_keep_shadow` is dropped as well.
+    ///
+    /// The shadows of a replacement (section 8 of the design) depend on each other: the shadows
+    /// of the views downstream and of the indexes read the shadow of the replaced view. They are
+    /// all marked together. A shadow that another object depends on, other than a shadow marked
+    /// here, is kept (logged), and so are the shadows it reads.
     ///
     /// Returns the shadow jobs marked.
     pub async fn abandon_alter_in_place_shadows_at_startup(
@@ -965,11 +969,14 @@ impl CatalogController {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
         let shadows = Table::find()
-            .filter(table::Column::TableType.eq(table::TableType::MaterializedView))
+            .filter(
+                table::Column::TableType
+                    .is_in([table::TableType::MaterializedView, table::TableType::Index]),
+            )
             .filter(table::Column::Name.like(format!("%{SHADOW_NAME_SUFFIX}")))
             .all(&txn)
             .await?;
-        let mut abandoned = vec![];
+        let mut candidates: HashMap<JobId, String> = HashMap::new();
         for shadow in shadows {
             let shadow_job_id = shadow.job_id();
             if let Some(staging_fragment) = shadow.fragment_id
@@ -991,14 +998,46 @@ impl CatalogController {
             if matches!(status, None | Some(JobStatus::Initial)) {
                 continue;
             }
-            if has_dependents(&txn, shadow_job_id.as_object_id()).await? {
+            candidates.insert(shadow_job_id, shadow.name);
+        }
+        // Keep every shadow that an object other than a shadow to mark depends on, until none
+        // is left to keep.
+        let mut dependents: HashMap<JobId, Vec<ObjectId>> = HashMap::new();
+        for &shadow_job_id in candidates.keys() {
+            let used_by: Vec<ObjectId> = ObjectDependency::find()
+                .select_only()
+                .column(object_dependency::Column::UsedBy)
+                .filter(object_dependency::Column::Oid.eq(shadow_job_id.as_object_id()))
+                .into_tuple()
+                .all(&txn)
+                .await?;
+            dependents.insert(shadow_job_id, used_by);
+        }
+        loop {
+            let kept: Vec<JobId> = candidates
+                .keys()
+                .copied()
+                .filter(|shadow_job_id| {
+                    dependents[shadow_job_id]
+                        .iter()
+                        .any(|used_by| !candidates.contains_key(&used_by.as_job_id()))
+                })
+                .collect();
+            if kept.is_empty() {
+                break;
+            }
+            for shadow_job_id in kept {
+                let name = candidates.remove(&shadow_job_id).unwrap_or_default();
                 tracing::warn!(
                     %shadow_job_id,
-                    shadow = %shadow.name,
-                    "a shadow of an in-place alteration left by the previous meta service has                      dependents: it is kept, drop it with DROP MATERIALIZED VIEW"
+                    shadow = %name,
+                    "a shadow of an in-place alteration left by the previous meta service has \
+                     dependents: it is kept, drop it with DROP MATERIALIZED VIEW"
                 );
-                continue;
             }
+        }
+        let mut abandoned = vec![];
+        for (shadow_job_id, name) in candidates {
             StreamingJob::update(streaming_job::ActiveModel {
                 job_id: Set(shadow_job_id),
                 job_status: Set(JobStatus::Initial),
@@ -1006,8 +1045,9 @@ impl CatalogController {
             })
             .exec(&txn)
             .await?;
-            abandoned.push((shadow_job_id, shadow.name));
+            abandoned.push((shadow_job_id, name));
         }
+        abandoned.sort();
         txn.commit().await?;
         Ok(abandoned)
     }

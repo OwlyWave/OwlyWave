@@ -39,17 +39,17 @@ use tokio::time::sleep;
 use crate::utils::{member_table_ids, wait_all_database_recovered};
 
 /// How long a fail point pauses the switch-over: much longer than the kill and the recovery.
-const PAUSE_MS: u64 = 60_000;
+pub(super) const PAUSE_MS: u64 = 60_000;
 
 /// The node killed in the middle of the switch-over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Crash {
+pub(super) enum Crash {
     Meta,
     Compute,
 }
 
 impl Crash {
-    fn node(self) -> &'static str {
+    pub(super) fn node(self) -> &'static str {
         match self {
             Crash::Meta => "meta-1",
             Crash::Compute => "compute-1",
@@ -59,7 +59,7 @@ impl Crash {
 
 /// The phase of the switch-over at which the node is killed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(super) enum Phase {
     /// The shadow is being built (backfill throttled by `backfill_rate_limit`).
     ShadowBackfill,
     /// The shadow has caught up, the switch-over is not planned yet (no intent).
@@ -77,7 +77,7 @@ enum Phase {
 
 /// What the recovery must do with the switch-over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+pub(super) enum Outcome {
     /// The view keeps its old definition.
     RolledBack,
     /// The view has the new definition.
@@ -85,7 +85,7 @@ enum Outcome {
 }
 
 impl Phase {
-    fn fail_point(self) -> Option<&'static str> {
+    pub(super) fn fail_point(self) -> Option<&'static str> {
         match self {
             Phase::ShadowBackfill => None,
             Phase::BeforeSwitch => Some("alter_in_place_before_switch"),
@@ -141,7 +141,7 @@ impl Def {
     }
 }
 
-fn cluster_config() -> Configuration {
+pub(super) fn cluster_config() -> Configuration {
     madsim::runtime::init_logger();
     Configuration {
         compute_nodes: 2,
@@ -156,12 +156,12 @@ fn cluster_config() -> Configuration {
 }
 
 /// Rows inserted next into `t` and `u` (each call writes new keys and values).
-struct Writer {
-    next: i32,
+pub(super) struct Writer {
+    pub(super) next: i32,
 }
 
 impl Writer {
-    async fn write(&mut self, session: &mut Session, rows: i32) -> Result<()> {
+    pub(super) async fn write(&mut self, session: &mut Session, rows: i32) -> Result<()> {
         let (lo, hi) = (self.next, self.next + rows - 1);
         self.next += rows;
         session
@@ -198,7 +198,12 @@ async fn setup(session: &mut Session, def: Def, writer: &mut Writer) -> Result<(
 }
 
 /// Polls `sql` until it returns `expected`, for up to `secs` seconds.
-async fn wait_for(session: &mut Session, sql: &str, expected: &str, secs: u64) -> Result<()> {
+pub(super) async fn wait_for(
+    session: &mut Session,
+    sql: &str,
+    expected: &str,
+    secs: u64,
+) -> Result<()> {
     let mut last = String::new();
     for _ in 0..secs {
         match session.run(sql).await {
@@ -223,7 +228,7 @@ async fn current_def(session: &mut Session, candidates: &[Def]) -> Result<Def> {
 
 /// No shadow, no creating job, no fragment or internal table of a job that no longer exists,
 /// and no table registered in Hummock that no fragment holds.
-async fn check_no_leftovers(session: &mut Session) -> Result<()> {
+pub(super) async fn check_no_leftovers(session: &mut Session) -> Result<()> {
     wait_for(
         session,
         "SELECT count(*) FROM rw_catalog.rw_relations WHERE name LIKE '%alter_in_place_shadow'",
@@ -361,6 +366,35 @@ async fn crash_during_alter(
     crash: Crash,
     writer: &mut Writer,
 ) -> Result<Def> {
+    let alter_sql = format!("ALTER MATERIALIZED VIEW m AS {}", to.query());
+    let answer = interrupt(cluster, alter_sql, phase, crash).await?;
+
+    let mut session = cluster.start_session();
+    check_no_leftovers(&mut session).await?;
+    let def = current_def(&mut session, &[from, to]).await?;
+    let outcome = if def == to {
+        Outcome::RolledForward
+    } else {
+        Outcome::RolledBack
+    };
+    if let Some(expected) = phase.expected(crash)
+        && outcome != expected
+    {
+        bail!("{phase:?} with a crash of {crash:?}: {outcome:?}, expected {expected:?}");
+    }
+    check_answer(&answer, outcome)?;
+    check_contents(&mut session, def, writer).await?;
+    Ok(def)
+}
+
+/// Runs the DDL statement `sql` in its own session, kills `crash` once the statement reaches
+/// `phase`, waits for the recovery, and returns the answer of the statement.
+pub(super) async fn interrupt(
+    cluster: &mut Cluster,
+    sql: String,
+    phase: Phase,
+    crash: Crash,
+) -> Result<Result<String>> {
     let hit = Arc::new(AtomicBool::new(false));
     if let Some(fp) = phase.fail_point() {
         fail::cfg(fp, &format!("return({PAUSE_MS})")).unwrap();
@@ -375,8 +409,7 @@ async fn crash_during_alter(
     if phase == Phase::ShadowBackfill {
         alter_session.run("SET backfill_rate_limit = 5").await?;
     }
-    let alter_sql = format!("ALTER MATERIALIZED VIEW m AS {}", to.query());
-    let alter = tokio::spawn(async move { alter_session.run(alter_sql).await });
+    let alter = tokio::spawn(async move { alter_session.run(sql).await });
 
     // Wait until the phase is reached.
     let mut session = cluster.start_session();
@@ -397,6 +430,10 @@ async fn crash_during_alter(
         sleep(Duration::from_millis(100)).await;
     }
     if !reached {
+        if alter.is_finished() {
+            let answer = alter.await;
+            bail!("{phase:?} was not reached, the statement answered {answer:?}");
+        }
         bail!("{phase:?} was not reached");
     }
     // Let the shadow make some progress before the crash.
@@ -419,37 +456,52 @@ async fn crash_during_alter(
     wait_all_database_recovered(cluster).await;
 
     // The statement answers once the switch-over is resolved (a crash of the meta node makes it
-    // fail at once). It must agree with the catalog.
+    // fail at once). The caller checks that it agrees with the catalog.
     let answer = tokio::time::timeout(Duration::from_millis(PAUSE_MS + 300_000), alter)
         .await
         .map_err(|_| anyhow!("the ALTER statement did not answer"))?
         .map_err(|e| anyhow!("the ALTER task panicked: {e}"))?;
     tracing::info!(?answer, "answer of the interrupted ALTER statement");
+    Ok(answer)
+}
 
-    let mut session = cluster.start_session();
-    check_no_leftovers(&mut session).await?;
-    let def = current_def(&mut session, &[from, to]).await?;
-    let outcome = if def == to {
-        Outcome::RolledForward
-    } else {
-        Outcome::RolledBack
-    };
-    if let Some(expected) = phase.expected(crash)
-        && outcome != expected
-    {
-        bail!("{phase:?} with a crash of {crash:?}: {outcome:?}, expected {expected:?}");
-    }
-    match (&answer, outcome) {
+/// The answer of an interrupted statement agrees with the outcome: never a success with the
+/// old definition, never a reported rollback with the new one.
+pub(super) fn check_answer(answer: &Result<String>, outcome: Outcome) -> Result<()> {
+    match (answer, outcome) {
         (Ok(_), Outcome::RolledBack) => {
-            bail!("the ALTER statement succeeded but the view has its old definition")
+            bail!("the ALTER statement succeeded but the old definition is in force")
         }
         (Err(e), Outcome::RolledForward) if e.to_string().contains("rolled back") => {
-            bail!("the ALTER statement reported a rollback but the view was altered: {e}")
+            bail!("the ALTER statement reported a rollback but the alteration applied: {e}")
         }
-        _ => {}
+        _ => Ok(()),
     }
-    check_contents(&mut session, def, writer).await?;
-    Ok(def)
+}
+
+/// The number of rows that differ between the relations `x` and `y` on the columns `cols`,
+/// multiplicities included (0 when they hold the same multiset of rows).
+pub(super) async fn diff_rows(
+    session: &mut Session,
+    x: &str,
+    y: &str,
+    cols: &[&str],
+) -> Result<u64> {
+    let list = cols.join(", ");
+    let on = cols
+        .iter()
+        .map(|c| format!("x.{c} IS NOT DISTINCT FROM y.{c}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let rows = session
+        .run(format!(
+            "SELECT count(*) FROM \
+             (SELECT {list}, count(*) AS cnt_ FROM {x} GROUP BY {list}) x \
+             FULL JOIN (SELECT {list}, count(*) AS cnt_ FROM {y} GROUP BY {list}) y \
+             ON {on} AND x.cnt_ = y.cnt_ WHERE x.cnt_ IS NULL OR y.cnt_ IS NULL"
+        ))
+        .await?;
+    Ok(rows.trim().parse()?)
 }
 
 /// A first switch-over interrupted at `phase`, then a further alteration.
@@ -583,4 +635,143 @@ async fn test_alter_in_place_force_rollback_keeps_expected_outcomes() -> Result<
     let mut session = cluster.start_session();
     alter_and_check(&mut session, Def { mul: 3, min_a: 300 }, &mut writer).await?;
     Ok(())
+}
+
+/// A definition with two high cuts: the filters of both sides of a join (`a > min_a`,
+/// `b > min_b`) are altered at once, each cut with its staging table and reconcile fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TwoCutDef {
+    min_a: i32,
+    min_b: i32,
+}
+
+impl TwoCutDef {
+    fn query(self) -> String {
+        format!(
+            "SELECT l.k, l.a, r.b FROM (SELECT k, a FROM t WHERE a > {}) AS l \
+             JOIN (SELECT k, b FROM u WHERE b > {}) AS r ON l.k = r.k",
+            self.min_a, self.min_b
+        )
+    }
+}
+
+const TWO_CUT_DOWN: &str = "SELECT k, count(*) AS n, sum(a + b) AS s FROM {} GROUP BY k";
+
+/// The definition of `mc` in force, among `candidates`.
+async fn current_two_cut_def(session: &mut Session, candidates: &[TwoCutDef]) -> Result<TwoCutDef> {
+    let shown = session.run("SHOW CREATE MATERIALIZED VIEW mc").await?;
+    candidates
+        .iter()
+        .copied()
+        .find(|def| shown.ends_with(&format!("CREATE MATERIALIZED VIEW mc AS {}", def.query())))
+        .ok_or_else(|| anyhow!("unexpected definition of mc: {shown}"))
+}
+
+/// `mc` and `mc_down` hold what views freshly created with `def` give, before and after new
+/// writes.
+async fn check_two_cut_contents(
+    session: &mut Session,
+    def: TwoCutDef,
+    writer: &mut Writer,
+) -> Result<()> {
+    session
+        .run(format!("CREATE MATERIALIZED VIEW rc AS {}", def.query()))
+        .await?;
+    session
+        .run(format!(
+            "CREATE MATERIALIZED VIEW rc_down AS {}",
+            TWO_CUT_DOWN.replace("{}", "rc")
+        ))
+        .await?;
+    for round in 0..2 {
+        if round == 1 {
+            writer.write(session, 100).await?;
+        }
+        if session.run("SELECT count(*) FROM mc").await? == "0" {
+            bail!("mc is empty");
+        }
+        for (x, y, cols) in [
+            ("mc", "rc", &["k", "a", "b"][..]),
+            ("mc_down", "rc_down", &["k", "n", "s"][..]),
+        ] {
+            let diff = diff_rows(session, x, y, cols).await?;
+            if diff != 0 {
+                bail!("{x} differs from a fresh view of {def:?} on {diff} rows (round {round})");
+            }
+        }
+    }
+    session.run("DROP MATERIALIZED VIEW rc_down").await?;
+    session.run("DROP MATERIALIZED VIEW rc").await?;
+    Ok(())
+}
+
+/// A switch-over with two high cuts interrupted at `phase`, then a further one.
+async fn two_cut_switch(phase: Phase, crash: Crash) -> Result<()> {
+    let mut cluster = Cluster::start(cluster_config()).await?;
+    let mut session = cluster.start_session();
+    let mut writer = Writer { next: 1 };
+    session.run("CREATE TABLE t (k INT, a INT)").await?;
+    session.run("CREATE TABLE u (k INT, b INT)").await?;
+    writer.write(&mut session, 400).await?;
+    let base = TwoCutDef {
+        min_a: 100,
+        min_b: 100,
+    };
+    session
+        .run(format!("CREATE MATERIALIZED VIEW mc AS {}", base.query()))
+        .await?;
+    session
+        .run(format!(
+            "CREATE MATERIALIZED VIEW mc_down AS {}",
+            TWO_CUT_DOWN.replace("{}", "mc")
+        ))
+        .await?;
+
+    let to = TwoCutDef {
+        min_a: 200,
+        min_b: 300,
+    };
+    let answer = interrupt(
+        &mut cluster,
+        format!("ALTER MATERIALIZED VIEW mc AS {}", to.query()),
+        phase,
+        crash,
+    )
+    .await?;
+    let mut session = cluster.start_session();
+    check_no_leftovers(&mut session).await?;
+    let def = current_two_cut_def(&mut session, &[base, to]).await?;
+    let outcome = if def == to {
+        Outcome::RolledForward
+    } else {
+        Outcome::RolledBack
+    };
+    if let Some(expected) = phase.expected(crash)
+        && outcome != expected
+    {
+        bail!("{phase:?} with a crash of {crash:?}: {outcome:?}, expected {expected:?}");
+    }
+    check_answer(&answer, outcome)?;
+    check_two_cut_contents(&mut session, def, &mut writer).await?;
+
+    // A further alteration of both cuts still works.
+    let next = TwoCutDef {
+        min_a: def.min_a + 50,
+        min_b: def.min_b + 50,
+    };
+    session
+        .run(format!("ALTER MATERIALIZED VIEW mc AS {}", next.query()))
+        .await?;
+    if current_two_cut_def(&mut session, &[next]).await? != next {
+        bail!("the alteration to {next:?} did not apply");
+    }
+    check_no_leftovers(&mut session).await?;
+    check_two_cut_contents(&mut session, next, &mut writer).await
+}
+
+crash_tests! {
+    test_alter_in_place_two_cuts_meta_crash_between_barriers: two_cut_switch(BetweenBarriers, Meta);
+    test_alter_in_place_two_cuts_compute_crash_between_barriers: two_cut_switch(BetweenBarriers, Compute);
+    test_alter_in_place_two_cuts_meta_crash_before_catalog_commit: two_cut_switch(BeforeCatalogCommit, Meta);
+    test_alter_in_place_two_cuts_compute_crash_before_catalog_commit: two_cut_switch(BeforeCatalogCommit, Compute);
 }

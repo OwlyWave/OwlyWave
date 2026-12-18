@@ -263,6 +263,7 @@ impl DdlController {
                 false,
             ));
         }
+        test_pause_at("alter_in_place_before_catalog_commit").await;
         // As for a `DROP`: no reschedule nor source tick may race with the deleted fragments.
         let reschedule_guard = self.stream_manager.reschedule_lock_write_guard().await;
         let source_tick_pause_guard = self.source_manager.pause_tick().await;
@@ -313,6 +314,7 @@ impl DdlController {
         let catalog = &self.metadata_manager.catalog_controller;
         let view_id = view.id.as_object_id();
         let new_view_id = replacements[0].1;
+        test_pause_at("alter_in_place_before_switch").await;
         let reschedule_guard = self.stream_manager.reschedule_lock_write_guard().await;
         let source_tick_pause_guard = self.source_manager.pause_tick().await;
         let not_committed = |e: MetaError| (e, false);
@@ -465,6 +467,7 @@ impl DdlController {
             source_fragments,
             fragments,
         } = release;
+        test_pause_at("alter_in_place_after_catalog_commit").await;
 
         self.env
             .notification_manager_ref()

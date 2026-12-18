@@ -49,7 +49,7 @@ use thiserror_ext::AsReport;
 use super::DdlController;
 use super::alter_in_place::{PlannedSwitch, TestFailure, refused};
 use crate::barrier::{AlterInPlaceSwitchStep, Command};
-use crate::controller::alter_in_place::commit_alter_in_place_switch;
+use crate::controller::alter_in_place::{commit_alter_in_place_switch, test_pause_at};
 use crate::controller::alter_view_in_place::{
     AlterInPlaceViewDependent, alter_in_place_view_update,
 };
@@ -85,6 +85,7 @@ impl DdlController {
     ) -> MetaResult<NotificationVersion> {
         let test_failure = TestFailure::parse(&test_failure)?;
         let catalog = &self.metadata_manager.catalog_controller;
+        test_pause_at("alter_in_place_before_switch").await;
         // No reschedule may change the actors between the planning and the barriers.
         let _reschedule_guard = self.stream_manager.reschedule_lock_write_guard().await;
 
@@ -281,6 +282,7 @@ impl DdlController {
                 return Err(e);
             }
         }
+        test_pause_at("alter_in_place_before_install").await;
         if test_failure == TestFailure::BeforeInstall {
             tracing::warn!("simulated crash before the install barrier of a switch-over");
             return self.alter_in_place_switches_outcome(&switches, true).await;
@@ -328,6 +330,7 @@ impl DdlController {
             }
             // Both barriers are committed: commit the catalog of every switch-over.
             Ok(()) => {
+                test_pause_at("alter_in_place_before_catalog_commit").await;
                 match test_failure {
                     TestFailure::BeforeCatalogCommit => {
                         tracing::warn!(
