@@ -1071,6 +1071,7 @@ Réalisation : la protection est plus étroite que le premier point.
 |---|---|---|
 | Ombre et rattrapage | La MV modifiée : pas de `DROP` sans `CASCADE` (l'ombre dépend d'elle), et tout `ALTER MATERIALIZED VIEW … AS` est refusé tant que son ombre existe. Tout nouveau job de streaming, vue simple ou souscription qui lit la MV, directement ou à travers les objets en aval d'elle, est **refusé** (« is being altered in place … retry once the alteration is finished »). Renommage (`RENAME TO`, `SWAP WITH`) refusé pour la MV, son ombre et les objets que lit la nouvelle définition. L'ombre n'est créée que si aucun job en aval de la MV n'est en création. | Les autres `ALTER` (propriétaire, schéma, parallélisme) des objets en aval. La fenêtre entre l'essai à blanc et la création de l'ombre est couverte par la vérification à la création de l'ombre. |
 | Ombres d'un `ALTER VIEW` | Les mêmes refus pour chaque MV lectrice qui bascule (elle a une ombre). Renommage de la vue refusé (l'ombre en dépend). Une MV créée sur la vue elle-même pendant la construction des ombres fait refuser l'opération. | Rien : la courte fenêtre à la création d'un lecteur de la vue, pendant le commit, est fermée depuis le 2026-12-17. La création transporte ce que sa planification a lu du catalogue, et le meta la refuse si cela a changé (14.3.3, « Création planifiée avant le commit »). |
+| Planification d'une modification | Depuis le 2026-12-18, les ombres, la bascule (`ALTER MATERIALIZED VIEW`, `ALTER VIEW`) et le remplacement transportent ce que leur planification a lu du catalogue : une autre vue simple modifiée, ou un objet remplacé ou supprimé, par une autre session entre la planification et l'ombre ou la bascule fait refuser l'opération, sans rien changer (14.3.3, « Ombres et autres créations planifiées avant le commit »). | |
 | Bascule | Toute création, suppression ou remplacement d'un job de streaming **attend** la fin de la bascule (section 9.6). Pour `ALTER VIEW`, la création d'un lecteur de la vue est refusée. | |
 | Intention non tranchée après une panne | `DROP` de la vue ou de son ombre refusé, jusqu'à ce qu'une reprise tranche (section 6.5). | |
 
@@ -3170,16 +3171,113 @@ Branche de travail `work/alter-view-in-place-create-race`. Code :
   `create_race.slt` 75 s, `views_more.slt` 119 s, `views.slt` 113 s, `output_signature.slt` 55 s,
   `concurrent_ddl.slt` 46 s, `shadow.slt` 33 s, tous verts ; clippy (`--tests`, lints déjà en échec ailleurs autorisés) sans avertissement sur meta, frontend, rpc_client et meta_service.
 - **Points ouverts.**
-  - Les ombres d'une modification en place (`ALTER MATERIALIZED VIEW`, remplacement,
-    `ALTER VIEW`) sont créées sans instantané : leur planification peut lire une autre vue
-    simple modifiée entre-temps par une autre session. La bascule d'un `ALTER VIEW` ne revérifie
-    pas non plus les autres vues lues par les MV qu'elle replanifie.
-  - `CREATE OR REPLACE SINK` (remplacement d'un sink, `replace_job`), `CREATE INDEX`, `CREATE
-    SUBSCRIPTION` et `CREATE TABLE … AS` n'envoient pas d'instantané. Les trois derniers ne lisent
-    pas de vue simple ; un index ou une souscription sur une MV remplacée entre la planification
-    et l'appel vise un identifiant supprimé, qui échoue plus loin sans le message de relance.
+  - ~~Ombres créées sans instantané, bascule d'un `ALTER VIEW` qui ne revérifie pas les autres
+    vues lues par les MV qu'elle replanifie~~ : **fermé le 2026-12-18** (bloc suivant).
+  - ~~`CREATE OR REPLACE SINK`, `CREATE INDEX`, `CREATE SUBSCRIPTION` sans vérification~~ :
+    **fermé le 2026-12-18** (bloc suivant). `CREATE TABLE … AS` n'a rien à vérifier.
   - Pas de mise en attente : la création est refusée, l'utilisateur relance (décision du
     2026-12-15 ; une relance automatique par le frontend sur cette erreur serait possible).
+
+##### Ombres et autres créations planifiées avant le commit (2026-12-18)
+
+Branche de travail `work/alter-view-in-place-bound-shadows`. Code :
+`check_bound_catalog_snapshot_of`, `check_read_objects_exist` et
+`CatalogController::check_alteration_bound_catalogs` dans
+[alter_in_place_guard.rs](../../src/meta/src/controller/alter_in_place_guard.rs), appelées par la
+bascule d'un `ALTER MATERIALIZED VIEW`
+([alter_in_place.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_in_place.rs)), celle d'un
+`ALTER VIEW` ([alter_view_in_place.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_view_in_place.rs)),
+le commit d'un remplacement
+([alter_output_signature.rs (catalogue)](../../src/meta/src/controller/alter_output_signature.rs)),
+`create_job_catalog` et `create_subscription_catalog`.
+
+- **La course, côté modifications.** Une modification en place planifie elle aussi avec le
+  catalogue de son frontend : la nouvelle définition d'une MV, ou chaque MV lectrice replanifiée
+  par un `ALTER VIEW`, peut lire une autre vue simple `w`. Si une autre session modifie `w` en
+  place entre cette planification et l'ombre (ou la bascule), l'ombre calculait l'ancienne
+  définition de `w`, et la bascule l'installait sans le dire. Pour une MV lectrice dont le plan ne
+  change pas (pas d'ombre), le nouveau plan et les nouvelles dépendances envoyés au meta étaient
+  calculés avec l'ancienne `w`.
+- **Règle : chaque nouveau plan transporte son instantané, vérifié deux fois.**
+  - **À la création de l'ombre** : les trois voies (`ALTER MATERIALIZED VIEW` en place,
+    remplacement avec les ombres en aval du lot 6, `ALTER VIEW`) envoient l'instantané du binder
+    qui a planifié l'ombre ; `create_job_catalog` le vérifie comme pour une création, dans sa
+    transaction. Le refus nomme la MV modifiée (« the view "w" that the new plan of "m" reads was
+    altered … nothing was changed; retry the statement ») : une ombre se reconnaît à son nom.
+    Rien n'est créé, donc aucune ombre ne reste.
+  - **Au moment de la bascule ou du remplacement**, pour ce qui a changé pendant la construction
+    des ombres. Nouveaux champs `bound_catalog = 1001` de `AlterMaterializedViewInPlace` (bascule
+    et définition seule), `AlterInPlaceJob` (chaque MV d'un `ALTER VIEW`, avec ou sans ombre),
+    `AlterViewInPlaceRequest` (la nouvelle requête de la vue elle-même) et
+    `AlterInPlaceReplacement` (chaque ombre de MV d'un remplacement). La bascule vérifie sous le
+    verrou de reschedule, avant d'écrire les intentions ; le remplacement, au début de sa
+    transaction du catalogue, avec pour dépendances celles que le catalogue a enregistrées pour
+    l'ombre. Un refus ne change rien : l'ombre est supprimée comme après tout refus de bascule.
+- **Pourquoi la vérification à la bascule couvre la fenêtre jusqu'au commit.** Tout ce qui change
+  ce qu'un plan lie (un `ALTER VIEW` en place, avec ou sans bascule, une bascule ou une définition
+  seule d'`ALTER MATERIALIZED VIEW`, un remplacement) garde le verrou de reschedule en écriture
+  jusqu'à son commit du catalogue. Une vérification faite sous ce verrou reste donc vraie jusqu'au
+  commit de la bascule, barrières comprises. Le reste est déjà couvert : un renommage ne change
+  pas ce qu'un plan lie (il réécrit seulement le texte des définitions, ce qui donnerait au pire
+  un refus de trop) et il est refusé tant qu'une ombre lit l'objet ; un `DROP` d'un objet lu est
+  refusé sans `CASCADE`, et un `CASCADE` emporte l'ombre ou attend la bascule. Un `ALTER VIEW` de
+  `w` pendant qu'une ombre lit `w` est d'ailleurs refusé (l'ombre est une lectrice qui ne fait pas
+  partie de l'opération). La vérification à la bascule sert donc surtout aux MV sans ombre d'un
+  `ALTER VIEW` et à la définition seule.
+- **L'objet modifié lui-même.** Pendant un `ALTER VIEW v`, le binder lie la nouvelle définition
+  de `v` (surcharge) mais enregistre, comme pour une création, la définition de `v` **dans le
+  catalogue**. Toutes les vérifications ont lieu avant le commit de `v` : la définition stockée
+  est encore l'ancienne et la vérification passe. Si une autre session a modifié `v` entre-temps,
+  le refus est juste (l'opération a été planifiée sur une `v` périmée). La MV modifiée par un
+  `ALTER MATERIALIZED VIEW` n'est pas une vue simple : elle n'est que dans les dépendances de
+  l'ombre (son verrou de DDL), et existe jusqu'au commit. Les MV remplacées par un remplacement
+  existent jusqu'à sa transaction, où la vérification a lieu en premier. Aucune exclusion n'est
+  donc nécessaire.
+- **Autres créations.**
+  - `CREATE OR REPLACE SINK` (`replace_job`) : le champ `bound_catalog = 1001` de `ReplaceSink`
+    porte l'instantané, vérifié par `create_job_catalog` comme pour `CREATE SINK`.
+  - `CREATE INDEX` et `CREATE SUBSCRIPTION` ne lient pas de vue simple : rien à transporter. Un
+    index ou une souscription planifiés sur une MV remplacée entre-temps visaient un identifiant
+    supprimé et échouaient plus loin. L'existence de la table lue est désormais vérifiée dans la
+    transaction qui les enregistre, **sans condition** (`check_read_objects_exist`) : refus « the
+    object N that the new object reads was dropped or replaced … retry the statement ». Sans
+    condition parce que ce n'est qu'un meilleur message pour une création qui aurait échoué de
+    toute façon, y compris venant d'un frontend plus ancien.
+  - `CREATE TABLE … AS` crée une table puis l'alimente par un `INSERT … SELECT` en batch : la
+    table ne dépend de rien, la lecture est celle du moment de l'insertion. Rien à vérifier.
+- **Compatibilité.** Requêtes sans les nouveaux champs (frontend plus ancien) : rien n'est
+  vérifié, comme avant, sauf l'existence de la table d'un index ou d'une souscription.
+- **Crochets de test.** `delay_create_after_planning` retient aussi `CREATE INDEX`, `CREATE
+  SUBSCRIPTION` et le remplacement d'un sink. Nouvelle valeur `delay_alter_after_planning` de
+  `alter_in_place_test_failure` (builds debug du frontend, refusée en release, ignorée par le
+  meta) : 20 secondes d'attente entre la planification d'une modification en place et sa première
+  ombre, ou son appel au meta quand elle ne construit pas d'ombre (définition seule, `ALTER VIEW`
+  sans MV à basculer).
+- **Tests.** Unitaire : `test_bound_catalog_of_alterations` (`cargo test -p risingwave_meta --lib
+  bound_catalog`) : nouveau plan d'une modification accepté (définition courante, ou sans
+  instantané), refusé en nommant l'objet planifié (autre vue modifiée, objet lu supprimé), même
+  vérification dans une transaction, existence sans instantané (catalogue système ignoré),
+  souscription sur un objet supprimé refusée sans rien enregistrer. SLT
+  [create_race.slt](../../e2e_test/streaming/alter_in_place/create_race.slt), quatre cas de plus,
+  chacun vérifiant que l'opération concurrente a rendu la main pendant que l'autre était
+  retenue :
+  - ombre d'un `ALTER MATERIALIZED VIEW` en place dont la vue lue est modifiée (et sa MV
+    basculée) entre-temps : refusée à sa création, aucune ombre restante, la MV a le contenu de la
+    bascule concurrente, la relance lie la nouvelle vue ;
+  - `ALTER VIEW v` qui replanifie une MV basculée (ombre) et une MV à plan inchangé (sans ombre)
+    qui lit aussi `w2`, modifiée entre-temps : refusé par le meta avant la bascule, ombres
+    supprimées, `v` inchangée, relance réussie ;
+  - `CREATE INDEX` et `CREATE SUBSCRIPTION` sur une MV remplacée entre-temps : « dropped or
+    replaced … retry », relance réussie ;
+  - `REPLACE SINK … FROM` une vue simple modifiée entre-temps : refusé, sink en place
+    inchangé, relance réussie.
+- **Résultats locaux (2026-12-18, build debug, un nœud).** Tests unitaires du meta
+  `test_bound_catalog_of_alterations`, `test_bound_catalog_snapshot`, `test_create_view` et les
+  tests `alter_in_place` verts ; `create_race.slt` 180 s, `views.slt` 112 s, `views_more.slt`
+  119 s, `output_signature.slt` 55 s, `replacement_downstream.slt` 106 s, `shadow.slt` 33 s,
+  `switch.slt` 118 s, `concurrent_ddl.slt` 46 s, tous verts ; clippy (`--tests`) sans
+  avertissement nouveau sur meta, frontend, rpc_client, common et meta_service (la cible de test
+  de meta_service ne compile pas, `replay_version_delta`, erreur déjà présente).
 
 ### 14.4 Lot 0 : ce qui est en place
 

@@ -47,7 +47,10 @@ use super::alter_mv_in_place::{
     gen_alter_in_place_plan, not_supported, shadow_name,
 };
 use super::create_view::plan_view_query;
-use super::util::{LongRunningNotificationAction, execute_with_long_running_notification};
+use super::util::{
+    LongRunningNotificationAction, delay_alteration_after_planning_for_test,
+    execute_with_long_running_notification,
+};
 use super::{HandlerArgs, RwPgResponse};
 use crate::TableCatalog;
 use crate::binder::Binder;
@@ -152,7 +155,8 @@ pub async fn handle_alter_view_in_place(
     let session = handler_args.session.clone();
     let keep_shadow = session.config().alter_in_place_keep_shadow();
     let view = fetch_view_for_alter(session.as_ref(), &name)?;
-    let (view_dependencies, fields, _) = plan_view_query(handler_args.clone(), columns, &query)?;
+    let (view_dependencies, fields, view_bound_catalog) =
+        plan_view_query(handler_args.clone(), columns, &query)?;
     let new_view = PbView {
         id: view.id,
         schema_id: view.schema_id,
@@ -399,6 +403,7 @@ pub async fn handle_alter_view_in_place(
                     plan.graph.clone(),
                     plan.dependencies.clone(),
                     AlterInPlaceStep::DryRun,
+                    None,
                 )
                 .await
             {
@@ -417,6 +422,7 @@ pub async fn handle_alter_view_in_place(
     }
 
     // Build the shadows, one after the other. A failure drops the ones already built.
+    delay_alteration_after_planning_for_test(&session).await?;
     let catalog_writer = session.catalog_writer()?;
     let mut built: Vec<(Arc<TableCatalog>, Arc<TableCatalog>)> = vec![];
     for (plan, shadow) in shadows {
@@ -449,8 +455,11 @@ pub async fn handle_alter_view_in_place(
                     streaming_job_resource_type::ResourceType::Regular(true),
                     false,
                     None,
-                    // Fork: the bound catalog of a shadow is not checked (open point of the design doc).
-                    None,
+                    // The shadow is planned with the new definition of the view: refused if
+                    // what it bound changed since (another view it reads, altered in place by
+                    // another session). The view itself is recorded with its definition in
+                    // place, which it keeps until the switch-over commits.
+                    Some(plan.bound_catalog.clone()),
                 ),
                 &session,
                 "ALTER VIEW (in place, shadow)",
@@ -525,13 +534,20 @@ pub async fn handle_alter_view_in_place(
                 fragment_graph: Some(plan.graph),
                 shadow_job_id: shadow_of.get(&plan.original.id).map(|id| id.as_raw_id()),
                 dependencies: plan.dependencies.iter().map(|id| id.as_raw_id()).collect(),
+                bound_catalog: Some(plan.bound_catalog),
             }
         })
         .collect();
     let jobs_count = jobs.len();
     let test_failure = session.config().alter_in_place_test_failure();
     let switched = execute_with_long_running_notification(
-        catalog_writer.alter_view_in_place(new_view, view_dependencies, jobs, test_failure),
+        catalog_writer.alter_view_in_place(
+            new_view,
+            view_dependencies,
+            jobs,
+            test_failure,
+            Some(view_bound_catalog),
+        ),
         &session,
         "ALTER VIEW (in place, switch-over)",
         LongRunningNotificationAction::DiagnoseBarrierLatency,

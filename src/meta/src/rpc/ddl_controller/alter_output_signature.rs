@@ -32,10 +32,13 @@
 //!
 //! [`CatalogController::commit_alter_in_place_replacement`]: crate::controller::catalog::CatalogController::commit_alter_in_place_replacement
 
+use std::collections::HashMap;
+
 use risingwave_meta_model::ObjectId;
 use risingwave_meta_model::object::ObjectType;
 use risingwave_pb::catalog::PbTable;
 use risingwave_pb::catalog::table::PbTableType;
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use thiserror_ext::AsReport;
 
 use super::alter_in_place::TestFailure;
@@ -71,6 +74,7 @@ impl DdlController {
         &self,
         view: PbTable,
         replacements: Vec<(ObjectId, ObjectId)>,
+        bound_catalogs: HashMap<ObjectId, PbBoundCatalogSnapshot>,
         test_failure: String,
     ) -> MetaResult<NotificationVersion> {
         let test_failure = TestFailure::parse(&test_failure)?;
@@ -90,7 +94,14 @@ impl DdlController {
             .clone();
         let _replacement_guard = lock.lock().await;
         let replacements_for_cleanup = replacements.clone();
-        match Box::pin(self.replace_materialized_view(view, replacements, test_failure)).await {
+        match Box::pin(self.replace_materialized_view(
+            view,
+            replacements,
+            bound_catalogs,
+            test_failure,
+        ))
+        .await
+        {
             Ok(version) => Ok(version),
             Err((error, true)) => Err(error),
             Err((error, false)) => {
@@ -197,6 +208,7 @@ impl DdlController {
         &self,
         view: PbTable,
         replacements: Vec<(ObjectId, ObjectId)>,
+        bound_catalogs: HashMap<ObjectId, PbBoundCatalogSnapshot>,
         test_failure: TestFailure,
     ) -> Result<NotificationVersion, (MetaError, bool)> {
         if matches!(
@@ -221,6 +233,7 @@ impl DdlController {
             .catalog_controller
             .commit_alter_in_place_replacement(
                 &replacements,
+                &bound_catalogs,
                 (test_failure == TestFailure::ErrorAfterCatalogCommit)
                     .then_some(TestFailure::NOTIFICATION_DELAY),
             )

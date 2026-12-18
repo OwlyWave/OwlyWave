@@ -43,8 +43,8 @@ use crate::expr::{Expr, ExprImpl, ExprRewriter, ExprVisitor, InputRef, is_impure
 use crate::handler::HandlerArgs;
 use crate::handler::create_mv::resolve_streaming_job_resource_type;
 use crate::handler::util::{
-    LongRunningNotificationAction, execute_with_long_running_notification,
-    reject_internal_table_dependency,
+    LongRunningNotificationAction, delay_creation_after_planning_for_test,
+    execute_with_long_running_notification, reject_internal_table_dependency,
 };
 use crate::optimizer::plan_expr_rewriter::ConstEvalRewriter;
 use crate::optimizer::plan_node::utils::plan_can_use_background_ddl;
@@ -706,6 +706,9 @@ pub async fn handle_create_index(
                 index.name.clone(),
             ));
 
+    // Fork, for tests: the meta service refuses an index on a materialized view replaced since
+    // the planning (new id), with an invitation to retry.
+    delay_creation_after_planning_for_test(&session).await?;
     let catalog_writer = session.catalog_writer()?;
     execute_with_long_running_notification(
         catalog_writer.create_index(

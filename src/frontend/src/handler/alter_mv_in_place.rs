@@ -51,13 +51,16 @@ use risingwave_common::util::alter_plan_diff::{
     AlterPlanDiff, PlanGraph, ShadowOptions, ShadowPlan,
 };
 use risingwave_pb::catalog::{PbCreateType, PbTable};
-use risingwave_pb::ddl_service::streaming_job_resource_type;
+use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, streaming_job_resource_type};
 use risingwave_pb::stream_plan::PbStreamFragmentGraph;
 use risingwave_sqlparser::ast::{ExplainOptions, Ident, ObjectName, Query};
 
 use super::alter_mv::{fetch_mv_catalog_for_alter, gen_alter_mv_plan};
 use super::explain::ExplainRow;
-use super::util::{LongRunningNotificationAction, execute_with_long_running_notification};
+use super::util::{
+    LongRunningNotificationAction, delay_alteration_after_planning_for_test,
+    execute_with_long_running_notification,
+};
 use super::{HandlerArgs, RwPgResponse, RwPgResponseBuilderExt};
 use crate::TableCatalog;
 use crate::catalog::catalog_service::AlterInPlaceStep;
@@ -107,6 +110,9 @@ pub(super) struct AlterInPlacePlan {
     pub table: PbTable,
     pub graph: PbStreamFragmentGraph,
     pub dependencies: HashSet<ObjectId>,
+    /// What the planning of the new definition bound, sent with the shadow and the switch-over
+    /// for the meta service to refuse them if it changed since (see `PbBoundCatalogSnapshot`).
+    pub bound_catalog: PbBoundCatalogSnapshot,
 }
 
 /// Plans the new definition of the materialized view `name` and computes its impact plan
@@ -118,7 +124,8 @@ pub(super) async fn gen_alter_in_place_plan(
 ) -> Result<AlterInPlacePlan> {
     let session = handler_args.session.clone();
     let original = fetch_mv_catalog_for_alter(session.as_ref(), &name)?;
-    let (table, graph, dependencies) = gen_alter_mv_plan(handler_args, name, new_query, &original)?;
+    let (table, graph, dependencies, bound_catalog) =
+        gen_alter_mv_plan(handler_args, name, new_query, &original)?;
     let table = table.to_prost();
 
     let job_id = original.id.as_job_id();
@@ -133,6 +140,7 @@ pub(super) async fn gen_alter_in_place_plan(
         table: table.clone(),
         graph: graph.clone(),
         dependencies: dependencies.clone(),
+        bound_catalog: bound_catalog.clone(),
     };
     let Some(in_place) = in_place.remove(&job_id) else {
         return Ok(refused(
@@ -154,6 +162,7 @@ pub(super) async fn gen_alter_in_place_plan(
         table,
         graph,
         dependencies,
+        bound_catalog,
     })
 }
 
@@ -220,6 +229,7 @@ pub async fn handle_alter_mv_in_place(
         table,
         graph,
         mut dependencies,
+        bound_catalog,
     } = gen_alter_in_place_plan(handler_args, name.clone(), new_query.clone()).await?;
 
     if original.name.ends_with(SHADOW_NAME_SUFFIX) {
@@ -264,6 +274,7 @@ pub async fn handle_alter_mv_in_place(
                 ),
             ));
         }
+        delay_alteration_after_planning_for_test(&session).await?;
         session
             .catalog_writer()?
             .alter_materialized_view_in_place(
@@ -271,6 +282,7 @@ pub async fn handle_alter_mv_in_place(
                 graph,
                 dependencies,
                 AlterInPlaceStep::DefinitionOnly,
+                Some(bound_catalog),
             )
             .await
             .map_err(|e| {
@@ -300,6 +312,7 @@ pub async fn handle_alter_mv_in_place(
                 graph.clone(),
                 dependencies.clone(),
                 AlterInPlaceStep::DryRun,
+                None,
             )
             .await
             .map_err(|e| {
@@ -356,6 +369,7 @@ pub async fn handle_alter_mv_in_place(
     // The DDL lock: the view cannot be dropped while its shadow exists.
     dependencies.insert(original.id.as_object_id());
 
+    delay_alteration_after_planning_for_test(&session).await?;
     {
         let _job_guard =
             session
@@ -376,8 +390,9 @@ pub async fn handle_alter_mv_in_place(
                 streaming_job_resource_type::ResourceType::Regular(true),
                 false,
                 None,
-                // Fork: the bound catalog of a shadow is not checked (open point of the design doc).
-                None,
+                // The shadow is planned with the new definition: refused if what it bound
+                // changed since (another view altered in place, a relation replaced).
+                Some(bound_catalog.clone()),
             ),
             &session,
             "ALTER MATERIALIZED VIEW (in place, shadow)",
@@ -419,6 +434,7 @@ pub async fn handle_alter_mv_in_place(
                 shadow_job_id: shadow.id.as_job_id(),
                 test_failure,
             },
+            Some(bound_catalog),
         ),
         &session,
         "ALTER MATERIALIZED VIEW (in place, switch-over)",

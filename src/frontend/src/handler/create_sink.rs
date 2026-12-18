@@ -833,6 +833,7 @@ async fn create_sink_or_replace(
         }
         SinkCreateMode::Replace { original_sink } => {
             let original_sink_id = original_sink.id;
+            delay_creation_after_planning_for_test(&session).await?;
             execute_with_long_running_notification(
                 catalog_writer.replace_sink(
                     original_sink_id,
@@ -840,6 +841,7 @@ async fn create_sink_or_replace(
                     graph,
                     dependencies,
                     resource_type,
+                    Some(bound_catalog),
                 ),
                 &session,
                 statement_name,

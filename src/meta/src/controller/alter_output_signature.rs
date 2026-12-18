@@ -42,6 +42,7 @@ use risingwave_meta_model::{
     DatabaseId, FragmentId, JobStatus, ObjectId, SourceId, TableId, UserId, index, object,
     object_dependency, streaming_job, subscription, table, user_privilege,
 };
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::meta::subscribe_response::{
     Info as NotificationInfo, Operation as NotificationOperation,
 };
@@ -54,6 +55,9 @@ use sea_orm::{
 };
 
 use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
+use crate::controller::alter_in_place_guard::{
+    BoundCatalogSubject, check_bound_catalog_snapshot_of,
+};
 use crate::controller::catalog::{CatalogController, load_object_models};
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, get_belong_objects_by_ids,
@@ -224,6 +228,7 @@ impl CatalogController {
     pub async fn commit_alter_in_place_replacement(
         &self,
         replacements: &[(ObjectId, ObjectId)],
+        bound_catalogs: &HashMap<ObjectId, PbBoundCatalogSnapshot>,
         notification_delay: Option<std::time::Duration>,
     ) -> MetaResult<(ReplacementRelease, NotificationVersion)> {
         let mut inner = self.inner.write().await;
@@ -241,6 +246,30 @@ impl CatalogController {
         let Some(database_id) = pairs.first().and_then(|p| p.old.database_id) else {
             return Err(refused("nothing to replace"));
         };
+        // Each shadow was planned against the catalog of the frontend, checked at its creation;
+        // checked again in this transaction, for what changed while the shadows were built,
+        // before anything is replaced (the shadows read the objects they replace).
+        for pair in &pairs {
+            let Some(snapshot) = bound_catalogs.get(&pair.new.oid) else {
+                continue;
+            };
+            let read: HashSet<ObjectId> = ObjectDependency::find()
+                .select_only()
+                .column(object_dependency::Column::Oid)
+                .filter(object_dependency::Column::UsedBy.eq(pair.new.oid))
+                .into_tuple::<ObjectId>()
+                .all(&txn)
+                .await?
+                .into_iter()
+                .collect();
+            check_bound_catalog_snapshot_of(
+                &txn,
+                &read,
+                Some(snapshot),
+                BoundCatalogSubject::Alteration(&pair.old_name),
+            )
+            .await?;
+        }
 
         // Who reads the replaced objects: simple views (kept, retargeted) and the replaced
         // objects themselves only. Nobody reads a shadow but another shadow.

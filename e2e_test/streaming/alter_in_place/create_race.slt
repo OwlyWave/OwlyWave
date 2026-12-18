@@ -16,6 +16,18 @@
 #   before is refused;
 # - a materialized view replaced by its new definition (output signature changed, new id): a
 #   materialized view planned on it before is refused.
+#
+# The same for in-place alterations, held by `alter_in_place_test_failure =
+# delay_alter_after_planning` between their planning and their first shadow (or their meta call),
+# and for the other creations:
+# - the shadow of an in-place ALTER MATERIALIZED VIEW whose new definition reads a simple view
+#   altered meanwhile: refused at its creation, no shadow left, the retry works;
+# - an in-place ALTER VIEW that replans a materialized view (unchanged plan, no shadow) reading
+#   another simple view altered meanwhile: refused by the meta service before the switch-over,
+#   shadows dropped, the retry works;
+# - CREATE INDEX and CREATE SUBSCRIPTION on a materialized view replaced meanwhile (new id):
+#   refused with the retry message;
+# - REPLACE SINK planned on a simple view altered meanwhile: refused.
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
@@ -186,6 +198,247 @@ drop materialized view cr_m3;
 
 statement ok
 drop materialized view cr_a;
+
+######## The shadow of an in-place ALTER MATERIALIZED VIEW, planned before another view it reads
+######## is altered.
+
+statement ok
+create view cr_bw as select k, a from cr_t where a > 0;
+
+statement ok
+create materialized view cr_bm as select k, count(*) as n, sum(a) as sa from cr_bw group by k;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_cr_bm.out /tmp/rw_cr_bm.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set alter_in_place_test_failure = delay_alter_after_planning" -c "alter materialized view cr_bm as select k, count(*) as n, sum(a) as sa from cr_bw where a > 10 group by k" > /tmp/rw_cr_bm.out 2>&1; echo "exit=$?" >> /tmp/rw_cr_bm.out; touch /tmp/rw_cr_bm.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -ic "alter materialized view cr_bm")" = 1 ]; do sleep 0.2; done' && sleep 3
+
+# The view is altered meanwhile: the materialized view, which has no shadow yet, is switched.
+statement ok
+alter view cr_bw as select k, a from cr_t where a > 50;
+
+skipif madsim
+system ok
+for n in bm; do test ! -f /tmp/rw_cr_$n.done || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+skipif madsim
+system ok
+timeout 120 bash -c 'for n in bm; do until [ -f /tmp/rw_cr_$n.done ]; do sleep 0.5; done; done'
+
+# The shadow, planned with the former definition of the view, is refused at its creation.
+skipif madsim
+system ok
+for n in bm; do grep -q 'view "cr_bw" that the new plan of "cr_bm" reads was altered' /tmp/rw_cr_$n.out && grep -q 'retry the statement' /tmp/rw_cr_$n.out && ! grep -q 'exit=0' /tmp/rw_cr_$n.out || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow';
+----
+
+query II
+select sum(n), sum(sa) from cr_bm;
+----
+50 3775
+
+# A retry binds the new definition of the view.
+statement ok
+alter materialized view cr_bm as select k, count(*) as n, sum(a) as sa from cr_bw where a > 60 group by k;
+
+query II
+select sum(n), sum(sa) from cr_bm;
+----
+40 3220
+
+statement ok
+drop materialized view cr_bm;
+
+statement ok
+drop view cr_bw;
+
+######## An in-place ALTER VIEW whose replanned materialized views read another view altered
+######## meanwhile.
+
+statement ok
+create view cr_bv as select k, a, a * 2 as b from cr_t;
+
+statement ok
+create view cr_bw2 as select k, a from cr_t where a > 0;
+
+statement ok
+create materialized view cr_bm1 as select k, sum(b) as sb from cr_bv group by k;
+
+# Does not read the column that changes: its plan is unchanged by the alteration of cr_bv, so it
+# gets no shadow, and it reads cr_bw2.
+statement ok
+create materialized view cr_bm2 as select w.k, w.a, v.a as va from cr_bw2 w join cr_bv v on w.a = v.a;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_cr_bv.out /tmp/rw_cr_bv.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set alter_in_place_test_failure = delay_alter_after_planning" -c "alter view cr_bv as select k, a, a * 3 as b from cr_t" > /tmp/rw_cr_bv.out 2>&1; echo "exit=$?" >> /tmp/rw_cr_bv.out; touch /tmp/rw_cr_bv.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -ic "alter view cr_bv")" = 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter view cr_bw2 as select k, a from cr_t where a > 50;
+
+skipif madsim
+system ok
+for n in bv; do test ! -f /tmp/rw_cr_$n.done || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+skipif madsim
+system ok
+timeout 120 bash -c 'for n in bv; do until [ -f /tmp/rw_cr_$n.done ]; do sleep 0.5; done; done'
+
+# The meta service refuses the switch-over: cr_bm2 was replanned with the former cr_bw2.
+skipif madsim
+system ok
+for n in bv; do grep -q 'view "cr_bw2" that the new plan of "cr_bm2" reads was altered' /tmp/rw_cr_$n.out && grep -q 'retry the statement' /tmp/rw_cr_$n.out && grep -q 'The shadows were dropped' /tmp/rw_cr_$n.out && ! grep -q 'exit=0' /tmp/rw_cr_$n.out || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow';
+----
+
+# The view keeps its former definition.
+query I
+select sum(b) from cr_bv;
+----
+10100
+
+query II
+select sum(sb), (select count(*) from cr_bm2) from cr_bm1;
+----
+10100 50
+
+# A retry binds the current catalog.
+statement ok
+alter view cr_bv as select k, a, a * 3 as b from cr_t;
+
+query II
+select sum(sb), (select count(*) from cr_bm2) from cr_bm1;
+----
+15150 50
+
+statement ok
+drop materialized view cr_bm2;
+
+statement ok
+drop materialized view cr_bm1;
+
+statement ok
+drop view cr_bw2;
+
+statement ok
+drop view cr_bv;
+
+######## CREATE INDEX and CREATE SUBSCRIPTION on a materialized view replaced meanwhile.
+
+statement ok
+create materialized view cr_ba as select k, sum(a) as sa from cr_t group by k;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_cr_bi.out /tmp/rw_cr_bi.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place_test_failure = delay_create_after_planning" -c "create index cr_ba_idx on cr_ba(sa)" > /tmp/rw_cr_bi.out 2>&1; echo "exit=$?" >> /tmp/rw_cr_bi.out; touch /tmp/rw_cr_bi.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+rm -f /tmp/rw_cr_bu.out /tmp/rw_cr_bu.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place_test_failure = delay_create_after_planning" -c "create subscription cr_bsub from cr_ba with (retention = '\''1D'\'')" > /tmp/rw_cr_bu.out 2>&1; echo "exit=$?" >> /tmp/rw_cr_bu.out; touch /tmp/rw_cr_bu.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -ic "cr_ba")" = 2 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter materialized view cr_ba as select k, sum(a) as sa, count(*) as n from cr_t group by k;
+
+skipif madsim
+system ok
+for n in bi bu; do test ! -f /tmp/rw_cr_$n.done || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+skipif madsim
+system ok
+timeout 120 bash -c 'for n in bi bu; do until [ -f /tmp/rw_cr_$n.done ]; do sleep 0.5; done; done'
+
+skipif madsim
+system ok
+for n in bi bu; do grep -q 'dropped or replaced' /tmp/rw_cr_$n.out && grep -q 'retry the statement' /tmp/rw_cr_$n.out && ! grep -q 'exit=0' /tmp/rw_cr_$n.out || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+query T
+select name from rw_relations where name in ('cr_ba_idx', 'cr_bsub');
+----
+
+statement ok
+create index cr_ba_idx on cr_ba(sa);
+
+statement ok
+create subscription cr_bsub from cr_ba with (retention = '1D');
+
+query T
+select name from rw_relations where name in ('cr_ba_idx', 'cr_bsub') order by name;
+----
+cr_ba_idx
+cr_bsub
+
+statement ok
+drop subscription cr_bsub;
+
+statement ok
+drop materialized view cr_ba;
+
+######## REPLACE SINK planned on a simple view altered meanwhile.
+
+statement ok
+create view cr_bsv as select k, a from cr_t where a > 0;
+
+statement ok
+create sink cr_bs from cr_t with (connector = 'blackhole');
+
+skipif madsim
+system ok
+rm -f /tmp/rw_cr_bs.out /tmp/rw_cr_bs.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place_test_failure = delay_create_after_planning" -c "replace sink cr_bs from cr_bsv with (connector = '\''blackhole'\'')" > /tmp/rw_cr_bs.out 2>&1; echo "exit=$?" >> /tmp/rw_cr_bs.out; touch /tmp/rw_cr_bs.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -ic "sink cr_bs from cr_bsv")" = 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter view cr_bsv as select k, a from cr_t where a > 50;
+
+skipif madsim
+system ok
+for n in bs; do test ! -f /tmp/rw_cr_$n.done || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+skipif madsim
+system ok
+timeout 120 bash -c 'for n in bs; do until [ -f /tmp/rw_cr_$n.done ]; do sleep 0.5; done; done'
+
+skipif madsim
+system ok
+for n in bs; do grep -q 'view "cr_bsv" that the new object reads was altered' /tmp/rw_cr_$n.out && grep -q 'retry the statement' /tmp/rw_cr_$n.out && ! grep -q 'exit=0' /tmp/rw_cr_$n.out || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+# The sink in place is unchanged: it reads cr_t only.
+query T
+select r.name from rw_depend d join rw_relations r on d.refobjid = r.id join rw_sinks s on d.objid = s.id where s.name = 'cr_bs';
+----
+cr_t
+
+statement ok
+replace sink cr_bs from cr_bsv with (connector = 'blackhole');
+
+query T
+select r.name from rw_depend d join rw_relations r on d.refobjid = r.id join rw_sinks s on d.objid = s.id where s.name = 'cr_bs' order by 1;
+----
+cr_bsv
+cr_t
+
+statement ok
+drop sink cr_bs;
+
+statement ok
+drop view cr_bsv;
 
 statement ok
 drop view cr_v;

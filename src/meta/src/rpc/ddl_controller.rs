@@ -216,11 +216,14 @@ pub enum DdlCommand {
         /// Only check, before the shadow job is built, that the switch-over would be accepted.
         dry_run: bool,
         /// When not empty, the output signature of the view changes: each object (the view
-        /// first) is replaced by its shadow under its name, and dropped.
-        replacements: Vec<(ObjectId, ObjectId)>,
+        /// first) is replaced by its shadow under its name, and dropped. The last field is what
+        /// the planning of a shadow materialized view bound (see `PbBoundCatalogSnapshot`).
+        replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         /// Only drop the shadow of the first replacement, if it is still the shadow of the view
         /// (cleanup of a failed replacement).
         drop_shadow: bool,
+        /// What the planning of the new definition bound (see `PbBoundCatalogSnapshot`).
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     },
     /// Fork: in-place `ALTER VIEW` of a simple view, with an atomic switch-over of the
     /// materialized views that read it.
@@ -229,6 +232,8 @@ pub enum DdlCommand {
         view_dependencies: HashSet<ObjectId>,
         jobs: Vec<AlterViewInPlaceJob>,
         test_failure: String,
+        /// What the planning of the new query of the view bound (see `PbBoundCatalogSnapshot`).
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     },
 }
 
@@ -603,9 +608,10 @@ impl DdlController {
                     dry_run,
                     replacements,
                     drop_shadow,
+                    bound_catalog,
                 } => {
                     if drop_shadow {
-                        let Some(&(_, shadow_id)) = replacements.first() else {
+                        let Some(&(_, shadow_id, _)) = replacements.first() else {
                             return Err(MetaError::invalid_parameter("no shadow to drop"));
                         };
                         ctrl.drop_alter_in_place_replacement_shadow(
@@ -623,12 +629,24 @@ impl DdlController {
                             shadow_job_id,
                             dependencies,
                             test_failure,
+                            bound_catalog,
                         ))
                         .await
                     } else {
+                        let mut bound_catalogs = HashMap::new();
+                        let replacements = replacements
+                            .into_iter()
+                            .map(|(old, new, bound_catalog)| {
+                                if let Some(bound_catalog) = bound_catalog {
+                                    bound_catalogs.insert(new, bound_catalog);
+                                }
+                                (old, new)
+                            })
+                            .collect();
                         Box::pin(ctrl.alter_materialized_view_by_replacement(
                             view,
                             replacements,
+                            bound_catalogs,
                             test_failure,
                         ))
                         .await
@@ -639,9 +657,16 @@ impl DdlController {
                     view_dependencies,
                     jobs,
                     test_failure,
+                    bound_catalog,
                 } => {
-                    Box::pin(ctrl.alter_view_in_place(view, view_dependencies, jobs, test_failure))
-                        .await
+                    Box::pin(ctrl.alter_view_in_place(
+                        view,
+                        view_dependencies,
+                        jobs,
+                        test_failure,
+                        bound_catalog,
+                    ))
+                    .await
                 }
             }
         })

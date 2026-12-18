@@ -533,6 +533,8 @@ message ReplaceJobPlan {
     // The list of object IDs that the new sink depends on.
     repeated uint32 dependencies = 3;
     StreamingJobResourceType resource_type = 4;
+    // Fork: see `BoundCatalogSnapshot`.
+    optional BoundCatalogSnapshot bound_catalog = 1001;
   }
 
   oneof replace_job {
@@ -572,6 +574,10 @@ message AlterMaterializedViewInPlace {
   // replacement, whose shadow is the view now, is never dropped. Refused, with the reason, when
   // nothing is dropped.
   bool drop_shadow = 7;
+  // Fork: what the planning of the new definition bound (see `BoundCatalogSnapshot`), checked
+  // again by the switch-over (or the definition update) under the lock that serializes the
+  // in-place alterations, before anything changes. Absent from older frontends: not checked.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
 // Fork (alter a view in place): an object replaced by its shadow when the output signature of a
@@ -581,6 +587,10 @@ message AlterInPlaceReplacement {
   uint32 old_object_id = 1;
   // Its shadow, of the same kind, named `<old name>__alter_in_place_shadow`.
   uint32 new_object_id = 2;
+  // Fork: what the planning of the shadow bound (see `BoundCatalogSnapshot`), for a materialized
+  // view; checked again in the catalog transaction of the replacement. Absent for an index, and
+  // from older frontends: not checked.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
 // Fork (alter a view in place): one materialized view of an `AlterViewInPlaceRequest`.
@@ -594,6 +604,10 @@ message AlterInPlaceJob {
   optional uint32 shadow_job_id = 3;
   // The objects that the new plan depends on.
   repeated uint32 dependencies = 4;
+  // What the planning of the new plan bound (see `BoundCatalogSnapshot`), the altered view
+  // recorded with its definition in place. Checked before the switch-over. Absent from older
+  // frontends: not checked.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
 // Fork (alter a view in place): `ALTER VIEW ... AS` or `CREATE OR REPLACE VIEW` of a simple view
@@ -609,6 +623,9 @@ message AlterViewInPlaceRequest {
   repeated AlterInPlaceJob jobs = 3;
   // For tests: simulate a crash at a point of the switch-over (`alter_in_place_test_failure`).
   string test_failure = 4;
+  // What the planning of the new query of the view bound (see `BoundCatalogSnapshot`). Checked
+  // before the switch-over. Absent from older frontends: not checked.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
 message AlterViewInPlaceResponse {
