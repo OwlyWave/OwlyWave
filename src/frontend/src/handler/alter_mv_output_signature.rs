@@ -16,9 +16,11 @@
 //! `docs/fork/alter-view-in-place.md`): the columns, their types, the primary key or the
 //! distribution of the table of the view change, so its stored rows cannot receive a diff.
 //!
-//! The view keeps its name and gets a new identifier, and so does every materialized view
-//! downstream of it, which is rebuilt as a whole (the intermediate step of section 8, before the
-//! rewiring of compatible consumers with a projected diff):
+//! The view keeps its name and gets a new identifier. A materialized view that reads it directly
+//! and only reads columns that keep their identifier and type is rewired onto the new view by
+//! the meta service, with a projected diff, and keeps its identifier (`classify_descendance`);
+//! what reads only rewired views is not touched. Every other materialized view downstream is
+//! rebuilt as a whole and gets a new identifier:
 //!
 //! 1. every refusal is checked before anything is built: the objects that read the view,
 //!    directly or not, must be materialized views of the same database (rebuilt), simple views,
@@ -33,7 +35,8 @@
 //!    first, planned on the new views; then a shadow of each index;
 //! 3. one meta call replaces all these objects by their shadows in one catalog transaction:
 //!    names, privileges, owner and comments move to the shadows, the simple views read the new
-//!    views, and the replaced jobs are dropped.
+//!    views, and the replaced jobs are dropped. With rewired views, the call first runs the two
+//!    barriers of the rewiring, then commits the same transaction from a persisted intent.
 //!
 //! The result is what dropping and creating the view, its downstream views and their indexes
 //! again gives, without the window where they do not exist. A refusal of the meta service, or
@@ -47,11 +50,13 @@ use itertools::Itertools;
 use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::{ColumnId, CreateType, ObjectId, TableId, USER_COLUMN_ID_OFFSET};
 use risingwave_common::hash::VnodeCount;
+use risingwave_common::id::JobId;
+use risingwave_common::util::alter_plan_diff::{downstream_refusal, rewire_refusal};
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_pb::catalog::PbCreateType;
 use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, streaming_job_resource_type};
-use risingwave_pb::stream_plan::PbStreamFragmentGraph;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+use risingwave_pb::stream_plan::{PbStreamFragmentGraph, PbStreamNode};
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
 use risingwave_sqlparser::parser::Parser;
 
@@ -431,6 +436,184 @@ fn find_descendance(session: &SessionImpl, original: &TableCatalog) -> Result<De
     })
 }
 
+/// What the replacement does with the materialized views and simple views downstream of the
+/// altered view.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Classification {
+    /// The materialized views replaced by a new one, the altered view first, each after what it
+    /// reads.
+    rebuilt: Vec<ObjectId>,
+    /// The materialized views that read the altered view and are rewired onto the new view,
+    /// keeping their identifier, actors and state.
+    rewired: Vec<ObjectId>,
+    /// The simple views that read a replaced materialized view, directly or not: their query
+    /// must still bind on the new views.
+    simple_views: Vec<ObjectId>,
+}
+
+/// Sorts the descendance of the altered view (`views[0]`, the materialized views in topological
+/// order, then the simple views; `reads`: object → what it reads): a materialized view that
+/// reads the altered view directly, and no other replaced view nor a simple view on one, is
+/// rewired if `rewirable` says so; one that reads a replaced view otherwise is rebuilt; the
+/// others (readers of a rewired view only) are left untouched. A rebuilt view downstream of a
+/// rewired one receives its diff as any reader does.
+fn classify_descendance(
+    views: &[ObjectId],
+    simple_views: &[ObjectId],
+    reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+    rewirable: impl Fn(ObjectId) -> bool,
+) -> Classification {
+    let Some(&root) = views.first() else {
+        return Classification::default();
+    };
+    let reads_of = |oid: &ObjectId| reads.get(oid).into_iter().flatten();
+    // Replaced views and simple views that read one: grows until stable.
+    let mut affected = HashSet::from([root]);
+    loop {
+        let mut changed = false;
+        for view in simple_views {
+            if !affected.contains(view) && reads_of(view).any(|o| affected.contains(o)) {
+                affected.insert(*view);
+                changed = true;
+            }
+        }
+        for view in &views[1..] {
+            if affected.contains(view) {
+                continue;
+            }
+            let reads_other = reads_of(view).any(|o| *o != root && affected.contains(o));
+            let reads_root = reads_of(view).any(|o| *o == root);
+            if reads_other || (reads_root && !rewirable(*view)) {
+                affected.insert(*view);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Classification {
+        rebuilt: views
+            .iter()
+            .filter(|v| affected.contains(*v))
+            .copied()
+            .collect(),
+        rewired: views[1..]
+            .iter()
+            .filter(|v| !affected.contains(*v) && reads_of(v).any(|o| *o == root))
+            .copied()
+            .collect(),
+        simple_views: simple_views
+            .iter()
+            .filter(|v| affected.contains(*v))
+            .copied()
+            .collect(),
+    }
+}
+
+/// [`classify_descendance`] of the descendance of `original`, replaced by `new_table`: a reader
+/// of `original` is rewirable when each of its fragments can be rewired onto the new table
+/// (`rewire_refusal`), and when each fragment of it and of the materialized views downstream of
+/// it can absorb the diff in one epoch (`downstream_refusal`), as the meta service checks
+/// again on the fragments in place.
+async fn classify_consumers(
+    session: &SessionImpl,
+    original: &TableCatalog,
+    new_table: &TableCatalog,
+    descendance: &Descendance,
+) -> Result<Classification> {
+    let views: Vec<ObjectId> = descendance
+        .views
+        .iter()
+        .map(|v| v.id.as_object_id())
+        .collect();
+    let simple_views: Vec<ObjectId> = descendance
+        .simple_views
+        .iter()
+        .map(|v| v.id.as_object_id())
+        .collect();
+    let root = views[0];
+    let jobs: Vec<JobId> = views[1..].iter().map(|o| o.as_job_id()).collect();
+    let fragments = if jobs.is_empty() {
+        HashMap::new()
+    } else {
+        session
+            .env()
+            .meta_client()
+            .list_table_fragments(&jobs)
+            .await?
+    };
+    let nodes_of = |oid: ObjectId| -> Vec<PbStreamNode> {
+        fragments
+            .get(&oid.as_job_id())
+            .map(|info| {
+                info.fragments
+                    .iter()
+                    .filter_map(|f| f.actors.first().and_then(|a| a.node.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let reads_of = |oid: &ObjectId| descendance.reads.get(oid).into_iter().flatten();
+    let (old_pb, new_pb) = (original.to_prost(), new_table.to_prost());
+    let mut refusals: HashMap<ObjectId, String> = HashMap::new();
+    for &consumer in &views[1..] {
+        if !reads_of(&consumer).any(|o| *o == root) {
+            continue;
+        }
+        let nodes = nodes_of(consumer);
+        let mut refusal = nodes
+            .is_empty()
+            .then(|| "its fragments were not found".to_owned());
+        refusal = refusal.or_else(|| {
+            nodes
+                .iter()
+                .find_map(|n| rewire_refusal(&old_pb, &new_pb, n))
+        });
+        if refusal.is_none() {
+            // The consumer and every materialized view downstream of it receive the diff.
+            let mut downstream = HashSet::from([consumer]);
+            loop {
+                let before = downstream.len();
+                for object in views[1..].iter().chain(&simple_views) {
+                    if reads_of(object).any(|o| downstream.contains(o)) {
+                        downstream.insert(*object);
+                    }
+                }
+                if downstream.len() == before {
+                    break;
+                }
+            }
+            refusal = views[1..]
+                .iter()
+                .filter(|v| downstream.contains(*v))
+                .find_map(|v| {
+                    nodes_of(*v)
+                        .iter()
+                        .find_map(downstream_refusal)
+                        .map(|reason| format!("downstream materialized view {v}: {reason}"))
+                });
+        }
+        if let Some(refusal) = refusal {
+            refusals.insert(consumer, refusal);
+        }
+    }
+    for (consumer, reason) in &refusals {
+        tracing::info!(
+            mv = %original.name,
+            %consumer,
+            reason,
+            "a consumer of the replaced materialized view is rebuilt, not rewired"
+        );
+    }
+    Ok(classify_descendance(
+        &views,
+        &simple_views,
+        &descendance.reads,
+        |oid| !refusals.contains_key(&oid),
+    ))
+}
+
 /// The catalog that the binder resolves for `original` while checking the new definitions: its
 /// identity and name, with the columns, keys and distribution of `new_table`.
 fn as_view(original: &TableCatalog, new_table: &TableCatalog) -> Arc<TableCatalog> {
@@ -719,8 +902,30 @@ pub(super) async fn handle_alter_mv_by_replacement(
 
     // Every refusal before anything is built.
     let descendance = find_descendance(&session, &original)?;
+    // The new view planned first: which consumers can be rewired onto it, which are rebuilt.
+    let (root_table, ..) = plan_view_shadow(
+        &session,
+        &original,
+        &schema_name_of(&session, &original)?,
+        &name,
+        &new_query,
+    )?;
+    let classification = classify_consumers(&session, &original, &root_table, &descendance).await?;
+    let rebuilt: HashSet<ObjectId> = classification.rebuilt.iter().copied().collect();
+    let affected_views: HashSet<ObjectId> = classification.simple_views.iter().copied().collect();
+    let simple_views: Vec<Arc<ViewCatalog>> = descendance
+        .simple_views
+        .iter()
+        .filter(|v| affected_views.contains(&v.id.as_object_id()))
+        .cloned()
+        .collect();
     let mut to_replace = vec![];
-    for (position, view) in descendance.views.iter().enumerate() {
+    for (position, view) in descendance
+        .views
+        .iter()
+        .filter(|v| rebuilt.contains(&v.id.as_object_id()))
+        .enumerate()
+    {
         let (name, query) = if position == 0 {
             (name.clone(), (*new_query).clone())
         } else {
@@ -800,7 +1005,7 @@ pub(super) async fn handle_alter_mv_by_replacement(
         &session,
         original.database_id,
         &overrides,
-        &descendance.simple_views,
+        &simple_views,
         &descendance.reads,
     )?;
     let guard = TableOverrideGuard::new(&session, overrides.clone());
@@ -829,7 +1034,8 @@ pub(super) async fn handle_alter_mv_by_replacement(
         mv = %original.name,
         downstream = to_replace.len() - 1,
         indexes = to_replace.iter().map(|v| v.indexes.len()).sum::<usize>(),
-        views = descendance.simple_views.len(),
+        views = simple_views.len(),
+        rewired = ?classification.rewired,
         "replacing a materialized view whose output signature changes:\n{plan_text}"
     );
 
@@ -837,7 +1043,12 @@ pub(super) async fn handle_alter_mv_by_replacement(
     // service, under the lock of the replacements.
     let mut built: Vec<(Arc<TableCatalog>, ObjectId)> = vec![];
     delay_alteration_after_planning_for_test(&session).await?;
-    let result = build_and_replace(&session, &to_replace, &mut built).await;
+    let rewired_jobs: Vec<JobId> = classification
+        .rewired
+        .iter()
+        .map(|o| o.as_job_id())
+        .collect();
+    let result = build_and_replace(&session, &to_replace, &rewired_jobs, &mut built).await;
     let catalog_writer = session.catalog_writer()?;
     match result {
         Ok(()) => {
@@ -852,16 +1063,26 @@ pub(super) async fn handle_alter_mv_by_replacement(
             if indexes > 0 {
                 rebuilt.push(format!("{indexes} index(es)"));
             }
+            let rewired = if rewired_jobs.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; {} materialized view(s) downstream read only unchanged columns and were \
+                     rewired onto it, keeping their identifier",
+                    rewired_jobs.len()
+                )
+            };
             Ok(PgResponse::builder(StatementType::ALTER_MATERIALIZED_VIEW)
                 .notice(format!(
                     "the output signature of \"{}\" changed: it was replaced by a new \
-                     materialized view with the same name and a new identifier{}",
+                     materialized view with the same name and a new identifier{}{}",
                     original.name,
                     if rebuilt.is_empty() {
                         String::new()
                     } else {
                         format!(", and {} rebuilt", rebuilt.join(" and "))
-                    }
+                    },
+                    rewired
                 ))
                 .into())
         }
@@ -969,6 +1190,7 @@ async fn create_shadow_view(
 async fn build_and_replace(
     session: &Arc<SessionImpl>,
     to_replace: &[ToReplace],
+    rewired_jobs: &[JobId],
     built: &mut Vec<(Arc<TableCatalog>, ObjectId)>,
 ) -> Result<()> {
     let catalog_writer = session.catalog_writer()?;
@@ -1065,6 +1287,7 @@ async fn build_and_replace(
         catalog_writer.replace_materialized_view_in_place(
             original.to_prost(),
             replacements,
+            rewired_jobs.to_vec(),
             test_failure,
         ),
         session,
@@ -1250,6 +1473,66 @@ mod tests {
         let found = descendance_ids(ObjectId::new(7), &HashMap::new(), kind);
         assert_eq!(found.views, ids(&[7]));
         assert!(found.simple_views.is_empty() && found.indexes.is_empty());
+    }
+
+    /// What each object reads, from (read, reader) edges.
+    fn reads(edges: &[(u32, u32)]) -> HashMap<ObjectId, HashSet<ObjectId>> {
+        let mut reads: HashMap<ObjectId, HashSet<ObjectId>> = HashMap::new();
+        for (read, reader) in edges {
+            reads
+                .entry(ObjectId::new(*reader))
+                .or_default()
+                .insert(ObjectId::new(*read));
+        }
+        reads
+    }
+
+    #[test]
+    fn test_classify_rewired_and_untouched() {
+        // 2 and 3 read the view 1; 4 reads 2 only; 5 reads 2 and 3.
+        let edges = [(1, 2), (1, 3), (2, 4), (2, 5), (3, 5)];
+        let found = classify_descendance(&ids(&[1, 2, 3, 4, 5]), &[], &reads(&edges), |_| true);
+        assert_eq!(found.rebuilt, ids(&[1]));
+        assert_eq!(found.rewired, ids(&[2, 3]));
+        assert!(found.simple_views.is_empty());
+    }
+
+    #[test]
+    fn test_classify_mixed() {
+        // 3 is not rewirable: 5, which reads it, is rebuilt; 4 reads the rewired 2 only.
+        let edges = [(1, 2), (1, 3), (2, 4), (2, 5), (3, 5)];
+        let found = classify_descendance(&ids(&[1, 2, 3, 4, 5]), &[], &reads(&edges), |oid| {
+            oid != ObjectId::new(3)
+        });
+        assert_eq!(found.rebuilt, ids(&[1, 3, 5]));
+        assert_eq!(found.rewired, ids(&[2]));
+    }
+
+    #[test]
+    fn test_classify_through_simple_views() {
+        // 2 reads the view through the simple view 100 and directly: rebuilt. 3 reads the simple
+        // view 101 on the rewired 4: untouched, and 101 is not checked again.
+        let edges = [(1, 100), (100, 2), (1, 2), (1, 4), (4, 101), (101, 3)];
+        let found = classify_descendance(
+            &ids(&[1, 2, 4, 3]),
+            &ids(&[100, 101]),
+            &reads(&edges),
+            |_| true,
+        );
+        assert_eq!(found.rebuilt, ids(&[1, 2]));
+        assert_eq!(found.rewired, ids(&[4]));
+        assert_eq!(found.simple_views, ids(&[100]));
+    }
+
+    #[test]
+    fn test_classify_rewirable_reader_of_rebuilt_view() {
+        // 3 reads the view and the rebuilt 2: rebuilt even if rewirable.
+        let edges = [(1, 2), (1, 3), (2, 3)];
+        let found = classify_descendance(&ids(&[1, 2, 3]), &[], &reads(&edges), |oid| {
+            oid != ObjectId::new(2)
+        });
+        assert_eq!(found.rebuilt, ids(&[1, 2, 3]));
+        assert!(found.rewired.is_empty());
     }
 
     #[test]

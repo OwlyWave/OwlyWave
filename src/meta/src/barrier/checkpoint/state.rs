@@ -24,7 +24,7 @@ use risingwave_common::catalog::{FragmentTypeMask, TableId};
 use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_common::util::epoch::Epoch;
-use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
+use risingwave_common::util::stream_graph_visitor::{visit_stream_node, visit_stream_node_mut};
 use risingwave_meta_model::fragment::DistributionType;
 use risingwave_meta_model::{DispatcherType, WorkerId, streaming_job};
 use risingwave_pb::common::WorkerNode;
@@ -46,7 +46,7 @@ use crate::barrier::checkpoint::{
     DatabaseCheckpointControl, IndependentCheckpointJobControl,
 };
 use crate::barrier::command::{
-    AlterInPlaceCutSwitch, AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep,
+    AlterInPlaceCutSwitch, AlterInPlaceRewirePlan, AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep,
     CreateStreamingJobCommandInfo, PostCollectCommand, ReschedulePlan, ThrottleConfigMap,
 };
 use crate::barrier::context::CreateSnapshotBackfillJobCommandInfo;
@@ -2025,7 +2025,140 @@ impl DatabaseCheckpointControl {
                 }
                 Ok(())
             }
+            AlterInPlaceSwitchStep::RewireInstall(plan) => self
+                .check_alter_in_place_rewire_install(plan)
+                .map_err(AlterInPlaceSwitchRefusal::Refused),
+            AlterInPlaceSwitchStep::RewireFinish(plan) => {
+                // Without the reconcile fragments, the install step did not run: nothing to
+                // finish. It installs all of them or none.
+                let running = plan
+                    .cuts
+                    .iter()
+                    .filter(|cut| {
+                        self.database_info
+                            .fragment_job_status(cut.reconcile_fragment)
+                            .is_some()
+                    })
+                    .count();
+                if running == 0 {
+                    return Err(AlterInPlaceSwitchRefusal::Refused(
+                        "the reconcile fragments of the rewiring are not running".to_owned(),
+                    ));
+                }
+                if running != plan.cuts.len() {
+                    return Err(AlterInPlaceSwitchRefusal::Failed(format!(
+                        "only {running} of the {} reconcile fragments of the rewiring are running",
+                        plan.cuts.len()
+                    )));
+                }
+                if plan.fail_finish_for_test {
+                    return Err(AlterInPlaceSwitchRefusal::Failed(
+                        "simulated failure of the finish step (alter_in_place_test_failure)"
+                            .to_owned(),
+                    ));
+                }
+                for cut in &plan.cuts {
+                    for fragment_id in [
+                        cut.reconcile_fragment,
+                        cut.new_upstream_fragment,
+                        cut.consumer_fragment,
+                    ] {
+                        if self
+                            .database_info
+                            .fragment_job_status(fragment_id)
+                            .is_none()
+                        {
+                            return Err(AlterInPlaceSwitchRefusal::Failed(format!(
+                                "fragment {fragment_id} of the rewiring is not running"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// Checks the install step of a rewiring: the replaced jobs are running and created, the new
+    /// view is created and none of them is replaced, each consumer reads the old view and is not
+    /// replaced, and no reconcile fragment exists yet.
+    fn check_alter_in_place_rewire_install(
+        &self,
+        plan: &AlterInPlaceRewirePlan,
+    ) -> Result<(), String> {
+        let info = &self.database_info;
+        if self.state.is_paused() {
+            return Err("the streaming graph is paused".to_owned());
+        }
+        if plan.cuts.is_empty() {
+            return Err("rewiring without consumer".to_owned());
+        }
+        let dropped: HashSet<JobId> = plan.dropped_jobs.iter().copied().collect();
+        if dropped.contains(&plan.new_view_job_id) {
+            return Err("inconsistent rewiring plan".to_owned());
+        }
+        for &job_id in plan.dropped_jobs.iter().chain([&plan.new_view_job_id]) {
+            match info.job_is_created(job_id) {
+                Some(true) => {}
+                Some(false) => return Err(format!("job {job_id} is being created")),
+                None => return Err(format!("job {job_id} is not running")),
+            }
+            if info.job_subscribers(job_id).next().is_some() {
+                return Err(format!("job {job_id} has subscribers"));
+            }
+        }
+        let mut reconcile_fragments = HashSet::new();
+        let mut consumers = HashSet::new();
+        for cut in &plan.cuts {
+            match info.fragment_job_status(cut.old_upstream_fragment) {
+                Some((job_id, true)) if dropped.contains(&job_id) => {}
+                _ => {
+                    return Err(format!(
+                        "fragment {} is not a running fragment of a replaced job",
+                        cut.old_upstream_fragment
+                    ));
+                }
+            }
+            match info.fragment_job_status(cut.new_upstream_fragment) {
+                Some((job_id, true)) if job_id == plan.new_view_job_id => {}
+                _ => {
+                    return Err(format!(
+                        "fragment {} is not a running fragment of the new view {}",
+                        cut.new_upstream_fragment, plan.new_view_job_id
+                    ));
+                }
+            }
+            match info.fragment_job_status(cut.consumer_fragment) {
+                Some((job_id, true)) if !dropped.contains(&job_id) => {}
+                _ => {
+                    return Err(format!(
+                        "fragment {} is not a running fragment of a kept consumer",
+                        cut.consumer_fragment
+                    ));
+                }
+            }
+            if info.fragment_job_status(cut.reconcile_fragment).is_some()
+                || !reconcile_fragments.insert(cut.reconcile_fragment)
+                || !consumers.insert(cut.consumer_fragment)
+            {
+                return Err("inconsistent rewiring plan".to_owned());
+            }
+            let mut reads_old = false;
+            visit_stream_node(&info.fragment(cut.consumer_fragment).nodes, |node| {
+                if let Some(NodeBody::Merge(m)) = node.node_body.as_ref()
+                    && m.upstream_fragment_id == cut.old_upstream_fragment
+                {
+                    reads_old = true;
+                }
+            });
+            if !reads_old {
+                return Err(format!(
+                    "fragment {} does not read fragment {}",
+                    cut.consumer_fragment, cut.old_upstream_fragment
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Checks one plan of the install step (`install`) or of the finish step.
@@ -2314,7 +2447,209 @@ impl DatabaseCheckpointControl {
                     PostCollectCommand::Command("AlterInPlaceSwitchFinish".to_owned()),
                 ))
             }
+            AlterInPlaceSwitchStep::RewireInstall(plan) => {
+                self.apply_alter_in_place_rewire_install(&plan, partial_graph_manager)
+            }
+            AlterInPlaceSwitchStep::RewireFinish(plan) => {
+                let mut mutation = PbUpdateMutation::default();
+                let mut reconcile_fragments = vec![];
+                for cut in &plan.cuts {
+                    let edge_info = |fragment_id: FragmentId| {
+                        EdgeBuilderFragmentInfo::from_inflight(
+                            self.database_info.fragment(fragment_id),
+                            partial_graph_id,
+                            control_stream_manager,
+                        )
+                    };
+                    let mut builder = FragmentEdgeBuilder::new([
+                        (
+                            cut.new_upstream_fragment,
+                            edge_info(cut.new_upstream_fragment),
+                        ),
+                        (cut.consumer_fragment, edge_info(cut.consumer_fragment)),
+                    ]);
+                    builder.add_edge(
+                        cut.new_upstream_fragment,
+                        &DownstreamFragmentRelation::from((
+                            cut.consumer_fragment,
+                            cut.strategy.clone(),
+                        )),
+                    );
+                    builder.replace_upstream(
+                        cut.consumer_fragment,
+                        cut.reconcile_fragment,
+                        cut.new_upstream_fragment,
+                    );
+                    let mut edges = builder.build();
+                    let dropped_actors: Vec<ActorId> = self
+                        .database_info
+                        .fragment(cut.reconcile_fragment)
+                        .actors
+                        .keys()
+                        .copied()
+                        .collect();
+                    // The consumer gets its new node: its scan names the new view, its merge
+                    // reads the new table fragment.
+                    self.database_info.pre_apply_set_fragment_node(
+                        cut.consumer_fragment,
+                        cut.consumer_node.clone(),
+                    );
+                    merge_update_mutation(
+                        &mut mutation,
+                        alter_in_place_update_mutation(
+                            &mut edges,
+                            cut.new_upstream_fragment,
+                            cut.consumer_fragment,
+                            dropped_actors,
+                        ),
+                    );
+                    reconcile_fragments.push(cut.reconcile_fragment);
+                }
+                let (table_ids, node_actors) = self.collect_base_info();
+                self.database_info
+                    .post_apply_remove_fragments(reconcile_fragments);
+                Ok((
+                    Some(Mutation::Update(mutation)),
+                    table_ids,
+                    None,
+                    node_actors,
+                    PostCollectCommand::Command("AlterInPlaceRewireFinish".to_owned()),
+                ))
+            }
         }
+    }
+
+    /// Applies the install step of a rewiring: each consumer reads a reconcile fragment aligned
+    /// with the new table fragment, which merges the old and the new table at `B.prev` on the
+    /// columns it reads, then passes the live stream of the new view through; every replaced
+    /// job stops. The replaced jobs are still collected, and their tables committed, by this
+    /// barrier.
+    fn apply_alter_in_place_rewire_install(
+        &mut self,
+        plan: &AlterInPlaceRewirePlan,
+        partial_graph_manager: &PartialGraphManager,
+    ) -> MetaResult<ApplyCommandResult> {
+        let control_stream_manager = partial_graph_manager.control_stream_manager();
+        let partial_graph_id = to_partial_graph_id(self.database_info.database_id, None);
+        let actor_id_generator = control_stream_manager.env.actor_id_generator();
+        let mut mutation = PbUpdateMutation::default();
+        let mut actors_to_create = StreamJobActorsToCreate::default();
+        for cut in &plan.cuts {
+            // The reconcile fragment runs where the new table fragment runs, with the same
+            // vnodes: it reads both tables on these vnodes.
+            let new_upstream = self.database_info.fragment(cut.new_upstream_fragment);
+            let (reconcile_info, reconcile_actors) = aligned_fragment(
+                new_upstream,
+                cut.reconcile_fragment,
+                FragmentTypeMask::empty(),
+                cut.reconcile_node.clone(),
+                HashSet::new(),
+                &plan.ctx,
+                actor_id_generator,
+            );
+            let edge_info = |info: &InflightFragmentInfo| {
+                EdgeBuilderFragmentInfo::from_inflight(
+                    info,
+                    partial_graph_id,
+                    control_stream_manager,
+                )
+            };
+            let mut builder = FragmentEdgeBuilder::new([
+                (
+                    cut.new_upstream_fragment,
+                    edge_info(self.database_info.fragment(cut.new_upstream_fragment)),
+                ),
+                (cut.reconcile_fragment, edge_info(&reconcile_info)),
+                (
+                    cut.consumer_fragment,
+                    edge_info(self.database_info.fragment(cut.consumer_fragment)),
+                ),
+            ]);
+            builder.add_edge(
+                cut.new_upstream_fragment,
+                &DownstreamFragmentRelation::from((
+                    cut.reconcile_fragment,
+                    cut.reconcile_input_strategy.clone(),
+                )),
+            );
+            builder.add_edge(
+                cut.reconcile_fragment,
+                &DownstreamFragmentRelation::from((
+                    cut.consumer_fragment,
+                    cut.reconcile_output_strategy.clone(),
+                )),
+            );
+            builder.replace_upstream(
+                cut.consumer_fragment,
+                cut.old_upstream_fragment,
+                cut.reconcile_fragment,
+            );
+            let mut edges = builder.build();
+            merge_update_mutation(
+                &mut mutation,
+                alter_in_place_update_mutation(
+                    &mut edges,
+                    cut.new_upstream_fragment,
+                    cut.consumer_fragment,
+                    vec![],
+                ),
+            );
+            let to_create = edges.collect_actors_to_create(
+                [(
+                    cut.reconcile_fragment,
+                    &reconcile_info.nodes,
+                    reconcile_actors
+                        .iter()
+                        .map(|actor| (actor, reconcile_info.actors[&actor.actor_id].worker_id))
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                    Vec::<SubscriberId>::new(),
+                )]
+                .into_iter(),
+            );
+            for (worker_id, fragments) in to_create {
+                actors_to_create
+                    .entry(worker_id)
+                    .or_default()
+                    .extend(fragments);
+            }
+            self.database_info.pre_apply_new_fragments([(
+                cut.reconcile_fragment,
+                plan.new_view_job_id,
+                reconcile_info,
+            )]);
+            self.database_info.pre_apply_replace_node_upstream(
+                cut.consumer_fragment,
+                &HashMap::from([(cut.old_upstream_fragment, cut.reconcile_fragment)]),
+            );
+        }
+        // The replaced jobs stop.
+        for job_id in &plan.dropped_jobs {
+            for fragment_id in self
+                .database_info
+                .job_fragment_ids(*job_id)
+                .unwrap_or_default()
+            {
+                mutation.dropped_actors.extend(
+                    self.database_info
+                        .fragment(fragment_id)
+                        .actors
+                        .keys()
+                        .copied(),
+                );
+            }
+        }
+        let (table_ids, node_actors) = self.collect_base_info();
+        for job_id in &plan.dropped_jobs {
+            self.database_info.post_apply_remove_job(*job_id);
+        }
+        Ok((
+            Some(Mutation::Update(mutation)),
+            table_ids,
+            Some(actors_to_create),
+            node_actors,
+            PostCollectCommand::Command("AlterInPlaceRewireInstall".to_owned()),
+        ))
     }
 
     /// Pre-applies the install step of one high cut of a plan: returns its part of the update

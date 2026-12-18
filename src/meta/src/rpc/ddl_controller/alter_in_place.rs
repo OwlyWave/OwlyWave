@@ -85,7 +85,7 @@ use crate::{MetaError, MetaResult};
 
 /// How long a statement whose switch-over failed waits for the recovery to resolve it before
 /// asking for one.
-const RECOVERY_WAIT: Duration = Duration::from_secs(60);
+pub(super) const RECOVERY_WAIT: Duration = Duration::from_secs(60);
 
 /// A simulated crash during the switch-over (session variable `alter_in_place_test_failure`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -42,12 +42,14 @@ mod display;
 mod graph;
 mod no_shuffle;
 mod propagate;
+mod rewire;
 mod shadow;
 mod switch;
 #[cfg(test)]
 mod tests;
 
 pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment};
+pub use rewire::{RewireCut, plan_rewire, rewire_refusal};
 pub use shadow::{
     LowCutRead, ShadowCut, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan,
     ShadowRefusal, relocate, staging_table_catalog,

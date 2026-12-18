@@ -155,12 +155,14 @@ pub trait CatalogWriter: Send + Sync {
     /// Fork: replaces the materialized view `table` (its catalog in place) and its indexes by
     /// their shadows, built with its new definition, when its output signature changes. Each
     /// pair of `replacements` is (object in place, shadow, what the planning of a shadow
-    /// materialized view bound), the view first. Refused with nothing changed when the catalog
-    /// is not as planned.
+    /// materialized view bound), the view first. `rewired_jobs` read the view and are rewired
+    /// onto the new view instead of being replaced. Refused with nothing changed when the
+    /// catalog is not as planned.
     async fn replace_materialized_view_in_place(
         &self,
         table: PbTable,
         replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
+        rewired_jobs: Vec<JobId>,
         test_failure: String,
     ) -> Result<()>;
 
@@ -526,6 +528,7 @@ impl CatalogWriter for CatalogWriterImpl {
                         replacements: vec![],
                         drop_shadow: false,
                         bound_catalog,
+                        rewired_jobs: vec![],
                     }),
                 }),
             )
@@ -538,6 +541,7 @@ impl CatalogWriter for CatalogWriterImpl {
         &self,
         table: PbTable,
         replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
+        rewired_jobs: Vec<JobId>,
         test_failure: String,
     ) -> Result<()> {
         let version = self
@@ -558,6 +562,7 @@ impl CatalogWriter for CatalogWriterImpl {
                                 }
                             })
                             .collect(),
+                        rewired_jobs,
                         ..Default::default()
                     }),
                 }),

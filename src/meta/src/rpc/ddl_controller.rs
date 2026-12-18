@@ -224,6 +224,9 @@ pub enum DdlCommand {
         drop_shadow: bool,
         /// What the planning of the new definition bound (see `PbBoundCatalogSnapshot`).
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        /// The jobs that read the replaced view and are rewired onto its new definition
+        /// instead of being rebuilt.
+        rewired_jobs: Vec<JobId>,
     },
     /// Fork: in-place `ALTER VIEW` of a simple view, with an atomic switch-over of the
     /// materialized views that read it.
@@ -609,6 +612,7 @@ impl DdlController {
                     replacements,
                     drop_shadow,
                     bound_catalog,
+                    rewired_jobs,
                 } => {
                     if drop_shadow {
                         let Some(&(_, shadow_id, _)) = replacements.first() else {
@@ -647,6 +651,7 @@ impl DdlController {
                             view,
                             replacements,
                             bound_catalogs,
+                            rewired_jobs,
                             test_failure,
                         ))
                         .await

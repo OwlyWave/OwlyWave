@@ -134,6 +134,7 @@ fn normalize_body(node: &mut StreamNode) {
             m.table_id = Default::default();
             // Catalog-only state of a switch-over in progress.
             m.alter_in_place_switch_intent = None;
+            m.alter_in_place_replacement_intent = None;
         }
         Some(NodeBody::StreamScan(s)) => {
             s.snapshot_backfill_epoch = None;

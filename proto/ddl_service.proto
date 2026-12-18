@@ -574,6 +574,11 @@ message AlterMaterializedViewInPlace {
   // replacement, whose shadow is the view now, is never dropped. Refused, with the reason, when
   // nothing is dropped.
   bool drop_shadow = 7;
+  // With `replacements`: the materialized views downstream that are not replaced but rewired
+  // onto the new view, keeping their identifier and actors: they read only columns that keep
+  // their identifier and type, and receive the diff between the two views projected on those
+  // columns.
+  repeated uint32 rewired_jobs = 8;
   // Fork: what the planning of the new definition bound (see `BoundCatalogSnapshot`), checked
   // again by the switch-over (or the definition update) under the lock that serializes the
   // in-place alterations, before anything changes. Absent from older frontends: not checked.

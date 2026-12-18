@@ -615,14 +615,65 @@ pub enum AlterInPlaceSwitchStep {
     Install(Vec<AlterInPlaceSwitchPlan>),
     /// Replaces each reconcile fragment with the direct edge from the producer to the consumer.
     Finish(Vec<AlterInPlaceSwitchPlan>),
+    /// Rewiring of the consumers of a materialized view replaced by a new one (section 7.2 of
+    /// the design): stops the replaced jobs, and puts a reconcile fragment, never persisted,
+    /// between the new view and each rewired consumer.
+    RewireInstall(Box<AlterInPlaceRewirePlan>),
+    /// Replaces each reconcile fragment of the rewiring with the direct edge from the new view
+    /// to the consumer.
+    RewireFinish(Box<AlterInPlaceRewirePlan>),
 }
 
 impl AlterInPlaceSwitchStep {
     pub fn plans(&self) -> &[AlterInPlaceSwitchPlan] {
         match self {
             AlterInPlaceSwitchStep::Install(plans) | AlterInPlaceSwitchStep::Finish(plans) => plans,
+            AlterInPlaceSwitchStep::RewireInstall(_) | AlterInPlaceSwitchStep::RewireFinish(_) => {
+                &[]
+            }
         }
     }
+}
+
+/// Fork: the rewiring of the consumers of a materialized view replaced by a new one whose output
+/// signature changed, with the global ids of the meta service. The install barrier stops every
+/// replaced job (the old view, the materialized views rebuilt downstream and their indexes):
+/// their tables stay committed up to the epoch it closes, which tells a recovery whether the
+/// rewiring passed its install barrier.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceRewirePlan {
+    /// The new view, created, which the reconcile fragments belong to while they run.
+    pub new_view_job_id: JobId,
+    /// The replaced jobs, stopped by the install barrier.
+    pub dropped_jobs: Vec<JobId>,
+    /// One per fragment of a consumer that scans the old view. Never empty.
+    pub cuts: Vec<AlterInPlaceRewireCut>,
+    /// Context of the new view, for the actors of the reconcile fragments.
+    pub ctx: crate::model::StreamContext,
+    /// For tests: the finish step fails its barrier, as a crash between the two barriers would.
+    pub fail_finish_for_test: bool,
+}
+
+/// Fork: the rewiring of one fragment of a consumer.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceRewireCut {
+    pub consumer_fragment: FragmentId,
+    /// The table fragment of the old view, which feeds the consumer before the rewiring.
+    pub old_upstream_fragment: FragmentId,
+    /// The table fragment of the new view.
+    pub new_upstream_fragment: FragmentId,
+    /// Id of the reconcile fragment, allocated by the ddl controller.
+    pub reconcile_fragment: FragmentId,
+    /// The new node of the consumer fragment, which reads the new view.
+    pub consumer_node: PbStreamNode,
+    /// Root node of the reconcile fragment.
+    pub reconcile_node: PbStreamNode,
+    /// Edge from the new table fragment to the reconcile fragment, aligned with it.
+    pub reconcile_input_strategy: risingwave_pb::stream_plan::DispatchStrategy,
+    /// Edge from the reconcile fragment to the consumer.
+    pub reconcile_output_strategy: risingwave_pb::stream_plan::DispatchStrategy,
+    /// Edge from the new table fragment to the consumer, once rewired.
+    pub strategy: risingwave_pb::stream_plan::DispatchStrategy,
 }
 
 /// The fragments and edges of the switch-over, with the global ids of the meta service.
@@ -780,6 +831,12 @@ impl std::fmt::Display for Command {
                         "AlterInPlaceSwitch(finish): {}",
                         plans.iter().map(|p| p.view_job_id).join(", ")
                     )
+                }
+                AlterInPlaceSwitchStep::RewireInstall(plan) => {
+                    write!(f, "AlterInPlaceRewire(install): {}", plan.new_view_job_id)
+                }
+                AlterInPlaceSwitchStep::RewireFinish(plan) => {
+                    write!(f, "AlterInPlaceRewire(finish): {}", plan.new_view_job_id)
                 }
             },
             Command::InjectSourceOffsets {

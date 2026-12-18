@@ -209,6 +209,7 @@ for_all_wrapped_id_fields! (
         AlterMaterializedViewInPlace {
             shadow_job_id: JobId,
             dependencies: ObjectId,
+            rewired_jobs: JobId,
         }
         AlterNameRequest {
             table_id: TableId,
