@@ -568,6 +568,39 @@ message MaterializeNode {
   // Fork (alter a view in place): set by the meta service, in its catalog only, on the staging
   // fragment of a shadow job whose switch-over is in progress. Executors ignore it.
   AlterInPlaceSwitchIntent alter_in_place_switch_intent = 300;
+  // Fork (alter a view in place): set by the meta service, in its catalog only, on the table
+  // fragment of a materialized view replaced by a new one whose consumers are rewired onto it,
+  // while the barriers of the rewiring run. Executors ignore it.
+  AlterInPlaceReplacementIntent alter_in_place_replacement_intent = 301;
+}
+
+// Fork (alter a view in place): the catalog commit of a replacement whose compatible consumers
+// are rewired onto the new materialized view with a projected diff (section 7.2 of
+// `docs/fork/alter-view-in-place.md`), persisted before the first barrier of the rewiring so that
+// a recovery can finish it (or roll it back) whatever the point of the crash.
+message AlterInPlaceReplacementIntent {
+  message Pair {
+    uint32 old_object_id = 1;
+    uint32 new_object_id = 2;
+  }
+  // Each object replaced by its shadow, the altered view first (its table fragment holds the
+  // intent).
+  repeated Pair replacements = 1;
+  message Rewire {
+    // The materialized view that keeps its identifier and actors, and reads the new view.
+    uint32 consumer_job_id = 1;
+    // Its fragment that scans the replaced view.
+    uint32 consumer_fragment = 2;
+    // The table fragment of the replaced view, and that of the new view.
+    uint32 old_upstream_fragment = 3;
+    uint32 new_upstream_fragment = 4;
+    // The new root node of the consumer fragment, an encoded `StreamNode`: its scan reads the
+    // table of the new view, its `Merge` the new table fragment.
+    bytes consumer_node = 5;
+    // Edge from the new table fragment to the consumer fragment.
+    DispatchStrategy strategy = 6;
+  }
+  repeated Rewire rewires = 2;
 }
 
 // Fork (alter a view in place): the catalog commit of a switch-over, persisted before its first

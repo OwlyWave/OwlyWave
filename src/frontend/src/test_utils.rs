@@ -513,6 +513,7 @@ impl CatalogWriter for MockCatalogWriter {
         &self,
         _table: PbTable,
         _replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
+        _rewired_jobs: Vec<JobId>,
         _test_failure: String,
     ) -> Result<()> {
         unreachable!()

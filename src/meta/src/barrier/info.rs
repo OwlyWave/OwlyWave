@@ -1055,6 +1055,24 @@ impl InflightDatabaseInfo {
     }
 
     /// Fork: ids of the running fragments of a job.
+    /// Fork: whether the job `job_id` is created, if it is running.
+    pub(crate) fn job_is_created(&self, job_id: JobId) -> Option<bool> {
+        self.jobs
+            .get(&job_id)
+            .map(|job| matches!(job.status, CreateStreamingJobStatus::Created))
+    }
+
+    /// Fork: gives a running fragment a new node, with the same actors (rewiring of a consumer
+    /// of a replaced materialized view).
+    pub(crate) fn pre_apply_set_fragment_node(
+        &mut self,
+        fragment_id: FragmentId,
+        node: PbStreamNode,
+    ) {
+        let (info, _) = self.fragment_mut(fragment_id);
+        info.nodes = node;
+    }
+
     pub(crate) fn job_fragment_ids(&self, job_id: JobId) -> Option<HashSet<FragmentId>> {
         self.jobs
             .get(&job_id)

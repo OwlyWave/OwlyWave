@@ -359,6 +359,7 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
             column_orders: vec![make_column_order(1), make_column_order(2)],
             staging_table: None,
             alter_in_place_switch_intent: None,
+            alter_in_place_replacement_intent: None,
             refresh_progress_table: None,
             cleaned_by_ttl_watermark: false,
         }))),

@@ -5,6 +5,9 @@
 # them. Simple views are bound again; sinks, subscriptions and readers in other databases are
 # refused. Each result must equal objects created from scratch with the definitions in force,
 # multiplicities included, after the switch and after new writes.
+# A downstream view that reads only columns keeping their identifier and type is rewired onto
+# the new view instead (see replacement_rewire.slt): it keeps its identifier, and what
+# reads only it is not touched.
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
@@ -43,7 +46,7 @@ grant select on materialized view rd_c to rd_reader;
 statement ok
 set alter_in_place = true;
 
-######## Column added: the three views are replaced together.
+######## Column added: rd_a is replaced, rd_b rewired onto it, rd_c and the index untouched.
 
 skipif madsim
 system ok
@@ -56,14 +59,16 @@ skipif madsim
 system ok
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_1.txt
 
-# Every replaced object has a new identifier, and no fragment of an old one is left.
+# rd_a has a new identifier and no fragment of the old one is left; rd_b reads only columns
+# that keep their identifier and type: it is rewired onto the new rd_a and keeps its identifier,
+# like rd_c and the index, which are not touched.
 skipif madsim
 system ok
-test "$(wc -l < /tmp/rw_rd_ids_0.txt)" = 4 && test "$(cut -d' ' -f1 /tmp/rw_rd_ids_0.txt)" = "$(cut -d' ' -f1 /tmp/rw_rd_ids_1.txt)" && cut -d' ' -f2 /tmp/rw_rd_ids_0.txt | sort > /tmp/rw_rd_old.txt && cut -d' ' -f2 /tmp/rw_rd_ids_1.txt | sort > /tmp/rw_rd_new.txt && test -z "$(comm -12 /tmp/rw_rd_old.txt /tmp/rw_rd_new.txt)"
+test "$(wc -l < /tmp/rw_rd_ids_0.txt)" = 4 && test "$(grep -v '^rd_a ' /tmp/rw_rd_ids_0.txt)" = "$(grep -v '^rd_a ' /tmp/rw_rd_ids_1.txt)" && test "$(grep '^rd_a ' /tmp/rw_rd_ids_0.txt)" != "$(grep '^rd_a ' /tmp/rw_rd_ids_1.txt)"
 
 skipif madsim
 system ok
-for id in $(cut -d' ' -f2 /tmp/rw_rd_ids_0.txt); do test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0 || exit 1; done
+id=$(grep '^rd_a ' /tmp/rw_rd_ids_0.txt | cut -d' ' -f2); test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
 
 query T
 select name from rw_relations where name like '%alter_in_place_shadow%';
@@ -215,7 +220,7 @@ drop materialized view rd_fb;
 statement ok
 drop materialized view rd_fa;
 
-######## Column dropped, which no downstream view reads.
+######## Column dropped, which no downstream view reads: rd_b is rewired again.
 
 statement ok
 alter materialized view rd_a as select k, sum(a) as sa, count(*) as n from rd_t group by k;
@@ -224,14 +229,16 @@ skipif madsim
 system ok
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_2.txt
 
-# Every replaced object has a new identifier, and no fragment of an old one is left.
+# rd_a has a new identifier and no fragment of the old one is left; rd_b reads only columns
+# that keep their identifier and type: it is rewired onto the new rd_a and keeps its identifier,
+# like rd_c and the index, which are not touched.
 skipif madsim
 system ok
-test "$(wc -l < /tmp/rw_rd_ids_1.txt)" = 4 && test "$(cut -d' ' -f1 /tmp/rw_rd_ids_1.txt)" = "$(cut -d' ' -f1 /tmp/rw_rd_ids_2.txt)" && cut -d' ' -f2 /tmp/rw_rd_ids_1.txt | sort > /tmp/rw_rd_old.txt && cut -d' ' -f2 /tmp/rw_rd_ids_2.txt | sort > /tmp/rw_rd_new.txt && test -z "$(comm -12 /tmp/rw_rd_old.txt /tmp/rw_rd_new.txt)"
+test "$(wc -l < /tmp/rw_rd_ids_1.txt)" = 4 && test "$(grep -v '^rd_a ' /tmp/rw_rd_ids_1.txt)" = "$(grep -v '^rd_a ' /tmp/rw_rd_ids_2.txt)" && test "$(grep '^rd_a ' /tmp/rw_rd_ids_1.txt)" != "$(grep '^rd_a ' /tmp/rw_rd_ids_2.txt)"
 
 skipif madsim
 system ok
-for id in $(cut -d' ' -f2 /tmp/rw_rd_ids_1.txt); do test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0 || exit 1; done
+id=$(grep '^rd_a ' /tmp/rw_rd_ids_1.txt | cut -d' ' -f2); test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
 
 query T
 select name from rw_relations where name like '%alter_in_place_shadow%';
@@ -797,14 +804,16 @@ skipif madsim
 system ok
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_6.txt
 
-# Every replaced object has a new identifier, and no fragment of an old one is left.
+# rd_a has a new identifier and no fragment of the old one is left; rd_b reads only columns
+# that keep their identifier and type: it is rewired onto the new rd_a and keeps its identifier,
+# like rd_c and the index, which are not touched.
 skipif madsim
 system ok
-test "$(wc -l < /tmp/rw_rd_ids_5.txt)" = 4 && test "$(cut -d' ' -f1 /tmp/rw_rd_ids_5.txt)" = "$(cut -d' ' -f1 /tmp/rw_rd_ids_6.txt)" && cut -d' ' -f2 /tmp/rw_rd_ids_5.txt | sort > /tmp/rw_rd_old.txt && cut -d' ' -f2 /tmp/rw_rd_ids_6.txt | sort > /tmp/rw_rd_new.txt && test -z "$(comm -12 /tmp/rw_rd_old.txt /tmp/rw_rd_new.txt)"
+test "$(wc -l < /tmp/rw_rd_ids_5.txt)" = 4 && test "$(grep -v '^rd_a ' /tmp/rw_rd_ids_5.txt)" = "$(grep -v '^rd_a ' /tmp/rw_rd_ids_6.txt)" && test "$(grep '^rd_a ' /tmp/rw_rd_ids_5.txt)" != "$(grep '^rd_a ' /tmp/rw_rd_ids_6.txt)"
 
 skipif madsim
 system ok
-for id in $(cut -d' ' -f2 /tmp/rw_rd_ids_5.txt); do test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0 || exit 1; done
+id=$(grep '^rd_a ' /tmp/rw_rd_ids_5.txt | cut -d' ' -f2); test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
 
 query T
 select name from rw_relations where name like '%alter_in_place_shadow%';

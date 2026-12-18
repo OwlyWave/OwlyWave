@@ -930,6 +930,7 @@ impl DdlService for DdlServiceImpl {
                     .collect(),
                 drop_shadow: alter_in_place.drop_shadow,
                 bound_catalog: alter_in_place.bound_catalog,
+                rewired_jobs: alter_in_place.rewired_jobs,
             },
             replace_job => {
                 DdlCommand::ReplaceStreamJob(Self::extract_replace_table_info(ReplaceJobPlan {

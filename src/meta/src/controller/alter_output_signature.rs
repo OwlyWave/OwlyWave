@@ -35,37 +35,54 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use risingwave_common::id::JobId;
+use risingwave_common::util::stream_graph_visitor::visit_stream_node;
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::table::TableType;
 use risingwave_meta_model::{
-    DatabaseId, FragmentId, JobStatus, ObjectId, SourceId, TableId, UserId, index, object,
-    object_dependency, streaming_job, subscription, table, user_privilege,
+    DatabaseId, FragmentId, JobStatus, ObjectId, SourceId, StreamNode, TableId, UserId, fragment,
+    fragment_relation, index, object, object_dependency, streaming_job, subscription, table,
+    user_privilege,
 };
 use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
+use risingwave_pb::meta::object::PbObjectInfo;
 use risingwave_pb::meta::subscribe_response::{
     Info as NotificationInfo, Operation as NotificationOperation,
 };
-use risingwave_pb::meta::{PbObject, PbObjectGroup};
+use risingwave_pb::meta::{ObjectDependency as PbObjectDependency, PbObject, PbObjectGroup};
+use risingwave_pb::stream_plan::alter_in_place_replacement_intent::{
+    Pair as PbIntentPair, Rewire as PbIntentRewire,
+};
+use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+use risingwave_pb::stream_plan::{
+    PbAlterInPlaceReplacementIntent, PbDispatchStrategy, PbStreamNode,
+};
+use risingwave_pb::user::PbUserInfo;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
+use thiserror_ext::AsReport;
+use tokio::sync::RwLockWriteGuard;
 
-use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
+use crate::controller::alter_in_place::{
+    AlterInPlaceSwitchDecision, AlterInPlaceSwitchOutcome, SHADOW_NAME_SUFFIX,
+};
 use crate::controller::alter_in_place_guard::{
     BoundCatalogSubject, check_bound_catalog_snapshot_of,
 };
-use crate::controller::catalog::{CatalogController, load_object_models};
+use crate::controller::catalog::{CatalogController, CatalogControllerInner, load_object_models};
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, get_belong_objects_by_ids,
     get_fragments_for_jobs, get_referring_objects, get_referring_objects_cascade,
-    list_object_dependencies_by_object_id, list_user_info_by_ids, rename_relation,
-    rename_relation_refer,
+    insert_fragment_relations, list_object_dependencies_by_object_id, list_user_info_by_ids,
+    rename_relation, rename_relation_refer,
 };
+use crate::hummock::HummockManager;
 use crate::manager::NotificationVersion;
+use crate::model::{DownstreamFragmentRelation, FragmentDownstreamRelation};
 use crate::{MetaError, MetaResult};
 
 /// What the caller releases once the replaced objects are deleted from the catalog: their
@@ -109,6 +126,225 @@ pub fn copy_column_comments(
         {
             desc.description = (*comment).clone();
         }
+    }
+}
+
+/// A consumer rewired onto the new view, catalog side (`AlterInPlaceReplacementIntent.Rewire`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplacementRewire {
+    pub consumer_job_id: JobId,
+    pub consumer_fragment: FragmentId,
+    pub old_upstream_fragment: FragmentId,
+    pub new_upstream_fragment: FragmentId,
+    pub consumer_node: PbStreamNode,
+    pub strategy: PbDispatchStrategy,
+}
+
+/// The catalog commit of a replacement whose compatible consumers are rewired onto the new view,
+/// persisted as an intent on the table fragment of the altered view before the first barrier of
+/// the rewiring ([`CatalogController::begin_alter_in_place_replacement`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplacementIntent {
+    /// Each object replaced by its shadow, the altered view first.
+    pub replacements: Vec<(ObjectId, ObjectId)>,
+    pub rewires: Vec<ReplacementRewire>,
+}
+
+impl ReplacementIntent {
+    /// The altered view, whose table fragment holds the intent.
+    pub fn view_id(&self) -> ObjectId {
+        self.replacements[0].0
+    }
+
+    /// The new view.
+    pub fn new_view_id(&self) -> ObjectId {
+        self.replacements[0].1
+    }
+
+    pub fn to_pb(&self) -> PbAlterInPlaceReplacementIntent {
+        PbAlterInPlaceReplacementIntent {
+            replacements: self
+                .replacements
+                .iter()
+                .map(|(old, new)| PbIntentPair {
+                    old_object_id: old.as_raw_id(),
+                    new_object_id: new.as_raw_id(),
+                })
+                .collect(),
+            rewires: self
+                .rewires
+                .iter()
+                .map(|r| PbIntentRewire {
+                    consumer_job_id: r.consumer_job_id.as_raw_id(),
+                    consumer_fragment: r.consumer_fragment.as_raw_id(),
+                    old_upstream_fragment: r.old_upstream_fragment.as_raw_id(),
+                    new_upstream_fragment: r.new_upstream_fragment.as_raw_id(),
+                    consumer_node: prost::Message::encode_to_vec(&r.consumer_node),
+                    strategy: Some(r.strategy.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn from_pb(pb: &PbAlterInPlaceReplacementIntent) -> MetaResult<Self> {
+        if pb.replacements.is_empty() {
+            return Err(MetaError::from(anyhow::anyhow!(
+                "the intent of a replacement has no pair"
+            )));
+        }
+        let mut rewires = Vec::with_capacity(pb.rewires.len());
+        for r in &pb.rewires {
+            rewires.push(ReplacementRewire {
+                consumer_job_id: JobId::from(r.consumer_job_id),
+                consumer_fragment: FragmentId::from(r.consumer_fragment),
+                old_upstream_fragment: FragmentId::from(r.old_upstream_fragment),
+                new_upstream_fragment: FragmentId::from(r.new_upstream_fragment),
+                consumer_node: <PbStreamNode as prost::Message>::decode(r.consumer_node.as_slice())
+                    .map_err(|e| {
+                        MetaError::from(anyhow::anyhow!(
+                            "cannot decode the node of a rewired consumer: {e}"
+                        ))
+                    })?,
+                strategy: r.strategy.clone().ok_or_else(|| {
+                    MetaError::from(anyhow::anyhow!(
+                        "the intent of a rewiring has no edge strategy"
+                    ))
+                })?,
+            });
+        }
+        Ok(Self {
+            replacements: pb
+                .replacements
+                .iter()
+                .map(|p| {
+                    (
+                        ObjectId::from(p.old_object_id),
+                        ObjectId::from(p.new_object_id),
+                    )
+                })
+                .collect(),
+            rewires,
+        })
+    }
+}
+
+/// The table fragment of the materialized view `view_id` and its node, if any.
+async fn load_view_node<C: ConnectionTrait>(
+    db: &C,
+    view_id: ObjectId,
+) -> MetaResult<Option<(FragmentId, PbStreamNode)>> {
+    let fragment_id: Option<Option<FragmentId>> = Table::find_by_id(view_id.as_table_id())
+        .select_only()
+        .column(table::Column::FragmentId)
+        .into_tuple()
+        .one(db)
+        .await?;
+    let Some(Some(fragment_id)) = fragment_id else {
+        return Ok(None);
+    };
+    let node: Option<StreamNode> = Fragment::find_by_id(fragment_id)
+        .select_only()
+        .column(fragment::Column::StreamNode)
+        .into_tuple()
+        .one(db)
+        .await?;
+    Ok(node.map(|node| (fragment_id, node.to_protobuf())))
+}
+
+async fn store_node<C: ConnectionTrait>(
+    db: &C,
+    fragment_id: FragmentId,
+    node: &PbStreamNode,
+) -> MetaResult<()> {
+    Fragment::update(fragment::ActiveModel {
+        fragment_id: Set(fragment_id),
+        stream_node: Set(StreamNode::from(node)),
+        ..Default::default()
+    })
+    .exec(db)
+    .await?;
+    Ok(())
+}
+
+/// The intent of a rewiring held by the table fragment of the view `view_id`, if any.
+async fn load_intent<C: ConnectionTrait>(
+    db: &C,
+    view_id: ObjectId,
+) -> MetaResult<Option<ReplacementIntent>> {
+    let Some((_, node)) = load_view_node(db, view_id).await? else {
+        return Ok(None);
+    };
+    match &node.node_body {
+        Some(PbNodeBody::Materialize(m)) => m
+            .alter_in_place_replacement_intent
+            .as_ref()
+            .map(ReplacementIntent::from_pb)
+            .transpose(),
+        _ => Ok(None),
+    }
+}
+
+/// Removes the intent of a rewiring held by the table fragment of the view `view_id`, and
+/// returns it, if any.
+async fn clear_intent<C: ConnectionTrait>(
+    db: &C,
+    view_id: ObjectId,
+) -> MetaResult<Option<ReplacementIntent>> {
+    let Some((fragment_id, mut node)) = load_view_node(db, view_id).await? else {
+        return Ok(None);
+    };
+    let Some(PbNodeBody::Materialize(m)) = node.node_body.as_mut() else {
+        return Ok(None);
+    };
+    let Some(intent) = m.alter_in_place_replacement_intent.take() else {
+        return Ok(None);
+    };
+    store_node(db, fragment_id, &node).await?;
+    Ok(Some(ReplacementIntent::from_pb(&intent)?))
+}
+
+/// Decides the fate of a rewiring found in progress by a recovery, from the epochs committed in
+/// Hummock for the table of the old view (`old_view`) and that of the new view (`new_view`):
+/// `None` when the table is not in Hummock.
+///
+/// Both views are written by every checkpoint until the install barrier `B` of the rewiring,
+/// which stops the replaced jobs: their tables are committed one last time with the epoch that
+/// `B` closes. The first commit of the epoch that `B` opens, which holds the diff absorbed by the
+/// rewired consumers, therefore advances the new view past the old one: from then on only the new
+/// shape is consistent. Before, both are committed up to the same epoch and the old shape is
+/// entirely consistent at it.
+///
+/// Any other state is unexpected. It is rolled back when the table of the old view is in Hummock
+/// and nothing proves that the switch epoch was committed; the recovery fails, and says why, when
+/// the table of the old view is missing (the old shape cannot be restarted).
+pub fn decide_alter_in_place_replacement(
+    old_view: Option<u64>,
+    new_view: Option<u64>,
+) -> AlterInPlaceSwitchDecision {
+    use AlterInPlaceSwitchDecision::*;
+    use AlterInPlaceSwitchOutcome::*;
+    match (old_view, new_view) {
+        (Some(old), Some(new)) if new > old => Proven(RollForward),
+        (Some(old), Some(new)) if new == old => Proven(RollBack),
+        (Some(old), Some(new)) => RollBackAnyway {
+            reason: format!(
+                "the table of the new view (epoch {new}) is behind the table of the view (epoch \
+                 {old})"
+            ),
+            forced: false,
+        },
+        (Some(old), None) => RollBackAnyway {
+            reason: format!(
+                "the table of the new view is not in Hummock (table of the view at epoch {old})"
+            ),
+            forced: false,
+        },
+        (None, new) => Unresolvable {
+            reason: format!(
+                "the table of the view is not in Hummock (table of the new view at epoch \
+                 {new:?}): the old shape cannot be restarted"
+            ),
+        },
     }
 }
 
@@ -215,6 +451,401 @@ async fn load_replacement(
     })
 }
 
+/// Everything the transaction of a replacement prepared, notified once it is committed.
+struct StagedReplacement {
+    release: ReplacementRelease,
+    removed_objects: Vec<object::Model>,
+    removed_catalog_models: Vec<PbObjectInfo>,
+    updated_infos: Vec<PbObjectInfo>,
+    dependencies: Vec<PbObjectDependency>,
+    user_infos: Vec<PbUserInfo>,
+}
+
+/// The catalog changes of a replacement, in `txn`: each object of `replacements` (old, new) is
+/// replaced by its shadow, and each consumer of `rewires` reads the new view (the new object of
+/// the first pair). Refused, with nothing changed once the transaction is dropped, if an object
+/// is not what the frontend planned, or if anything but a simple view, a replaced object or a
+/// rewired consumer of the altered view reads a replaced object, directly or through simple
+/// views.
+async fn stage_replacement(
+    txn: &DatabaseTransaction,
+    replacements: &[(ObjectId, ObjectId)],
+    bound_catalogs: &HashMap<ObjectId, PbBoundCatalogSnapshot>,
+    rewires: &[ReplacementRewire],
+) -> MetaResult<StagedReplacement> {
+    let mut pairs = Vec::with_capacity(replacements.len());
+    for &(old_id, new_id) in replacements {
+        pairs.push(load_replacement(txn, old_id, new_id).await?);
+    }
+    let olds: HashSet<ObjectId> = pairs.iter().map(|p| p.old.oid).collect();
+    let news: HashSet<ObjectId> = pairs.iter().map(|p| p.new.oid).collect();
+    if olds.len() != pairs.len() || news.len() != pairs.len() || !olds.is_disjoint(&news) {
+        return Err(refused("an object is replaced twice"));
+    }
+    let Some(database_id) = pairs.first().and_then(|p| p.old.database_id) else {
+        return Err(refused("nothing to replace"));
+    };
+    // Each shadow was planned against the catalog of the frontend, checked at its creation;
+    // checked again in this transaction, for what changed while the shadows were built,
+    // before anything is replaced (the shadows read the objects they replace).
+    for pair in &pairs {
+        let Some(snapshot) = bound_catalogs.get(&pair.new.oid) else {
+            continue;
+        };
+        let read: HashSet<ObjectId> = ObjectDependency::find()
+            .select_only()
+            .column(object_dependency::Column::Oid)
+            .filter(object_dependency::Column::UsedBy.eq(pair.new.oid))
+            .into_tuple::<ObjectId>()
+            .all(txn)
+            .await?
+            .into_iter()
+            .collect();
+        check_bound_catalog_snapshot_of(
+            txn,
+            &read,
+            Some(snapshot),
+            BoundCatalogSubject::Alteration(&pair.old_name),
+        )
+        .await?;
+    }
+
+    // Who reads the replaced objects: simple views (kept, retargeted) and the replaced
+    // objects themselves only. Nobody reads a shadow but another shadow.
+    let mut retargeted_views: Vec<(ObjectId, ObjectId, ObjectId)> = vec![];
+    // The consumers rewired onto the new view: materialized views that read the altered view
+    // (the first pair) and nothing else that is replaced.
+    let rewired_jobs: HashSet<ObjectId> = rewires
+        .iter()
+        .map(|r| r.consumer_job_id.as_object_id())
+        .collect();
+    if rewired_jobs
+        .iter()
+        .any(|job| olds.contains(job) || news.contains(job))
+    {
+        return Err(refused("a rewired consumer is also replaced"));
+    }
+    let view_oid = pairs[0].old.oid;
+    for pair in &pairs {
+        for reader in get_referring_objects(pair.old.oid, txn).await? {
+            if olds.contains(&reader.oid) || news.contains(&reader.oid) {
+                continue;
+            }
+            if pair.old.oid == view_oid && rewired_jobs.contains(&reader.oid) {
+                continue;
+            }
+            if reader.obj_type == ObjectType::View {
+                retargeted_views.push((reader.oid, pair.old.oid, pair.new.oid));
+                continue;
+            }
+            return Err(refused(format!(
+                "\"{}\" is read by the {} {}, which would have to be replaced too: not \
+                 supported yet",
+                pair.old_name,
+                reader.obj_type.as_str(),
+                reader.oid
+            )));
+        }
+        for reader in get_referring_objects(pair.new.oid, txn).await? {
+            if !news.contains(&reader.oid) {
+                return Err(refused(format!(
+                    "the shadow \"{}\" is read by the {} {}",
+                    pair.new_name,
+                    reader.obj_type.as_str(),
+                    reader.oid
+                )));
+            }
+        }
+        let indexes: Vec<ObjectId> = Index::find()
+            .select_only()
+            .column(index::Column::IndexId)
+            .filter(index::Column::PrimaryTableId.eq(pair.old.oid))
+            .into_tuple()
+            .all(txn)
+            .await?;
+        if let Some(index) = indexes.iter().find(|i| !olds.contains(*i)) {
+            return Err(refused(format!(
+                "the index {index} of \"{}\" has no shadow",
+                pair.old_name
+            )));
+        }
+        let subscriptions = Subscription::find()
+            .filter(subscription::Column::DependentTableId.eq(pair.old.oid))
+            .count(txn)
+            .await?;
+        if subscriptions != 0 {
+            return Err(refused(format!(
+                "\"{}\" has a subscription, whose change log would change schema",
+                pair.old_name
+            )));
+        }
+    }
+
+    // A job that reads a replaced view through simple views reads it after the switch by
+    // name, through the views that stay: it must be replaced too. (The binder records the
+    // tables read through a view as dependencies, so this only guards the frontend's walk.)
+    for &(view, _, _) in &retargeted_views {
+        for reader in get_referring_objects_cascade(view, txn).await? {
+            if reader.obj_type != ObjectType::View
+                && !olds.contains(&reader.oid)
+                && !news.contains(&reader.oid)
+            {
+                return Err(refused(format!(
+                    "the {} {} reads a replaced view through the view {view}, and is not \
+                     replaced",
+                    reader.obj_type.as_str(),
+                    reader.oid
+                )));
+            }
+        }
+    }
+
+    // Privileges: those of the replaced object move to its shadow, which loses its own.
+    let all_ids: Vec<ObjectId> = olds.iter().chain(news.iter()).copied().collect();
+    let updated_user_ids: Vec<UserId> = UserPrivilege::find()
+        .select_only()
+        .distinct()
+        .column(user_privilege::Column::UserId)
+        .filter(user_privilege::Column::Oid.is_in(all_ids))
+        .into_tuple()
+        .all(txn)
+        .await?;
+    for pair in &pairs {
+        UserPrivilege::delete_many()
+            .filter(user_privilege::Column::Oid.eq(pair.new.oid))
+            .exec(txn)
+            .await?;
+        UserPrivilege::update_many()
+            .col_expr(user_privilege::Column::Oid, Expr::value(pair.new.oid))
+            .filter(user_privilege::Column::Oid.eq(pair.old.oid))
+            .exec(txn)
+            .await?;
+    }
+
+    // Owner (of the shadow and of everything that belongs to it) and comments.
+    for pair in &pairs {
+        let mut owned: Vec<ObjectId> = get_belong_objects_by_ids(txn, [pair.new.oid])
+            .await?
+            .into_iter()
+            .map(|o| o.oid)
+            .collect();
+        owned.push(pair.new.oid);
+        Object::update_many()
+            .col_expr(object::Column::OwnerId, Expr::value(pair.old.owner_id))
+            .filter(object::Column::Oid.is_in(owned))
+            .exec(txn)
+            .await?;
+        // The table of a materialized view, or of an index, has the id of its object.
+        let old_table = Table::find_by_id(pair.old.oid.as_table_id())
+            .one(txn)
+            .await?;
+        let new_table = Table::find_by_id(pair.new.oid.as_table_id())
+            .one(txn)
+            .await?;
+        if let (Some(old_table), Some(new_table)) = (old_table, new_table) {
+            let mut columns = new_table.columns.to_protobuf();
+            copy_column_comments(&old_table.columns.to_protobuf(), &mut columns);
+            table::ActiveModel {
+                table_id: Set(new_table.table_id),
+                description: Set(old_table.description.clone()),
+                columns: Set(columns.into()),
+                ..Default::default()
+            }
+            .update(txn)
+            .await?;
+        }
+    }
+
+    // What the caller releases, read before the deletion cascades.
+    let old_objects: Vec<object::Model> = pairs.iter().map(|p| p.old.clone()).collect();
+    let belonging = get_belong_objects_by_ids(txn, olds.iter().copied()).await?;
+    let mut removed_objects = old_objects.clone();
+    removed_objects.extend(belonging);
+    let removed_catalog_models = load_object_models(txn, &removed_objects).await?;
+    let removed_ids: Vec<ObjectId> = removed_objects.iter().map(|o| o.oid).collect();
+    let state_table_ids: Vec<TableId> = removed_objects
+        .iter()
+        .filter(|o| o.obj_type == ObjectType::Table || o.obj_type == ObjectType::Index)
+        .map(|o| o.oid.as_table_id())
+        .collect();
+    let job_ids: Vec<JobId> = StreamingJob::find()
+        .select_only()
+        .column(streaming_job::Column::JobId)
+        .filter(streaming_job::Column::JobId.is_in(removed_ids))
+        .into_tuple()
+        .all(txn)
+        .await?;
+    let (source_fragments, _sink_fragments, fragments) =
+        get_fragments_for_jobs(txn, job_ids.clone()).await?;
+
+    // Each shadow takes the name of the object it replaces (names are unique by check, not
+    // by constraint, so the replaced objects may still exist here). The definitions of the
+    // shadows of the indexes name the shadow of the view: they now name the view. This runs
+    // before the simple views are retargeted, so that their definitions are not rewritten.
+    for pair in &pairs {
+        rename_relation(txn, pair.new.obj_type, pair.new.oid, &pair.old_name).await?;
+    }
+    for pair in &pairs {
+        if pair.new.obj_type == ObjectType::Table {
+            rename_relation_refer(
+                txn,
+                ObjectType::Table,
+                pair.new.oid,
+                &pair.old_name,
+                &pair.new_name,
+            )
+            .await?;
+        }
+        let internal_tables = Table::find()
+            .filter(table::Column::BelongsToJobId.eq(pair.new.oid.as_job_id()))
+            .filter(table::Column::TableType.eq(TableType::Internal))
+            .all(txn)
+            .await?;
+        for internal in internal_tables {
+            if let Some(name) =
+                renamed_internal_table(&internal.name, &pair.new_name, &pair.old_name)
+            {
+                table::ActiveModel {
+                    table_id: Set(internal.table_id),
+                    name: Set(name),
+                    ..Default::default()
+                }
+                .update(txn)
+                .await?;
+            }
+        }
+    }
+
+    // The simple views that read a replaced view read its shadow now.
+    let mut view_ids = HashSet::new();
+    for &(view, old, new) in &retargeted_views {
+        object_dependency::Entity::update_many()
+            .col_expr(object_dependency::Column::Oid, Expr::value(new))
+            .filter(object_dependency::Column::Oid.eq(old))
+            .filter(object_dependency::Column::UsedBy.eq(view))
+            .exec(txn)
+            .await?;
+        view_ids.insert(view);
+    }
+    // Each rewired consumer reads the new view: its scan fragment gets its new node and the
+    // edge from the new table fragment, its dependency on the view moves to the new view.
+    let mut rewire_relations = FragmentDownstreamRelation::new();
+    for rewire in rewires {
+        let (job_id, node): (JobId, StreamNode) = Fragment::find_by_id(rewire.consumer_fragment)
+            .select_only()
+            .columns([fragment::Column::JobId, fragment::Column::StreamNode])
+            .into_tuple()
+            .one(txn)
+            .await?
+            .ok_or_else(|| {
+                refused(format!(
+                    "fragment {} of a rewired consumer not found",
+                    rewire.consumer_fragment
+                ))
+            })?;
+        let mut reads_old = false;
+        visit_stream_node(&node.to_protobuf(), |n| {
+            if let Some(PbNodeBody::Merge(m)) = n.node_body.as_ref()
+                && m.upstream_fragment_id == rewire.old_upstream_fragment
+            {
+                reads_old = true;
+            }
+        });
+        if job_id != rewire.consumer_job_id || !reads_old {
+            return Err(refused(format!(
+                "fragment {} is not a fragment of job {} that reads the altered view",
+                rewire.consumer_fragment, rewire.consumer_job_id
+            )));
+        }
+        Fragment::update(fragment::ActiveModel {
+            fragment_id: Set(rewire.consumer_fragment),
+            stream_node: Set(StreamNode::from(&rewire.consumer_node)),
+            ..Default::default()
+        })
+        .exec(txn)
+        .await?;
+        FragmentRelation::delete_many()
+            .filter(fragment_relation::Column::SourceFragmentId.eq(rewire.old_upstream_fragment))
+            .filter(fragment_relation::Column::TargetFragmentId.eq(rewire.consumer_fragment))
+            .exec(txn)
+            .await?;
+        rewire_relations
+            .entry(rewire.new_upstream_fragment)
+            .or_default()
+            .push(DownstreamFragmentRelation::from((
+                rewire.consumer_fragment,
+                rewire.strategy.clone(),
+            )));
+    }
+    insert_fragment_relations(txn, &rewire_relations).await?;
+    let new_view_oid = pairs[0].new.oid;
+    for &job in &rewired_jobs {
+        object_dependency::Entity::update_many()
+            .col_expr(object_dependency::Column::Oid, Expr::value(new_view_oid))
+            .filter(object_dependency::Column::Oid.eq(view_oid))
+            .filter(object_dependency::Column::UsedBy.eq(job))
+            .exec(txn)
+            .await?;
+    }
+
+    // The replaced objects go last: the self foreign key cascades to their internal
+    // tables, fragments, remaining dependencies (the retargeted ones are kept) and
+    // privileges.
+    Object::delete_many()
+        .filter(object::Column::Oid.is_in(olds.iter().copied()))
+        .exec(txn)
+        .await?;
+
+    let mut dependencies = vec![];
+    for object in view_ids.iter().chain(rewired_jobs.iter()) {
+        dependencies.extend(list_object_dependencies_by_object_id(txn, *object).await?);
+    }
+
+    // The new state of the shadows, their internal tables and the retargeted views.
+    let mut updated_objects: Vec<object::Model> = Object::find()
+        .filter(object::Column::Oid.is_in(news.iter().copied()))
+        .all(txn)
+        .await?;
+    updated_objects.extend(get_belong_objects_by_ids(txn, news.iter().copied()).await?);
+    updated_objects.extend(
+        Object::find()
+            .filter(object::Column::Oid.is_in(view_ids.iter().copied()))
+            .all(txn)
+            .await?,
+    );
+    let mut updated_infos = load_object_models(txn, &updated_objects).await?;
+    for view in View::find()
+        .find_also_related(Object)
+        .filter(
+            risingwave_meta_model::view::Column::ViewId
+                .is_in(view_ids.iter().map(|v| v.as_view_id())),
+        )
+        .all(txn)
+        .await?
+    {
+        let (view, obj) = view;
+        updated_infos.push(risingwave_pb::meta::object::PbObjectInfo::View(
+            crate::controller::ObjectModel(view, obj.unwrap(), None).into(),
+        ));
+    }
+    let user_infos = list_user_info_by_ids(updated_user_ids, txn).await?;
+
+    Ok(StagedReplacement {
+        release: ReplacementRelease {
+            database_id,
+            job_ids,
+            state_table_ids,
+            source_fragments,
+            fragments,
+        },
+        removed_objects,
+        removed_catalog_models,
+        updated_infos,
+        dependencies,
+        user_infos,
+    })
+}
+
 impl CatalogController {
     /// Replaces each object of `replacements` (old, new) by its shadow in one transaction, then
     /// notifies the frontends: the altered view, the materialized views downstream of it and
@@ -231,291 +862,269 @@ impl CatalogController {
         bound_catalogs: &HashMap<ObjectId, PbBoundCatalogSnapshot>,
         notification_delay: Option<std::time::Duration>,
     ) -> MetaResult<(ReplacementRelease, NotificationVersion)> {
-        let mut inner = self.inner.write().await;
+        let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
+        let staged = stage_replacement(&txn, replacements, bound_catalogs, &[]).await?;
+        txn.commit().await?;
+        Ok(self
+            .notify_replacement(inner, staged, notification_delay)
+            .await)
+    }
 
-        let mut pairs = Vec::with_capacity(replacements.len());
-        for &(old_id, new_id) in replacements {
-            pairs.push(load_replacement(&txn, old_id, new_id).await?);
+    /// Persists the intent of a replacement whose consumers are rewired on the table fragment of
+    /// the altered view (the old one of the first pair), before the first barrier of the
+    /// rewiring. The whole catalog commit is first checked against the bound catalogs of the
+    /// frontend, in a transaction rolled back. Refused if that check fails, if that fragment is
+    /// not a `Materialize` or if it already holds an intent.
+    pub async fn begin_alter_in_place_replacement(
+        &self,
+        intent: &ReplacementIntent,
+        bound_catalogs: &HashMap<ObjectId, PbBoundCatalogSnapshot>,
+    ) -> MetaResult<()> {
+        let inner = self.inner.write().await;
+        let dry_run = inner.db.begin().await?;
+        stage_replacement(
+            &dry_run,
+            &intent.replacements,
+            bound_catalogs,
+            &intent.rewires,
+        )
+        .await?;
+        dry_run.rollback().await?;
+        let txn = inner.db.begin().await?;
+        let (fragment_id, mut node) = load_view_node(&txn, intent.view_id())
+            .await?
+            .ok_or_else(|| refused("the altered view has no table fragment"))?;
+        match node.node_body.as_mut() {
+            Some(PbNodeBody::Materialize(m)) if m.alter_in_place_replacement_intent.is_none() => {
+                m.alter_in_place_replacement_intent = Some(intent.to_pb());
+            }
+            Some(PbNodeBody::Materialize(_)) => {
+                return Err(refused("a rewiring of this view is already in progress"));
+            }
+            _ => {
+                return Err(refused(
+                    "the table fragment of the view is not a materialize",
+                ));
+            }
         }
-        let olds: HashSet<ObjectId> = pairs.iter().map(|p| p.old.oid).collect();
-        let news: HashSet<ObjectId> = pairs.iter().map(|p| p.new.oid).collect();
-        if olds.len() != pairs.len() || news.len() != pairs.len() || !olds.is_disjoint(&news) {
-            return Err(refused("an object is replaced twice"));
-        }
-        let Some(database_id) = pairs.first().and_then(|p| p.old.database_id) else {
-            return Err(refused("nothing to replace"));
+        store_node(&txn, fragment_id, &node).await?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    /// Removes the intent of a rewiring of the view `view_id`: the catalog keeps the old shape.
+    /// Returns false, with nothing changed, when there is no intent (already resolved).
+    pub async fn abort_alter_in_place_replacement(&self, view_id: ObjectId) -> MetaResult<bool> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let cleared = clear_intent(&txn, view_id).await?.is_some();
+        txn.commit().await?;
+        Ok(cleared)
+    }
+
+    /// Commits a replacement whose consumers are rewired, once the barriers of the rewiring are
+    /// committed in Hummock, from the intent held by the table fragment of the view `view_id`
+    /// (deleted with the view, which removes the intent). Returns `None`, with nothing changed,
+    /// when there is no intent: a recovery resolved it already. The bound catalogs were checked
+    /// before the intent was written, under the lock held until here.
+    pub async fn finish_alter_in_place_replacement(
+        &self,
+        view_id: ObjectId,
+    ) -> MetaResult<Option<(ReplacementRelease, NotificationVersion)>> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let Some(intent) = load_intent(&txn, view_id).await? else {
+            return Ok(None);
         };
-        // Each shadow was planned against the catalog of the frontend, checked at its creation;
-        // checked again in this transaction, for what changed while the shadows were built,
-        // before anything is replaced (the shadows read the objects they replace).
-        for pair in &pairs {
-            let Some(snapshot) = bound_catalogs.get(&pair.new.oid) else {
+        let staged =
+            stage_replacement(&txn, &intent.replacements, &HashMap::new(), &intent.rewires).await?;
+        txn.commit().await?;
+        Ok(Some(self.notify_replacement(inner, staged, None).await))
+    }
+
+    /// The rewirings in progress, in one database or in all: the altered views whose table
+    /// fragment holds an intent, with the intent. Found from the shadows (by name), each paired
+    /// with the view of the same schema whose name it extends.
+    pub async fn list_alter_in_place_replacements(
+        &self,
+        database_id: Option<DatabaseId>,
+    ) -> MetaResult<Vec<ReplacementIntent>> {
+        let inner = self.inner.read().await;
+        let mut query = Table::find()
+            .find_also_related(Object)
+            .filter(table::Column::TableType.eq(TableType::MaterializedView))
+            .filter(table::Column::Name.like(format!("%{SHADOW_NAME_SUFFIX}")));
+        if let Some(database_id) = database_id {
+            query = query.filter(object::Column::DatabaseId.eq(database_id));
+        }
+        let mut result = vec![];
+        for (shadow, shadow_obj) in query.all(&inner.db).await? {
+            let (Some(view_name), Some(schema_id)) = (
+                shadow.name.strip_suffix(SHADOW_NAME_SUFFIX),
+                shadow_obj.and_then(|o| o.schema_id),
+            ) else {
                 continue;
             };
-            let read: HashSet<ObjectId> = ObjectDependency::find()
-                .select_only()
-                .column(object_dependency::Column::Oid)
-                .filter(object_dependency::Column::UsedBy.eq(pair.new.oid))
-                .into_tuple::<ObjectId>()
-                .all(&txn)
-                .await?
-                .into_iter()
-                .collect();
-            check_bound_catalog_snapshot_of(
-                &txn,
-                &read,
-                Some(snapshot),
-                BoundCatalogSubject::Alteration(&pair.old_name),
-            )
-            .await?;
-        }
-
-        // Who reads the replaced objects: simple views (kept, retargeted) and the replaced
-        // objects themselves only. Nobody reads a shadow but another shadow.
-        let mut retargeted_views: Vec<(ObjectId, ObjectId, ObjectId)> = vec![];
-        for pair in &pairs {
-            for reader in get_referring_objects(pair.old.oid, &txn).await? {
-                if olds.contains(&reader.oid) || news.contains(&reader.oid) {
-                    continue;
-                }
-                if reader.obj_type == ObjectType::View {
-                    retargeted_views.push((reader.oid, pair.old.oid, pair.new.oid));
-                    continue;
-                }
-                return Err(refused(format!(
-                    "\"{}\" is read by the {} {}, which would have to be replaced too: not \
-                     supported yet",
-                    pair.old_name,
-                    reader.obj_type.as_str(),
-                    reader.oid
-                )));
-            }
-            for reader in get_referring_objects(pair.new.oid, &txn).await? {
-                if !news.contains(&reader.oid) {
-                    return Err(refused(format!(
-                        "the shadow \"{}\" is read by the {} {}",
-                        pair.new_name,
-                        reader.obj_type.as_str(),
-                        reader.oid
-                    )));
-                }
-            }
-            let indexes: Vec<ObjectId> = Index::find()
-                .select_only()
-                .column(index::Column::IndexId)
-                .filter(index::Column::PrimaryTableId.eq(pair.old.oid))
-                .into_tuple()
-                .all(&txn)
+            let views = Table::find()
+                .find_also_related(Object)
+                .filter(table::Column::Name.eq(view_name))
+                .filter(table::Column::TableType.eq(TableType::MaterializedView))
+                .filter(object::Column::SchemaId.eq(schema_id))
+                .all(&inner.db)
                 .await?;
-            if let Some(index) = indexes.iter().find(|i| !olds.contains(*i)) {
-                return Err(refused(format!(
-                    "the index {index} of \"{}\" has no shadow",
-                    pair.old_name
-                )));
-            }
-            let subscriptions = Subscription::find()
-                .filter(subscription::Column::DependentTableId.eq(pair.old.oid))
-                .count(&txn)
-                .await?;
-            if subscriptions != 0 {
-                return Err(refused(format!(
-                    "\"{}\" has a subscription, whose change log would change schema",
-                    pair.old_name
-                )));
-            }
-        }
-
-        // A job that reads a replaced view through simple views reads it after the switch by
-        // name, through the views that stay: it must be replaced too. (The binder records the
-        // tables read through a view as dependencies, so this only guards the frontend's walk.)
-        for &(view, _, _) in &retargeted_views {
-            for reader in get_referring_objects_cascade(view, &txn).await? {
-                if reader.obj_type != ObjectType::View
-                    && !olds.contains(&reader.oid)
-                    && !news.contains(&reader.oid)
+            for (view, _) in views {
+                if let Some(intent) = load_intent(&inner.db, view.table_id.as_object_id()).await?
+                    && intent.new_view_id() == shadow.table_id.as_object_id()
                 {
-                    return Err(refused(format!(
-                        "the {} {} reads a replaced view through the view {view}, and is not \
-                         replaced",
-                        reader.obj_type.as_str(),
-                        reader.oid
-                    )));
+                    result.push(intent);
                 }
             }
         }
+        Ok(result)
+    }
 
-        // Privileges: those of the replaced object move to its shadow, which loses its own.
-        let all_ids: Vec<ObjectId> = olds.iter().chain(news.iter()).copied().collect();
-        let updated_user_ids: Vec<UserId> = UserPrivilege::find()
-            .select_only()
-            .distinct()
-            .column(user_privilege::Column::UserId)
-            .filter(user_privilege::Column::Oid.is_in(all_ids))
-            .into_tuple()
-            .all(&txn)
-            .await?;
-        for pair in &pairs {
-            UserPrivilege::delete_many()
-                .filter(user_privilege::Column::Oid.eq(pair.new.oid))
-                .exec(&txn)
-                .await?;
-            UserPrivilege::update_many()
-                .col_expr(user_privilege::Column::Oid, Expr::value(pair.new.oid))
-                .filter(user_privilege::Column::Oid.eq(pair.old.oid))
-                .exec(&txn)
-                .await?;
-        }
-
-        // Owner (of the shadow and of everything that belongs to it) and comments.
-        for pair in &pairs {
-            let mut owned: Vec<ObjectId> = get_belong_objects_by_ids(&txn, [pair.new.oid])
-                .await?
-                .into_iter()
-                .map(|o| o.oid)
-                .collect();
-            owned.push(pair.new.oid);
-            Object::update_many()
-                .col_expr(object::Column::OwnerId, Expr::value(pair.old.owner_id))
-                .filter(object::Column::Oid.is_in(owned))
-                .exec(&txn)
-                .await?;
-            // The table of a materialized view, or of an index, has the id of its object.
-            let old_table = Table::find_by_id(pair.old.oid.as_table_id())
-                .one(&txn)
-                .await?;
-            let new_table = Table::find_by_id(pair.new.oid.as_table_id())
-                .one(&txn)
-                .await?;
-            if let (Some(old_table), Some(new_table)) = (old_table, new_table) {
-                let mut columns = new_table.columns.to_protobuf();
-                copy_column_comments(&old_table.columns.to_protobuf(), &mut columns);
-                table::ActiveModel {
-                    table_id: Set(new_table.table_id),
-                    description: Set(old_table.description.clone()),
-                    columns: Set(columns.into()),
-                    ..Default::default()
+    /// Rolls back, during a recovery, a rewiring found in progress: removes its intent and marks
+    /// every shadow of the replacement as `Initial`, in one transaction, so that the cleaning of
+    /// dirty jobs that follows in the same recovery drops them, with their tables in Hummock,
+    /// before the recovery loads the catalog. A shadow that something outside the replacement
+    /// depends on is kept (logged), with the shadows it depends on.
+    pub async fn roll_back_alter_in_place_replacement_in_recovery(
+        &self,
+        view_id: ObjectId,
+    ) -> MetaResult<()> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let Some(intent) = clear_intent(&txn, view_id).await? else {
+            return Ok(());
+        };
+        let shadows: HashSet<ObjectId> = intent.replacements.iter().map(|(_, new)| *new).collect();
+        let olds: HashSet<ObjectId> = intent.replacements.iter().map(|(old, _)| *old).collect();
+        let mut kept = false;
+        for &shadow in &shadows {
+            for reader in get_referring_objects(shadow, &txn).await? {
+                if !shadows.contains(&reader.oid) && !olds.contains(&reader.oid) {
+                    kept = true;
                 }
-                .update(&txn)
-                .await?;
             }
         }
-
-        // What the caller releases, read before the deletion cascades.
-        let old_objects: Vec<object::Model> = pairs.iter().map(|p| p.old.clone()).collect();
-        let belonging = get_belong_objects_by_ids(&txn, olds.iter().copied()).await?;
-        let mut removed_objects = old_objects.clone();
-        removed_objects.extend(belonging);
-        let removed_catalog_models = load_object_models(&txn, &removed_objects).await?;
-        let removed_ids: Vec<ObjectId> = removed_objects.iter().map(|o| o.oid).collect();
-        let state_table_ids: Vec<TableId> = removed_objects
-            .iter()
-            .filter(|o| o.obj_type == ObjectType::Table || o.obj_type == ObjectType::Index)
-            .map(|o| o.oid.as_table_id())
-            .collect();
-        let job_ids: Vec<JobId> = StreamingJob::find()
-            .select_only()
-            .column(streaming_job::Column::JobId)
-            .filter(streaming_job::Column::JobId.is_in(removed_ids))
-            .into_tuple()
-            .all(&txn)
-            .await?;
-        let (source_fragments, _sink_fragments, fragments) =
-            get_fragments_for_jobs(&txn, job_ids.clone()).await?;
-
-        // Each shadow takes the name of the object it replaces (names are unique by check, not
-        // by constraint, so the replaced objects may still exist here). The definitions of the
-        // shadows of the indexes name the shadow of the view: they now name the view. This runs
-        // before the simple views are retargeted, so that their definitions are not rewritten.
-        for pair in &pairs {
-            rename_relation(&txn, pair.new.obj_type, pair.new.oid, &pair.old_name).await?;
-        }
-        for pair in &pairs {
-            if pair.new.obj_type == ObjectType::Table {
-                rename_relation_refer(
-                    &txn,
-                    ObjectType::Table,
-                    pair.new.oid,
-                    &pair.old_name,
-                    &pair.new_name,
-                )
-                .await?;
-            }
-            let internal_tables = Table::find()
-                .filter(table::Column::BelongsToJobId.eq(pair.new.oid.as_job_id()))
-                .filter(table::Column::TableType.eq(TableType::Internal))
-                .all(&txn)
-                .await?;
-            for internal in internal_tables {
-                if let Some(name) =
-                    renamed_internal_table(&internal.name, &pair.new_name, &pair.old_name)
-                {
-                    table::ActiveModel {
-                        table_id: Set(internal.table_id),
-                        name: Set(name),
+        if kept {
+            tracing::warn!(
+                %view_id,
+                "the shadows of a rolled back replacement have other dependents: they are kept"
+            );
+        } else {
+            for &shadow in &shadows {
+                if job_status(&txn, shadow).await?.is_some() {
+                    StreamingJob::update(streaming_job::ActiveModel {
+                        job_id: Set(shadow.as_job_id()),
+                        job_status: Set(JobStatus::Initial),
                         ..Default::default()
-                    }
-                    .update(&txn)
+                    })
+                    .exec(&txn)
                     .await?;
                 }
             }
         }
-
-        // The simple views that read a replaced view read its shadow now.
-        let mut view_ids = HashSet::new();
-        for &(view, old, new) in &retargeted_views {
-            object_dependency::Entity::update_many()
-                .col_expr(object_dependency::Column::Oid, Expr::value(new))
-                .filter(object_dependency::Column::Oid.eq(old))
-                .filter(object_dependency::Column::UsedBy.eq(view))
-                .exec(&txn)
-                .await?;
-            view_ids.insert(view);
-        }
-        // The replaced objects go last: the self foreign key cascades to their internal
-        // tables, fragments, remaining dependencies (the retargeted ones are kept) and
-        // privileges.
-        Object::delete_many()
-            .filter(object::Column::Oid.is_in(olds.iter().copied()))
-            .exec(&txn)
-            .await?;
-
-        let mut dependencies = vec![];
-        for view in &view_ids {
-            dependencies.extend(list_object_dependencies_by_object_id(&txn, *view).await?);
-        }
-
-        // The new state of the shadows, their internal tables and the retargeted views.
-        let mut updated_objects: Vec<object::Model> = Object::find()
-            .filter(object::Column::Oid.is_in(news.iter().copied()))
-            .all(&txn)
-            .await?;
-        updated_objects.extend(get_belong_objects_by_ids(&txn, news.iter().copied()).await?);
-        updated_objects.extend(
-            Object::find()
-                .filter(object::Column::Oid.is_in(view_ids.iter().copied()))
-                .all(&txn)
-                .await?,
-        );
-        let mut updated_infos = load_object_models(&txn, &updated_objects).await?;
-        for view in View::find()
-            .find_also_related(Object)
-            .filter(
-                risingwave_meta_model::view::Column::ViewId
-                    .is_in(view_ids.iter().map(|v| v.as_view_id())),
-            )
-            .all(&txn)
-            .await?
-        {
-            let (view, obj) = view;
-            updated_infos.push(risingwave_pb::meta::object::PbObjectInfo::View(
-                crate::controller::ObjectModel(view, obj.unwrap(), None).into(),
-            ));
-        }
-        let user_infos = list_user_info_by_ids(updated_user_ids, &txn).await?;
-
         txn.commit().await?;
+        Ok(())
+    }
 
+    /// Resolves, during a recovery, the rewirings in progress in one database or in all: each is
+    /// rolled forward or back according to [`decide_alter_in_place_replacement`]. Must run before
+    /// the recovery loads the catalog, while no epoch of the database can be committed.
+    pub async fn resolve_alter_in_place_replacements(
+        &self,
+        hummock_manager: &HummockManager,
+        database_id: Option<DatabaseId>,
+    ) -> MetaResult<()> {
+        for intent in self.list_alter_in_place_replacements(database_id).await? {
+            let (view_id, new_view_id) = (intent.view_id(), intent.new_view_id());
+            let (old_epoch, new_epoch) = hummock_manager
+                .on_current_version(|version| {
+                    let info = version.state_table_info.info();
+                    let epoch =
+                        |id: ObjectId| info.get(&id.as_table_id()).map(|i| i.committed_epoch);
+                    (epoch(view_id), epoch(new_view_id))
+                })
+                .await;
+            let decision = decide_alter_in_place_replacement(old_epoch, new_epoch);
+            match &decision {
+                AlterInPlaceSwitchDecision::Proven(_) => tracing::warn!(
+                    %view_id,
+                    %new_view_id,
+                    ?old_epoch,
+                    ?new_epoch,
+                    ?decision,
+                    "resolve the rewiring of an in-place replacement interrupted by a recovery"
+                ),
+                _ => tracing::error!(
+                    %view_id,
+                    %new_view_id,
+                    ?old_epoch,
+                    ?new_epoch,
+                    ?decision,
+                    "unexpected state of the rewiring of an in-place replacement interrupted by \
+                     a recovery"
+                ),
+            }
+            match decision {
+                AlterInPlaceSwitchDecision::Proven(AlterInPlaceSwitchOutcome::RollForward) => {
+                    match self.finish_alter_in_place_replacement(view_id).await {
+                        Ok(Some((release, _))) => {
+                            self.env
+                                .notification_manager()
+                                .notify_serving_fragment_mapping_delete(
+                                    release.fragments.iter().copied().collect(),
+                                );
+                            hummock_manager
+                                .unregister_table_ids(release.state_table_ids.iter().copied())
+                                .await?;
+                            self.complete_dropped_tables(release.state_table_ids).await;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return Err(MetaError::from(anyhow::anyhow!(
+                                "cannot roll forward the rewiring of the replacement of the \
+                                 materialized view {view_id} by {new_view_id}: its catalog commit \
+                                 failed: {}",
+                                e.as_report()
+                            )));
+                        }
+                    }
+                }
+                AlterInPlaceSwitchDecision::Proven(AlterInPlaceSwitchOutcome::RollBack)
+                | AlterInPlaceSwitchDecision::RollBackAnyway { .. } => {
+                    self.roll_back_alter_in_place_replacement_in_recovery(view_id)
+                        .await?;
+                }
+                AlterInPlaceSwitchDecision::Unresolvable { reason } => {
+                    return Err(MetaError::from(anyhow::anyhow!(
+                        "cannot decide the rewiring in progress of the replacement of the \
+                         materialized view {view_id} by {new_view_id}: {reason}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends the notifications of a committed replacement, releases the catalog lock, and
+    /// returns what the caller releases with the version of the catalog notification.
+    async fn notify_replacement(
+        &self,
+        mut inner: RwLockWriteGuard<'_, CatalogControllerInner>,
+        staged: StagedReplacement,
+        notification_delay: Option<std::time::Duration>,
+    ) -> (ReplacementRelease, NotificationVersion) {
+        let StagedReplacement {
+            release,
+            removed_objects,
+            removed_catalog_models,
+            updated_infos,
+            dependencies,
+            user_infos,
+        } = staged;
         inner
             .dropped_tables
             .extend(
@@ -574,16 +1183,7 @@ impl CatalogController {
             }
         };
 
-        Ok((
-            ReplacementRelease {
-                database_id,
-                job_ids,
-                state_table_ids,
-                source_fragments,
-                fragments,
-            },
-            version,
-        ))
+        (release, version)
     }
 }
 

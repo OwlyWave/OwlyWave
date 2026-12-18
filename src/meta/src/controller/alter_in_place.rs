@@ -1076,6 +1076,10 @@ impl CatalogController {
         hummock_manager: &HummockManager,
         database_id: Option<DatabaseId>,
     ) -> MetaResult<()> {
+        // The rewirings of the replacements of materialized views whose output signature
+        // changed (their own intents, on the table fragment of the replaced view).
+        self.resolve_alter_in_place_replacements(hummock_manager, database_id)
+            .await?;
         let force_rollback = force_rollback_from_env();
         for switch in self.list_alter_in_place_switches(database_id).await? {
             let epochs = self
