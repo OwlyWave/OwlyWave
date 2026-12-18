@@ -1548,7 +1548,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `68399ee372` (« Fork Validation » 50163629482, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `f31b417508` (« Fork Validation » 50206923467, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -1697,6 +1697,7 @@ est poussée telle quelle.
 | 2026-12-17 | lot 6, jobs en aval d'une MV remplacée (descendance reconstruite en ombres, une seule transaction de catalogue) | `0e8ad82fe9` | 50122738650, vert du premier coup | sans objet |
 | 2026-12-17 | plusieurs coupes hautes par modification | `68399ee372` | 50163629482, vert du premier coup | sans objet |
 | 2026-12-17 | tests de simulation des pannes, ombres sans intention nettoyées au redémarrage du meta | `7d13063ecb` | 50183501775, deux tentatives rouges sur deux tests instables différents (5) | sans objet |
+| 2026-12-18 | création planifiée avant le commit d'une modification en place : refusée | `f31b417508` | 50206923467, vert du premier coup | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
