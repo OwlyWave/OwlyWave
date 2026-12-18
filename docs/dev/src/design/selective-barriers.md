@@ -243,6 +243,20 @@ descendants of `Now` sleep. The output cannot be held in the dispatcher instead:
 its last timestamp at every barrier, and downstream dynamic filters reject the deletion of a value
 they never received after a recovery.
 
+A barrier that carries a command releases no `Now`: every `Now` of the graph keeps its value at
+that epoch and advances at the next barrier without a command. A job created with snapshot
+backfill receives, until it joins the graph, barriers of its own partial graph without selective
+information: its `Now` advances at every barrier it replays, command barriers included, so it may
+lead the other jobs by one barrier for one epoch. The difference is gone at the next barrier
+without a command, before the job can be read.
+
+Upstream does not guarantee either that every `Now` emits the same value in the same epoch: a
+`NowExecutor` that finds several barriers queued handles them at once and emits only the value of
+the last one, so its job keeps the previous value during the epochs in between. Right after a DDL,
+whose barriers follow each other within milliseconds, a batch read may see two views with the same
+temporal filter at `now()` values up to one barrier interval apart. Tests that compare such views
+retry the comparison (`e2e_test/streaming/alter_in_place/temporal_filter.slt`).
+
 Dispatchers do not send a barrier to a sleeping downstream fragment. Only released fragments emit
 data towards fragments that may sleep, so no data is ever sent to a sleeping fragment.
 

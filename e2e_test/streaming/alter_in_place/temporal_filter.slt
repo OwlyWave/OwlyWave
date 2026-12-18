@@ -7,6 +7,14 @@
 # alteration, in the same query (one snapshot, hence one value of `now()` for both), row by row
 # with multiplicities. Then time passes, rows leave or enter the windows, and the views are
 # compared again. Nothing is compared with counts that depend on timing.
+#
+# The comparisons are retried: two jobs may see different values of `now()` in the same epoch.
+# A `Now` executor that finds several barriers queued handles them at once and emits only the
+# value of the last one (upstream behavior), so for the epochs in between its job keeps the
+# previous value while other jobs advance. This happens most right after a DDL, whose barriers
+# follow each other within milliseconds, and lasts until the next barrier that advances `now()`
+# (with selective barriers, the next one without a command). The views converge
+# at once afterwards: a persistent difference still fails.
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
@@ -62,7 +70,7 @@ statement ok
 create materialized view tf_fresh_leave_down as
 select k, count(*) as n, sum(v) as s, min(ts) as first_ts from tf_fresh_leave group by k;
 
-query I
+query I retry 5 backoff 1s
 select count(*) from
   (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
   full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
@@ -71,7 +79,7 @@ where x.n is null or y.n is null;
 ----
 0
 
-query I
+query I retry 5 backoff 1s
 select count(*) from tf_leave_down x full join tf_fresh_leave_down y
   on x.k = y.k and x.n = y.n and x.s = y.s and x.first_ts = y.first_ts
 where x.k is null or y.k is null;
@@ -95,7 +103,7 @@ select (select min(ts) from tf_leave) > (select first_ts from tf_leave_first);
 t
 
 # ... in the same way in both views.
-query I
+query I retry 5 backoff 1s
 select count(*) from
   (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
   full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
@@ -104,7 +112,7 @@ where x.n is null or y.n is null;
 ----
 0
 
-query I
+query I retry 5 backoff 1s
 select count(*) from tf_leave_down x full join tf_fresh_leave_down y
   on x.k = y.k and x.n = y.n and x.s = y.s and x.first_ts = y.first_ts
 where x.k is null or y.k is null;
@@ -131,7 +139,7 @@ statement ok
 create materialized view tf_fresh_leave_down as
 select k, count(*) as n, sum(v) as s, min(ts) as first_ts from tf_fresh_leave group by k;
 
-query I
+query I retry 5 backoff 1s
 select count(*) from
   (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
   full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
@@ -140,7 +148,7 @@ where x.n is null or y.n is null;
 ----
 0
 
-query I
+query I retry 5 backoff 1s
 select count(*) from tf_leave_down x full join tf_fresh_leave_down y
   on x.k = y.k and x.n = y.n and x.s = y.s and x.first_ts = y.first_ts
 where x.k is null or y.k is null;
@@ -153,7 +161,7 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id 
 
 sleep 3s
 
-query I
+query I retry 5 backoff 1s
 select count(*) from
   (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
   full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
@@ -162,7 +170,7 @@ where x.n is null or y.n is null;
 ----
 0
 
-query I
+query I retry 5 backoff 1s
 select count(*) from tf_leave_down x full join tf_fresh_leave_down y
   on x.k = y.k and x.n = y.n and x.s = y.s and x.first_ts = y.first_ts
 where x.k is null or y.k is null;
@@ -196,7 +204,7 @@ statement ok
 create materialized view tf_fresh_enter_down as
 select k, count(*) as n, sum(v) as s, max(ts) as last_ts from tf_fresh_enter group by k;
 
-query I
+query I retry 5 backoff 1s
 select count(*) from
   (select k, v, ts, count(*) as n from tf_enter group by k, v, ts) x
   full join (select k, v, ts, count(*) as n from tf_fresh_enter group by k, v, ts) y
@@ -205,7 +213,7 @@ where x.n is null or y.n is null;
 ----
 0
 
-query I
+query I retry 5 backoff 1s
 select count(*) from tf_enter_down x full join tf_fresh_enter_down y
   on x.k = y.k and x.n = y.n and x.s = y.s and x.last_ts = y.last_ts
 where x.k is null or y.k is null;
@@ -229,7 +237,7 @@ t
 
 # ... in the same way in both views. Rows the filter in place passed through without storing
 # them (below its watermark) are still in both.
-query I
+query I retry 5 backoff 1s
 select count(*) from
   (select k, v, ts, count(*) as n from tf_enter group by k, v, ts) x
   full join (select k, v, ts, count(*) as n from tf_fresh_enter group by k, v, ts) y
@@ -238,7 +246,7 @@ where x.n is null or y.n is null;
 ----
 0
 
-query I
+query I retry 5 backoff 1s
 select count(*) from tf_enter_down x full join tf_fresh_enter_down y
   on x.k = y.k and x.n = y.n and x.s = y.s and x.last_ts = y.last_ts
 where x.k is null or y.k is null;
@@ -256,7 +264,7 @@ from generate_series(1, 40) t(x);
 
 sleep 2s
 
-query I
+query I retry 5 backoff 1s
 select count(*) from
   (select k, v, ts, count(*) as n from tf_enter group by k, v, ts) x
   full join (select k, v, ts, count(*) as n from tf_fresh_enter group by k, v, ts) y
@@ -265,7 +273,7 @@ where x.n is null or y.n is null;
 ----
 0
 
-query I
+query I retry 5 backoff 1s
 select count(*) from
   (select k, v, ts, count(*) as n from tf_leave group by k, v, ts) x
   full join (select k, v, ts, count(*) as n from tf_fresh_leave group by k, v, ts) y
@@ -301,14 +309,14 @@ where ts > now() - interval '6 seconds' group by k;
 statement ok
 create materialized view tf_fresh_agg_down as select sum(n) as n, sum(s) as s from tf_fresh_agg;
 
-query I
+query I retry 5 backoff 1s
 select count(*) from tf_agg x full join tf_fresh_agg y
   on x.k = y.k and x.n = y.n and x.s is not distinct from y.s
 where x.k is null or y.k is null;
 ----
 0
 
-query B
+query B retry 5 backoff 1s
 select (select n from tf_agg_down) is not distinct from (select n from tf_fresh_agg_down)
    and (select s from tf_agg_down) is not distinct from (select s from tf_fresh_agg_down);
 ----
@@ -320,14 +328,14 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id 
 
 sleep 3s
 
-query I
+query I retry 5 backoff 1s
 select count(*) from tf_agg x full join tf_fresh_agg y
   on x.k = y.k and x.n = y.n and x.s is not distinct from y.s
 where x.k is null or y.k is null;
 ----
 0
 
-query B
+query B retry 5 backoff 1s
 select (select n from tf_agg_down) is not distinct from (select n from tf_fresh_agg_down)
    and (select s from tf_agg_down) is not distinct from (select s from tf_fresh_agg_down);
 ----
