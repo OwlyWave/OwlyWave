@@ -858,6 +858,7 @@ impl MetaClient {
         view_dependencies: HashSet<ObjectId>,
         jobs: Vec<PbAlterInPlaceJob>,
         test_failure: String,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<WaitVersion> {
         let request = AlterViewInPlaceRequest {
             view: Some(view),
@@ -867,6 +868,7 @@ impl MetaClient {
                 .collect(),
             jobs,
             test_failure,
+            bound_catalog,
         };
         let resp = self.inner.alter_view_in_place(request).await?;
         Ok(resp

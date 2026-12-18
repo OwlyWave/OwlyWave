@@ -504,6 +504,7 @@ impl CatalogWriter for MockCatalogWriter {
         _graph: StreamFragmentGraph,
         _dependencies: HashSet<ObjectId>,
         _step: crate::catalog::catalog_service::AlterInPlaceStep,
+        _bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         unreachable!()
     }
@@ -511,7 +512,7 @@ impl CatalogWriter for MockCatalogWriter {
     async fn replace_materialized_view_in_place(
         &self,
         _table: PbTable,
-        _replacements: Vec<(ObjectId, ObjectId)>,
+        _replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         _test_failure: String,
     ) -> Result<()> {
         unreachable!()
@@ -527,6 +528,7 @@ impl CatalogWriter for MockCatalogWriter {
         _view_dependencies: HashSet<ObjectId>,
         _jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceJob>,
         _test_failure: String,
+        _bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         unreachable!()
     }
@@ -633,6 +635,7 @@ impl CatalogWriter for MockCatalogWriter {
         graph: StreamFragmentGraph,
         _dependencies: HashSet<ObjectId>,
         _resource_type: streaming_job_resource_type::ResourceType,
+        _bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         let (database_id, schema_id) = self.drop_table_or_sink_id(old_sink_id.as_raw_id());
         self.catalog

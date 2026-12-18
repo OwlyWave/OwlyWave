@@ -177,6 +177,74 @@ fn refused(reason: String) -> MetaError {
     MetaError::permission_denied(reason)
 }
 
+/// The statement whose planning a [`PbBoundCatalogSnapshot`] describes, as the refusals name it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BoundCatalogSubject<'a> {
+    /// The creation of a new object.
+    Creation,
+    /// An in-place alteration, whose new plan for the named object (a materialized view, its
+    /// shadow, or a simple view) was planned against the catalog: nothing changed when refused.
+    Alteration(&'a str),
+}
+
+impl BoundCatalogSubject<'_> {
+    fn reader(&self) -> String {
+        match self {
+            Self::Creation => "the new object".to_owned(),
+            Self::Alteration(name) => format!("the new plan of \"{name}\""),
+        }
+    }
+
+    fn retry(&self) -> &'static str {
+        match self {
+            Self::Creation => {
+                "nothing was created; retry the statement, which binds the current catalog"
+            }
+            Self::Alteration(_) => {
+                "nothing was changed; retry the statement, which binds the current catalog"
+            }
+        }
+    }
+}
+
+/// Refuses a new object that reads an object that no longer exists: dropped, or replaced by an
+/// in-place alteration that changed the output of a materialized view (the replacement has a
+/// new id), since the statement was planned. System catalogs, which the meta service does not
+/// store, are ignored. Needs no snapshot: the frontend sent the ids it read.
+pub(crate) async fn check_read_objects_exist<C: ConnectionTrait>(
+    db: &C,
+    read: &HashSet<ObjectId>,
+    subject: BoundCatalogSubject<'_>,
+) -> MetaResult<()> {
+    let mut user_objects: Vec<ObjectId> = read
+        .iter()
+        .filter(|oid| oid.as_raw_id() < SYS_CATALOG_START_ID as u32)
+        .copied()
+        .collect();
+    if user_objects.is_empty() {
+        return Ok(());
+    }
+    user_objects.sort();
+    let existing: HashSet<ObjectId> = Object::find()
+        .select_only()
+        .column(object::Column::Oid)
+        .filter(object::Column::Oid.is_in(user_objects.clone()))
+        .into_tuple::<ObjectId>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+    if let Some(missing) = user_objects.iter().find(|oid| !existing.contains(*oid)) {
+        return Err(refused(format!(
+            "the object {missing} that {} reads was dropped or replaced (in-place alteration of \
+             a materialized view) since the statement was planned: {}",
+            subject.reader(),
+            subject.retry()
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses a new object (streaming job or simple view) whose planning in the frontend bound a
 /// catalog that changed since, `snapshot` being what it bound and `dependencies` the objects it
 /// reads:
@@ -196,41 +264,36 @@ pub(crate) async fn check_bound_catalog_snapshot<C: ConnectionTrait>(
     dependencies: &HashSet<ObjectId>,
     snapshot: Option<&PbBoundCatalogSnapshot>,
 ) -> MetaResult<()> {
+    check_bound_catalog_snapshot_of(db, dependencies, snapshot, BoundCatalogSubject::Creation).await
+}
+
+/// [`check_bound_catalog_snapshot`] for any statement (`subject`), the new plan of an in-place
+/// alteration included. A simple view that an alteration overrides with its new definition is
+/// recorded in the snapshot with its definition in place: the check passes as long as it runs
+/// before the alteration commits that view.
+pub(crate) async fn check_bound_catalog_snapshot_of<C: ConnectionTrait>(
+    db: &C,
+    dependencies: &HashSet<ObjectId>,
+    snapshot: Option<&PbBoundCatalogSnapshot>,
+    subject: BoundCatalogSubject<'_>,
+) -> MetaResult<()> {
     let Some(snapshot) = snapshot else {
         return Ok(());
     };
-    let retry = "nothing was created; retry the statement, which binds the current catalog";
-    // System catalogs are not stored by the meta service.
-    let mut user_dependencies: Vec<ObjectId> = dependencies
-        .iter()
-        .filter(|oid| oid.as_raw_id() < SYS_CATALOG_START_ID as u32)
-        .copied()
-        .collect();
-    user_dependencies.sort();
-    let existing: HashSet<ObjectId> = Object::find()
-        .select_only()
-        .column(object::Column::Oid)
-        .filter(object::Column::Oid.is_in(user_dependencies.clone()))
-        .into_tuple::<ObjectId>()
-        .all(db)
-        .await?
-        .into_iter()
-        .collect();
-    if let Some(missing) = user_dependencies
-        .iter()
-        .find(|oid| !existing.contains(*oid))
-    {
-        return Err(refused(format!(
-            "the object {missing} that the new object reads was dropped or replaced (in-place \
-             alteration of a materialized view) since the statement was planned: {retry}"
-        )));
-    }
+    check_read_objects_exist(db, dependencies, subject).await?;
+    let retry = subject.retry();
+    let reader = subject.reader();
 
     let mut bound_views: Vec<ViewId> = snapshot
         .view_definitions
         .keys()
         .map(|id| ViewId::new(*id))
-        .chain(user_dependencies.iter().map(|oid| oid.as_view_id()))
+        .chain(
+            dependencies
+                .iter()
+                .filter(|oid| oid.as_raw_id() < SYS_CATALOG_START_ID as u32)
+                .map(|oid| oid.as_view_id()),
+        )
         .collect();
     bound_views.sort();
     bound_views.dedup();
@@ -250,14 +313,14 @@ pub(crate) async fn check_bound_catalog_snapshot<C: ConnectionTrait>(
             Some(bound) if *bound == definition => {}
             Some(_) => {
                 return Err(refused(format!(
-                    "the view \"{name}\" that the new object reads was altered (ALTER VIEW, CREATE \
-                     OR REPLACE VIEW, or the rename of an object it names) since the statement \
-                     was planned with its former definition: {retry}"
+                    "the view \"{name}\" that {reader} reads was altered (ALTER VIEW, CREATE OR \
+                     REPLACE VIEW, or the rename of an object it names) since the statement was \
+                     planned with its former definition: {retry}"
                 )));
             }
             None => {
                 return Err(refused(format!(
-                    "the planning of the new object did not record the definition of the view \
+                    "the planning of {reader} did not record the definition of the view \
                      \"{name}\" that it reads: {retry}"
                 )));
             }
@@ -269,14 +332,38 @@ pub(crate) async fn check_bound_catalog_snapshot<C: ConnectionTrait>(
         .find(|id| !seen.contains(*id))
     {
         return Err(refused(format!(
-            "the view {dropped} that the new object reads was dropped since the statement was \
-             planned: {retry}"
+            "the view {dropped} that {reader} reads was dropped since the statement was planned: \
+             {retry}"
         )));
     }
     Ok(())
 }
 
 impl CatalogController {
+    /// Refuses an in-place alteration whose new plans were planned against a catalog that
+    /// changed since: each item is the name of the planned object, the objects its new plan reads
+    /// and what its planning bound (see [`check_bound_catalog_snapshot_of`]). Called before the
+    /// alteration changes anything (its intents, its catalog update), under the reschedule lock
+    /// held until its catalog commit: every other operation that changes what a plan binds (an
+    /// in-place `ALTER VIEW`, switch-over or replacement) holds it until its own catalog commit,
+    /// so nothing it checked changes before this alteration commits.
+    pub(crate) async fn check_alteration_bound_catalogs(
+        &self,
+        plans: &[(&str, &HashSet<ObjectId>, Option<&PbBoundCatalogSnapshot>)],
+    ) -> MetaResult<()> {
+        let inner = self.inner.read().await;
+        for &(name, dependencies, snapshot) in plans {
+            check_bound_catalog_snapshot_of(
+                &inner.db,
+                dependencies,
+                snapshot,
+                BoundCatalogSubject::Alteration(name),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Refuses a new object named `name` in the schema `schema_id` that reads `dependencies` (a
     /// streaming job, a simple view or a subscription) while the materialized view it reads, directly or through the
     /// objects downstream of it, is being altered in place. The shadows of an alteration are not
