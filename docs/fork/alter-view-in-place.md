@@ -49,7 +49,7 @@ Décisions prises le 2026-12-09 :
 | Sujet | Décision | Réalisation au 2026-12-17 |
 |---|---|---|
 | Granularité | **Fragments** pour l'exécution (ombre, remplacement, rebranchement). **Tables d'état** pour décider ce qu'on recalcule et ce qu'on garde (section 4.3). | Fait. L'appariement descend même à l'opérateur (14.4). |
-| Publication | **Atomique** : le différentiel et tout le travail qu'il déclenche en aval tiennent dans une seule époque. Aucun lecteur, sink transactionnel ni souscription ne voit d'état intermédiaire. **Pas de limite de taille** : l'époque déborde sur le stockage objet au lieu de s'accumuler en mémoire (section 7.3). | Atomique : fait, y compris après une panne (section 6.5). Sans limite de taille : partiel. Les opérateurs en aval qui gardent l'époque en mémoire sont refusés. Le test d'époque géante passe : un différentiel d'environ 3 Gio absorbé par un nœud de calcul de 1 Gio, mémoire stable (14.3.3, 2026-12-18). |
+| Publication | **Atomique** : le différentiel et tout le travail qu'il déclenche en aval tiennent dans une seule époque. Aucun lecteur, sink transactionnel ni souscription ne voit d'état intermédiaire. **Pas de limite de taille** : l'époque déborde sur le stockage objet au lieu de s'accumuler en mémoire (section 7.3). | Atomique : fait, y compris après une panne (section 6.5). Sans limite de taille : partiel. Les opérateurs en aval qui gardent l'époque en mémoire sont refusés. Le test d'époque géante passe : un différentiel d'environ 3 Gio absorbé par un nœud de calcul de 1 Gio, mémoire stable, après correction d'un interblocage du shared buffer de Hummock trouvé par ce test (14.3.3, 2026-12-18). |
 | Nom et identifiant | Le nom d'une MV est toujours conservé. Son identifiant est conservé quand la signature de sa sortie ne change pas, et change sinon (section 8). | Fait pour l'identifiant conservé. Pour l'identifiant changé (lot 6) : la MV et toute sa descendance de MV sont reconstruites et remplacées ensemble, vues simples reliées, index reconstruits (2026-12-17) ; sinks, souscriptions et lecteurs d'une autre base refusés ; pas encore de rebranchement avec différentiel projeté. |
 | Ordre de réalisation | Recalcul partiel dans un seul job d'abord, puis propagation entre jobs (section 12). | Suivi : jalon 1, puis lot 5. |
 | V2 | Plusieurs modifications dans une **transaction DDL** (`BEGIN` / `COMMIT` / `ROLLBACK`), pour mettre en commun ombres, différentiels et bascule (section 11). | À faire (lot 7). |
@@ -868,7 +868,7 @@ Réalisation (section 14.5) :
 |---|---|
 | Exécuteur de sink | La compaction avec débordement sur disque est écrite, derrière un réglage désactivé par défaut. La bascule ne l'active pas : un sink qui réordonne l'époque en aval fait **refuser** la modification. |
 | Audit des opérateurs | Fait. `MaterializedExprs` corrigé. `TemporalJoin` et `Changelog` gardent l'époque en mémoire : refusés en aval, non corrigés. Les écrivains des connecteurs de sink ne sont pas audités. |
-| Test d'époque géante | **Fait le 2026-12-18** (14.3.3, « Époque géante sous mémoire contrainte ») : environ 3 Gio de différentiel en une époque sur un nœud de calcul de 1 Gio, avec agrégat, jointure et sink découplé en aval ; mémoire allouée stable, pas de redémarrage ni de reprise, résultats exacts. Démontré pour ces opérateurs-là, pas pour tout aval accepté. |
+| Test d'époque géante | **Fait le 2026-12-18** (14.3.3, « Époque géante sous mémoire contrainte ») : environ 3 Gio de différentiel en une époque sur un nœud de calcul de 1 Gio, avec agrégat, jointure et sink découplé en aval ; mémoire allouée stable, pas de redémarrage ni de reprise, résultats exacts. Le test a trouvé un interblocage du shared buffer (code d'upstream), corrigé. Démontré pour ces opérateurs-là, pas pour tout aval accepté. |
 
 Conséquences d'une époque longue, à accepter :
 
@@ -3198,9 +3198,29 @@ validation.
   mémoire signale qu'il n'a plus rien à évincer). L'uploader de Hummock a écrit l'époque non
   scellée en SST au fil de l'eau (44 débordements). Le stockage objet local atteint 14 Go. Le
   binaire est celui de `f31b417508`, même code Rust que la branche.
-- **Aucun défaut trouvé.** Sur ce chemin (réconciliation, Materialize, HashAgg, HashJoin, log
-  store kv avec lecteur retenu, sink fichier), aucun opérateur ne garde l'époque en mémoire. Le
-  sink fichier ferme un fichier toutes les 10 240 lignes, même au milieu d'une époque.
+- **Aucun opérateur ne garde l'époque en mémoire.** Sur ce chemin (réconciliation,
+  Materialize, HashAgg, HashJoin, log store kv avec lecteur retenu, sink fichier), rien
+  n'accumule l'époque. Le sink fichier ferme un fichier toutes les 10 240 lignes, même au milieu
+  d'une époque.
+- **Défaut trouvé en CI : interblocage du shared buffer (upstream).** Premier passage en CI
+  (run 50240236906, 2,5 millions de lignes) : une minute après le début de l'époque de bascule,
+  tous les écrivains sont bloqués sur la mémoire du shared buffer (« blocked at requiring
+  memory », usage 64 Mio pour 61 Mio de capacité), l'uploader ne déborde plus rien, le nœud est
+  inactif, mémoire plate à 950 Mio ; le test s'arrête au bout des 90 minutes d'inactivité. Cause :
+  une instance locale de Hummock garde ses imms dans sa read version (`pending_imms`) jusqu'à
+  4 Mio, jusqu'au scellement de l'époque ou jusqu'à une attente de mémoire. Leur mémoire est
+  comptée par le limiteur mais invisible pour le spiller : une douzaine d'instances sous 4 Mio
+  remplissent 61 Mio, chacune attendrait d'avoir sa mémoire pour transmettre les siennes, et le
+  scellement qui les transmettrait toutes attend la barrière des acteurs bloqués. Le passage local
+  à 6 millions de lignes y a échappé par le hasard de l'ordonnancement. Une époque courte le
+  masque ; une grosse écriture dans une seule époque (bascule, gros `UPDATE`) le déclenche hors
+  de toute bascule. Code d'upstream (#22342, #24555), identique sur `main`.
+  **Correctif** : sur `BufferMayFlush`, le gestionnaire d'événements transmet à l'uploader les
+  imms en attente de toutes les instances initialisées et non répliquées avant de décider d'un
+  débordement (`forward_pending_imms`, nouvel événement `PendingImmToUploader`, ordre préservé
+  sous le verrou de la read version). Rien ne change tant que le shared buffer a de la place.
+  Test unitaire `test_buffer_may_flush_forwards_pending_imms` ; fiche
+  [shared-buffer-pending-imms-deadlock.md](corrections/shared-buffer-pending-imms-deadlock.md).
 - **En CI.** 2,5 millions de lignes (différentiel d'environ 1,3 Gio), sur son propre runner. Le
   fichier reste longtemps sans sortie : l'étape porte la limite d'inactivité à 90 minutes.
 - **Points ouverts.**
