@@ -1720,9 +1720,31 @@ est poussée telle quelle.
    l'annulation de `views_more.slt:482` arrive après la fin de l'`ALTER VIEW` (course déjà vue
    sur un runner chargé, correction en cours). La validation tourne avec les barrières
    sélectives (profil `selbar-on`) ; en local, `temporal_filter.slt` est passé 4 fois sur 4 avec
-   ce profil. Hypothèse à vérifier : le `Now` d'un job créé par une barrière de commande, qui ne
-   libère pas les `Now` sous barrières sélectives, part d'une heure décalée d'une barrière par
-   rapport aux autres jobs pendant une époque.
+   ce profil. Analysé le 2026-12-18 : ni la modification en place ni les barrières sélectives
+   ne sont en cause, et le défaut est transitoire. Un `NowExecutor` qui trouve plusieurs
+   barrières en attente les traite d'un coup (`ready_chunks`, comportement amont depuis 2023,
+   avertissement « handle multiple barriers at once in now executor ») et n'émet que la valeur
+   de la dernière : pendant les époques intermédiaires, son job garde l'ancienne valeur de
+   `now()` alors que les autres avancent. Juste après un DDL, les barrières de fin de création
+   (début de lecture de l'amont, fusion dans le graphe) se suivent à quelques millisecondes ;
+   la lecture qui suit le DDL tombe sur une de ces époques. Dans les journaux de la tentative
+   rouge, un `Now` traite trois barrières d'un coup à 00:06:53.211 (barrière périodique de
+   00:06:53.18 et les deux barrières de fusion de `tf_fresh_agg_down`), soit environ une seconde
+   de retard sur les autres pour l'époque lue à 00:06:53.648. Reproduction locale (journal
+   temporaire de chaque émission de `Now`, boucle qui crée une vue à filtre temporel puis sa
+   copie et compare aussitôt, puis 3 s plus tard) : avec `selbar-on`, 2 écarts immédiats sur
+   15 avec modification en place et 1 sur 15 sans modification du tout (deux vues créées l'une
+   après l'autre, écart d'une seconde, 14 lignes) ; avec les barrières sélectives coupées
+   (`selbar`), 1 écart sur 20 avec modification et 4 sur 20 sans ; 0 écart après 3 s dans
+   tous les cas. Les quatre écarts examinés dans les journaux correspondent chacun à un `Now`
+   qui a fusionné des barrières, dans un sens ou dans l'autre. Les comparaisons de
+   `temporal_filter.slt` sont donc retentées (`retry 5 backoff 1s`) : une divergence
+   persistante échoue toujours. Les barrières sélectives ont un écart propre, invisible ici :
+   une barrière de commande ne libère aucun `Now`, alors que le job en cours de création par
+   snapshot backfill, qui reçoit ses barrières sans information sélective, avance aux barrières
+   de commande qu'il rejoue ; ce décalage d'une époque disparaît à la barrière suivante, avant
+   que le job soit lisible (voir `docs/dev/src/design/selective-barriers.md`, section
+   `now()`).
 
 Les fichiers de `e2e_test/streaming/alter_in_place/` font partie de la suite streaming : la
 validation les exécute, variable activée par les tests eux-mêmes. Les pannes simulées
