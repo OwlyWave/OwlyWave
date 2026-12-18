@@ -49,7 +49,7 @@ Décisions prises le 2026-12-09 :
 | Sujet | Décision | Réalisation au 2026-12-17 |
 |---|---|---|
 | Granularité | **Fragments** pour l'exécution (ombre, remplacement, rebranchement). **Tables d'état** pour décider ce qu'on recalcule et ce qu'on garde (section 4.3). | Fait. L'appariement descend même à l'opérateur (14.4). |
-| Publication | **Atomique** : le différentiel et tout le travail qu'il déclenche en aval tiennent dans une seule époque. Aucun lecteur, sink transactionnel ni souscription ne voit d'état intermédiaire. **Pas de limite de taille** : l'époque déborde sur le stockage objet au lieu de s'accumuler en mémoire (section 7.3). | Atomique : fait, y compris après une panne (section 6.5). Sans limite de taille : partiel. Les opérateurs en aval qui gardent l'époque en mémoire sont refusés, et le test d'époque géante reste à faire (14.5). |
+| Publication | **Atomique** : le différentiel et tout le travail qu'il déclenche en aval tiennent dans une seule époque. Aucun lecteur, sink transactionnel ni souscription ne voit d'état intermédiaire. **Pas de limite de taille** : l'époque déborde sur le stockage objet au lieu de s'accumuler en mémoire (section 7.3). | Atomique : fait, y compris après une panne (section 6.5). Sans limite de taille : partiel. Les opérateurs en aval qui gardent l'époque en mémoire sont refusés. Le test d'époque géante passe : un différentiel d'environ 3 Gio absorbé par un nœud de calcul de 1 Gio, mémoire stable, après correction d'un interblocage du shared buffer de Hummock trouvé par ce test (14.3.3, 2026-12-18). |
 | Nom et identifiant | Le nom d'une MV est toujours conservé. Son identifiant est conservé quand la signature de sa sortie ne change pas, et change sinon (section 8). | Fait pour l'identifiant conservé. Pour l'identifiant changé (lot 6) : la MV et toute sa descendance de MV sont reconstruites et remplacées ensemble, vues simples reliées, index reconstruits (2026-12-17) ; sinks, souscriptions et lecteurs d'une autre base refusés ; pas encore de rebranchement avec différentiel projeté. |
 | Ordre de réalisation | Recalcul partiel dans un seul job d'abord, puis propagation entre jobs (section 12). | Suivi : jalon 1, puis lot 5. |
 | V2 | Plusieurs modifications dans une **transaction DDL** (`BEGIN` / `COMMIT` / `ROLLBACK`), pour mettre en commun ombres, différentiels et bascule (section 11). | À faire (lot 7). |
@@ -891,7 +891,7 @@ Réalisation (section 14.5) :
 |---|---|
 | Exécuteur de sink | La compaction avec débordement sur disque est écrite, derrière un réglage désactivé par défaut. La bascule ne l'active pas : un sink qui réordonne l'époque en aval fait **refuser** la modification. |
 | Audit des opérateurs | Fait. `MaterializedExprs` corrigé. `TemporalJoin` et `Changelog` gardent l'époque en mémoire : refusés en aval, non corrigés. Les écrivains des connecteurs de sink ne sont pas audités. |
-| Test d'époque géante | **À faire.** Tant qu'il n'existe pas, « sans limite de taille » n'est pas démontré. |
+| Test d'époque géante | **Fait le 2026-12-18** (14.3.3, « Époque géante sous mémoire contrainte ») : environ 3 Gio de différentiel en une époque sur un nœud de calcul de 1 Gio, avec agrégat, jointure et sink découplé en aval ; mémoire allouée stable, pas de redémarrage ni de reprise, résultats exacts. Le test a trouvé un interblocage du shared buffer (code d'upstream), corrigé. Démontré pour ces opérateurs-là, pas pour tout aval accepté. |
 
 Conséquences d'une époque longue, à accepter :
 
@@ -1192,7 +1192,7 @@ chargée.
 | **Reprise bloquée par une intention** | Si une intention trouve un état où aucune forme n'est utilisable, la reprise échoue (globale : toutes les bases) en donnant la raison. Secours : `RW_ALTER_IN_PLACE_FORCE_ROLLBACK=true` sur le meta, puis redémarrage, puis recréer la MV (section 6.5). |
 | **Lecteurs d'une autre base** | Ils reçoivent le différentiel après le commit, étalé sur leurs propres époques, et non dans une seule époque. Ils ne sont pas gelés pendant la bascule. |
 | **Coût de l'ombre** | Calcul, mémoire et stockage de la zone recalculée en double pendant la construction. Pour un remplacement, la MV entière et ses index. |
-| **Taille de l'époque de bascule** | Non éprouvée au-delà de la mémoire d'un nœud de calcul : le test d'époque géante reste à faire (section 14.5). |
+| **Taille de l'époque de bascule** | Éprouvée à environ trois fois la mémoire d'un nœud de calcul (14.3.3, 2026-12-18). La mémoire reste bornée, mais l'époque est longue : 84 minutes pour 10,8 millions de lignes de différentiel en build debug, pendant lesquelles rien d'autre n'est committé dans la base. |
 | **Une modification à la fois par MV** | Tant qu'une ombre existe, toute autre modification de la MV est refusée. |
 | **Ombres à supprimer à la main** | Celle que garde `alter_in_place_keep_shadow`, celle dont d'autres objets dépendent après un retour en arrière, et celle d'un frontend coupé entre la fin du rattrapage et l'appel de bascule. Le message d'erreur de la modification suivante les nomme. |
 | **Plan qui s'écarte du plan d'origine** | Chaque bascule qui reconstruit un consommateur ajoute un échange hash et un fragment. Un fragment gardé en double reste en double. Une MV modifiée en place n'a donc plus exactement le plan d'une MV recréée. Conséquences : l'`ALTER MATERIALIZED VIEW … AS` d'upstream (variable désactivée) la refuse (« different number of fragments »), et une modification suivante peut recalculer plus large ou être refusée. Recréer la MV remet le plan d'origine. |
@@ -1436,7 +1436,7 @@ Le lot 2 ne dépend que du format des tables : il a avancé en parallèle des lo
 | 1. Ombre | Fait | L'ombre est un job séparé, avec un staging par coupe haute (depuis le 2026-12-17). Pas de copie de tables. Pas de vue `rw_alter_progress` : la progression est dans `rw_ddl_progress`. Le verrou DDL ne couvre que la MV modifiée. |
 | 2. Exécuteur de réconciliation | Fait | Aucun. |
 | 3. Bascule par fragments | Fait | Pas de réaffectation de tables : les tables gardées restent dans leurs fragments. Le catalogue est committé après `B+1`, depuis une intention persistée. |
-| 4. Époques géantes et reprise | **Partiel** | Fait : audit, compaction du sink avec débordement (non activée par la bascule), reprise pendant la bascule (lot 4b), livraison après commit pour les sinks (2026-12-16), tests de simulation des pannes (2026-12-17). À faire : test d'époque géante. |
+| 4. Époques géantes et reprise | **Partiel** | Fait : audit, compaction du sink avec débordement (non activée par la bascule), reprise pendant la bascule (lot 4b), livraison après commit pour les sinks (2026-12-16), tests de simulation des pannes (2026-12-17), test d'époque géante sous mémoire contrainte (2026-12-18). |
 | Jalon 1 | Atteint le 2026-12-15 | « Aval quelconque » n'est pas encore vrai : certains opérateurs et sinks en aval font refuser la modification (14.3.1). |
 | 5. Entre jobs et vues simples | Fait | Pour une vue simple lue par des MV indépendantes. Refusés : chaînes de MV à basculer, sinks et index qui lisent la vue. |
 | 6. Signature de sortie d'une MV | **Première tranche** | Fait : remplacement d'une MV sans job en aval, vues simples reliées, index reconstruits, droits et commentaires repris. À faire : consommateurs rebranchés, différentiel projeté. |
@@ -1476,8 +1476,9 @@ Les décisions déjà prises sont en section 1.
 1. **Gel de la base** : pendant que l'aval absorbe le différentiel, plus rien n'est committé
    dans la base (section 7.3). Ce gel est-il acceptable, au moins pour commencer ? Sinon,
    il faudra l'atomicité logique sur plusieurs époques, nettement plus complexe.
-   *Toujours ouverte.* La réalisation suppose que oui. Sa durée n'a pas été mesurée sur un
-   gros différentiel (test d'époque géante à faire).
+   *Toujours ouverte.* La réalisation suppose que oui. Mesurée le 2026-12-18 sur un
+   gros différentiel : 84 minutes pour 10,8 millions de lignes, en build debug, sur un nœud de
+   calcul de 1 Gio (14.3.3).
 2. ~~**Sinks sans transaction en aval**~~ : tranché le 2026-12-15, livraison après commit
    imposée par le log store découplé (section 1).
 3. **Lecture des coupes basses (section 6.3)** : change log temporaire (ombre découplée) ou
@@ -1588,7 +1589,7 @@ Dernière pointe validée : `8571fb8f15` (« Fork Validation » 50266798360, sec
 | 1. Ombre | `work/alter-view-in-place-shadow` | fait le 2026-12-14 ; plusieurs coupes hautes le 2026-12-17 | Coupes hautes refusées : deux dans un même fragment reconstruit, deux sur la même paire de fragments. Les états internes ne sont pas lus : le producteur est reconstruit sous la coupe basse. Pas de vue `rw_alter_progress`. |
 | 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14 | Le différentiel projeté existe dans l'exécuteur, la bascule ne s'en sert pas encore (lot 6). |
 | 3. Bascule | `work/alter-view-in-place-switch`, puis `work/alter-view-in-place-intra-fragment` | fait le 2026-12-14, complété le 2026-12-15 (coupe dans un fragment, définition seule) | Voir les refus ci-dessous. |
-| 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | partiel, fait le 2026-12-14 (14.5) | Test d'époque géante sous mémoire contrainte. Débordement du sink non activé par la bascule : ces sinks sont refusés. Corrections de `TemporalJoin` et `Changelog` (refusés). Audit des connecteurs de sink. |
+| 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs`, puis `work/alter-view-in-place-giant-epoch` | partiel, fait le 2026-12-14 (14.5) ; test d'époque géante sous mémoire contrainte fait le 2026-12-18 | Débordement du sink non activé par la bascule : ces sinks sont refusés. Corrections de `TemporalJoin` et `Changelog` (refusés). Audit des connecteurs de sink. |
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery`, puis `work/alter-view-in-place-madsim` | fait le 2026-12-15 ; tests de simulation (madsim) qui tuent le meta ou un nœud de calcul faits le 2026-12-17 | Issue forcée sur un état inattendu : testée seulement par les tests unitaires. |
 | Jalon 1 | `work/alter-view-in-place-milestone-one` | atteint le 2026-12-15 : essai à blanc avant l'ombre, ombre supprimée par le meta après tout échec, fragments reconstruits sous une coupe basse adoptés | Les restes des lots 1 et 4 ci-dessus. |
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks et index qui lisent la vue directement. (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
@@ -1651,7 +1652,7 @@ Voici ce qui en diffère aujourd'hui :
 | 6.1 | Un staging par coupe haute. Tables réutilisables copiées dans l'ombre. | Un staging par coupe haute (2026-12-17), sauf les formes refusées de 14.3.3. Les tables réutilisables sont reconstruites. |
 | 6.4 | Variante sans ombre pour les petites zones. | Non réalisée. |
 | 7.2 | Différentiel projeté sur les colonnes lues. | Utilisé par le rebranchement des MV lectrices d'une MV remplacée, pas par la bascule. |
-| 7.3 | Époque de bascule sans limite de taille, quel que soit l'aval. | Les opérateurs qui gardent l'époque en mémoire sont refusés en aval. Test d'époque géante à faire. |
+| 7.3 | Époque de bascule sans limite de taille, quel que soit l'aval. | Les opérateurs qui gardent l'époque en mémoire sont refusés en aval. Test d'époque géante passé (agrégat, jointure, sink découplé en aval) ; l'époque dure longtemps sur un petit nœud. |
 | 7.3 | Latence de barrière signalée comme attendue. | Un avis générique au client après quelques secondes. Rien dans les alertes. |
 | 8 | Consommateurs compatibles rebranchés avec un différentiel projeté. | Fait pour les MV qui lisent directement la MV par un scan à backfill réparti, avec la même clé primaire et la même distribution des deux côtés. Le reste de la descendance de MV est reconstruit et remplacé avec la MV ; vues simples reliées, index des MV reconstruites reconstruits. Sinks, souscriptions et lecteurs d'une autre base refusés. |
 | 9.2 | Consommateur qui nettoie son état : la zone est étendue. | Refus. |
@@ -1688,8 +1689,8 @@ Voici ce qui en diffère aujourd'hui :
 2. ~~Lot 6, suite : jobs en aval d'une MV dont la sortie change~~ (étape intermédiaire faite le
    2026-12-17 : descendance reconstruite ; rebranchement avec différentiel projeté fait le
    2026-12-18 pour les lecteurs directs compatibles).
-3. Lot 4 : test d'époque géante sous mémoire contrainte (tests de simulation des pannes : faits
-   le 2026-12-17).
+3. ~~Lot 4 : test d'époque géante sous mémoire contrainte~~ (fait le 2026-12-18 ; tests de
+   simulation des pannes : faits le 2026-12-17).
 4. Lot 5 : chaînes de MV (~~fenêtre résiduelle à la création d'un lecteur~~ : fermée le
    2026-12-17).
 5. ~~Plusieurs coupes hautes par modification~~ (fait le 2026-12-17, sauf plusieurs coupes
@@ -3214,6 +3215,106 @@ Branche de travail `work/alter-view-in-place-create-race`. Code :
   - Pas de mise en attente : la création est refusée, l'utilisateur relance (décision du
     2026-12-15 ; une relance automatique par le frontend sur cette erreur serait possible).
 
+##### Époque géante sous mémoire contrainte (2026-12-18)
+
+Branche de travail `work/alter-view-in-place-giant-epoch`. Test :
+[giant_epoch.slt](../../e2e_test/alter_in_place_giant_epoch/giant_epoch.slt), avec
+[compute_memory.sh](../../e2e_test/alter_in_place_giant_epoch/compute_memory.sh) ; profil
+risedev `alter-giant-epoch` dans
+[risedev-profiles.yml](../../scripts/selective_barriers/risedev-profiles.yml) ; étape
+`ci_validate.sh alter-giant-epoch`, job « Giant switch epoch under constrained memory » de la
+validation.
+
+- **Mémoire.** Un seul nœud de calcul, `total-memory-bytes` = 1 Gio : 512 Mio réservés, le reste
+  partagé par les caches du stockage, le shared buffer et les caches du streaming. Le gestionnaire
+  de mémoire vise 715 Mio alloués (seuil agressif 643 Mio). Aucun autre réglage : c'est la
+  configuration qu'un petit déploiement obtient par défaut.
+- **Données.** Une table de `GIANT_EPOCH_ROWS` lignes (6 millions en local) de 256 octets de
+  remplissage. La MV `select k, a, pad from ge_t where k % 10 <> 0` devient
+  `select k, a + 1 as a, pad from ge_t where k % 10 <> 1` : 80 % des lignes mises à jour (une
+  suppression et une insertion chacune), 10 % supprimées, 10 % insérées, soit 10,8 millions de
+  lignes de différentiel, environ 3,1 Gio en mémoire : trois fois le budget total, six fois la
+  part non réservée. En aval, dans d'autres jobs : un agrégat (900 groupes), une jointure avec une
+  table de 1 000 lignes, et un sink fichier (`fs`, JSON) découplé, que la bascule retient jusqu'au
+  commit.
+- **Ce qui est vérifié.** Le nœud de calcul garde son pid, aucun événement de reprise n'apparaît
+  dans `rw_event_logs`, les acteurs des trois jobs en aval sont ceux d'avant l'`ALTER`. Le pic de
+  mémoire résidente du nœud, remis à zéro juste avant l'`ALTER` (`clear_refs`), reste sous
+  `GIANT_EPOCH_MAX_RSS_MB` (2 560 Mio par défaut, binaire debug). Chaque MV est comparée à sa
+  requête recalculée en batch depuis les tables (nombre de lignes, sommes de chaque colonne,
+  produit `k * a`, remplissage vérifié ligne à ligne) ; l'agrégat groupe par groupe. Le sink a
+  livré exactement, comme ensemble, les lignes de l'ancienne définition puis celles de la nouvelle.
+  Puis de nouvelles écritures passent par la nouvelle définition.
+- **Résultat local (2026-12-18, build debug, machine partagée).** Vert. `ALTER` en 6 423 s :
+  ombre en 23 minutes, époque de bascule `B` → `B+1` en 84 minutes. Mémoire résidente du nœud :
+  536 Mio avant, pic de 1 888 Mio pendant l'`ALTER`, entre 1,65 et 1,80 Gio tout au long de
+  l'époque de bascule sans croissance. La mémoire allouée (jemalloc) reste entre 670 et 840 Mio
+  pendant toute l'époque ; les caches du streaming sont vides dès le début (le gestionnaire de
+  mémoire signale qu'il n'a plus rien à évincer). L'uploader de Hummock a écrit l'époque non
+  scellée en SST au fil de l'eau (44 débordements). Le stockage objet local atteint 14 Go. Le
+  binaire est celui de `f31b417508`, même code Rust que la branche.
+- **Aucun opérateur ne garde l'époque en mémoire.** Sur ce chemin (réconciliation,
+  Materialize, HashAgg, HashJoin, log store kv avec lecteur retenu, sink fichier), rien
+  n'accumule l'époque. Le sink fichier ferme un fichier toutes les 10 240 lignes, même au milieu
+  d'une époque.
+- **Défaut trouvé en CI : interblocage du shared buffer (upstream).** Premier passage en CI
+  (run 50240236906, 2,5 millions de lignes) : une minute après le début de l'époque de bascule,
+  tous les écrivains sont bloqués sur la mémoire du shared buffer (« blocked at requiring
+  memory », usage 64 Mio pour 61 Mio de capacité), l'uploader ne déborde plus rien, le nœud est
+  inactif, mémoire plate à 950 Mio ; le test s'arrête au bout des 90 minutes d'inactivité. Cause :
+  une instance locale de Hummock garde ses imms dans sa read version (`pending_imms`) jusqu'à
+  4 Mio, jusqu'au scellement de l'époque ou jusqu'à une attente de mémoire. Leur mémoire est
+  comptée par le limiteur mais invisible pour le spiller : une douzaine d'instances sous 4 Mio
+  remplissent 61 Mio, chacune attendrait d'avoir sa mémoire pour transmettre les siennes, et le
+  scellement qui les transmettrait toutes attend la barrière des acteurs bloqués. Le passage local
+  à 6 millions de lignes y a échappé par le hasard de l'ordonnancement. Une époque courte le
+  masque ; une grosse écriture dans une seule époque (bascule, gros `UPDATE`) le déclenche hors
+  de toute bascule. Code d'upstream (#22342, #24555), identique sur `main`.
+  **Correctif** : sur `BufferMayFlush`, le gestionnaire d'événements transmet à l'uploader les
+  imms en attente de toutes les instances initialisées et non répliquées avant de décider d'un
+  débordement (`forward_pending_imms`, nouvel événement `PendingImmToUploader`, ordre préservé
+  sous le verrou de la read version). Rien ne change tant que le shared buffer a de la place.
+  Test unitaire `test_buffer_may_flush_forwards_pending_imms` ; fiche
+  [shared-buffer-pending-imms-deadlock.md](corrections/shared-buffer-pending-imms-deadlock.md).
+- **En CI.** 2,5 millions de lignes (différentiel d'environ 1,3 Gio), sur son propre runner. Le
+  fichier reste longtemps sans sortie : l'étape porte la limite d'inactivité à 90 minutes. Avec
+  le correctif (run 50303456596, tous les jobs verts) : `ALTER` en 1 922 s, mémoire résidente du
+  nœud de calcul 543 Mio avant, pic de 1 354 Mio ; 42 attentes de mémoire du shared buffer, toutes
+  servies.
+- **Test unitaire de Hummock instable, hors correctif.**
+  `test_clear_one_table_preserves_other_table_uploads` reste parfois bloqué quand tout le module
+  `hummock::event_handler` tourne en parallèle (6 fois sur 20 sur la base sans le correctif, 4 sur
+  20 avec ; jamais seul, 0 sur 40). Test d'upstream, cause non cherchée.
+- **Points ouverts.**
+  - L'époque de bascule est longue : environ 2 100 lignes de différentiel par seconde en debug sur
+    ce petit nœud, caches vides, chaque mise à jour de la jointure et de l'agrégat lisant le
+    stockage. Rien n'est committé dans la base pendant ce temps (section 7.3). Non mesuré en
+    release.
+  - Seuls l'agrégat, la jointure et le sink fichier sont éprouvés en aval. Les autres opérateurs
+    acceptés en aval (TopN, OverWindow, dedup, index…) reposent sur l'audit (14.5), pas sur ce
+    test.
+
+##### Annulation déterministe dans views_more.slt (2026-12-18)
+
+Même branche ; [views_more.slt](../../e2e_test/streaming/alter_in_place/views_more.slt), cas
+« Ctrl-C pendant la construction de la seconde ombre ».
+
+- **Échec observé.** Sur un runner chargé, le Ctrl-C a été envoyé (« Cancel request sent ») mais
+  l'`ALTER VIEW` a réussi. Dans les journaux : la demande arrive au frontend 0,4 s après le début
+  de la seconde ombre, le meta ne journalise aucune annulation, l'ombre finit 2 s plus tard.
+- **La vraie course.** Le commentaire du test supposait que l'ombre de `vm_c2` lit la grande
+  table `vm_cb`, freinée par `backfill_rate_limit = 20`. Ce n'est pas le cas : la jointure est
+  gardée et la coupe est en dessous, l'ombre ne lit que `vm_cs` (40 lignes) et dure environ 2 s.
+  Et une annulation est sans retour : psql n'attend pas son issue, et le frontend lance l'appel
+  d'annulation d'un job en création sans en regarder le résultat (`abort_jobs`). Une demande qui
+  arrive au meta dans une transition du job est perdue en silence ; avec une fenêtre de 2 s, la
+  charge suffit.
+- **Correctif du test.** Limite à 1 ligne par seconde et par acteur (chaque ombre dure une dizaine
+  de secondes), et Ctrl-C renvoyé toutes les 2 s jusqu'à la sortie de psql. Ce qui est vérifié ne
+  change pas : l'`ALTER` échoue par l'annulation, aucune ombre ne reste, rien n'a changé.
+- **Point ouvert.** Le résultat perdu d'une annulation n'est signalé nulle part (comportement
+  d'upstream pour tout `CREATE` annulé).
+
 ##### Ombres et autres créations planifiées avant le commit (2026-12-18)
 
 Branche de travail `work/alter-view-in-place-bound-shadows`. Code :
@@ -3600,4 +3701,4 @@ Ce que ces points sont devenus au 2026-12-16 :
 | 1 et 2. Alignement et fusion | Réglés dans le commit qui fusionne OwlyWave 1.0.1 (section 14.1). |
 | 3. Activation pendant la bascule | Non fait. La bascule n'active pas le débordement : les sinks qui réordonnent l'époque sont refusés en aval. |
 | 4. Entrées upsert, jointure temporelle, changelog, backfills | Refusés par la bascule. Aucune correction. |
-| 5. Test d'époque géante | **À faire.** Une vraie époque de bascule existe depuis le lot 3. |
+| 5. Test d'époque géante | **Fait le 2026-12-18** (14.3.3, « Époque géante sous mémoire contrainte »). |

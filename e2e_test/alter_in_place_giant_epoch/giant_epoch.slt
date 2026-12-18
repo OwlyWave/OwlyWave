@@ -1,0 +1,247 @@
+# A giant switch epoch of an in-place alteration (`alter_in_place`,
+# docs/fork/alter-view-in-place.md, sections 7.3 and 14.5) on a compute node whose memory budget
+# is several times smaller than the diff published in that epoch.
+#
+# The reconcile executor emits the whole projected diff between the stored copy and the staging
+# of the shadow between the barriers B and B+1. Here the alteration changes the value of most rows
+# of a materialized view of a few million wide rows: about 80 % of the rows are updated (a delete
+# and an insert each), 10 % deleted, 10 % inserted. Downstream of it, in other jobs: an aggregate,
+# a join with a small table, and a decoupled file sink (its log store reader holds the switch
+# epoch until it is committed). The switch-over must finish:
+#
+# - without a restart of the compute node and without a recovery: same pid, no recovery event,
+#   and the actors of the downstream jobs are those from before the alteration;
+# - with a peak resident set size of the compute node, measured from just before the alteration,
+#   below GIANT_EPOCH_MAX_RSS_MB (MiB);
+# - with the results of the new definition: each materialized view is compared with the same
+#   query computed in batch from the tables (counts and sums over every column), the file sink
+#   with the rows it must have delivered.
+#
+# Needs the risedev profile `alter-giant-epoch` (compute node with --total-memory-bytes
+# 1073741824) and runs on its own: `scripts/selective_barriers/ci_validate.sh alter-giant-epoch`.
+# The number of rows is GIANT_EPOCH_ROWS (default 6000000: a diff of about 3 GiB in memory).
+# Uses /tmp/rw_giant_epoch_* files: the file sink writes into /tmp/rw_giant_epoch_sink.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+system ok
+e2e_test/alter_in_place_giant_epoch/compute_memory.sh check 1073741824
+
+system ok
+rm -rf /tmp/rw_giant_epoch_sink /tmp/rw_giant_epoch_*.txt && mkdir -p /tmp/rw_giant_epoch_sink
+
+# `pad` (256 bytes, derived from `k`) makes the rows wide; `a` is a scrambled function of `k`.
+statement ok
+create table ge_t (k bigint primary key, a int, pad varchar);
+
+system ok
+n=${GIANT_EPOCH_ROWS:-6000000}; step=500000; for ((lo = 1; lo <= n; lo += step)); do hi=$((lo + step - 1)); ((hi > n)) && hi=$n; psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -X -q -v ON_ERROR_STOP=1 -c "insert into ge_t select x, ((x * 7919) % 1000003)::int, repeat(md5(x::varchar), 8) from generate_series($lo::bigint, $hi::bigint) t(x)" || exit 1; done
+
+statement ok
+flush;
+
+statement ok
+create table ge_dim (g int primary key, name varchar);
+
+statement ok
+insert into ge_dim select x, 'group ' || x::varchar from generate_series(0, 999) t(x);
+
+statement ok
+create materialized view ge_mv as select k, a, pad from ge_t where k % 10 <> 0;
+
+statement ok
+create materialized view ge_agg as
+select k % 1000 as g, count(*) as n, sum(a) as sa, sum(length(pad)) as sl from ge_mv group by k % 1000;
+
+statement ok
+create materialized view ge_join as
+select m.k, m.a, d.name from ge_mv m join ge_dim d on (m.k % 1000)::int = d.g;
+
+statement ok
+set sink_decouple = true;
+
+statement ok
+create sink ge_sink as select k, a from ge_mv with (
+  connector = 'fs',
+  fs.path = '/tmp/rw_giant_epoch_sink',
+  type = 'upsert'
+) format plain encode json(force_append_only = 'true');
+
+statement ok
+set sink_decouple = default;
+
+# The rows the sink must deliver, computed in batch from the table: those of the old definition,
+# then, after the alteration, the inserted side of the diff, that is the rows of the new
+# definition (disjoint from the old ones: `a` changes on every kept row).
+statement ok
+create table ge_expected (name varchar primary key, n bigint, s bigint);
+
+statement ok
+insert into ge_expected
+select 'old', count(*), sum(a) from ge_t where k % 10 <> 0
+union all select 'new', count(*), sum(a + 1) from ge_t where k % 10 <> 1;
+
+# The state before the alteration: actors of the downstream jobs, recovery events, memory.
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -X -q -At -v ON_ERROR_STOP=1 -c "select string_agg(a.actor_id::varchar, ',' order by a.actor_id) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_relations where name in ('ge_agg', 'ge_join', 'ge_sink'))" > /tmp/rw_giant_epoch_actors_before.txt && test -s /tmp/rw_giant_epoch_actors_before.txt
+
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -X -q -At -v ON_ERROR_STOP=1 -c "select count(*) from rw_event_logs where event_type ilike '%recovery%'" > /tmp/rw_giant_epoch_recoveries_before.txt
+
+# The sink delivered the rows of the old definition (at least once: compared as a set).
+system ok
+for i in $(seq 1 600); do got=$(find /tmp/rw_giant_epoch_sink -name '*.json' -exec cat {} + | LC_ALL=C sort -u -S 256M | awk '{n++; if (match($0, /"a":-?[0-9]+/)) s += substr($0, RSTART + 4, RLENGTH - 4)} END {printf "%.0f %.0f", n, s}'); exp=$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -X -q -At -v ON_ERROR_STOP=1 -c "select n || ' ' || s from ge_expected where name = 'old'"); [ "$got" = "$exp" ] && exit 0; sleep 1; done; echo "sink delivered (rows, sum of a) = ($got), expected ($exp)" >&2; exit 1
+
+system ok
+e2e_test/alter_in_place_giant_epoch/compute_memory.sh reset > /tmp/rw_giant_epoch_rss_before.txt
+
+######## The alteration: `a` + 1 on the rows kept, and the filter moved from `k % 10 = 0` to
+######## `k % 10 = 1`.
+
+statement ok
+set alter_in_place = true;
+
+system ok
+date +%s > /tmp/rw_giant_epoch_alter_start.txt
+
+statement ok
+alter materialized view ge_mv as select k, a + 1 as a, pad from ge_t where k % 10 <> 1;
+
+system ok
+echo "alteration: $(($(date +%s) - $(cat /tmp/rw_giant_epoch_alter_start.txt))) s, resident set size of the compute node before: $(cat /tmp/rw_giant_epoch_rss_before.txt) MiB, peak during: $(e2e_test/alter_in_place_giant_epoch/compute_memory.sh peak) MiB" | tee /tmp/rw_giant_epoch_report.txt >&2
+
+statement ok
+set alter_in_place = false;
+
+query TT
+show create materialized view ge_mv;
+----
+public.ge_mv CREATE MATERIALIZED VIEW ge_mv AS SELECT k, a + 1 AS a, pad FROM ge_t WHERE k % 10 <> 1
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# No restart and no recovery; the downstream jobs kept their actors.
+system ok
+e2e_test/alter_in_place_giant_epoch/compute_memory.sh pid > /dev/null
+
+system ok
+now=$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -X -q -At -v ON_ERROR_STOP=1 -c "select count(*) from rw_event_logs where event_type ilike '%recovery%'"); [ "$now" = "$(cat /tmp/rw_giant_epoch_recoveries_before.txt)" ] || { echo "recovery events: $(cat /tmp/rw_giant_epoch_recoveries_before.txt) before the alteration, $now after" >&2; exit 1; }
+
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -X -q -At -v ON_ERROR_STOP=1 -c "select string_agg(a.actor_id::varchar, ',' order by a.actor_id) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_relations where name in ('ge_agg', 'ge_join', 'ge_sink'))" | cmp - /tmp/rw_giant_epoch_actors_before.txt
+
+system ok
+e2e_test/alter_in_place_giant_epoch/compute_memory.sh assert-peak ${GIANT_EPOCH_MAX_RSS_MB:-2560}
+
+######## Results: each materialized view against its query computed in batch from the tables.
+
+query I
+select count(*) from (
+  (select count(*) as n, sum(k) as sk, sum(a) as sa, sum(k::numeric * a) as ska, sum(length(pad)) as sl,
+     count(*) filter (where pad <> repeat(md5(k::varchar), 8)) as bad from ge_mv
+   except
+   select count(*), sum(k), sum(a + 1), sum(k::numeric * (a + 1)), sum(length(pad)), 0::bigint from ge_t where k % 10 <> 1)
+  union all
+  (select count(*), sum(k), sum(a + 1), sum(k::numeric * (a + 1)), sum(length(pad)), 0::bigint from ge_t where k % 10 <> 1
+   except
+   select count(*) as n, sum(k) as sk, sum(a) as sa, sum(k::numeric * a) as ska, sum(length(pad)) as sl,
+     count(*) filter (where pad <> repeat(md5(k::varchar), 8)) as bad from ge_mv)
+) x;
+----
+0
+
+query I
+select count(*) from ge_agg x
+  full join (select k % 1000 as g, count(*) as n, sum(a + 1) as sa, sum(length(pad)) as sl
+             from ge_t where k % 10 <> 1 group by k % 1000) y
+  on x.g = y.g and x.n = y.n and x.sa = y.sa and x.sl = y.sl
+where x.g is null or y.g is null;
+----
+0
+
+query I
+select count(*) from ge_agg;
+----
+900
+
+query I
+select count(*) from (
+  (select count(*) as n, sum(k) as sk, sum(a) as sa, sum(k::numeric * a) as ska, sum(length(name)) as sl from ge_join
+   except
+   select count(*), sum(t.k), sum(t.a + 1), sum(t.k::numeric * (t.a + 1)), sum(length(d.name))
+   from ge_t t join ge_dim d on (t.k % 1000)::int = d.g where t.k % 10 <> 1)
+  union all
+  (select count(*), sum(t.k), sum(t.a + 1), sum(t.k::numeric * (t.a + 1)), sum(length(d.name))
+   from ge_t t join ge_dim d on (t.k % 1000)::int = d.g where t.k % 10 <> 1
+   except
+   select count(*) as n, sum(k) as sk, sum(a) as sa, sum(k::numeric * a) as ska, sum(length(name)) as sl from ge_join)
+) x;
+----
+0
+
+# The sink delivered, after the commit of the switch epoch, the inserted side of the diff: the
+# delivered rows are those of the old definition plus those of the new one.
+system ok
+for i in $(seq 1 1800); do got=$(find /tmp/rw_giant_epoch_sink -name '*.json' -exec cat {} + | LC_ALL=C sort -u -S 256M | awk '{n++; if (match($0, /"a":-?[0-9]+/)) s += substr($0, RSTART + 4, RLENGTH - 4)} END {printf "%.0f %.0f", n, s}'); exp=$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -X -q -At -v ON_ERROR_STOP=1 -c "select sum(n) || ' ' || sum(s) from ge_expected"); [ "$got" = "$exp" ] && exit 0; sleep 2; done; echo "sink delivered (rows, sum of a) = ($got), expected ($exp)" >&2; exit 1
+
+######## New writes after the switch-over flow through the new definition.
+
+statement ok
+update ge_t set a = a + 5 where k <= 1000;
+
+statement ok
+delete from ge_t where k > 1000 and k <= 2000;
+
+statement ok
+insert into ge_t select x, x::int, repeat(md5(x::varchar), 8) from generate_series(-999::bigint, 0::bigint) t(x);
+
+query I
+select count(*) from ge_agg x
+  full join (select k % 1000 as g, count(*) as n, sum(a + 1) as sa, sum(length(pad)) as sl
+             from ge_t where k % 10 <> 1 group by k % 1000) y
+  on x.g = y.g and x.n = y.n and x.sa = y.sa and x.sl = y.sl
+where x.g is null or y.g is null;
+----
+0
+
+query I
+select count(*) from (
+  (select count(*) as n, sum(k) as sk, sum(a) as sa, sum(length(name)) as sl from ge_join
+   except
+   select count(*), sum(t.k), sum(t.a + 1), sum(length(d.name))
+   from ge_t t join ge_dim d on (t.k % 1000)::int = d.g where t.k % 10 <> 1)
+  union all
+  (select count(*), sum(t.k), sum(t.a + 1), sum(length(d.name))
+   from ge_t t join ge_dim d on (t.k % 1000)::int = d.g where t.k % 10 <> 1
+   except
+   select count(*) as n, sum(k) as sk, sum(a) as sa, sum(length(name)) as sl from ge_join)
+) x;
+----
+0
+
+statement ok
+drop sink ge_sink;
+
+statement ok
+drop materialized view ge_join;
+
+statement ok
+drop materialized view ge_agg;
+
+statement ok
+drop materialized view ge_mv;
+
+statement ok
+drop table ge_expected;
+
+statement ok
+drop table ge_dim;
+
+statement ok
+drop table ge_t;
+
+system ok
+rm -rf /tmp/rw_giant_epoch_sink
