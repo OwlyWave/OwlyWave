@@ -42,6 +42,7 @@ use risingwave_common::util::alter_plan_diff::{AlterPlanDiff, PlanGraph};
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_meta_model::{JobStatus, ObjectId};
 use risingwave_pb::catalog::{PbTable, PbView};
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::stream_plan::StreamFragmentGraph as StreamFragmentGraphProto;
 use thiserror_ext::AsReport;
 
@@ -65,6 +66,9 @@ pub struct AlterViewInPlaceJob {
     /// `None` when its plan does not change.
     pub shadow_job_id: Option<JobId>,
     pub dependencies: HashSet<ObjectId>,
+    /// What the planning of its new plan bound, the altered view recorded with its definition
+    /// in place (see `PbBoundCatalogSnapshot`).
+    pub bound_catalog: Option<PbBoundCatalogSnapshot>,
 }
 
 impl DdlController {
@@ -77,6 +81,7 @@ impl DdlController {
         view_dependencies: HashSet<ObjectId>,
         jobs: Vec<AlterViewInPlaceJob>,
         test_failure: String,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         let test_failure = TestFailure::parse(&test_failure)?;
         let catalog = &self.metadata_manager.catalog_controller;
@@ -156,6 +161,28 @@ impl DdlController {
             return Err(refused(
                 "the new query changes the columns of a view that other objects read",
             ));
+        }
+        // The new query of the view and the new plan of every materialized view were planned
+        // against the catalog of the frontend: refused if what they bound changed since, such as
+        // another view that a materialized view reads, altered by another session. The shadows
+        // were checked at their creation; this also covers the materialized views without a
+        // shadow (unchanged plan) and what changed while the shadows were built. The view itself
+        // is recorded with its definition in place, which it keeps until the catalog commit, and
+        // the lock held until then keeps the check true (see `check_alteration_bound_catalogs`).
+        {
+            let mut plans = vec![(
+                view.name.as_str(),
+                &view_dependencies,
+                bound_catalog.as_ref(),
+            )];
+            plans.extend(jobs.iter().map(|job| {
+                (
+                    job.table.name.as_str(),
+                    &job.dependencies,
+                    job.bound_catalog.as_ref(),
+                )
+            }));
+            catalog.check_alteration_bound_catalogs(&plans).await?;
         }
 
         // Plan every materialized view, on the fragments in place.

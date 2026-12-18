@@ -49,7 +49,7 @@ use risingwave_common::catalog::{ColumnId, CreateType, ObjectId, TableId, USER_C
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_pb::catalog::PbCreateType;
-use risingwave_pb::ddl_service::streaming_job_resource_type;
+use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, streaming_job_resource_type};
 use risingwave_pb::stream_plan::PbStreamFragmentGraph;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
@@ -57,7 +57,10 @@ use risingwave_sqlparser::parser::Parser;
 
 use super::alter_mv_in_place::{SHADOW_NAME_SUFFIX, find_shadow, not_supported, shadow_name};
 use super::create_index::gen_create_index_plan;
-use super::util::{LongRunningNotificationAction, execute_with_long_running_notification};
+use super::util::{
+    LongRunningNotificationAction, delay_alteration_after_planning_for_test,
+    execute_with_long_running_notification,
+};
 use super::{HandlerArgs, RwPgResponse, create_mv};
 use crate::TableCatalog;
 use crate::binder::Binder;
@@ -579,7 +582,8 @@ fn plan_index_shadow(
 }
 
 /// Plans the new definition of `original` as a new materialized view named `shadow`, with the
-/// columns, options and emit mode of the original definition and its column ids.
+/// columns, options and emit mode of the original definition and its column ids. Also returns
+/// what its binding read of the catalog (see `PbBoundCatalogSnapshot`).
 fn plan_view_shadow(
     session: &Arc<SessionImpl>,
     original: &TableCatalog,
@@ -591,6 +595,7 @@ fn plan_view_shadow(
     PbStreamFragmentGraph,
     HashSet<ObjectId>,
     streaming_job_resource_type::ResourceType,
+    PbBoundCatalogSnapshot,
 )> {
     let shadow = shadow_name(&original.name);
     let Statement::CreateView {
@@ -644,7 +649,13 @@ fn plan_view_shadow(
     }
     align_column_ids(original, &mut table, &mut graph);
     table.create_type = CreateType::Foreground;
-    Ok((table, graph, dependencies, resource_type))
+    Ok((
+        table,
+        graph,
+        dependencies,
+        resource_type,
+        binder.bound_catalog_snapshot(),
+    ))
 }
 
 /// The name and the query of the definition of the materialized view `view`.
@@ -745,7 +756,7 @@ pub(super) async fn handle_alter_mv_by_replacement(
             &view.query,
         );
         drop(guard);
-        let (table, _graph, dependencies, _) = match planned {
+        let (table, _graph, dependencies, _, _) = match planned {
             Ok(planned) => planned,
             Err(e) if position == 0 => return Err(e),
             Err(e) => {
@@ -825,6 +836,7 @@ pub(super) async fn handle_alter_mv_by_replacement(
     // Built in the order of `to_replace`; on failure, the shadows built are dropped by the meta
     // service, under the lock of the replacements.
     let mut built: Vec<(Arc<TableCatalog>, ObjectId)> = vec![];
+    delay_alteration_after_planning_for_test(&session).await?;
     let result = build_and_replace(&session, &to_replace, &mut built).await;
     let catalog_writer = session.catalog_writer()?;
     match result {
@@ -914,6 +926,7 @@ async fn create_shadow_view(
     graph: PbStreamFragmentGraph,
     dependencies: HashSet<ObjectId>,
     resource_type: streaming_job_resource_type::ResourceType,
+    bound_catalog: PbBoundCatalogSnapshot,
 ) -> Result<Arc<TableCatalog>> {
     let shadow = shadow_name(&original.name);
     {
@@ -935,8 +948,9 @@ async fn create_shadow_view(
                 resource_type,
                 false,
                 None,
-                // Fork: the bound catalog of a shadow is not checked (open point of the design doc).
-                None,
+                // Refused if what its planning bound changed since (a view altered in place, a
+                // relation replaced).
+                Some(bound_catalog),
             ),
             session,
             "ALTER MATERIALIZED VIEW (replacement, new view)",
@@ -971,7 +985,7 @@ async fn build_and_replace(
             &view.query,
         );
         drop(guard);
-        let (table, graph, mut dependencies, resource_type) = planned?;
+        let (table, graph, mut dependencies, resource_type, bound_catalog) = planned?;
         // Its dependency on the view in place is the DDL lock of the alteration.
         dependencies.insert(view.original.id.as_object_id());
         let shadow = create_shadow_view(
@@ -981,10 +995,16 @@ async fn build_and_replace(
             graph,
             dependencies,
             resource_type,
+            bound_catalog.clone(),
         )
         .await?;
         built.push((view.original.clone(), shadow.id.as_object_id()));
-        replacements.push((view.original.id.as_object_id(), shadow.id.as_object_id()));
+        // Checked again by the replacement, for what changed while the shadows were built.
+        replacements.push((
+            view.original.id.as_object_id(),
+            shadow.id.as_object_id(),
+            Some(bound_catalog),
+        ));
         shadows.insert(view.original.id, shadow);
     }
 
@@ -1035,7 +1055,7 @@ async fn build_and_replace(
                         ))
                     })?
             };
-            replacements.push((index.id.as_object_id(), new_index.id.as_object_id()));
+            replacements.push((index.id.as_object_id(), new_index.id.as_object_id(), None));
         }
     }
 

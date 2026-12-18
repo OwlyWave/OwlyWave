@@ -19,6 +19,7 @@ use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::{ConflictBehavior, FunctionId, SecretId};
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::ObjectId;
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::stream_plan::PbStreamFragmentGraph as StreamFragmentGraph;
 use risingwave_sqlparser::ast::{EmitMode, Ident, ObjectName, Query, Statement};
 
@@ -77,21 +78,27 @@ pub async fn handle_alter_mv(
         session.as_ref(),
         &original_catalog,
     )?;
-    let (table, graph, _dependencies) =
+    let (table, graph, _dependencies, _bound_catalog) =
         gen_alter_mv_plan(handler_args, name, new_query, &original_catalog)?;
     replace_mv_after_check(session, table, graph, original_catalog).await
 }
 
 /// Plans the new definition of a materialized view for `ALTER MATERIALIZED VIEW ... AS`:
 /// returns the new table catalog, with the id and vnode count of the original one, the new
-/// fragment graph and the objects the new definition depends on. The columns, options and emit
-/// mode of the original definition are kept.
+/// fragment graph and the objects the new definition depends on, and (fork) what its binding
+/// read of the catalog (see `PbBoundCatalogSnapshot`). The columns, options and emit mode of the
+/// original definition are kept.
 pub(super) fn gen_alter_mv_plan(
     handler_args: HandlerArgs,
     name: ObjectName,
     new_query: Box<Query>,
     original_catalog: &TableCatalog,
-) -> Result<(TableCatalog, StreamFragmentGraph, HashSet<ObjectId>)> {
+) -> Result<(
+    TableCatalog,
+    StreamFragmentGraph,
+    HashSet<ObjectId>,
+    PbBoundCatalogSnapshot,
+)> {
     let session = handler_args.session;
 
     // Retrieve the original MV definition and parse it to AST
@@ -127,18 +134,19 @@ pub(super) fn gen_alter_mv_plan(
     };
     let handler_args = HandlerArgs::new(session, &new_definition, Arc::from(""))?;
 
-    let (dependent_relations, dependent_udfs, dependent_secrets, bound_query) = {
+    let (dependent_relations, dependent_udfs, dependent_secrets, bound_catalog, bound_query) = {
         let mut binder = Binder::new_for_stream(handler_args.session.as_ref());
         let bound_query = binder.bind_query(&new_query)?;
         (
             binder.included_relations().clone(),
             binder.included_udfs().clone(),
             binder.included_secrets().clone(),
+            binder.bound_catalog_snapshot(),
             bound_query,
         )
     };
 
-    gen_alter_mv_bound(
+    let (table, graph, dependencies) = gen_alter_mv_bound(
         handler_args,
         name,
         bound_query,
@@ -148,7 +156,8 @@ pub(super) fn gen_alter_mv_plan(
         columns,
         emit_mode,
         original_catalog,
-    )
+    )?;
+    Ok((table, graph, dependencies, bound_catalog))
 }
 
 fn gen_alter_mv_bound(
