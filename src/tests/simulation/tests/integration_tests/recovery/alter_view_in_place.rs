@@ -19,6 +19,11 @@
 //! definition as the phase requires, all the materialized views (and the one downstream of one
 //! of them) equal fresh ones of the definition in force, nothing is left over, and a further
 //! `ALTER VIEW` works.
+//!
+//! A second shape puts an index on each materialized view that reads `v`. The views keep their
+//! identifiers (no shadow of an index): each index absorbs the diff of its view at the switch
+//! barrier like a materialized view downstream, and must equal the fresh view after a rollback
+//! or a roll forward.
 
 use anyhow::{Result, anyhow, bail};
 use risingwave_simulation::cluster::{Cluster, Session};
@@ -60,6 +65,10 @@ const READERS: [(&str, &str, &[&str]); 3] = [
     ),
 ];
 
+/// The indexes of the shape with indexes: name, indexed view, indexed column. The comparison
+/// uses the columns of the view (all included by default).
+const INDEXES: [(&str, &str, &str); 2] = [("v1_idx", "v1", "b2"), ("v2_idx", "v2", "s2")];
+
 /// The relation `v1_total` reads.
 fn reader_input(name: &str, view: &str, prefix: &str) -> String {
     if name == "v1_total" {
@@ -81,7 +90,7 @@ fn expected(phase: Phase, crash: Crash) -> Option<Outcome> {
     }
 }
 
-async fn setup(session: &mut Session, def: Def, writer: &mut Writer) -> Result<()> {
+async fn setup(session: &mut Session, def: Def, writer: &mut Writer, indexes: bool) -> Result<()> {
     session.run("CREATE TABLE t (k INT, a INT)").await?;
     session.run("CREATE TABLE u (k INT, b INT)").await?;
     writer.write(session, 400).await?;
@@ -96,7 +105,44 @@ async fn setup(session: &mut Session, def: Def, writer: &mut Writer) -> Result<(
             ))
             .await?;
     }
+    if indexes {
+        for (name, view, column) in INDEXES {
+            session
+                .run(format!("CREATE INDEX {name} ON {view}({column})"))
+                .await?;
+        }
+    }
     Ok(())
+}
+
+/// The identifiers of the readers and of the indexes, if `indexes`: an in-place switch-over
+/// changes none of them.
+async fn ids(session: &mut Session, indexes: bool) -> Result<Vec<String>> {
+    let mut ids = vec![];
+    for (name, ..) in READERS {
+        ids.push(
+            session
+                .run(format!(
+                    "SELECT id FROM rw_catalog.rw_materialized_views WHERE name = '{name}'"
+                ))
+                .await?,
+        );
+    }
+    if indexes {
+        for (name, ..) in INDEXES {
+            ids.push(
+                session
+                    .run(format!(
+                        "SELECT id FROM rw_catalog.rw_indexes WHERE name = '{name}'"
+                    ))
+                    .await?,
+            );
+        }
+    }
+    if ids.iter().any(|id| id.trim().is_empty()) {
+        bail!("a reader or an index is missing: {ids:?}");
+    }
+    Ok(ids)
 }
 
 /// The definition of `v` in force, among `candidates`.
@@ -109,8 +155,14 @@ async fn current_def(session: &mut Session, candidates: &[Def]) -> Result<Def> {
         .ok_or_else(|| anyhow!("unexpected definition of v: {shown}"))
 }
 
-/// Every reader equals a fresh one created on the query `def`, before and after new writes.
-async fn check_contents(session: &mut Session, def: Def, writer: &mut Writer) -> Result<()> {
+/// Every reader (and index, if `indexes`, read directly as a table) equals a fresh one created
+/// on the query `def`, before and after new writes.
+async fn check_contents(
+    session: &mut Session,
+    def: Def,
+    writer: &mut Writer,
+    indexes: bool,
+) -> Result<()> {
     let fresh_view = format!("({}) AS fv", def.query());
     for (name, query, _) in READERS {
         session
@@ -133,6 +185,22 @@ async fn check_contents(session: &mut Session, def: Def, writer: &mut Writer) ->
                 bail!("{name} differs from a fresh view of {def:?} on {diff} rows (round {round})");
             }
         }
+        if indexes {
+            for (name, view, _) in INDEXES {
+                let cols = READERS
+                    .iter()
+                    .find(|(reader, ..)| *reader == view)
+                    .map(|(_, _, cols)| *cols)
+                    .unwrap();
+                let diff = diff_rows(session, name, &format!("r_{view}"), cols).await?;
+                if diff != 0 {
+                    bail!(
+                        "the index {name} differs from a fresh {view} of {def:?} on {diff} rows \
+                         (round {round})"
+                    );
+                }
+            }
+        }
     }
     for (name, _, _) in READERS.iter().rev() {
         session
@@ -144,11 +212,21 @@ async fn check_contents(session: &mut Session, def: Def, writer: &mut Writer) ->
 
 /// An `ALTER VIEW` of two materialized views interrupted at `phase`, then a further one.
 async fn view_switch(phase: Phase, crash: Crash) -> Result<()> {
+    view_switch_shape(phase, crash, false).await
+}
+
+/// The same, with an index on each materialized view that reads `v`.
+async fn view_switch_indexes(phase: Phase, crash: Crash) -> Result<()> {
+    view_switch_shape(phase, crash, true).await
+}
+
+async fn view_switch_shape(phase: Phase, crash: Crash, indexes: bool) -> Result<()> {
     let mut cluster = Cluster::start(cluster_config()).await?;
     let mut session = cluster.start_session();
     let mut writer = Writer { next: 1 };
     let base = Def { mul: 2, min_a: 100 };
-    setup(&mut session, base, &mut writer).await?;
+    setup(&mut session, base, &mut writer, indexes).await?;
+    let before = ids(&mut session, indexes).await?;
 
     let to = Def { mul: 2, min_a: 300 };
     let answer = interrupt(
@@ -172,7 +250,10 @@ async fn view_switch(phase: Phase, crash: Crash) -> Result<()> {
         bail!("{phase:?} with a crash of {crash:?}: {outcome:?}, expected {expected:?}");
     }
     check_answer(&answer, outcome)?;
-    check_contents(&mut session, def, &mut writer).await?;
+    if ids(&mut session, indexes).await? != before {
+        bail!("{phase:?} with a crash of {crash:?}: a reader or an index changed identifier");
+    }
+    check_contents(&mut session, def, &mut writer, indexes).await?;
 
     // A further alteration of the view still works, on the definition in force.
     let next = Def {
@@ -186,7 +267,10 @@ async fn view_switch(phase: Phase, crash: Crash) -> Result<()> {
         bail!("the alteration to {next:?} did not apply");
     }
     check_no_leftovers(&mut session).await?;
-    check_contents(&mut session, next, &mut writer).await
+    if ids(&mut session, indexes).await? != before {
+        bail!("further alteration: a reader or an index changed identifier");
+    }
+    check_contents(&mut session, next, &mut writer, indexes).await
 }
 
 macro_rules! crash_tests {
@@ -211,4 +295,8 @@ crash_tests! {
     test_alter_view_in_place_compute_crash_before_catalog_commit: view_switch(BeforeCatalogCommit, Compute);
     test_alter_view_in_place_meta_crash_after_catalog_commit: view_switch(AfterCatalogCommit, Meta);
     test_alter_view_in_place_compute_crash_after_catalog_commit: view_switch(AfterCatalogCommit, Compute);
+    test_alter_view_in_place_indexes_meta_crash_before_switch: view_switch_indexes(BeforeSwitch, Meta);
+    test_alter_view_in_place_indexes_meta_crash_between_barriers: view_switch_indexes(BetweenBarriers, Meta);
+    test_alter_view_in_place_indexes_compute_crash_between_barriers: view_switch_indexes(BetweenBarriers, Compute);
+    test_alter_view_in_place_indexes_meta_crash_before_catalog_commit: view_switch_indexes(BeforeCatalogCommit, Meta);
 }

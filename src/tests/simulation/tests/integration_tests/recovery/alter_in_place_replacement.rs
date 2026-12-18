@@ -20,14 +20,17 @@
 //!   barrier `B + 1`, catalog commit), killed at each phase;
 //! - with a mix of rewired and rebuilt consumers;
 //! - without any rewired consumer (plain replacement: one catalog transaction, the descendance
-//!   rebuilt), killed before and after the catalog commit.
+//!   rebuilt), killed before and after the catalog commit;
+//! - with an index on the replaced view, on a rewired consumer and on a rebuilt one: the indexes
+//!   of the replaced and rebuilt views are rebuilt as shadows of their own, which the startup of
+//!   the meta service abandons together with the shadows of their views.
 //!
 //! After the recovery: the replacement is rolled back or forward as the phase requires and the
 //! statement agrees; the replaced view has its old identifier and definition, or a new identifier
 //! and the new definition; the rewired consumers keep their identifiers on a roll forward and
-//! nothing changes identifier on a rollback; every view equals a fresh copy of the chain,
-//! multiplicities included, before and after new writes; nothing is left over; and a further
-//! alteration works.
+//! nothing changes identifier on a rollback (an index follows its view); every view and index
+//! equals a fresh copy of the chain, multiplicities included, before and after new writes;
+//! nothing is left over; and a further alteration works.
 
 use anyhow::{Result, anyhow, bail};
 use risingwave_simulation::cluster::{Cluster, Session};
@@ -107,6 +110,34 @@ const CONSUMERS: [(&str, &str, &[&str]); 3] = [
     ),
 ];
 
+/// The indexes of the shape with indexes: name, indexed view, indexed column, and the columns
+/// compared (those of the view when the index was created, all included by default).
+const INDEXES: [(&str, &str, &str, &[&str]); 3] = [
+    // Rebuilt with `ma` on every roll forward.
+    ("ma_idx", "ma", "sa", &["k", "sa", "n", "mx"]),
+    // `mb` is rewired by `mi` and `mx_big`, rebuilt by `n_int`.
+    ("mb_idx", "mb", "sa", &["k", "sa", "n2"]),
+    // `mc` is rewired by `mi`, rebuilt by `mx_big` and `n_int`.
+    ("mc_idx", "mc", "mx", &["k", "mx", "n"]),
+];
+
+/// The relations whose identifiers are checked: the views, then the indexes if `indexes`.
+fn relations(indexes: bool) -> Vec<&'static str> {
+    let mut names = vec!["ma", "mb", "mc", "md"];
+    if indexes {
+        names.extend(INDEXES.iter().map(|(name, ..)| *name));
+    }
+    names
+}
+
+/// The view a relation of `relations` follows: itself, or the view an index is on.
+fn view_of(name: &str) -> &str {
+    INDEXES
+        .iter()
+        .find(|(index, ..)| *index == name)
+        .map_or(name, |(_, view, ..)| *view)
+}
+
 /// The relation a consumer reads, among views named with `prefix`.
 fn input(name: &str, prefix: &str) -> String {
     if name == "md" {
@@ -180,7 +211,7 @@ impl Writer {
     }
 }
 
-async fn setup(session: &mut Session, writer: &mut Writer) -> Result<()> {
+async fn setup(session: &mut Session, writer: &mut Writer, indexes: bool) -> Result<()> {
     session.run("CREATE TABLE t (k INT, a INT, b INT)").await?;
     writer.write(session, 600).await?;
     session
@@ -194,20 +225,34 @@ async fn setup(session: &mut Session, writer: &mut Writer) -> Result<()> {
             ))
             .await?;
     }
+    if indexes {
+        for (name, view, column, _) in INDEXES {
+            session
+                .run(format!("CREATE INDEX {name} ON {view}({column})"))
+                .await?;
+        }
+    }
     Ok(())
 }
 
-/// The identifiers of `ma` and of its consumers, in this order.
-async fn ids(session: &mut Session) -> Result<Vec<String>> {
+/// The identifiers of the relations of `relations(indexes)`, in this order.
+async fn ids(session: &mut Session, indexes: bool) -> Result<Vec<String>> {
     let mut ids = vec![];
-    for name in ["ma", "mb", "mc", "md"] {
-        ids.push(
-            session
-                .run(format!(
-                    "SELECT id FROM rw_catalog.rw_materialized_views WHERE name = '{name}'"
-                ))
-                .await?,
-        );
+    for name in relations(indexes) {
+        let catalog = if view_of(name) == name {
+            "rw_materialized_views"
+        } else {
+            "rw_indexes"
+        };
+        let id = session
+            .run(format!(
+                "SELECT id FROM rw_catalog.{catalog} WHERE name = '{name}'"
+            ))
+            .await?;
+        if id.trim().is_empty() {
+            bail!("{name} does not exist");
+        }
+        ids.push(id);
     }
     Ok(ids)
 }
@@ -227,8 +272,14 @@ async fn current_def(session: &mut Session, candidates: &[Def]) -> Result<Def> {
         .ok_or_else(|| anyhow!("unexpected columns of ma: {signature}"))
 }
 
-/// The chain holds what a chain freshly created with `def` gives, before and after new writes.
-async fn check_contents(session: &mut Session, def: Def, writer: &mut Writer) -> Result<()> {
+/// The chain (and its indexes, if `indexes`) holds what a chain freshly created with `def` gives,
+/// before and after new writes. An index is read directly, as a table.
+async fn check_contents(
+    session: &mut Session,
+    def: Def,
+    writer: &mut Writer,
+    indexes: bool,
+) -> Result<()> {
     session
         .run(format!("CREATE MATERIALIZED VIEW f_ma AS {}", def.query()))
         .await?;
@@ -258,6 +309,17 @@ async fn check_contents(session: &mut Session, def: Def, writer: &mut Writer) ->
                 );
             }
         }
+        if indexes {
+            for (name, view, _, cols) in INDEXES {
+                let diff = diff_rows(session, name, &format!("f_{view}"), cols).await?;
+                if diff != 0 {
+                    bail!(
+                        "the index {name} differs from a fresh {view} of {def:?} on {diff} rows \
+                         (round {round})"
+                    );
+                }
+            }
+        }
     }
     for name in ["md", "mc", "mb", "ma"] {
         session
@@ -277,6 +339,7 @@ async fn check_recovered(
     answer: &Result<String>,
     expected: Option<Outcome>,
     writer: &mut Writer,
+    indexes: bool,
 ) -> Result<Def> {
     check_no_leftovers(session).await?;
     let def = current_def(session, &[from, to]).await?;
@@ -291,11 +354,12 @@ async fn check_recovered(
         bail!("{outcome:?}, expected {expected:?}");
     }
     check_answer(answer, outcome)?;
-    let after = ids(session).await?;
-    for (i, name) in ["ma", "mb", "mc", "md"].into_iter().enumerate() {
+    let after = ids(session, indexes).await?;
+    for (i, name) in relations(indexes).into_iter().enumerate() {
+        let view = view_of(name);
         let changes = match outcome {
             Outcome::RolledBack => false,
-            Outcome::RolledForward => name == "ma" || rebuilt(to, name),
+            Outcome::RolledForward => view == "ma" || rebuilt(to, view),
         };
         if changes == (before[i] == after[i]) {
             bail!(
@@ -306,18 +370,25 @@ async fn check_recovered(
             );
         }
     }
-    check_contents(session, def, writer).await?;
+    check_contents(session, def, writer, indexes).await?;
     Ok(def)
 }
 
 /// A replacement from `BASE` to `to` interrupted at `phase`, then a further alteration that
-/// rewires every consumer (a column added or removed).
-async fn replacement(to: Def, phase: Phase, crash: Crash, expected: Option<Outcome>) -> Result<()> {
+/// rewires every consumer (a column added or removed). With `indexes`, the views carry the
+/// indexes of `INDEXES`.
+async fn replacement(
+    to: Def,
+    phase: Phase,
+    crash: Crash,
+    expected: Option<Outcome>,
+    indexes: bool,
+) -> Result<()> {
     let mut cluster = Cluster::start(cluster_config()).await?;
     let mut session = cluster.start_session();
     let mut writer = Writer { next: 1 };
-    setup(&mut session, &mut writer).await?;
-    let before = ids(&mut session).await?;
+    setup(&mut session, &mut writer, indexes).await?;
+    let before = ids(&mut session, indexes).await?;
 
     let answer = interrupt(
         &mut cluster,
@@ -335,12 +406,14 @@ async fn replacement(to: Def, phase: Phase, crash: Crash, expected: Option<Outco
         &answer,
         expected,
         &mut writer,
+        indexes,
     )
     .await
     .map_err(|e| anyhow!("{phase:?} with a crash of {crash:?}: {e}"))?;
 
-    // A further alteration still works: the consumers are rewired onto the new view.
-    let before = ids(&mut session).await?;
+    // A further alteration still works: the consumers are rewired onto the new view, and only
+    // `ma` and its index change identifiers.
+    let before = ids(&mut session, indexes).await?;
     let next = Def { mi: !def.mi, ..def };
     // The frontend may still be catching up with the catalog of the recovery.
     sleep(std::time::Duration::from_secs(2)).await;
@@ -350,18 +423,20 @@ async fn replacement(to: Def, phase: Phase, crash: Crash, expected: Option<Outco
     if current_def(&mut session, &[next]).await? != next {
         bail!("the alteration to {next:?} did not apply");
     }
-    let after = ids(&mut session).await?;
-    if before[0] == after[0] || before[1..] != after[1..] {
-        bail!("further alteration: identifiers {before:?} became {after:?}");
+    let after = ids(&mut session, indexes).await?;
+    for (i, name) in relations(indexes).into_iter().enumerate() {
+        if (view_of(name) == "ma") == (before[i] == after[i]) {
+            bail!("further alteration: identifiers {before:?} became {after:?}");
+        }
     }
     check_no_leftovers(&mut session).await?;
-    check_contents(&mut session, next, &mut writer).await
+    check_contents(&mut session, next, &mut writer, indexes).await
 }
 
 /// Every consumer rewired.
 async fn rewire(phase: Phase, crash: Crash) -> Result<()> {
     let to = Def { mi: true, ..BASE };
-    replacement(to, phase, crash, expected(phase, crash)).await
+    replacement(to, phase, crash, expected(phase, crash), false).await
 }
 
 /// `mb` rewired, `mc` rebuilt.
@@ -370,7 +445,17 @@ async fn mixed(phase: Phase, crash: Crash) -> Result<()> {
         mx_big: true,
         ..BASE
     };
-    replacement(to, phase, crash, expected(phase, crash)).await
+    replacement(to, phase, crash, expected(phase, crash), false).await
+}
+
+/// `mb` rewired, `mc` rebuilt, with an index on `ma`, `mb` and `mc`: the indexes of `ma` and
+/// `mc` are rebuilt as shadows, the index of `mb` absorbs the diff of its view.
+async fn mixed_indexes(phase: Phase, crash: Crash) -> Result<()> {
+    let to = Def {
+        mx_big: true,
+        ..BASE
+    };
+    replacement(to, phase, crash, expected(phase, crash), true).await
 }
 
 /// No consumer rewired: the whole descendance is rebuilt by one catalog transaction.
@@ -379,7 +464,17 @@ async fn plain(phase: Phase, crash: Crash) -> Result<()> {
         n_int: true,
         ..BASE
     };
-    replacement(to, phase, crash, expected_plain(phase, crash)).await
+    replacement(to, phase, crash, expected_plain(phase, crash), false).await
+}
+
+/// A plain replacement with an index on `ma`, `mb` and `mc`: every index is rebuilt as a shadow,
+/// in the same catalog transaction as the views.
+async fn plain_indexes(phase: Phase, crash: Crash) -> Result<()> {
+    let to = Def {
+        n_int: true,
+        ..BASE
+    };
+    replacement(to, phase, crash, expected_plain(phase, crash), true).await
 }
 
 macro_rules! crash_tests {
@@ -412,4 +507,10 @@ crash_tests! {
     test_alter_in_place_plain_replacement_compute_crash_before_catalog_commit: plain(BeforeCatalogCommit, Compute);
     test_alter_in_place_plain_replacement_meta_crash_after_catalog_commit: plain(AfterCatalogCommit, Meta);
     test_alter_in_place_plain_replacement_compute_crash_after_catalog_commit: plain(AfterCatalogCommit, Compute);
+    test_alter_in_place_rewire_indexes_meta_crash_before_switch: mixed_indexes(BeforeSwitch, Meta);
+    test_alter_in_place_rewire_indexes_meta_crash_between_barriers: mixed_indexes(BetweenBarriers, Meta);
+    test_alter_in_place_rewire_indexes_compute_crash_between_barriers: mixed_indexes(BetweenBarriers, Compute);
+    test_alter_in_place_rewire_indexes_meta_crash_before_catalog_commit: mixed_indexes(BeforeCatalogCommit, Meta);
+    test_alter_in_place_plain_replacement_indexes_meta_crash_before_catalog_commit: plain_indexes(BeforeCatalogCommit, Meta);
+    test_alter_in_place_plain_replacement_indexes_meta_crash_after_catalog_commit: plain_indexes(AfterCatalogCommit, Meta);
 }
