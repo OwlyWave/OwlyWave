@@ -3570,7 +3570,8 @@ Correction : `abandon_alter_in_place_shadows_at_startup` dans
   objets marqués dans une seule transaction, dépendances comprises.
 - **Résultats locaux (2026-12-18, profil `dev`, `--cfg madsim`).** Avec la correction, les 49
   tests `recovery::alter_` (les 17 précédents, les 32 nouveaux) verts sur les graines 1 à 3 (147
-  exécutions), de 8 à 24 s chacune. Sans elle, 30 des 32 nouveaux tests passaient (graine 1). Les
+  exécutions), de 8 à 24 s chacune, puis à nouveau verts (graine 1) après la fusion de
+  `fork/alter-view-in-place` (correction du tampon partagé de Hummock). Sans elle, 30 des 32 nouveaux tests passaient (graine 1). Les
   journaux montrent les quatre ombres abandonnées ensemble au démarrage du meta
   (`ma`, `mb`, `mc`, `md`) là où seules les feuilles l'étaient. Le binaire de test est copié hors
   du répertoire `target-madsim` partagé dès la fin de la construction : une construction d'une
