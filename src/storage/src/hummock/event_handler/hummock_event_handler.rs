@@ -876,10 +876,35 @@ impl HummockEventHandler {
         self.handle_uploaded_ssts_inner(ssts);
     }
 
+    /// A writer blocked on the memory of the shared buffer sends `BufferMayFlush` and waits for
+    /// the spiller, which only sees the imms held by the uploader. The imms that a local instance
+    /// batches before handing them over (`pending_imms`, up to `mem_table_spill_threshold` per
+    /// instance) hold that memory too. With many instances writing in one long epoch, they can
+    /// fill the shared buffer on their own: every writer then waits for an epoch seal that cannot
+    /// come, since the actors that would forward the barrier are the blocked writers. Hand the
+    /// pending imms of every instance to the uploader so that they can be spilled.
+    fn forward_pending_imms(&self) {
+        let sender = self.hummock_event_tx.clone();
+        let instance_ids = self.local_read_versions.instance_ids().collect_vec();
+        self.for_each_read_version(instance_ids, |instance_id, read_version| {
+            if read_version.is_replicated()
+                || !read_version.is_initialized()
+                || read_version.pending_imm_size() == 0
+            {
+                return;
+            }
+            let imms = read_version.start_upload_pending_imms();
+            // Sent under the write lock of the read version, as the instance sends its own: the
+            // imms reach the uploader in batch order, after those the instance sent before.
+            let _ = sender.send(HummockEvent::PendingImmToUploader { instance_id, imms });
+        });
+    }
+
     /// Gracefully shutdown if returns `true`.
     fn handle_hummock_event(&mut self, event: HummockEvent) {
         match event {
             HummockEvent::BufferMayFlush => {
+                self.forward_pending_imms();
                 self.uploader
                     .may_flush(&self.metrics.event_handler_on_spiller);
             }
@@ -920,6 +945,15 @@ impl HummockEventHandler {
                 self.uploader.add_imms(instance_id, imms);
                 self.uploader
                     .may_flush(&self.metrics.event_handler_on_spiller);
+            }
+
+            HummockEvent::PendingImmToUploader { instance_id, imms } => {
+                // A destroyed instance drops its imms.
+                if self.local_read_versions.contains_instance(&instance_id) {
+                    self.uploader.add_imms(instance_id, imms);
+                    self.uploader
+                        .may_flush(&self.metrics.event_handler_on_spiller);
+                }
             }
 
             HummockEvent::LocalSealEpoch {
@@ -1142,7 +1176,6 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::sync::oneshot;
 
-    use crate::hummock::HummockError;
     use crate::hummock::event_handler::hummock_event_handler::BufferTracker;
     use crate::hummock::event_handler::refiller::{CacheRefillConfig, CacheRefiller};
     use crate::hummock::event_handler::uploader::UploadTaskOutput;
@@ -1157,6 +1190,7 @@ mod tests {
     use crate::hummock::local_version::pinned_version::PinnedVersion;
     use crate::hummock::local_version::recent_versions::RecentVersions;
     use crate::hummock::test_utils::default_opts_for_test;
+    use crate::hummock::{HummockError, MemoryLimiter};
     use crate::mem_table::ImmutableMemtable;
     use crate::monitor::HummockStateStoreMetrics;
     use crate::store::SealCurrentEpochOptions;
@@ -1542,6 +1576,123 @@ mod tests {
         rx1.await.unwrap().unwrap_err();
         rx2.await.unwrap().unwrap_err();
 
+        send_event(HummockEvent::Shutdown);
+        join_handle.await.unwrap();
+    }
+
+    /// Imms batched in a local instance (`pending_imms`) hold the memory of the shared buffer
+    /// without being visible to the spiller. A writer blocked on that memory sends
+    /// `BufferMayFlush`: the event handler must hand the pending imms to the uploader, which
+    /// spills them, so that the writer gets its memory. Without it, the writer waits until the
+    /// next epoch seal, which cannot come in a long epoch whose actors are all blocked.
+    #[tokio::test]
+    async fn test_buffer_may_flush_forwards_pending_imms() {
+        let table_id = TEST_TABLE_ID;
+        let epoch0 = test_epoch(233);
+        let initial_version = PinnedVersion::new(
+            HummockVersion::from_rpc_protobuf(&PbHummockVersion {
+                id: 1.into(),
+                state_table_info: HashMap::from_iter([(
+                    table_id,
+                    StateTableInfo {
+                        committed_epoch: epoch0,
+                        compaction_group_id: StaticCompactionGroupId::StateDefault,
+                    },
+                )]),
+                ..Default::default()
+            }),
+            unbounded_channel().0,
+        );
+        let (_observer_event_tx, observer_event_rx) = unbounded_channel();
+        let epoch1 = epoch0.next_epoch();
+
+        let imm1 = gen_imm_inner(table_id, epoch1, 0);
+        let imm2 = gen_imm_inner(table_id, epoch1, 1);
+        let imm_size = imm1.size();
+        assert_eq!(imm2.size(), imm_size);
+
+        // Room for the two pending imms only (the limiter grants a request while its usage is
+        // at most its quota); two imms held by the uploader need a flush.
+        let buffer_tracker = BufferTracker {
+            flush_threshold: imm_size,
+            min_batch_flush_size: 1,
+            global_uploading_memory_limiter: Arc::new(MemoryLimiter::new(2 * imm_size as u64 - 1)),
+            ..BufferTracker::for_test()
+        };
+        let memory_limiter = buffer_tracker.get_memory_limiter().clone();
+
+        let storage_opt = default_opts_for_test();
+        let metrics = Arc::new(HummockStateStoreMetrics::unused());
+        let (spawn_task, new_task_notifier) = prepare_uploader_order_test_spawn_task_fn(false);
+        let event_handler = HummockEventHandler::new_inner(
+            Role::None,
+            observer_event_rx,
+            mock_sstable_store().await,
+            metrics.clone(),
+            CacheRefillConfig::from_storage_opts(&storage_opt),
+            RecentVersions::new(initial_version.clone(), 10, metrics.clone()),
+            buffer_tracker,
+            spawn_task,
+            CacheRefiller::default_spawn_refill_task(),
+        );
+        let event_tx = event_handler.event_sender();
+        let send_event = |event| event_tx.send(event).unwrap();
+        let flush_event = || async {
+            let (tx, rx) = oneshot::channel();
+            send_event(HummockEvent::FlushEvent(tx));
+            rx.await.unwrap();
+        };
+        let join_handle = spawn(event_handler.start_hummock_event_handler_worker());
+
+        let (read_version, guard) = {
+            let (tx, rx) = oneshot::channel();
+            send_event(HummockEvent::RegisterReadVersion {
+                table_id,
+                new_read_version_sender: tx,
+                is_replicated: false,
+                vnodes: Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST)),
+            });
+            rx.await.unwrap()
+        };
+        send_event(HummockEvent::StartEpoch {
+            epoch: epoch1,
+            table_ids: HashSet::from_iter([table_id]),
+        });
+        read_version.write().init();
+        send_event(HummockEvent::InitEpoch {
+            instance_id: guard.instance_id,
+            init_epoch: epoch1,
+        });
+
+        // Two imms batched by the instance, below its spill threshold: not sent to the uploader.
+        for imm in [&imm1, &imm2] {
+            let tracker = memory_limiter.try_require_memory(imm_size as u64).unwrap();
+            read_version.write().add_pending_imm(imm.clone(), tracker);
+        }
+        flush_event().await;
+
+        // Another writer is blocked on the memory of the shared buffer.
+        let mut blocked = memory_limiter.require_memory(imm_size as u64).boxed();
+        assert!(poll_fn(|cx| Poll::Ready(blocked.poll_unpin(cx).is_pending())).await);
+
+        let (wait_task_start, task_finish_tx) = new_task_notifier(HashMap::from_iter([(
+            guard.instance_id,
+            vec![imm2.batch_id(), imm1.batch_id()],
+        )]));
+        send_event(HummockEvent::BufferMayFlush);
+        // The pending imms are spilled.
+        tokio::time::timeout(std::time::Duration::from_secs(10), wait_task_start)
+            .await
+            .expect("the pending imms must be spilled");
+        assert_eq!(read_version.read().pending_imm_size(), 0);
+
+        // Once uploaded, their memory goes back to the blocked writer.
+        task_finish_tx.send(()).unwrap();
+        let _tracker = tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+            .await
+            .expect("the blocked writer must get its memory");
+
+        drop(guard);
         send_event(HummockEvent::Shutdown);
         join_handle.await.unwrap();
     }

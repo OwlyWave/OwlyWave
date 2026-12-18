@@ -85,6 +85,15 @@ pub enum HummockEvent {
         imms: Vec<(ImmutableMemtable, MemoryTracker)>,
     },
 
+    /// Imms that a local instance had batched without handing them to the uploader
+    /// (`pending_imms`), forwarded by the event handler itself on `BufferMayFlush` so that the
+    /// spiller can see them. The instance may have been destroyed since: its imms are then
+    /// dropped.
+    PendingImmToUploader {
+        instance_id: SharedBufferBatchId,
+        imms: Vec<(ImmutableMemtable, MemoryTracker)>,
+    },
+
     StartEpoch {
         epoch: HummockEpoch,
         table_ids: HashSet<TableId>,
@@ -176,6 +185,14 @@ impl HummockEvent {
                 )
             }
 
+            HummockEvent::PendingImmToUploader { instance_id, imms } => {
+                format!(
+                    "PendingImmToUploader {} {:?}",
+                    instance_id,
+                    imms.iter().map(|(imm, _)| imm.batch_id()).collect_vec()
+                )
+            }
+
             HummockEvent::LocalSealEpoch {
                 instance_id,
                 next_epoch,
@@ -222,6 +239,7 @@ impl HummockEvent {
             HummockEvent::Clear(..) => "Clear",
             HummockEvent::Shutdown => "Shutdown",
             HummockEvent::ImmToUploader { .. } => "ImmToUploader",
+            HummockEvent::PendingImmToUploader { .. } => "PendingImmToUploader",
             HummockEvent::StartEpoch { .. } => "StartEpoch",
             HummockEvent::InitEpoch { .. } => "InitEpoch",
             HummockEvent::LocalSealEpoch { .. } => "LocalSealEpoch",
