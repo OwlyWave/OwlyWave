@@ -1,0 +1,6 @@
+# Cluster configuration of the test of a giant switch epoch of an in-place alteration under a
+# small memory budget (e2e_test/alter_in_place_giant_epoch, profile `alter-giant-epoch`). The
+# budget itself is the `total-memory-bytes` of the compute node in the profile: the storage
+# caches, the shared buffer and the memory manager of the streaming caches derive from it.
+[meta.developer]
+enable_selective_barrier = true

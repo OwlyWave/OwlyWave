@@ -112,3 +112,23 @@ selbar-on-2cn:
     - use: frontend
       port: 4577
     - use: compactor
+
+# Selective barriers on, a compute node with a total memory of 1 GiB (512 MiB reserved, the
+# rest shared by the storage caches, the shared buffer and the streaming caches). For the test
+# of a giant switch epoch of an in-place alteration (`ci_validate.sh alter-giant-epoch`).
+alter-giant-epoch:
+  config-path: scripts/selective_barriers/alter-giant-epoch.toml
+  env:
+    RUST_LOG: "info"
+  steps:
+    - use: opendal
+      engine: fs
+    - use: sqlite
+    - use: meta-node
+      meta-backend: sqlite
+    - use: compute-node
+      parallelism: 4
+      total-memory-bytes: 1073741824
+    - use: frontend
+      port: 4577
+    - use: compactor

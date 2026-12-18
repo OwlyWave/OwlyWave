@@ -313,6 +313,46 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  # A switch epoch of an in-place alteration whose diff (about 1.3 GiB in memory with 2.5 million
+  # rows) is larger than the memory of the compute node (1 GiB): on its own runner, the only
+  # cluster of the job.
+  giant-epoch:
+    name: Giant switch epoch under constrained memory
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    outputs:
+      alter_giant_epoch: ${{ steps.alter_giant_epoch.outcome }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-binaries
+          path: ${{ runner.temp }}
+
+      - name: Unpack the binaries
+        id: unpack
+        run: scripts/selective_barriers/ci_validate.sh unpack "$RUNNER_TEMP/fv-binaries.tar.zst"
+
+      - name: Giant switch epoch of an in-place alteration, compute node of 1 GiB (SLT)
+        id: alter_giant_epoch
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        env:
+          GIANT_EPOCH_ROWS: 2500000
+        run: scripts/selective_barriers/ci_validate.sh alter-giant-epoch
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-giant-epoch
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
   streaming:
     name: Streaming SLT (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: build
@@ -404,7 +444,7 @@ jobs:
   # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
   report:
     name: Summary
-    needs: [build, connectors, suite, streaming, batch]
+    needs: [build, connectors, suite, giant-epoch, streaming, batch]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -419,7 +459,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: fv-{build,connectors,suite,batch-*}
+          pattern: fv-{build,connectors,suite,giant-epoch,batch-*}
           path: selbar-out
           merge-multiple: true
 
@@ -450,6 +490,7 @@ jobs:
           SINK_WAL_CLUSTER: ${{ needs.connectors.outputs.sink_wal_cluster || 'skipped' }}
           SINK_ALTER_IN_PLACE: ${{ needs.connectors.outputs.sink_alter_in_place || 'skipped' }}
           SUITE: ${{ needs.suite.outputs.suite || 'skipped' }}
+          ALTER_GIANT_EPOCH: ${{ needs.giant-epoch.outputs.alter_giant_epoch || 'skipped' }}
           STREAMING_JOBS: ${{ needs.streaming.result }}
           STREAMING_MERGE: ${{ steps.streaming.outcome }}
           BATCH_JOBS: ${{ needs.batch.result }}
@@ -480,11 +521,12 @@ jobs:
             echo "| WAL limit of a Postgres sink, two compute nodes | $SINK_WAL_CLUSTER |"
             echo "| Sinks downstream of an in-place alteration | $SINK_ALTER_IN_PLACE |"
             echo "| Suite with chaos | $SUITE |"
+            echo "| Giant switch epoch under constrained memory | $ALTER_GIANT_EPOCH |"
             echo "| Streaming SLT ($STREAMING_SHARDS shards) | $(joined "$STREAMING_JOBS" "$STREAMING_MERGE") |"
             echo "| Batch SLT ($BATCH_SHARDS shards) | $(joined "$BATCH_JOBS" "$BATCH_MERGE") |"
             echo "| User-defined functions (SLT) | $UDF |"
             echo "| Recovery of a caught-up snapshot backfill job | $SNAPSHOT_BACKFILL_RECOVERY |"
-            for f in "$OUT"/matrix-*.log "$OUT"/snapshot-backfill-recovery/summary.txt; do
+            for f in "$OUT"/matrix-*.log "$OUT"/snapshot-backfill-recovery/summary.txt "$OUT"/rw_giant_epoch_report.txt; do
               [ -f "$f" ] || continue
               echo ""
               echo "### $(basename "$f")"
