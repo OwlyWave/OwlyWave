@@ -1579,7 +1579,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `ecf444b40f` (« Fork Validation » 50333562826, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `ab23106a5b` (« Fork Validation » 50360692343, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -1738,6 +1738,7 @@ est poussée telle quelle.
 | 2026-12-18 | comparaisons des filtres temporels avec réessai (traitement groupé des barrières par `Now`) | `8571fb8f15` | 50266798360, vert du premier coup | sans objet |
 | 2026-12-18 | rebranchement des consommateurs compatibles d'une MV remplacée | `e89e2a4a85` | 50319851879, annulé par la poussée suivante, qui le contient | sans objet |
 | 2026-12-18 | époque de bascule géante sous mémoire contrainte (nouvelle étape), correctif de l'interblocage du tampon partagé Hummock, annulation déterministe | `ecf444b40f` | 50333562826, vert du premier coup ; nouvelle étape « Giant switch epoch under constrained memory » verte | sans objet |
+| 2026-12-18 | tests de simulation des pannes pour `ALTER VIEW`, les coupes multiples et les remplacements, ombres dépendantes abandonnées ensemble ; sinks lisant une vue : analyse, index retirés des refus | `ab23106a5b` | 50360692343, vert du premier coup | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
