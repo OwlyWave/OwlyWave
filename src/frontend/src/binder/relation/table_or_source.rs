@@ -601,6 +601,12 @@ impl Binder {
         &mut self,
         view_catalog: &ViewCatalog,
     ) -> Result<(Relation, Vec<(bool, Field)>)> {
+        // Fork: the definition in the catalog, sent with the creation of the new object. An
+        // overridden view records its catalog definition too: the meta service compares with it.
+        if !view_catalog.is_system_view() {
+            self.bound_view_definitions
+                .insert(view_catalog.id, view_catalog.sql.clone());
+        }
         // Fork: an in-place `ALTER VIEW` binds the new definition of the view.
         let overridden = self
             .view_definition_overrides

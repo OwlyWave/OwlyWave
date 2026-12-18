@@ -21,6 +21,7 @@ use risingwave_common::catalog::FunctionId;
 use risingwave_common::session_config::{SearchPath, SessionConfig};
 use risingwave_common::types::DataType;
 use risingwave_common::util::iter_util::ZipEqDebug;
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_sqlparser::ast::Statement;
 
 use crate::error::Result;
@@ -148,6 +149,11 @@ pub struct Binder {
     /// Fork (alter a view in place): new definitions of simple views, bound instead of their
     /// catalog.
     view_definition_overrides: HashMap<ViewId, ViewCatalog>,
+
+    /// Fork (alter a view in place): the stored definition of each simple view bound, system views
+    /// excepted, as the catalog of the binding had it (overrides excepted). Sent with the creation
+    /// of a new object, so that the meta service refuses it if a view changed since.
+    bound_view_definitions: HashMap<ViewId, String>,
 
     /// Fork (alter a view in place): catalogs of materialized views bound instead of the
     /// catalog with the same id.
@@ -277,6 +283,7 @@ impl Binder {
             temporary_source_manager: session.temporary_source_manager(),
             staging_catalog_manager: session.staging_catalog_manager(),
             view_definition_overrides: session.view_definition_overrides(),
+            bound_view_definitions: HashMap::new(),
             table_overrides: session.table_overrides(),
             secure_compare_context: None,
         }
@@ -349,6 +356,19 @@ impl Binder {
     /// Get included secrets in the query after binding (e.g., secret refs in UDF arguments).
     pub fn included_secrets(&self) -> &HashSet<SecretId> {
         &self.included_secrets
+    }
+
+    /// Fork (alter a view in place): what the binding read of the catalog, for the meta service
+    /// to refuse the creation of the new object if it changed since (see
+    /// `PbBoundCatalogSnapshot`).
+    pub fn bound_catalog_snapshot(&self) -> PbBoundCatalogSnapshot {
+        PbBoundCatalogSnapshot {
+            view_definitions: self
+                .bound_view_definitions
+                .iter()
+                .map(|(id, sql)| (id.as_raw_id(), sql.clone()))
+                .collect(),
+        }
     }
 
     fn push_context(&mut self) {

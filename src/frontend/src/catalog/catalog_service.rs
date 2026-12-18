@@ -32,10 +32,10 @@ use risingwave_pb::ddl_service::replace_job_plan::{
     ReplaceJob, ReplaceMaterializedView, ReplaceSink, ReplaceSource, ReplaceTable,
 };
 use risingwave_pb::ddl_service::{
-    AlterMaterializedViewInPlace, PbAlterInPlaceJob, PbAlterInPlaceReplacement, PbTableJobType,
-    StreamingJobResourceType, TableJobType, WaitVersion, alter_name_request, alter_owner_request,
-    alter_set_schema_request, alter_swap_rename_request, create_connection_request,
-    streaming_job_resource_type,
+    AlterMaterializedViewInPlace, PbAlterInPlaceJob, PbAlterInPlaceReplacement,
+    PbBoundCatalogSnapshot, PbTableJobType, StreamingJobResourceType, TableJobType, WaitVersion,
+    alter_name_request, alter_owner_request, alter_set_schema_request, alter_swap_rename_request,
+    create_connection_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::PbTableParallelism;
 use risingwave_pb::stream_plan::StreamFragmentGraph;
@@ -113,8 +113,15 @@ pub trait CatalogWriter: Send + Sync {
         owner: UserId,
     ) -> Result<()>;
 
-    async fn create_view(&self, view: PbView, dependencies: HashSet<ObjectId>) -> Result<()>;
+    /// `bound_catalog` (fork): what the planning bound, checked by the meta service.
+    async fn create_view(
+        &self,
+        view: PbView,
+        dependencies: HashSet<ObjectId>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
+    ) -> Result<()>;
 
+    /// `bound_catalog` (fork): what the planning bound, checked by the meta service.
     async fn create_materialized_view(
         &self,
         table: PbTable,
@@ -123,6 +130,7 @@ pub trait CatalogWriter: Send + Sync {
         resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
         refresh_interval_sec: Option<u64>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()>;
 
     async fn replace_materialized_view(
@@ -207,6 +215,7 @@ pub trait CatalogWriter: Send + Sync {
         if_not_exists: bool,
     ) -> Result<()>;
 
+    /// `bound_catalog` (fork): what the planning bound, checked by the meta service.
     async fn create_sink(
         &self,
         sink: PbSink,
@@ -215,6 +224,7 @@ pub trait CatalogWriter: Send + Sync {
         resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
         since_timestamp_epoch: Option<u64>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()>;
 
     async fn replace_sink(
@@ -434,6 +444,7 @@ impl CatalogWriter for CatalogWriterImpl {
         resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
         refresh_interval_sec: Option<u64>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         let create_type = table.get_create_type().unwrap_or(PbCreateType::Foreground);
         let version = self
@@ -445,6 +456,7 @@ impl CatalogWriter for CatalogWriterImpl {
                 resource_type,
                 if_not_exists,
                 refresh_interval_sec,
+                bound_catalog,
             )
             .await?;
         if matches!(create_type, PbCreateType::Foreground) {
@@ -566,8 +578,16 @@ impl CatalogWriter for CatalogWriterImpl {
         self.wait_version(version).await
     }
 
-    async fn create_view(&self, view: PbView, dependencies: HashSet<ObjectId>) -> Result<()> {
-        let version = self.meta_client.create_view(view, dependencies).await?;
+    async fn create_view(
+        &self,
+        view: PbView,
+        dependencies: HashSet<ObjectId>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
+    ) -> Result<()> {
+        let version = self
+            .meta_client
+            .create_view(view, dependencies, bound_catalog)
+            .await?;
         self.wait_version(version).await
     }
 
@@ -671,6 +691,7 @@ impl CatalogWriter for CatalogWriterImpl {
         resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
         since_timestamp_epoch: Option<u64>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         let version = self
             .meta_client
@@ -681,6 +702,7 @@ impl CatalogWriter for CatalogWriterImpl {
                 resource_type,
                 if_not_exists,
                 since_timestamp_epoch,
+                bound_catalog,
             )
             .await?;
         self.wait_version(version).await

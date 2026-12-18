@@ -32,14 +32,22 @@
 //!   view still has the name the shadow is named after;
 //! - the view, its shadow and the objects that the new definition reads cannot be renamed: the
 //!   shadow is tied to the view by its name, and the new definition names what it reads.
+//!
+//! Outside of any alteration, a new object is also refused when the catalog it was planned
+//! against changed since ([`check_bound_catalog_snapshot`]): a simple view altered in place, or a
+//! relation replaced or dropped, between the planning in the frontend and the transaction that
+//! records the object. The guards above only cover the time while the alteration is in progress.
 
 use std::collections::{HashMap, HashSet};
 
+use risingwave_common::catalog::SYS_CATALOG_START_ID;
 use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::table::TableType;
 use risingwave_meta_model::{
-    JobStatus, ObjectId, SchemaId, index, object, object_dependency, streaming_job, table,
+    JobStatus, ObjectId, SchemaId, ViewId, index, object, object_dependency, streaming_job, table,
+    view,
 };
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 
 use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
@@ -167,6 +175,105 @@ async fn downstream_of<C: ConnectionTrait>(
 
 fn refused(reason: String) -> MetaError {
     MetaError::permission_denied(reason)
+}
+
+/// Refuses a new object (streaming job or simple view) whose planning in the frontend bound a
+/// catalog that changed since, `snapshot` being what it bound and `dependencies` the objects it
+/// reads:
+/// - an object it reads no longer exists: dropped, or replaced by an in-place alteration that
+///   changed the output of a materialized view (the replacement has a new id);
+/// - a simple view it bound has another definition: altered in place (`ALTER VIEW`, `CREATE OR
+///   REPLACE VIEW`), or rewritten by the rename of an object it names. The new object was
+///   planned with the former definition, which nothing would switch afterwards;
+/// - a simple view it reads is missing from `snapshot`, which is then incomplete.
+///
+/// Nothing is checked without a snapshot (request of an older frontend). Called in the
+/// transaction that records the object, with `inner` locked for writing: an alteration commits
+/// either before (and the object is refused here) or after (and the object is one of the readers
+/// it sees).
+pub(crate) async fn check_bound_catalog_snapshot<C: ConnectionTrait>(
+    db: &C,
+    dependencies: &HashSet<ObjectId>,
+    snapshot: Option<&PbBoundCatalogSnapshot>,
+) -> MetaResult<()> {
+    let Some(snapshot) = snapshot else {
+        return Ok(());
+    };
+    let retry = "nothing was created; retry the statement, which binds the current catalog";
+    // System catalogs are not stored by the meta service.
+    let mut user_dependencies: Vec<ObjectId> = dependencies
+        .iter()
+        .filter(|oid| oid.as_raw_id() < SYS_CATALOG_START_ID as u32)
+        .copied()
+        .collect();
+    user_dependencies.sort();
+    let existing: HashSet<ObjectId> = Object::find()
+        .select_only()
+        .column(object::Column::Oid)
+        .filter(object::Column::Oid.is_in(user_dependencies.clone()))
+        .into_tuple::<ObjectId>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+    if let Some(missing) = user_dependencies
+        .iter()
+        .find(|oid| !existing.contains(*oid))
+    {
+        return Err(refused(format!(
+            "the object {missing} that the new object reads was dropped or replaced (in-place \
+             alteration of a materialized view) since the statement was planned: {retry}"
+        )));
+    }
+
+    let mut bound_views: Vec<ViewId> = snapshot
+        .view_definitions
+        .keys()
+        .map(|id| ViewId::new(*id))
+        .chain(user_dependencies.iter().map(|oid| oid.as_view_id()))
+        .collect();
+    bound_views.sort();
+    bound_views.dedup();
+    let views: Vec<(ViewId, String, String)> = View::find()
+        .select_only()
+        .column(view::Column::ViewId)
+        .column(view::Column::Name)
+        .column(view::Column::Definition)
+        .filter(view::Column::ViewId.is_in(bound_views))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut seen = HashSet::new();
+    for (view_id, name, definition) in views {
+        seen.insert(view_id.as_raw_id());
+        match snapshot.view_definitions.get(&view_id.as_raw_id()) {
+            Some(bound) if *bound == definition => {}
+            Some(_) => {
+                return Err(refused(format!(
+                    "the view \"{name}\" that the new object reads was altered (ALTER VIEW, CREATE \
+                     OR REPLACE VIEW, or the rename of an object it names) since the statement \
+                     was planned with its former definition: {retry}"
+                )));
+            }
+            None => {
+                return Err(refused(format!(
+                    "the planning of the new object did not record the definition of the view \
+                     \"{name}\" that it reads: {retry}"
+                )));
+            }
+        }
+    }
+    if let Some(dropped) = snapshot
+        .view_definitions
+        .keys()
+        .find(|id| !seen.contains(*id))
+    {
+        return Err(refused(format!(
+            "the view {dropped} that the new object reads was dropped since the statement was \
+             planned: {retry}"
+        )));
+    }
+    Ok(())
 }
 
 impl CatalogController {

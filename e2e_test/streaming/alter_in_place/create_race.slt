@@ -1,0 +1,194 @@
+# A new object planned by a frontend just before an in-place alteration commits, but recorded by
+# the meta service just after (`alter_in_place`, lot 5 of docs/fork/alter-view-in-place.md,
+# "Création planifiée avant le commit"). The creation carries what its planning bound (the
+# definition of each simple view, the objects it reads), and the meta service refuses it if that
+# changed, in the transaction that records it. A retry binds the new definition.
+#
+# `alter_in_place_test_failure = delay_create_after_planning` (debug builds of the frontend) holds
+# the creation 20 seconds between its planning and the call to the meta service. Each case checks
+# that the alteration returned while the creation was still held: the creation reached the meta
+# service after the commit.
+#
+# Cases:
+# - a simple view without readers, altered in place: a materialized view, a sink and a simple view
+#   planned on it before are refused;
+# - a simple view read by a materialized view, switched over: a materialized view planned on it
+#   before is refused;
+# - a materialized view replaced by its new definition (output signature changed, new id): a
+#   materialized view planned on it before is refused.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+create table cr_t (k int, a int);
+
+statement ok
+insert into cr_t select x % 10, x from generate_series(1, 100) t(x);
+
+######## A simple view without readers.
+
+statement ok
+create view cr_v as select k, a from cr_t where a > 0;
+
+skipif madsim
+system ok
+for n in m s w; do rm -f /tmp/rw_cr_$n.out /tmp/rw_cr_$n.done; done; for n in m s w; do case $n in m) sql="create materialized view cr_m as select k, a from cr_v";; s) sql="create sink cr_s as select k, a from cr_v with (connector = 'blackhole')";; w) sql="create view cr_w as select k, a from cr_v";; esac; nohup bash -c "timeout 300 psql -h \"\$SLT_HOST\" -p \"\$SLT_PORT\" -d \"\$SLT_DB\" -U root -v ON_ERROR_STOP=1 -c 'set alter_in_place_test_failure = delay_create_after_planning' -c \"$sql\" > /tmp/rw_cr_$n.out 2>&1; echo \"exit=\$?\" >> /tmp/rw_cr_$n.out; touch /tmp/rw_cr_$n.done" > /dev/null 2>&1 & done
+
+# The three creations are planned (they show in the process list), then held.
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -ic "from cr_v")" = 3 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter view cr_v as select k, a from cr_t where a > 50;
+
+# The alteration returned while the creations were still held.
+skipif madsim
+system ok
+for n in m s w; do test ! -f /tmp/rw_cr_$n.done || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ -f /tmp/rw_cr_m.done ] && [ -f /tmp/rw_cr_s.done ] && [ -f /tmp/rw_cr_w.done ]; do sleep 0.5; done'
+
+# All three refused by the meta service, with an invitation to retry.
+skipif madsim
+system ok
+for n in m s w; do grep -q 'view "cr_v" that the new object reads was altered' /tmp/rw_cr_$n.out && grep -q 'retry the statement' /tmp/rw_cr_$n.out && ! grep -q 'exit=0' /tmp/rw_cr_$n.out || { cat /tmp/rw_cr_$n.out; exit 1; }; done
+
+query T
+select name from rw_relations where name in ('cr_m', 'cr_s', 'cr_w') order by name;
+----
+
+# A retry binds the new definition.
+statement ok
+create materialized view cr_m as select k, a from cr_v;
+
+statement ok
+create sink cr_s as select k, a from cr_v with (connector = 'blackhole');
+
+statement ok
+create view cr_w as select k, a from cr_v;
+
+query II
+select count(*), min(a) from cr_m;
+----
+50 51
+
+query II
+select count(*), min(a) from cr_w;
+----
+50 51
+
+statement ok
+drop sink cr_s;
+
+statement ok
+drop view cr_w;
+
+statement ok
+drop materialized view cr_m;
+
+######## A simple view read by a materialized view, switched over by the alteration.
+
+statement ok
+create materialized view cr_r as select k, count(*) as n, sum(a) as sa from cr_v group by k;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_cr_r.out /tmp/rw_cr_r.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place_test_failure = delay_create_after_planning" -c "create materialized view cr_m2 as select k, a from cr_v" > /tmp/rw_cr_r.out 2>&1; echo "exit=$?" >> /tmp/rw_cr_r.out; touch /tmp/rw_cr_r.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -ic "cr_m2")" = 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter view cr_v as select k, a from cr_t where a > 80;
+
+skipif madsim
+system ok
+test ! -f /tmp/rw_cr_r.done || { cat /tmp/rw_cr_r.out; exit 1; }
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ -f /tmp/rw_cr_r.done ]; do sleep 0.5; done'
+
+skipif madsim
+system ok
+grep -q 'view "cr_v" that the new object reads was altered' /tmp/rw_cr_r.out && ! grep -q 'exit=0' /tmp/rw_cr_r.out || { cat /tmp/rw_cr_r.out; exit 1; }
+
+# The reader was switched; a retry binds the new definition.
+query II
+select sum(n), sum(sa) from cr_r;
+----
+20 1810
+
+statement ok
+create materialized view cr_m2 as select k, a from cr_v;
+
+query II
+select count(*), min(a) from cr_m2;
+----
+20 81
+
+statement ok
+drop materialized view cr_m2;
+
+statement ok
+drop materialized view cr_r;
+
+######## A materialized view replaced by its new definition (a column added: new id).
+
+statement ok
+create materialized view cr_a as select k, sum(a) as sa from cr_t group by k;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_cr_a.out /tmp/rw_cr_a.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place_test_failure = delay_create_after_planning" -c "create materialized view cr_m3 as select k, sa from cr_a" > /tmp/rw_cr_a.out 2>&1; echo "exit=$?" >> /tmp/rw_cr_a.out; touch /tmp/rw_cr_a.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -ic "cr_m3")" = 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter materialized view cr_a as select k, sum(a) as sa, count(*) as n from cr_t group by k;
+
+skipif madsim
+system ok
+test ! -f /tmp/rw_cr_a.done || { cat /tmp/rw_cr_a.out; exit 1; }
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ -f /tmp/rw_cr_a.done ]; do sleep 0.5; done'
+
+skipif madsim
+system ok
+grep -q 'dropped or replaced' /tmp/rw_cr_a.out && ! grep -q 'exit=0' /tmp/rw_cr_a.out || { cat /tmp/rw_cr_a.out; exit 1; }
+
+query T
+select name from rw_relations where name = 'cr_m3';
+----
+
+statement ok
+create materialized view cr_m3 as select k, sa, n from cr_a;
+
+query II
+select sum(sa), sum(n) from cr_m3;
+----
+5050 100
+
+statement ok
+drop materialized view cr_m3;
+
+statement ok
+drop materialized view cr_a;
+
+statement ok
+drop view cr_v;
+
+statement ok
+drop table cr_t;

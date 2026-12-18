@@ -95,6 +95,17 @@ message ResetSourceResponse {
   WaitVersion version = 2;
 }
 
+// Fork (alter a view in place): what the planning of a new object bound against, checked by the
+// meta service in the catalog transaction that records the object. A frontend plans a new object
+// with its own catalog, which can be a few milliseconds behind the meta service: a simple view
+// altered in place in between would otherwise give an object computed with the former definition
+// of the view. Absent in requests of older frontends: nothing is checked.
+message BoundCatalogSnapshot {
+  // The stored definition (`catalog.View.sql`) of each simple view that the planning bound, by
+  // view id, system views excepted.
+  map<uint32, string> view_definitions = 1;
+}
+
 message CreateSinkRequest {
   catalog.Sink sink = 1;
   stream_plan.StreamFragmentGraph fragment_graph = 2;
@@ -105,6 +116,8 @@ message CreateSinkRequest {
   bool if_not_exists = 5;
   StreamingJobResourceType resource_type = 6;
   optional uint64 since_timestamp_epoch = 7;
+  // Fork: see `BoundCatalogSnapshot`.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
 message CreateSinkResponse {
@@ -166,6 +179,8 @@ message CreateMaterializedViewRequest {
 
   bool if_not_exists = 6;
   optional uint64 refresh_interval_sec = 7;
+  // Fork: see `BoundCatalogSnapshot`.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
 message CreateMaterializedViewResponse {
@@ -188,6 +203,8 @@ message CreateViewRequest {
 
   // The list of object IDs that this view depends on.
   repeated uint32 dependencies = 2;
+  // Fork: see `BoundCatalogSnapshot`.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
 message CreateViewResponse {

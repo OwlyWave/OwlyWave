@@ -152,7 +152,7 @@ pub async fn handle_alter_view_in_place(
     let session = handler_args.session.clone();
     let keep_shadow = session.config().alter_in_place_keep_shadow();
     let view = fetch_view_for_alter(session.as_ref(), &name)?;
-    let (view_dependencies, fields) = plan_view_query(handler_args.clone(), columns, &query)?;
+    let (view_dependencies, fields, _) = plan_view_query(handler_args.clone(), columns, &query)?;
     let new_view = PbView {
         id: view.id,
         schema_id: view.schema_id,
@@ -448,6 +448,8 @@ pub async fn handle_alter_view_in_place(
                     dependencies,
                     streaming_job_resource_type::ResourceType::Regular(true),
                     false,
+                    None,
+                    // Fork: the bound catalog of a shadow is not checked (open point of the design doc).
                     None,
                 ),
                 &session,

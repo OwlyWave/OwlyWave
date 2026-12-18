@@ -51,7 +51,7 @@ use risingwave_meta_model::*;
 use risingwave_pb::catalog::table::PbEngine;
 use risingwave_pb::catalog::{PbConnection, PbCreateType, PbTable};
 use risingwave_pb::common::ThrottleType;
-use risingwave_pb::ddl_service::streaming_job_resource_type;
+use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, streaming_job_resource_type};
 use risingwave_pb::meta::alter_connector_props_request::AlterIcebergTableIds;
 use risingwave_pb::meta::list_rate_limits_response::RateLimitInfo;
 use risingwave_pb::meta::object::PbObjectInfo;
@@ -81,6 +81,7 @@ use thiserror_ext::AsReport;
 use super::rename::IndexItemRewriter;
 use crate::barrier::Command;
 use crate::controller::ObjectModel;
+use crate::controller::alter_in_place_guard::check_bound_catalog_snapshot;
 use crate::controller::catalog::{
     CatalogController, DropTableConnectorContext, load_object_models,
 };
@@ -352,6 +353,7 @@ impl CatalogController {
         backfill_adaptive_parallelism_strategy: Option<AdaptiveParallelismStrategy>,
         replace_sink: Option<&SinkId>,
         refresh_interval_sec: Option<u64>,
+        bound_catalog: Option<&PbBoundCatalogSnapshot>,
     ) -> MetaResult<streaming_job::Model> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
@@ -433,6 +435,10 @@ impl CatalogController {
                 &read,
             )
             .await?;
+            // Fork: nor one planned against a catalog that changed since (a simple view altered
+            // in place, a materialized view replaced), whose alteration committed between the
+            // planning and this transaction.
+            check_bound_catalog_snapshot(&txn, &read, bound_catalog).await?;
         }
 
         // check if any dependency is in altering status.

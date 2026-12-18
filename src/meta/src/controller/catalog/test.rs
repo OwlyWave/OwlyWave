@@ -1121,6 +1121,7 @@ mod tests {
                 ..Default::default()
             },
             HashSet::new(),
+            None,
         )
         .await?;
         let upstream_id: ViewId = View::find()
@@ -1212,8 +1213,13 @@ mod tests {
             sql: "CREATE VIEW view AS SELECT 1".to_owned(),
             ..Default::default()
         };
-        mgr.create_view(pb_view.clone(), HashSet::new()).await?;
-        assert!(mgr.create_view(pb_view, HashSet::new()).await.is_err());
+        mgr.create_view(pb_view.clone(), HashSet::new(), None)
+            .await?;
+        assert!(
+            mgr.create_view(pb_view, HashSet::new(), None)
+                .await
+                .is_err()
+        );
 
         let view = View::find().one(&mgr.inner.read().await.db).await?.unwrap();
         mgr.drop_object(ObjectType::View, view.view_id, DropMode::Cascade)
@@ -1224,6 +1230,121 @@ mod tests {
                 .await?
                 .is_none()
         );
+
+        Ok(())
+    }
+
+    /// Fork: a new object planned against a catalog that changed since is refused.
+    #[tokio::test]
+    async fn test_bound_catalog_snapshot() -> MetaResult<()> {
+        use risingwave_common::catalog::SYS_CATALOG_START_ID;
+        use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
+
+        use crate::controller::alter_in_place_guard::check_bound_catalog_snapshot;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let view = |name: &str, sql: &str| PbView {
+            schema_id: TEST_SCHEMA_ID,
+            database_id: TEST_DATABASE_ID,
+            name: name.to_owned(),
+            owner: TEST_OWNER_ID as _,
+            sql: sql.to_owned(),
+            ..Default::default()
+        };
+        mgr.create_view(view("v", "SELECT 1 AS a"), HashSet::new(), None)
+            .await?;
+        let v = View::find()
+            .filter(view::Column::Name.eq("v"))
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap();
+        let v_id = v.view_id.as_raw_id();
+        let snapshot = |definitions: &[(u32, &str)]| PbBoundCatalogSnapshot {
+            view_definitions: definitions
+                .iter()
+                .map(|(id, sql)| (*id, (*sql).to_owned()))
+                .collect(),
+        };
+        let reads_v = HashSet::from([v.view_id.as_object_id()]);
+        let check = |dependencies: HashSet<ObjectId>, snapshot: Option<PbBoundCatalogSnapshot>| {
+            let mgr = &mgr;
+            async move {
+                let inner = mgr.inner.read().await;
+                check_bound_catalog_snapshot(&inner.db, &dependencies, snapshot.as_ref()).await
+            }
+        };
+        let refused_with = |result: MetaResult<()>, text: &str| {
+            let err = result.expect_err("expected a refusal").to_string();
+            assert!(err.contains(text), "unexpected error: {err}");
+            assert!(
+                err.contains("retry the statement"),
+                "unexpected error: {err}"
+            );
+        };
+
+        // Bound the current definition, or a request of an older frontend: accepted.
+        check(reads_v.clone(), Some(snapshot(&[(v_id, "SELECT 1 AS a")]))).await?;
+        check(reads_v.clone(), None).await?;
+        check(HashSet::new(), Some(snapshot(&[]))).await?;
+        // System catalogs are not stored by the meta service.
+        check(
+            HashSet::from([ObjectId::new(SYS_CATALOG_START_ID as u32 + 1)]),
+            Some(snapshot(&[])),
+        )
+        .await?;
+        // Bound a former definition.
+        refused_with(
+            check(reads_v.clone(), Some(snapshot(&[(v_id, "SELECT 2 AS a")]))).await,
+            "was altered",
+        );
+        // A view it reads is missing from the snapshot.
+        refused_with(
+            check(reads_v.clone(), Some(snapshot(&[]))).await,
+            "did not record the definition",
+        );
+        // An object it reads no longer exists.
+        refused_with(
+            check(
+                HashSet::from([ObjectId::new(v_id + 1000)]),
+                Some(snapshot(&[])),
+            )
+            .await,
+            "dropped or replaced",
+        );
+        // A view it bound no longer exists.
+        refused_with(
+            check(
+                HashSet::new(),
+                Some(snapshot(&[(v_id + 1000, "SELECT 1 AS a")])),
+            )
+            .await,
+            "was dropped",
+        );
+
+        // The same checks in the transaction that records a simple view.
+        refused_with(
+            mgr.create_view(
+                view("w", "SELECT a FROM v"),
+                reads_v.clone(),
+                Some(&snapshot(&[(v_id, "SELECT 2 AS a")])),
+            )
+            .await
+            .map(|_| ()),
+            "was altered",
+        );
+        assert!(
+            View::find()
+                .filter(view::Column::Name.eq("w"))
+                .one(&mgr.inner.read().await.db)
+                .await?
+                .is_none()
+        );
+        mgr.create_view(
+            view("w", "SELECT a FROM v"),
+            reads_v.clone(),
+            Some(&snapshot(&[(v_id, "SELECT 1 AS a")])),
+        )
+        .await?;
 
         Ok(())
     }
@@ -1811,7 +1932,7 @@ mod tests {
             sql: "CREATE VIEW view_1 AS SELECT v1 FROM s1".to_owned(),
             ..Default::default()
         };
-        mgr.create_view(pb_view, HashSet::from([source_id.as_object_id()]))
+        mgr.create_view(pb_view, HashSet::from([source_id.as_object_id()]), None)
             .await?;
         let view_id: ViewId = View::find()
             .select_only()
@@ -1892,6 +2013,7 @@ mod tests {
             HashSet::new(),
             risingwave_pb::ddl_service::streaming_job_resource_type::ResourceType::Regular(true),
             &None,
+            None,
             None,
             None,
             None,
@@ -2368,7 +2490,7 @@ mod tests {
             sql: "CREATE VIEW subscription_dep_view AS SELECT 1".to_owned(),
             ..Default::default()
         };
-        mgr.create_view(pb_view, HashSet::new()).await?;
+        mgr.create_view(pb_view, HashSet::new(), None).await?;
 
         let view_id: ViewId = View::find()
             .select_only()

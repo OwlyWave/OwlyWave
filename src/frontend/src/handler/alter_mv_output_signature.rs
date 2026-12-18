@@ -935,6 +935,8 @@ async fn create_shadow_view(
                 resource_type,
                 false,
                 None,
+                // Fork: the bound catalog of a shadow is not checked (open point of the design doc).
+                None,
             ),
             session,
             "ALTER MATERIALIZED VIEW (replacement, new view)",
