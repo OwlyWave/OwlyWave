@@ -732,7 +732,11 @@ intentions ; le nettoyage des jobs sales de la même reprise la supprime avec se
 Hummock. Les reprises suivantes ne le font pas : après la panne d'un nœud de calcul,
 l'instruction est toujours là et bascule une fois le cluster revenu. Une ombre gardée pour
 inspection (`alter_in_place_keep_shadow`) est supprimée elle aussi ; une ombre dont d'autres
-objets dépendent est gardée (avertissement au journal).
+objets dépendent est gardée (avertissement au journal). Les ombres d'un remplacement (section 8)
+dépendent les unes des autres : celles des MV reconstruites et des index lisent l'ombre de la MV
+remplacée. Elles sont abandonnées ensemble (ombres de MV et d'index) ; seuls sont gardés une ombre
+dont dépend un objet qui n'est pas lui-même une ombre abandonnée, et les ombres qu'elle lit
+(depuis le 2026-12-18).
 
 **Plusieurs MV (`ALTER VIEW`).** Chaque MV a son intention, tranchée seule. Comme toutes les
 bascules passent par les mêmes barrières de la même base, leurs tables sont committées
@@ -776,7 +780,10 @@ ombre du remplacement.
   de Hummock), plus deux redémarrages complets faits à la main, et par des tests de simulation
   (madsim) qui tuent vraiment le meta ou un nœud de calcul à chaque étape
   ([alter_in_place.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place.rs),
-  14.3.3).
+  [alter_view_in_place.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_view_in_place.rs),
+  [alter_in_place_replacement.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place_replacement.rs),
+  14.3.3) : `ALTER MATERIALIZED VIEW` à une ou deux coupes hautes, `ALTER VIEW` de deux MV,
+  remplacement avec rebranchement, mixte ou simple.
 
 ## 7. Calcul et publication du différentiel
 
@@ -1572,7 +1579,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `8571fb8f15` (« Fork Validation » 50266798360, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `ecf444b40f` (« Fork Validation » 50333562826, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -1610,7 +1617,8 @@ table de la MV, agrégat reconstruit sous une coupe basse, CTE partagée gardée
 et sink vers une table en aval, chaînes de MV en aval (basculées, ou reconstruites par un
 remplacement), quatre modifications successives de la même MV, insertions continues pendant la
 bascule, pannes à chaque étape de la bascule (simulées dans le meta par les SLT, réelles dans les
-tests de simulation : meta ou nœud de calcul tué, première et deuxième bascule de la même MV),
+tests de simulation : meta ou nœud de calcul tué, première et deuxième bascule de la même MV,
+deux coupes hautes, `ALTER VIEW` de deux MV, remplacement avec rebranchement ou simple),
 filtres temporels `ts > now() - X` et `ts + X < now()` (borne changée, filtre en dessous changé,
 agrégat au-dessus changé ; section 14.3.3).
 
@@ -1651,7 +1659,7 @@ Voici ce qui en diffère aujourd'hui :
 | 9.2 | Fonctions non déterministes : avertissement. | L'avertissement n'apparaît que dans `EXPLAIN ALTER`, pas à l'exécution de l'`ALTER`. |
 | 9.4 | `DROP` et `ALTER` refusés sur tous les objets touchés. Nouveaux consommateurs refusés ou mis en attente. | Nouveaux consommateurs et renommages refusés ; les autres `ALTER` de l'aval passent (section 9.4). Pas de mise en attente. |
 | 10 | Sinks et index qui lisent la vue replanifiés avec elle. | Refusés. |
-| 12 | Tests de récupération madsim. | Faits (2026-12-17) : meta ou nœud de calcul tué à chaque étape, à l'aide de points d'arrêt de test (`fail`) qui mettent la bascule en pause. Le rattrapage de l'ombre n'est pas interrompu au milieu d'un vrai gros backfill, mais sous `backfill_rate_limit`. |
+| 12 | Tests de récupération madsim. | Faits (2026-12-17, étendus le 2026-12-18 à `ALTER VIEW`, aux deux coupes hautes et aux remplacements) : meta ou nœud de calcul tué à chaque étape, à l'aide de points d'arrêt de test (`fail`) qui mettent la bascule en pause. Le rattrapage de l'ombre n'est pas interrompu au milieu d'un vrai gros backfill, mais sous `backfill_rate_limit`. |
 
 **Points relevés à la relecture du 2026-12-16**, par lecture du code, à confirmer par un test :
 
@@ -1726,6 +1734,8 @@ est poussée telle quelle.
 | 2026-12-18 | création planifiée avant le commit d'une modification en place : refusée | `f31b417508` | 50206923467, vert du premier coup | sans objet |
 | 2026-12-18 | contrôle du catalogue lié étendu aux ombres et aux autres créations | `00eea9dbde` | 50252704202, vert du premier coup | sans objet |
 | 2026-12-18 | comparaisons des filtres temporels avec réessai (traitement groupé des barrières par `Now`) | `8571fb8f15` | 50266798360, vert du premier coup | sans objet |
+| 2026-12-18 | rebranchement des consommateurs compatibles d'une MV remplacée | `e89e2a4a85` | 50319851879, annulé par la poussée suivante, qui le contient | sans objet |
+| 2026-12-18 | époque de bascule géante sous mémoire contrainte (nouvelle étape), correctif de l'interblocage du tampon partagé Hummock, annulation déterministe | `ecf444b40f` | 50333562826, vert du premier coup ; nouvelle étape « Giant switch epoch under constrained memory » verte | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
@@ -1793,6 +1803,7 @@ Tests locaux sur la dernière pointe (2026-12-16, un nœud, build debug) :
 | `views_more.slt`, `views.slt`, `switch.slt` | 121 s, 116 s, 117 s |
 | `switch_recovery.slt`, `output_signature.slt`, `shadow.slt` | 93 s, 44 s, 33 s |
 | Tests de simulation `recovery::alter_in_place::` (madsim, 2026-12-17) | 17 tests, graines 1 à 5, de 11 à 43 s chacun |
+| Tests de simulation `recovery::alter_view_in_place::`, `recovery::alter_in_place_replacement::` et `two_cuts` (madsim, 2026-12-18) | 32 tests, graines 1 à 3, de 8 à 24 s chacun ; les 17 tests précédents rejoués sur les mêmes graines |
 
 Les passes précédentes avaient en plus, en local : 206 tests du planner (2026-12-14), et les
 tests de la compaction du sink avec débordement et de `MaterializedExprs` (27 tests le
@@ -3130,7 +3141,8 @@ Branche de travail `work/alter-view-in-place-madsim`, sur `8305f8ec1d`. Tests :
   démarrage du meta, et les points d'arrêt n'existent pas hors simulation).
 - **Points ouverts.** Les points d'arrêt ne couvrent que `ALTER MATERIALIZED VIEW` ; la bascule
   de plusieurs MV d'un `ALTER VIEW` passe par le même code de reprise mais n'est pas tuée dans
-  ces tests. La validation GitHub (« Fork Validation ») n'exécute pas les tests de simulation :
+  ces tests. (Couvert depuis le 2026-12-18 : voir « Tests de simulation des pannes :
+  `ALTER VIEW`, coupes multiples et remplacements ».) La validation GitHub (« Fork Validation ») n'exécute pas les tests de simulation :
   ils tournent en local (`cargo build` avec `--cfg madsim`, puis le binaire `integration_tests`
   filtré sur `recovery::alter_in_place::`).
 
@@ -3500,6 +3512,77 @@ Ce qui reste pour le lot 6 :
   rebranchée.
 - **Aval jugé sur l'ancien plan** : le frontend juge l'aval d'une MV rebranchée sur les fragments
   des MV en place, y compris celles qui seront reconstruites ; le meta revérifie sur le graphe réel.
+
+##### Tests de simulation des pannes : `ALTER VIEW`, coupes multiples et remplacements (2026-12-18)
+
+Branche de travail `work/alter-view-in-place-madsim-2`, sur `work/alter-view-in-place-rewire`.
+Tests :
+[alter_view_in_place.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_view_in_place.rs),
+[alter_in_place_replacement.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place_replacement.rs),
+et quatre tests de plus dans
+[alter_in_place.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place.rs).
+Correction : `abandon_alter_in_place_shadows_at_startup` dans
+[alter_in_place.rs](../../src/meta/src/controller/alter_in_place.rs).
+
+- **Points d'arrêt ajoutés**, mêmes noms que pour une MV, pour que les tests partagent la méthode.
+  `ALTER VIEW` ([alter_view_in_place.rs](../../src/meta/src/rpc/ddl_controller/alter_view_in_place.rs)) :
+  `alter_in_place_before_switch` (ombres construites, rien de planifié),
+  `alter_in_place_before_install` (toutes les intentions écrites),
+  `alter_in_place_before_catalog_commit` (`B` et `B+1` committées) ; le point entre `B` et `B+1`
+  est dans l'exécuteur de réconciliation et celui d'après le commit dans
+  `commit_alter_in_place_switch`, déjà partagés (ce dernier s'arrête après le commit de la
+  **première** MV, la seconde ayant encore son intention). Remplacement
+  ([alter_output_signature.rs](../../src/meta/src/rpc/ddl_controller/alter_output_signature.rs)) :
+  `alter_in_place_before_switch` avant la planification du rebranchement (pas d'intention),
+  `alter_in_place_before_catalog_commit` avant la transaction du remplacement simple, et
+  `alter_in_place_after_catalog_commit` au début de `release_replaced_jobs` (catalogue committé,
+  tables remplacées pas encore retirées de Hummock), pour les deux chemins ; l'intention du
+  rebranchement avait déjà ses points avant `B` et avant le commit.
+- **`ALTER VIEW`** (10 tests). Vue simple sur une jointure lue par deux MV (`v1` projection, `v2`
+  agrégat), plus une MV sur `v1` qui ne lit pas la vue ; le filtre de la vue change. Meta ou nœud
+  de calcul tué avant la planification, avant `B`, entre `B` et `B+1`, avant le commit du
+  catalogue, après le commit de la première MV. Vérifié : définition de la vue (`SHOW CREATE
+  VIEW`) ancienne ou nouvelle selon l'étape, réponse cohérente, les trois MV égales à des copies
+  créées sur la requête en vigueur (multiplicités comprises, avant et après des écritures), rien
+  qui reste, puis un nouvel `ALTER VIEW` qui marche.
+- **Deux coupes hautes** (4 tests). Les filtres des deux côtés d'une jointure changent ensemble ;
+  meta ou nœud de calcul tué entre `B` et `B+1` (retour en arrière de toutes les coupes) et avant
+  le commit du catalogue (avancée), puis une autre modification des deux coupes.
+- **Remplacement** (18 tests). `ma` (agrégat) lu par `mb` et `mc`, `md` sur `mb`. Colonne ajoutée :
+  `mb` et `mc` rebranchées, `md` intouchée, tuées aux cinq étapes (meta et nœud de calcul, 10
+  tests). Type de `mx` changé : `mb` rebranchée, `mc` reconstruite (mixte, 4 tests : meta avant la
+  planification, meta et nœud de calcul entre `B` et `B+1`, meta avant le commit). Type de `n`
+  changé : aucun rebranchement, toute la descendance reconstruite par une seule transaction
+  (remplacement simple, 4 tests : meta et nœud de calcul avant et après le commit). Vérifié :
+  issue selon l'étape (retour en arrière jusqu'à `B+1` non committée, avancée ensuite ; pour le
+  remplacement simple, seul le commit compte), colonnes et types de `ma`, identifiants (rien ne
+  change en arrière ; en avant `ma` change, les MV rebranchées et intouchées gardent le leur, les
+  reconstruites en changent), contenus égaux à une chaîne recréée, rien qui reste, puis une
+  modification qui rebranche tout (colonne ajoutée ou retirée).
+- **Défaut trouvé : ombres d'un remplacement restantes après un redémarrage du meta avant
+  l'intention ou le commit.** L'abandon des ombres au démarrage gardait toute ombre dont un objet
+  dépend : l'ombre de `ma`, lue par l'ombre de `mc` (et de `mb` pour le remplacement simple),
+  restait, et l'ombre de `mb`, lue par celle de `md`, aussi ; seules les ombres feuilles étaient
+  supprimées. Une nouvelle modification de `ma` était ensuite refusée. Reproduit par les tests
+  « mixte, meta tué avant la planification » et « remplacement simple, meta tué avant le commit »
+  (« still returns 1 », « still returns 2 » sur le nombre d'ombres) ; les 30 autres passaient.
+- **Correction.** Les ombres sans intention (MV et index) forment un ensemble ; on en retire
+  jusqu'à stabilité celles dont dépend un objet hors de l'ensemble, puis toutes celles qui
+  restent passent ensemble au statut `Initial` (6.5). Le nettoyage des jobs sales supprime les
+  objets marqués dans une seule transaction, dépendances comprises.
+- **Résultats locaux (2026-12-18, profil `dev`, `--cfg madsim`).** Avec la correction, les 49
+  tests `recovery::alter_` (les 17 précédents, les 32 nouveaux) verts sur les graines 1 à 3 (147
+  exécutions), de 8 à 24 s chacune, puis à nouveau verts (graine 1) après la fusion de
+  `fork/alter-view-in-place` (correction du tampon partagé de Hummock). Sans elle, 30 des 32 nouveaux tests passaient (graine 1). Les
+  journaux montrent les quatre ombres abandonnées ensemble au démarrage du meta
+  (`ma`, `mb`, `mc`, `md`) là où seules les feuilles l'étaient. Le binaire de test est copié hors
+  du répertoire `target-madsim` partagé dès la fin de la construction : une construction d'une
+  autre branche dans le même répertoire l'avait remplacé pendant une première série, dont les
+  tests ne tournaient plus (« 0 passed »).
+- **Points ouverts.** Le rattrapage des ombres d'un remplacement n'est pas interrompu (même code
+  que pour une MV, déjà couvert). Les index des MV reconstruites ne sont pas dans la forme testée
+  (leurs ombres sont maintenant abandonnées avec la MV, sans test de panne). Le point d'arrêt
+  d'après le commit d'un `ALTER VIEW` ne s'arrête qu'après la première MV.
 
 ### 14.4 Lot 0 : ce qui est en place
 
