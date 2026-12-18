@@ -104,3 +104,32 @@
     explain alter materialized view t as select k, a from t;
   expected_outputs:
     - planner_error
+- name: filters change on both sides of a join, two high cuts into the join
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, b int);
+    create materialized view mv as
+      select l.k, l.a, r.b from (select k, a from t1 where a > 100) l
+      join (select k, b from t2 where b > 100) r on l.k = r.k;
+    explain alter materialized view mv as
+      select l.k, l.a, r.b from (select k, a from t1 where a > 200) l
+      join (select k, b from t2 where b > 300) r on l.k = r.k;
+  expected_outputs:
+    - explain_output
+- name: a filtered subquery read by two joins changes, two high cuts from one producer
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, b int);
+    create table t3 (k int, c int);
+    create materialized view mv as
+      with f as (select k, a from t1 where a > 100)
+      select x.k, x.b, y.c from
+        (select f.k, f.a, t2.b from f join t2 on f.k = t2.k) x
+        join (select f.k, f.a, t3.c from f join t3 on f.k = t3.k) y on x.b = y.c;
+    explain alter materialized view mv as
+      with f as (select k, a from t1 where a > 200)
+      select x.k, x.b, y.c from
+        (select f.k, f.a, t2.b from f join t2 on f.k = t2.k) x
+        join (select f.k, f.a, t3.c from f join t3 on f.k = t3.k) y on x.b = y.c;
+  expected_outputs:
+    - explain_output

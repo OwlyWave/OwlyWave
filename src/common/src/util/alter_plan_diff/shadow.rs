@@ -25,12 +25,13 @@
 //!   A low cut on an internal state table of the job in place would need a change log on that
 //!   internal table; until then the shadow rebuilds the unchanged producer below the cut from
 //!   its own scans ([`LowCutRead::RebuiltBelow`]), which yields the same stream;
-//! - for its high cut, a staging fragment materializes the stream that the kept consumer would
+//! - for each high cut, a staging fragment materializes the stream that the kept consumer would
 //!   receive into a table with the format of the stored copy (same columns, primary key and
 //!   distribution key), which the reconciliation of the switch-over merges with the stored
-//!   copy. The staging table is the table of the shadow job.
-//!
-//! The shadow job has a single output, so a diff with several high cuts is refused for now.
+//!   copy ([`ShadowCut`]). The staging table of the first high cut is the table of the shadow
+//!   job (a `Materialize`). A job has a single table of its own, so the staging table of every
+//!   other high cut is an internal table of the shadow job, written by an `Arrange` node: the
+//!   same executor as a `Materialize`, over an internal table.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -42,8 +43,8 @@ use risingwave_pb::plan_common::PbField;
 use risingwave_pb::stream_plan::stream_fragment_graph::{StreamFragment, StreamFragmentEdge};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
-    DispatchOutputMapping, DispatchStrategy, DispatcherType, ExchangeNode, MaterializeNode,
-    PbStreamFragmentGraph, StreamNode, StreamScanType,
+    ArrangeNode, ArrangementInfo, DispatchOutputMapping, DispatchStrategy, DispatcherType,
+    ExchangeNode, MaterializeNode, PbStreamFragmentGraph, StreamNode, StreamScanType,
 };
 
 use super::graph::{OpIdx, PlanGraph};
@@ -91,7 +92,7 @@ pub enum ShadowFragmentRole {
     /// Holds unchanged operators below a low cut on an internal state table, rebuilt in the
     /// shadow because that table cannot be read with a change log yet.
     RebuiltBelowLowCut,
-    /// Materializes the high cut into the staging table.
+    /// Materializes a high cut into its staging table.
     Staging,
 }
 
@@ -101,7 +102,7 @@ pub struct ShadowFragment {
     /// Id in the shadow graph. The meta service requires the local ids of a graph to be
     /// `0..n`, so the fragments are renumbered.
     pub fragment_id: u32,
-    /// Id in the new plan after the `NoShuffle` insertions; `None` for the staging fragment.
+    /// Id in the new plan after the `NoShuffle` insertions; `None` for a staging fragment.
     pub plan_fragment_id: Option<u32>,
     pub role: ShadowFragmentRole,
 }
@@ -122,17 +123,17 @@ pub enum LowCutRead {
     RebuiltBelow { cut: LowCut },
 }
 
-/// The shadow of an alteration: a fragment graph to create as a separate streaming job, and
-/// how it maps to the new plan.
+/// One high cut of the shadow: the staging fragment that materializes it, and the edge of the
+/// new plan that the switch-over installs in place of the edge to the staging fragment.
 #[derive(Debug, Clone)]
-pub struct ShadowPlan {
-    /// The fragment graph of the shadow job.
-    pub graph: PbStreamFragmentGraph,
-    /// The table of the shadow job: the staging table of the high cut.
-    pub staging_table: PbTable,
+pub struct ShadowCut {
+    pub high_cut: HighCut,
     /// The staging fragment, in the shadow graph.
     pub staging_fragment_id: u32,
-    pub high_cut: HighCut,
+    /// The staging table: the table of the shadow job for the first high cut, an internal table
+    /// of the shadow job (written by an `Arrange` node) for the others. Its id is a local id
+    /// of the shadow graph for an internal table.
+    pub staging_table: PbTable,
     /// The fragment whose root produces the high cut, in the shadow graph.
     pub producer_fragment_id: u32,
     /// The kept fragment that consumes the high cut, in the new plan after insertions.
@@ -140,16 +141,36 @@ pub struct ShadowPlan {
     /// The dispatch strategy of the edge of the high cut in the new plan (producer to
     /// consumer), which the switch-over installs in place of the edge to the staging fragment.
     pub high_cut_strategy: DispatchStrategy,
+}
+
+/// The shadow of an alteration: a fragment graph to create as a separate streaming job, and
+/// how it maps to the new plan.
+#[derive(Debug, Clone)]
+pub struct ShadowPlan {
+    /// The fragment graph of the shadow job.
+    pub graph: PbStreamFragmentGraph,
+    /// The table of the shadow job: the staging table of the first high cut.
+    pub staging_table: PbTable,
+    /// The high cuts, in the order of [`AlterPlanDiff::high_cuts`]. The first one is
+    /// materialized into the table of the shadow job.
+    pub cuts: Vec<ShadowCut>,
     /// The fragments of the shadow graph, ordered by id.
     pub fragments: Vec<ShadowFragment>,
     pub low_cut_reads: Vec<LowCutRead>,
     /// `NoShuffle` insertions applied to the new plan, with the fragment each one created.
     pub insertions: Vec<(NoShuffleInsertion, u32)>,
     /// Edges of the new plan (ids after insertions) from a shadow fragment to a kept fragment
-    /// other than the high cut (a rebuilt operator also read by kept operators): they are not
+    /// other than a high cut (a rebuilt operator also read by kept operators): they are not
     /// part of the shadow. The switch-over keeps the fragment in place of the rebuilt operator
     /// running for these kept fragments.
     pub dropped_edges: Vec<(u32, u32)>,
+}
+
+impl ShadowPlan {
+    /// The staging fragment of the first high cut, which holds the table of the shadow job.
+    pub fn staging_fragment_id(&self) -> u32 {
+        self.cuts[0].staging_fragment_id
+    }
 }
 
 /// Position of an operator of the new plan after the `NoShuffle` insertions.
@@ -351,24 +372,32 @@ impl AlterPlanDiff {
         if self.is_unchanged() {
             return Err(refuse!("nothing to recompute"));
         }
-        let [high_cut] = &self.high_cuts[..] else {
-            return Err(refuse!(
-                "{} high cuts: the shadow supports exactly one for now",
-                self.high_cuts.len()
-            ));
-        };
+        if self.high_cuts.is_empty() {
+            return Err(refuse!("no high cut"));
+        }
 
         let insertions = self
             .apply_no_shuffle_insertions(&mut graph)
             .map_err(|e| refuse!("{}", e.0))?;
-        // Ids for the staging fragment and its operators, above all ids of the new plan.
-        let staging_fragment_id = graph
+        // Ids for the staging fragments and their operators, above all ids of the new plan.
+        let first_staging_fragment_id = graph
             .fragments
             .keys()
             .map(|id| id.as_raw_id() + 1)
             .max()
             .unwrap_or(0);
         let mut operator_ids = OperatorIdAllocator::new(&graph);
+        // Local ids for the staging tables of the high cuts after the first one, above all
+        // internal tables of the new plan (renumbered with the others below).
+        let mut next_table_id = {
+            let mut max = None;
+            for fragment in graph.fragments.values_mut() {
+                visit_internal_tables(fragment, |table, _| {
+                    max = max.max(Some(table.id.as_raw_id()));
+                });
+            }
+            max.map_or(0, |m| m + 1)
+        };
         let plan = PlanGraph::from_fragment_graph(&graph, Some(options.job_table))
             .map_err(|e| refuse!("{}", e.0))?;
         let by_pos: HashMap<&OperatorPos, OpIdx> = plan
@@ -436,28 +465,69 @@ impl AlterPlanDiff {
             }
         }
 
-        // The high cut: the producer is the root of a zone fragment, the consumer is kept.
-        let producer = &plan.ops[locate(&high_cut.producer.pos)?];
-        let consumer = &plan.ops[locate(&high_cut.consumer.pos)?];
-        let producer_fragment_id = producer.pos.fragment_id;
-        let consumer_fragment_id = consumer.pos.fragment_id;
-        if !producer.pos.path.is_empty() || !zone_fragments.contains(&producer_fragment_id) {
-            return Err(refuse!(
-                "the producer of the high cut is not the root of a recomputed fragment"
-            ));
+        // The high cuts: each producer is the root of a zone fragment, each consumer is kept.
+        // The first one is materialized into the table of the shadow job, the others into
+        // internal tables.
+        struct PendingCut<'a> {
+            high_cut: &'a HighCut,
+            producer: &'a super::graph::Operator,
+            producer_fragment_id: u32,
+            consumer_fragment_id: u32,
+            staging_fragment_id: u32,
+            staging_table: PbTable,
         }
-        if shadow_fragments.contains(&consumer_fragment_id) {
-            return Err(refuse!(
-                "the consumer of the high cut is part of the shadow"
-            ));
+        let mut pending = Vec::with_capacity(self.high_cuts.len());
+        let mut cut_edges = HashSet::new();
+        for (i, high_cut) in self.high_cuts.iter().enumerate() {
+            let producer = &plan.ops[locate(&high_cut.producer.pos)?];
+            let consumer = &plan.ops[locate(&high_cut.consumer.pos)?];
+            let producer_fragment_id = producer.pos.fragment_id;
+            let consumer_fragment_id = consumer.pos.fragment_id;
+            if !producer.pos.path.is_empty() || !zone_fragments.contains(&producer_fragment_id) {
+                return Err(refuse!(
+                    "the producer {} of the high cut {i} is not the root of a recomputed fragment",
+                    high_cut.producer
+                ));
+            }
+            if shadow_fragments.contains(&consumer_fragment_id) {
+                return Err(refuse!(
+                    "the consumer {} of the high cut {i} is part of the shadow",
+                    high_cut.consumer
+                ));
+            }
+            // One edge of the new plan per high cut: two high cuts between the same fragments
+            // (e.g. a self-join of a recomputed subtree) would share one fragment edge.
+            if !cut_edges.insert((producer_fragment_id, consumer_fragment_id)) {
+                return Err(refuse!(
+                    "two high cuts go from fragment {producer_fragment_id} to fragment \
+                     {consumer_fragment_id}: not supported"
+                ));
+            }
+            let mut staging_table = staging_table_catalog(
+                &high_cut.staging_format,
+                &producer.node.fields,
+                &producer.node.stream_key,
+                options,
+            )?;
+            if i > 0 {
+                // An internal table of the shadow job: the meta service fills its id, name,
+                // fragment and job.
+                staging_table.id = TableId::new(next_table_id);
+                next_table_id += 1;
+                staging_table.table_type = PbTableType::Internal as i32;
+                staging_table.name = String::new();
+                staging_table.definition = String::new();
+            }
+            pending.push(PendingCut {
+                high_cut,
+                producer,
+                producer_fragment_id,
+                consumer_fragment_id,
+                staging_fragment_id: first_staging_fragment_id + i as u32,
+                staging_table,
+            });
         }
-
-        let staging_table = staging_table_catalog(
-            &high_cut.staging_format,
-            &producer.node.fields,
-            &producer.node.stream_key,
-            options,
-        )?;
+        let staging_table = pending[0].staging_table.clone();
 
         // Low cuts.
         let mut low_cut_reads = Vec::new();
@@ -515,20 +585,21 @@ impl AlterPlanDiff {
             .collect();
         let mut dropped_edges = Vec::new();
         let mut edges = Vec::new();
-        let mut high_cut_strategy = None;
+        let mut high_cut_strategies: Vec<Option<DispatchStrategy>> = vec![None; pending.len()];
         for edge in std::mem::take(&mut graph.edges) {
             let (u, d) = (edge.upstream_id.as_raw_id(), edge.downstream_id.as_raw_id());
             match (shadow_fragments.contains(&u), shadow_fragments.contains(&d)) {
                 (true, true) => edges.push(edge),
-                (true, false) if (u, d) == (producer_fragment_id, consumer_fragment_id) => {
-                    high_cut_strategy = edge.dispatch_strategy
-                }
-                (true, false) => dropped_edges.push((u, d)),
+                (true, false) => match pending
+                    .iter()
+                    .position(|c| (c.producer_fragment_id, c.consumer_fragment_id) == (u, d))
+                {
+                    Some(i) => high_cut_strategies[i] = edge.dispatch_strategy,
+                    None => dropped_edges.push((u, d)),
+                },
                 _ => {}
             }
         }
-        let high_cut_strategy = high_cut_strategy
-            .ok_or_else(|| refuse!("no edge of the new plan carries the high cut"))?;
         let mut kept_fragments: BTreeMap<FragmentId, StreamFragment> = BTreeMap::new();
         for (id, fragment) in std::mem::take(&mut graph.fragments) {
             if shadow_fragments.contains(&id.as_raw_id()) {
@@ -536,71 +607,108 @@ impl AlterPlanDiff {
             }
         }
 
-        // The staging fragment: `Materialize` of the staging table over an exchange that
-        // distributes the stream of the high cut like the stored copy.
-        let exchange_id = operator_ids.next();
-        let materialize_id = operator_ids.next();
-
-        let singleton = staging_table.distribution_key.is_empty();
-        let strategy = DispatchStrategy {
-            r#type: if singleton {
-                DispatcherType::Simple
+        // One staging fragment per high cut: a `Materialize` of the table of the shadow job
+        // (first high cut) or an `Arrange` of an internal table (the others), over an exchange
+        // that distributes the stream of the high cut like the stored copy.
+        for (i, cut) in pending.iter().enumerate() {
+            let exchange_id = operator_ids.next();
+            let staging_op_id = operator_ids.next();
+            let producer = cut.producer;
+            let singleton = cut.staging_table.distribution_key.is_empty();
+            let strategy = DispatchStrategy {
+                r#type: if singleton {
+                    DispatcherType::Simple
+                } else {
+                    DispatcherType::Hash
+                } as i32,
+                dist_key_indices: cut
+                    .staging_table
+                    .distribution_key
+                    .iter()
+                    .map(|&i| i as u32)
+                    .collect(),
+                output_mapping: Some(DispatchOutputMapping::identical(producer.node.fields.len())),
+            };
+            let exchange = StreamNode {
+                operator_id: StreamNodeLocalOperatorId::new(exchange_id),
+                input: vec![],
+                stream_key: producer.node.stream_key.clone(),
+                stream_kind: producer.node.stream_kind,
+                identity: "StreamExchange".to_owned(),
+                fields: producer.node.fields.clone(),
+                node_body: Some(NodeBody::Exchange(Box::new(ExchangeNode {
+                    strategy: Some(strategy.clone()),
+                }))),
+            };
+            let (identity, body, mask) = if i == 0 {
+                (
+                    "StreamMaterialize",
+                    NodeBody::Materialize(Box::new(MaterializeNode {
+                        // Filled by the meta service, as for any materialized view.
+                        table_id: TableId::new(0),
+                        table: None,
+                        column_orders: cut.staging_table.pk.clone(),
+                        ..Default::default()
+                    })),
+                    mask_of([FragmentTypeFlag::Mview]),
+                )
             } else {
-                DispatcherType::Hash
-            } as i32,
-            dist_key_indices: staging_table
-                .distribution_key
-                .iter()
-                .map(|&i| i as u32)
-                .collect(),
-            output_mapping: Some(DispatchOutputMapping::identical(producer.node.fields.len())),
-        };
-        let exchange = StreamNode {
-            operator_id: StreamNodeLocalOperatorId::new(exchange_id),
-            input: vec![],
-            stream_key: producer.node.stream_key.clone(),
-            stream_kind: producer.node.stream_kind,
-            identity: "StreamExchange".to_owned(),
-            fields: producer.node.fields.clone(),
-            node_body: Some(NodeBody::Exchange(Box::new(ExchangeNode {
-                strategy: Some(strategy.clone()),
-            }))),
-        };
-        let materialize = StreamNode {
-            operator_id: StreamNodeLocalOperatorId::new(materialize_id),
-            input: vec![exchange],
-            stream_key: producer.node.stream_key.clone(),
-            stream_kind: producer.node.stream_kind,
-            identity: "StreamMaterialize".to_owned(),
-            fields: producer.node.fields.clone(),
-            node_body: Some(NodeBody::Materialize(Box::new(MaterializeNode {
-                // Filled by the meta service, as for any materialized view.
-                table_id: TableId::new(0),
-                table: None,
-                column_orders: staging_table.pk.clone(),
-                ..Default::default()
-            }))),
-        };
-        kept_fragments.insert(
-            FragmentId::new(staging_fragment_id),
-            StreamFragment {
-                fragment_id: FragmentId::new(staging_fragment_id),
-                node: Some(materialize),
-                fragment_type_mask: mask_of([FragmentTypeFlag::Mview]),
-                requires_singleton: singleton,
-            },
-        );
-        edges.push(StreamFragmentEdge {
-            dispatch_strategy: Some(strategy),
-            link_id: exchange_id,
-            upstream_id: FragmentId::new(producer_fragment_id),
-            downstream_id: FragmentId::new(staging_fragment_id),
-        });
-        fragments.push(ShadowFragment {
-            fragment_id: staging_fragment_id,
-            plan_fragment_id: None,
-            role: ShadowFragmentRole::Staging,
-        });
+                let column_descs = cut
+                    .staging_table
+                    .columns
+                    .iter()
+                    .filter_map(|c| c.column_desc.clone())
+                    .collect::<Vec<_>>();
+                (
+                    "StreamArrange",
+                    NodeBody::Arrange(Box::new(ArrangeNode {
+                        table_info: Some(ArrangementInfo {
+                            arrange_key_orders: cut.staging_table.pk.clone(),
+                            column_descs,
+                            table_desc: None,
+                            output_col_idx: (0..cut.staging_table.columns.len() as u32).collect(),
+                        }),
+                        distribution_key: cut
+                            .staging_table
+                            .distribution_key
+                            .iter()
+                            .map(|&i| i as u32)
+                            .collect(),
+                        table: Some(cut.staging_table.clone()),
+                    })),
+                    mask_of([]),
+                )
+            };
+            let staging = StreamNode {
+                operator_id: StreamNodeLocalOperatorId::new(staging_op_id),
+                input: vec![exchange],
+                stream_key: producer.node.stream_key.clone(),
+                stream_kind: producer.node.stream_kind,
+                identity: identity.to_owned(),
+                fields: producer.node.fields.clone(),
+                node_body: Some(body),
+            };
+            kept_fragments.insert(
+                FragmentId::new(cut.staging_fragment_id),
+                StreamFragment {
+                    fragment_id: FragmentId::new(cut.staging_fragment_id),
+                    node: Some(staging),
+                    fragment_type_mask: mask,
+                    requires_singleton: singleton,
+                },
+            );
+            edges.push(StreamFragmentEdge {
+                dispatch_strategy: Some(strategy),
+                link_id: exchange_id,
+                upstream_id: FragmentId::new(cut.producer_fragment_id),
+                downstream_id: FragmentId::new(cut.staging_fragment_id),
+            });
+            fragments.push(ShadowFragment {
+                fragment_id: cut.staging_fragment_id,
+                plan_fragment_id: None,
+                role: ShadowFragmentRole::Staging,
+            });
+        }
 
         graph.fragments = kept_fragments.into_iter().collect();
         graph.edges = edges;
@@ -621,14 +729,42 @@ impl AlterPlanDiff {
         }
         graph.max_parallelism = options.vnode_count;
 
+        let mut cuts = Vec::with_capacity(pending.len());
+        for (cut, strategy) in pending.into_iter().zip_eq_fast(high_cut_strategies) {
+            let staging_fragment_id = renumbered[&cut.staging_fragment_id];
+            let high_cut_strategy = strategy.ok_or_else(|| {
+                refuse!(
+                    "no edge of the new plan carries the high cut {} -> {}",
+                    cut.high_cut.producer,
+                    cut.high_cut.consumer
+                )
+            })?;
+            // The staging table of an `Arrange`, with its renumbered local id.
+            let staging_table = match graph.fragments[&FragmentId::new(staging_fragment_id)]
+                .node
+                .as_ref()
+                .and_then(|n| n.node_body.as_ref())
+            {
+                Some(NodeBody::Arrange(arrange)) => arrange
+                    .table
+                    .clone()
+                    .ok_or_else(|| refuse!("staging fragment without table"))?,
+                _ => cut.staging_table,
+            };
+            cuts.push(ShadowCut {
+                high_cut: cut.high_cut.clone(),
+                staging_fragment_id,
+                staging_table,
+                producer_fragment_id: renumbered[&cut.producer_fragment_id],
+                consumer_fragment_id: cut.consumer_fragment_id,
+                high_cut_strategy,
+            });
+        }
+
         Ok(ShadowPlan {
             graph,
             staging_table,
-            staging_fragment_id: renumbered[&staging_fragment_id],
-            high_cut: high_cut.clone(),
-            producer_fragment_id: renumbered[&producer_fragment_id],
-            consumer_fragment_id,
-            high_cut_strategy,
+            cuts,
             fragments,
             low_cut_reads,
             insertions,
@@ -641,15 +777,25 @@ impl ShadowPlan {
     /// Human-readable description of the shadow, for notices and `EXPLAIN`.
     pub fn explain_lines(&self) -> Vec<String> {
         let mut lines = vec![format!(
-            "Shadow: {} fragments, staging table `{}` (fragment {}) for the high cut {} -> {} \
-             input {}",
+            "Shadow: {} fragments, {} high cuts, job table `{}`",
             self.fragments.len(),
+            self.cuts.len(),
             self.staging_table.name,
-            self.staging_fragment_id,
-            self.high_cut.producer,
-            self.high_cut.consumer,
-            self.high_cut.input,
         )];
+        for (i, cut) in self.cuts.iter().enumerate() {
+            lines.push(format!(
+                "  high cut {i}: {} -> {} input {}, staging fragment {} ({})",
+                cut.high_cut.producer,
+                cut.high_cut.consumer,
+                cut.high_cut.input,
+                cut.staging_fragment_id,
+                if i == 0 {
+                    "table of the job".to_owned()
+                } else {
+                    format!("internal table {}", cut.staging_table.id)
+                },
+            ));
+        }
         for f in &self.fragments {
             lines.push(match f.plan_fragment_id {
                 Some(plan_id) => format!(

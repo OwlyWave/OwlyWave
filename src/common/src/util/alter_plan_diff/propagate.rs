@@ -132,13 +132,29 @@ struct Ctx<'a> {
 }
 
 pub(super) fn compute(old: &PlanGraph, new: &PlanGraph) -> AlterPlanDiff {
-    let mut ctx = Ctx::new(old, new);
+    compute_with_fragment_pairs(old, new, &[])
+}
+
+/// [`compute`], with fragments known to be in the same place on both sides: the top-down
+/// pairing starts from their roots too, not only from the root of the job. This pairs the
+/// fragments that the root does not reach (other sinks of the job) when their operators are
+/// ambiguous bottom-up.
+pub(super) fn compute_with_fragment_pairs(
+    old: &PlanGraph,
+    new: &PlanGraph,
+    fragment_pairs: &[(u32, u32)],
+) -> AlterPlanDiff {
+    let seeds: Vec<(OpIdx, OpIdx)> = fragment_pairs
+        .iter()
+        .filter_map(|(n, o)| Some((*new.fragment_roots.get(n)?, *old.fragment_roots.get(o)?)))
+        .collect();
+    let mut ctx = Ctx::new(old, new, &seeds);
     ctx.propagate();
     ctx.into_diff()
 }
 
 impl<'a> Ctx<'a> {
-    fn new(old: &'a PlanGraph, new: &'a PlanGraph) -> Self {
+    fn new(old: &'a PlanGraph, new: &'a PlanGraph, seeds: &[(OpIdx, OpIdx)]) -> Self {
         let old_order = bottom_up_order(old);
         let order = bottom_up_order(new);
         let mut interner = Interner::default();
@@ -168,6 +184,7 @@ impl<'a> Ctx<'a> {
         let mut old_paired: HashMap<OpIdx, OpIdx> = HashMap::new();
         let mut conflicts = HashSet::new();
         let mut queue = VecDeque::from([(new.root, old.root)]);
+        queue.extend(seeds.iter().copied());
         while let Some((n, o)) = queue.pop_front() {
             if conflicts.contains(&n) {
                 continue;

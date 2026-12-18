@@ -239,8 +239,8 @@ impl DdlController {
                 (
                     p.switch.view_job_id,
                     p.switch.shadow_job_id,
-                    p.catalog_switch.staging_fragment,
-                    p.catalog_switch.producer_fragment,
+                    p.catalog_switch.staging_fragment(),
+                    p.catalog_switch.producer_fragment(),
                 )
             })
             .collect();

@@ -609,11 +609,11 @@ pub enum Command {
 /// barrier, so that the epochs committed in Hummock decide the fate of all of them at once.
 #[derive(Debug, Clone)]
 pub enum AlterInPlaceSwitchStep {
-    /// Stops the replaced fragments of the view and the staging fragment of the shadow job,
+    /// Stops the replaced fragments of the view and the staging fragments of the shadow job,
     /// moves the adopted fragments of the shadow job to the view, and puts a reconcile
-    /// fragment, never persisted, on the edge of the high cut.
+    /// fragment, never persisted, on the edge of each high cut.
     Install(Vec<AlterInPlaceSwitchPlan>),
-    /// Replaces the reconcile fragment with the direct edge from the producer to the consumer.
+    /// Replaces each reconcile fragment with the direct edge from the producer to the consumer.
     Finish(Vec<AlterInPlaceSwitchPlan>),
 }
 
@@ -632,6 +632,20 @@ pub struct AlterInPlaceSwitchPlan {
     pub shadow_job_id: JobId,
     pub replaced_fragments: Vec<FragmentId>,
     pub adopted_fragments: Vec<FragmentId>,
+    /// The high cuts, all switched by the same barriers. Never empty.
+    pub cuts: Vec<AlterInPlaceCutSwitch>,
+    /// Context of the view, for the actors of the reconcile fragments.
+    pub ctx: crate::model::StreamContext,
+    /// For tests: the finish step fails its barrier, as a crash between the two barriers would.
+    pub fail_finish_for_test: bool,
+    /// Decoupled sinks downstream of the change: the install barrier makes their log store
+    /// reader hold the switch epoch until it is committed (`sinks_held_until_committed`).
+    pub held_sinks: Vec<risingwave_pb::id::SinkId>,
+}
+
+/// Fork: the switch-over of one high cut.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceCutSwitch {
     pub staging_fragment: FragmentId,
     pub producer_fragment: FragmentId,
     pub consumer_fragment: FragmentId,
@@ -649,13 +663,6 @@ pub struct AlterInPlaceSwitchPlan {
     pub staging_strategy: risingwave_pb::stream_plan::DispatchStrategy,
     /// Edge of the high cut in the new plan.
     pub high_cut_strategy: risingwave_pb::stream_plan::DispatchStrategy,
-    /// Context of the view, for the actors of the reconcile fragment.
-    pub ctx: crate::model::StreamContext,
-    /// For tests: the finish step fails its barrier, as a crash between the two barriers would.
-    pub fail_finish_for_test: bool,
-    /// Decoupled sinks downstream of the change: the install barrier makes their log store
-    /// reader hold the switch epoch until it is committed (`sinks_held_until_committed`).
-    pub held_sinks: Vec<risingwave_pb::id::SinkId>,
 }
 
 /// Fork: the consumer fragment of a switch-over, rebuilt with new actors placed like the old

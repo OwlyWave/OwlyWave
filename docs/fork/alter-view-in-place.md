@@ -517,8 +517,9 @@ Réalisation :
   seulement, pas encore `ALTER VIEW`).
 - **L'ombre est un job de streaming ordinaire** : une MV nommée
   `<vue>__alter_in_place_shadow`, dans le schéma de la vue, visible dans le catalogue et dans
-  `rw_ddl_progress`. Sa table **est** le staging. Un job n'ayant qu'une table de sortie, il n'y
-  a qu'**une coupe haute** par modification : plusieurs coupes hautes sont refusées.
+  `rw_ddl_progress`. Sa table **est** le staging de la première coupe haute. Depuis le
+  2026-12-17, chaque autre coupe haute a son staging dans une table interne de l'ombre, écrite
+  par un nœud `Arrange` (14.3.3, « Plusieurs coupes hautes »).
 - **Les tables réutilisables ne sont pas copiées** : leur producteur est reconstruit dans
   l'ombre (section 5.2).
 - **Verrou DDL** : plus étroit que prévu, voir la section 9.4.
@@ -707,7 +708,7 @@ qui boucle doit de toute façon être redémarré, et elle ne demande ni RPC ni 
 
 | Moment | État dans Hummock | Issue |
 |---|---|---|
-| Avant l'écriture de l'intention | Rien n'a changé. | Refus. L'ombre est supprimée. |
+| Avant l'écriture de l'intention | Rien n'a changé. | Refus. L'ombre est supprimée, par l'instruction, ou, si le meta a redémarré, par la première reprise du nouveau meta. |
 | Intention écrite, `B` non injectée | Toutes les tables à la même époque. | Retour en arrière, par l'instruction elle-même ou par la reprise. |
 | `B` injectée, `B+1` non committée : crash d'un nœud de calcul, échec de `B+1` | Toutes les tables à la même époque, au plus `P`. | Retour en arrière. La fusion est perdue, l'ancienne forme est complète à `P`. |
 | `B+1` committée, catalogue non écrit : crash du meta, échec de la transaction, échec d'un traitement après le commit | Vue à `B`, staging à `P`. | Avancée par la reprise. |
@@ -720,6 +721,18 @@ succès après une avancée, erreur « the switch-over was interrupted by a fail
 by the recovery » après un retour en arrière. Si c'est le meta qui a redémarré, la session a
 perdu sa réponse : la définition de la vue (`SHOW CREATE MATERIALIZED VIEW`) et la présence de
 l'ombre disent ce qui s'est passé.
+
+**Ombre sans intention après un redémarrage du meta** (depuis le 2026-12-17). Si le meta
+redémarre pendant la construction de l'ombre ou entre la fin de son rattrapage et l'écriture de
+l'intention, aucune instruction ne peut plus basculer vers cette ombre : l'`ALTER` a perdu sa
+réponse, et la création d'un job au premier plan survit aux reprises. La première reprise
+globale du nouveau meta passe donc au statut `Initial` toute ombre sans intention, créée ou en
+création (`abandon_alter_in_place_shadows_at_startup`), juste après avoir tranché les
+intentions ; le nettoyage des jobs sales de la même reprise la supprime avec ses tables
+Hummock. Les reprises suivantes ne le font pas : après la panne d'un nœud de calcul,
+l'instruction est toujours là et bascule une fois le cluster revenu. Une ombre gardée pour
+inspection (`alter_in_place_keep_shadow`) est supprimée elle aussi ; une ombre dont d'autres
+objets dépendent est gardée (avertissement au journal).
 
 **Plusieurs MV (`ALTER VIEW`).** Chaque MV a son intention, tranchée seule. Comme toutes les
 bascules passent par les mêmes barrières de la même base, leurs tables sont committées
@@ -746,9 +759,10 @@ simple voyage dans la première intention.
   `alter_in_place_test_failure`, que seul un build debug accepte
   ([switch_recovery.slt](../../e2e_test/streaming/alter_in_place/switch_recovery.slt) ; la
   valeur `missing_staging_before_install` fait voir à la reprise une table de staging absente
-  de Hummock), plus
-  deux redémarrages complets faits à la main. Les tests de simulation qui tuent le meta ou un
-  nœud de calcul restent à écrire (section 12, lot 4).
+  de Hummock), plus deux redémarrages complets faits à la main, et par des tests de simulation
+  (madsim) qui tuent vraiment le meta ou un nœud de calcul à chaque étape
+  ([alter_in_place.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place.rs),
+  14.3.3).
 
 ## 7. Calcul et publication du différentiel
 
@@ -1389,10 +1403,10 @@ Le lot 2 ne dépend que du format des tables : il a avancé en parallèle des lo
 | Lot | État au 2026-12-16 | Écarts avec le contenu prévu |
 |---|---|---|
 | 0. Appariement et coupes | Fait | Pas de gabarit de planification. Pas d'estimation de volume. L'appariement vit dans `common` : le frontend le calcule, le meta le refait avant la bascule. |
-| 1. Ombre | Fait | L'ombre est un job séparé, avec une seule coupe haute. Pas de copie de tables. Pas de vue `rw_alter_progress` : la progression est dans `rw_ddl_progress`. Le verrou DDL ne couvre que la MV modifiée. |
+| 1. Ombre | Fait | L'ombre est un job séparé, avec un staging par coupe haute (depuis le 2026-12-17). Pas de copie de tables. Pas de vue `rw_alter_progress` : la progression est dans `rw_ddl_progress`. Le verrou DDL ne couvre que la MV modifiée. |
 | 2. Exécuteur de réconciliation | Fait | Aucun. |
 | 3. Bascule par fragments | Fait | Pas de réaffectation de tables : les tables gardées restent dans leurs fragments. Le catalogue est committé après `B+1`, depuis une intention persistée. |
-| 4. Époques géantes et reprise | **Partiel** | Fait : audit, compaction du sink avec débordement (non activée par la bascule), reprise pendant la bascule (lot 4b), livraison après commit pour les sinks (2026-12-16). À faire : test d'époque géante, tests de récupération madsim. |
+| 4. Époques géantes et reprise | **Partiel** | Fait : audit, compaction du sink avec débordement (non activée par la bascule), reprise pendant la bascule (lot 4b), livraison après commit pour les sinks (2026-12-16), tests de simulation des pannes (2026-12-17). À faire : test d'époque géante. |
 | Jalon 1 | Atteint le 2026-12-15 | « Aval quelconque » n'est pas encore vrai : certains opérateurs et sinks en aval font refuser la modification (14.3.1). |
 | 5. Entre jobs et vues simples | Fait | Pour une vue simple lue par des MV indépendantes. Refusés : chaînes de MV à basculer, sinks et index qui lisent la vue. |
 | 6. Signature de sortie d'une MV | **Première tranche** | Fait : remplacement d'une MV sans job en aval, vues simples reliées, index reconstruits, droits et commentaires repris. À faire : consommateurs rebranchés, différentiel projeté. |
@@ -1406,7 +1420,7 @@ Le lot 2 ne dépend que du format des tables : il a avancé en parallèle des lo
 | **1. Ombre** | Création des fragments de la zone recalculée à côté des anciens. Lecture des coupes basses par snapshot backfill et change log temporaire. Copie des tables réutilisables. Staging au format de chaque coupe haute. Verrou DDL, `CANCEL`, vue de progression (`rw_alter_progress`). | [snapshot_backfill/](../../src/stream/src/executor/backfill/snapshot_backfill), [ddl_controller.rs](../../src/meta/src/rpc/ddl_controller.rs) | SLT : création, rattrapage, annulation. |
 | **2. Exécuteur de réconciliation** | Fusion par vnode au snapshot `B.prev` (après son commit), « rien si identique », différentiel projeté, insertion sur l'arête de la coupe haute. | nouvel exécuteur sous [executor/](../../src/stream/src/executor), [stream_plan.proto](../../proto/stream_plan.proto) | Tests unitaires et fuzz : le changelog émis transforme exactement la copie stockée en staging. |
 | **3. Bascule par fragments** | Commande de barrière qui ne remplace que les fragments modifiés : arrêt des anciens, adoption de l'ombre par le job, réaffectation des tables d'état table par table, rebranchement des fragments inchangés par `UpdateMutation`. Checkpoints forcés sur `B` et `B+1`. Catalogue committé avec `B+1`. | [command.rs](../../src/meta/src/barrier/command.rs), [ddl_controller.rs](../../src/meta/src/rpc/ddl_controller.rs), [fragment.rs](../../src/meta/src/stream/stream_graph/fragment.rs), [actor.rs](../../src/meta/src/stream/stream_graph/actor.rs) | SLT de l'exemple de la section 5.4 avec trois niveaux d'aval. Résultat identique à un recréé de zéro. Vérification que les acteurs inchangés n'ont pas redémarré. |
-| **4. Époques géantes et reprise** | Compaction du sink avec débordement, audit des opérateurs qui gardent des données jusqu'à la barrière, livraison après commit pour les sinks découplés. Crash pendant la bascule → retour avant `B`, échec de l'`ALTER` et suppression de l'ombre, sans nouvelle tentative. | [sink.rs](../../src/stream/src/executor/sink.rs), opérateurs audités, récupération côté meta | Test d'époque géante sous mémoire contrainte. Tests de récupération madsim : crash pendant l'ombre, pendant la bascule, juste avant le commit. |
+| **4. Époques géantes et reprise** | Compaction du sink avec débordement, audit des opérateurs qui gardent des données jusqu'à la barrière, livraison après commit pour les sinks découplés. Crash pendant la bascule → retour avant `B`, échec de l'`ALTER` et suppression de l'ombre, sans nouvelle tentative. | [sink.rs](../../src/stream/src/executor/sink.rs), opérateurs audités, récupération côté meta | Test d'époque géante sous mémoire contrainte. (Tests de simulation des pannes : faits le 2026-12-17.) |
 | **Jalon 1** | `ALTER MATERIALIZED VIEW … AS` sur une MV dont la sortie garde sa signature, aval quelconque, en ne recalculant que les fragments modifiés. | | |
 | **5. Entre jobs et vues simples** | Propagation à travers les arêtes Materialize → scan, ombre et bascule couvrant plusieurs jobs, `ALTER VIEW` et `CREATE OR REPLACE VIEW` (section 10). | lots 0 à 4, [create_view.rs](../../src/frontend/src/handler/create_view.rs) | SLT de l'exemple de la section 5.3 : les fragments de l'agrégat des ventes ne redémarrent pas. |
 | **6. Signature de sortie d'une MV** | Échange de nom, nouvel identifiant, différentiel projeté pour les consommateurs compatibles, nouvelle liaison des vues simples et des index, copie des droits et commentaires. | lots 0 à 5, [alter_swap_rename.rs](../../src/frontend/src/handler/alter_swap_rename.rs) | SLT : colonne ajoutée, type changé, clé primaire changée. |
@@ -1534,23 +1548,24 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `0e8ad82fe9` (« Fork Validation » 50122738650, section 14.3.2).
+Dernière pointe validée : `68399ee372` (« Fork Validation » 50163629482, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
 | Lot | Branche de travail | État | Ce qui reste |
 |---|---|---|---|
 | 0. Appariement et coupes | `work/alter-view-in-place-matching` | fait le 2026-12-14 (14.4) | Gabarit de planification. Estimation du volume dans `EXPLAIN`. `EXPLAIN` d'un `ALTER VIEW`. |
-| 1. Ombre | `work/alter-view-in-place-shadow` | fait le 2026-12-14 | Une seule coupe haute par ombre. Les états internes ne sont pas lus : le producteur est reconstruit sous la coupe basse. Pas de vue `rw_alter_progress`. |
+| 1. Ombre | `work/alter-view-in-place-shadow` | fait le 2026-12-14 ; plusieurs coupes hautes le 2026-12-17 | Coupes hautes refusées : deux dans un même fragment reconstruit, deux sur la même paire de fragments. Les états internes ne sont pas lus : le producteur est reconstruit sous la coupe basse. Pas de vue `rw_alter_progress`. |
 | 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14 | Le différentiel projeté existe dans l'exécuteur, la bascule ne s'en sert pas encore (lot 6). |
 | 3. Bascule | `work/alter-view-in-place-switch`, puis `work/alter-view-in-place-intra-fragment` | fait le 2026-12-14, complété le 2026-12-15 (coupe dans un fragment, définition seule) | Voir les refus ci-dessous. |
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs` | partiel, fait le 2026-12-14 (14.5) | Test d'époque géante sous mémoire contrainte. Débordement du sink non activé par la bascule : ces sinks sont refusés. Corrections de `TemporalJoin` et `Changelog` (refusés). Audit des connecteurs de sink. |
-| 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery` | fait le 2026-12-15 | Tests de simulation (madsim) qui tuent le meta ou un nœud de calcul. |
+| 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery`, puis `work/alter-view-in-place-madsim` | fait le 2026-12-15 ; tests de simulation (madsim) qui tuent le meta ou un nœud de calcul faits le 2026-12-17 | Issue forcée sur un état inattendu : testée seulement par les tests unitaires. |
 | Jalon 1 | `work/alter-view-in-place-milestone-one` | atteint le 2026-12-15 : essai à blanc avant l'ombre, ombre supprimée par le meta après tout échec, fragments reconstruits sous une coupe basse adoptés | Les restes des lots 1 et 4 ci-dessus. |
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks et index qui lisent la vue directement. (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
 | 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle | Rebranchement des consommateurs compatibles avec un différentiel projeté (aujourd'hui tout est reconstruit). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. `SELECT *` dans une vue simple. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
+| Plusieurs coupes hautes | `work/alter-view-in-place-multi-cut` | fait le 2026-12-17 (14.3.3) | Plusieurs coupes dans un même fragment reconstruit, deux coupes sur la même paire de fragments : refusées. |
 | 7 et 8 (V2), 9 | | à faire | |
 
 **Ce qui marche**, avec `SET alter_in_place = true` :
@@ -1570,9 +1585,10 @@ filtre chaîné dans le fragment de la jointure, changement d'agrégat, filtre d
 table de la MV, agrégat reconstruit sous une coupe basse, CTE partagée gardée en double, index
 et sink vers une table en aval, chaînes de MV en aval (basculées, ou reconstruites par un
 remplacement), quatre modifications successives de la même MV, insertions continues pendant la
-bascule, pannes à chaque étape de la bascule, filtres temporels `ts > now() - X` et
-`ts + X < now()` (borne changée, filtre en dessous changé, agrégat au-dessus changé ; section
-14.3.3).
+bascule, pannes à chaque étape de la bascule (simulées dans le meta par les SLT, réelles dans les
+tests de simulation : meta ou nœud de calcul tué, première et deuxième bascule de la même MV),
+filtres temporels `ts > now() - X` et `ts + X < now()` (borne changée, filtre en dessous changé,
+agrégat au-dessus changé ; section 14.3.3).
 
 **Ce qui est refusé.** Un refus ne change jamais rien. La colonne « Quand » dit ce qui a déjà
 été construit au moment du refus.
@@ -1580,8 +1596,8 @@ bascule, pannes à chaque étape de la bascule, filtres temporels `ts > now() - 
 | Quand | Refus |
 |---|---|
 | Plan d'impact (frontend, visible dans `EXPLAIN ALTER`) : rien n'est construit | Source, backfill de source, CDC ou fichier dans la zone. Scan sans backfill. Opérateur de la zone, ou opérateur qui absorbe le différentiel, dépendant du temps (filtre de watermark, EOWC, `Sort`, `Now` en `generate_series` ou qui alimente autre chose que la borne d'un filtre temporel, filtre dynamique nettoyé par un watermark qui ne vient pas de `now()`) ou à état nettoyé par watermark ou TTL. Un filtre temporel piloté par `now()` est accepté dans la zone, jamais comme opérateur qui absorbe. Opérateur qui absorbe un différentiel et produit un flux append-only. Entrée de la zone qui ne peut pas être lue en entier. Opérateurs gardés répartis autrement qu'un fragment partiel au plus (« not laid out as one fragment in place », « come from several fragments in place »). |
-| Construction de l'ombre (frontend) : rien n'est construit | Plusieurs coupes hautes. Copie stockée distribuée par colonne de vnode. Sortie du producteur qui ne correspond pas colonne à colonne à la copie stockée. Opérateur à reconstruire sous une coupe basse qui est lui-même refusé (source, watermark…). `ALTER` d'une ombre. Modification en place déjà en cours sur la MV (son ombre existe). |
-| Essai à blanc (meta, pour chaque MV qui bascule, `ALTER VIEW` compris) : rien n'est construit | Forme de la bascule : fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus, y compris les MV d'une autre base qui lisent par change log une table de l'aval : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
+| Construction de l'ombre (frontend) : rien n'est construit | Deux coupes hautes entre le même producteur et le même consommateur. Copie stockée distribuée par colonne de vnode. Sortie du producteur qui ne correspond pas colonne à colonne à la copie stockée. Opérateur à reconstruire sous une coupe basse qui est lui-même refusé (source, watermark…). `ALTER` d'une ombre. Modification en place déjà en cours sur la MV (son ombre existe). |
+| Essai à blanc (meta, pour chaque MV qui bascule, `ALTER VIEW` compris) : rien n'est construit | Forme de la bascule : plusieurs coupes hautes dans un même fragment reconstruit, fragment reconstruit qui reçoit aussi une autre coupe, deux coupes sur la même arête en place, fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus, y compris les MV d'une autre base qui lisent par change log une table de l'aval : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
 | Bascule (meta) : l'ombre est construite, puis supprimée | Tout ce que l'essai à blanc vérifie, revérifié sous le verrou. En plus : flux en pause, ombre avec abonnés ou dépendants, catalogue changé pendant le rattrapage (l'ombre n'est plus celle du plan), job qui n'est plus `Created`. Pour `ALTER VIEW`, ce qui concerne plusieurs MV à la fois (plans disjoints). |
 | Création de l'ombre (meta) : rien n'est construit | Job en aval de la MV encore en création. MV renommée depuis la planification. |
 | Pendant l'opération, pour les autres sessions (meta) | Nouveau job de streaming, vue simple ou souscription qui lit la MV modifiée, directement ou à travers l'aval. Renommage (`RENAME TO`, `SWAP WITH`) de la MV, de son ombre, d'un objet lu par la nouvelle définition, ou de la vue d'un `ALTER VIEW`. L'opération continue. |
@@ -1600,7 +1616,7 @@ Voici ce qui en diffère aujourd'hui :
 | 5.2, 6.3 | Coupe basse lue dans un état interne (côté de jointure, résultat d'agrégat). | Le producteur inchangé est reconstruit dans l'ombre depuis ses scans, puis adopté. Plus de calcul, même résultat. |
 | 5.2, 10 | `SELECT *` figé à la création. | Non : RisingWave garde le `*`. Les colonnes d'une vue lue ne peuvent pas changer. |
 | 5.2 | `EXPLAIN ALTER` donne une estimation du volume. | Pas d'estimation. Pas d'`EXPLAIN` pour `ALTER VIEW`. `EXPLAIN` ne fait pas l'essai à blanc. |
-| 6.1 | Un staging par coupe haute. Tables réutilisables copiées dans l'ombre. | Une seule coupe haute. Les tables réutilisables sont reconstruites. |
+| 6.1 | Un staging par coupe haute. Tables réutilisables copiées dans l'ombre. | Un staging par coupe haute (2026-12-17), sauf les formes refusées de 14.3.3. Les tables réutilisables sont reconstruites. |
 | 6.4 | Variante sans ombre pour les petites zones. | Non réalisée. |
 | 7.2 | Différentiel projeté sur les colonnes lues. | Présent dans l'exécuteur, pas dans la bascule. |
 | 7.3 | Époque de bascule sans limite de taille, quel que soit l'aval. | Les opérateurs qui gardent l'époque en mémoire sont refusés en aval. Test d'époque géante à faire. |
@@ -1610,7 +1626,7 @@ Voici ce qui en diffère aujourd'hui :
 | 9.2 | Fonctions non déterministes : avertissement. | L'avertissement n'apparaît que dans `EXPLAIN ALTER`, pas à l'exécution de l'`ALTER`. |
 | 9.4 | `DROP` et `ALTER` refusés sur tous les objets touchés. Nouveaux consommateurs refusés ou mis en attente. | Nouveaux consommateurs et renommages refusés ; les autres `ALTER` de l'aval passent (section 9.4). Pas de mise en attente. |
 | 10 | Sinks et index qui lisent la vue replanifiés avec elle. | Refusés. |
-| 12 | Tests de récupération madsim. | Reprises simulées dans le processus meta, plus deux redémarrages complets faits à la main. |
+| 12 | Tests de récupération madsim. | Faits (2026-12-17) : meta ou nœud de calcul tué à chaque étape, à l'aide de points d'arrêt de test (`fail`) qui mettent la bascule en pause. Le rattrapage de l'ombre n'est pas interrompu au milieu d'un vrai gros backfill, mais sous `backfill_rate_limit`. |
 
 **Points relevés à la relecture du 2026-12-16**, par lecture du code, à confirmer par un test :
 
@@ -1639,10 +1655,12 @@ Voici ce qui en diffère aujourd'hui :
 1. ~~Sinks en aval d'une bascule : livraison après commit~~ (fait le 2026-12-16).
 2. ~~Lot 6, suite : jobs en aval d'une MV dont la sortie change~~ (étape intermédiaire faite le
    2026-12-17 : descendance reconstruite). Reste le rebranchement avec différentiel projeté.
-3. Lot 4 : test d'époque géante sous mémoire contrainte, tests de simulation des pannes.
+3. Lot 4 : test d'époque géante sous mémoire contrainte (tests de simulation des pannes : faits
+   le 2026-12-17).
 4. Lot 5 : chaînes de MV (~~fenêtre résiduelle à la création d'un lecteur~~ : fermée le
    2026-12-17).
-5. Plusieurs coupes hautes par modification.
+5. ~~Plusieurs coupes hautes par modification~~ (fait le 2026-12-17, sauf plusieurs coupes
+   dans un même fragment reconstruit).
 6. Lots 7 à 9.
 
 Divers : Clippy n'est passé qu'en local, en autorisant les lints déjà en
@@ -1677,6 +1695,7 @@ est poussée telle quelle.
 | 2026-12-17 | lecteurs dans d'autres bases, reprise qui ne boucle jamais | `15683dde0d` | 50051364554, échec : `postgres_wal_retention_cluster.slt` (3) et `switch_recovery.slt` (4) | sans objet |
 | 2026-12-17 | filtres temporels sur `now()` recalculés, correctif du sink Postgres retenu, attente après un retour arrière | `0007f7a2bc` | 50089176603, vert du premier coup | sans objet |
 | 2026-12-17 | lot 6, jobs en aval d'une MV remplacée (descendance reconstruite en ombres, une seule transaction de catalogue) | `0e8ad82fe9` | 50122738650, vert du premier coup | sans objet |
+| 2026-12-17 | plusieurs coupes hautes par modification | `68399ee372` | 50163629482, vert du premier coup | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
@@ -1713,6 +1732,7 @@ Tests locaux sur la dernière pointe (2026-12-16, un nœud, build debug) :
 | `successive.slt` | 291 s |
 | `views_more.slt`, `views.slt`, `switch.slt` | 121 s, 116 s, 117 s |
 | `switch_recovery.slt`, `output_signature.slt`, `shadow.slt` | 93 s, 44 s, 33 s |
+| Tests de simulation `recovery::alter_in_place::` (madsim, 2026-12-17) | 17 tests, graines 1 à 5, de 11 à 43 s chacun |
 
 Les passes précédentes avaient en plus, en local : 206 tests du planner (2026-12-14), et les
 tests de la compaction du sink avec débordement et de `MaterializedExprs` (27 tests le
@@ -1822,7 +1842,8 @@ Ce que le lot 1 laissait au lot 3, et ce qu'il en est advenu :
 - Diff et ombre recalculés par le meta sur sa propre vue des fragments, sous le verrou de
   reschedule (lot 3). Au lot 1, tout était calculé dans le frontend, sans verrou.
 - Nombre de vnodes du staging : vérifié par la bascule. `dropped_edges` : acceptés (jalon 1).
-- Toujours ouvert : une seule coupe haute par ombre. Le lien entre la vue et son ombre passe
+- Plusieurs coupes hautes par ombre : faites le 2026-12-17 (« Plusieurs coupes hautes »).
+- Toujours ouvert : le lien entre la vue et son ombre passe
   par le nom : un renommage de la vue pendant l'opération fait refuser la bascule.
 
 ##### Lot 3 : bascule, tranche verticale (2026-12-14)
@@ -2077,8 +2098,9 @@ tableau des fenêtres de panne sont en section 6.5.
 Limites et suites du lot 4b :
 
 - Les reprises sont simulées dans le même processus meta (reprise ad hoc), sauf le test manuel
-  de redémarrage complet avec `hang_before_catalog_commit`. Un test de simulation (madsim) qui
-  tue le meta ou un nœud de calcul aux mêmes points reste à écrire.
+  de redémarrage complet avec `hang_before_catalog_commit`. Levé le 2026-12-17 : des tests de
+  simulation (madsim) tuent le meta ou un nœud de calcul à chaque étape (14.3.3, « Tests de
+  simulation des pannes »).
 - Après un retour en arrière, l'ombre restait en place si l'instruction avait été annulée ou si
   le meta avait redémarré : levé au jalon 1, la reprise qui défait la bascule supprime l'ombre.
 - Le retour en arrière perd le rattrapage de l'ombre ; il faut relancer l'`ALTER`.
@@ -2911,6 +2933,146 @@ Ce qui reste pour le lot 6 :
   un `DROP … CASCADE`). À trancher si l'on veut l'exiger.
 - **Réglages** (parallélisme, groupe de ressources, limites de débit) des MV en aval non
   recopiés, comme pour la MV modifiée. `SELECT *` dans une vue simple : refusé.
+
+##### Plusieurs coupes hautes (2026-12-17)
+
+Branche `work/alter-view-in-place-multi-cut`. Code :
+[shadow.rs](../../src/common/src/util/alter_plan_diff/shadow.rs),
+[switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs),
+[alter_in_place.rs (contrôleur)](../../src/meta/src/controller/alter_in_place.rs),
+[state.rs](../../src/meta/src/barrier/checkpoint/state.rs). Tests :
+[multi_cut.slt](../../e2e_test/streaming/alter_in_place/multi_cut.slt).
+
+- **Ombre.** Une modification peut avoir plusieurs coupes hautes ; chacune a son staging. Celui
+  de la première coupe reste la table du job d'ombre (un `Materialize`). Les autres sont des
+  tables internes de l'ombre, écrites par un nœud `Arrange` (le `Materialize` d'une table
+  interne, déjà utilisé par les index), chacune dans son propre fragment, au format de la copie
+  stockée de sa coupe. Le graphe garde une seule racine : quand plusieurs fragments n'ont pas
+  d'aval et que ce sont tous des `Materialize` ou des `Arrange`, la racine est le `Materialize`.
+- **Bascule.** Chaque coupe a son fragment de réconciliation, aligné sur son staging. La même
+  commande `AlterInPlaceSwitch` les installe tous à `B` et les termine tous à `B+1` ; le commit
+  du catalogue les applique ensemble (suppression de tous les stagings, rebranchement ou
+  reconstruction de chaque consommateur). Deux coupes peuvent entrer dans le même consommateur
+  gardé (les deux côtés d'une jointure) ou partir du même producteur : les nouveaux dispatchers
+  d'un acteur sont alors fusionnés dans la mutation, au lieu que le second remplace le premier.
+- **Intention persistée.** La coupe 0 garde les champs existants de
+  `AlterInPlaceSwitchIntent` ; les autres sont dans le nouveau champ répété `extra_cuts`. Une
+  intention écrite avant ce changement se relit telle quelle. La reprise
+  (`decide_alter_in_place_switch`) exige que toutes les tables de staging soient à la même
+  époque que la première : sinon l'état est inattendu et suit la règle de la section 6.5
+  (retour en arrière si l'ancienne forme est intacte).
+- **Bascules successives.** `chained_old_fragments` et `HighCut::consumer_in_place` sont
+  évalués coupe par coupe ; une deuxième modification à plusieurs coupes depuis une vue déjà
+  basculée marche (test unitaire et SLT).
+- **Ce qui reste refusé.** Deux coupes entre le même producteur et le même consommateur
+  (auto-jointure d'une sous-requête recalculée : les deux réconciliations ne se distinguent pas
+  sur l'arête). Plusieurs coupes dans un même fragment reconstruit (par exemple deux filtres
+  chaînés dans le fragment de la jointure), et un fragment reconstruit qui reçoit en plus une
+  autre coupe : la reconstruction ne sait remplacer qu'un chaînage par fragment. Le message dit
+  « N high cuts go into fragment X of the new plan ». Tous les autres refus sont inchangés.
+- **Correction en chemin.** La bascule reconnaît l'ombre en place en la comparant à l'ombre du
+  plan avec l'appariement des opérateurs, dont la passe descendante ne partait que de la racine
+  du job. Un staging qui n'est pas la racine, alimenté par des opérateurs ambigus en remontant
+  (les deux `NoOp` identiques qui relaient une CTE vers ses deux lecteurs), n'était jamais
+  apparié : la bascule était refusée (« the shadow job in place is not the shadow of this
+  definition »). Comme la place de chaque fragment de l'ombre est connue, la vérification
+  apparie maintenant aussi toutes les racines de fragments.
+- **Tests.** Unitaires (`cargo test -p risingwave_common --lib alter_plan_diff`, 51 tests) :
+  ombre et bascule à deux coupes dans une jointure, deux coupes depuis un même producteur,
+  directement ou par deux relais `NoOp` identiques, refus de deux coupes dans un même fragment
+  reconstruit, bascules successives à plusieurs coupes, essai à blanc des trois formes.
+  Meta (`cargo test -p risingwave_meta --lib alter_in_place`, 7 tests) : aller-retour de
+  l'intention à trois coupes, décision de reprise avec plusieurs stagings (à l'heure, en retard,
+  absent), disjonction de deux plans à plusieurs coupes, fusion des dispatchers d'un producteur
+  partagé. Planner `alter_in_place` : deux filtres sous une jointure, sous-requête lue par deux
+  jointures. SLT `multi_cut.slt` : les deux formes ; crash entre `B` et `B+1` qui ramène toutes
+  les coupes en arrière (vue égale à une copie de l'ancienne définition après des écritures) ;
+  crash avant le commit du catalogue qui les mène toutes au bout ; chaque `ALTER` comparé ligne à
+  ligne (multiplicités comprises) à une MV recréée, puis à nouveau après insertions, suppressions
+  et mises à jour ; MV en aval égale et sans redémarrage d'acteur ; fragments gardés sans
+  redémarrage ; deuxième `ALTER` depuis la vue basculée.
+- **Résultats locaux (2026-12-17, build debug, un nœud).** 51 tests `alter_plan_diff`, 7 tests
+  `alter_in_place` du meta, planner vert ; `multi_cut.slt` 70 s, `switch.slt` 119 s,
+  `shadow.slt` 31 s, `successive.slt` 292 s, `switch_recovery.slt` 99 s, `views.slt` 113 s, tous
+  verts, avec la correction ci-dessus ; clippy (`--tests`, lints déjà en échec ailleurs
+  autorisés) sans nouvel avertissement sur common, meta et frontend.
+- **Points ouverts.** Plusieurs coupes dans un même fragment reconstruit : il faudrait remplacer
+  plusieurs chaînages dans la reconstruction, et que chaque réconciliation sache vers quelle
+  entrée du fragment elle écrit. Deux coupes sur la même paire de fragments : il faudrait
+  distinguer les arêtes par autre chose que la paire. `EXPLAIN ALTER` n'indique pas quelle coupe
+  a le staging principal ; le volume du différentiel n'est pas estimé par coupe.
+
+##### Tests de simulation des pannes (2026-12-17)
+
+Branche de travail `work/alter-view-in-place-madsim`, sur `8305f8ec1d`. Tests :
+[alter_in_place.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place.rs)
+(simulation déterministe, madsim). Correction :
+`abandon_alter_in_place_shadows_at_startup` dans
+[alter_in_place.rs](../../src/meta/src/controller/alter_in_place.rs), appelée par
+[recovery.rs](../../src/meta/src/barrier/context/recovery.rs).
+
+- **Méthode.** Le nœud est vraiment tué puis redémarré (`kill_nodes_and_restart`), pas une
+  reprise simulée dans le meta. Pour l'atteindre à une étape précise, des points d'arrêt de test
+  (crate `fail`, compilés seulement avec sa fonctionnalité `failpoints`, que seuls les tests de
+  simulation activent) mettent la bascule en pause 60 s ; le test tue le nœud dès qu'un second
+  point (`<point>_hit`) lui signale que la pause a commencé. Points, dans l'ordre de la bascule :
+  `alter_in_place_before_switch` (ombre rattrapée, rien de planifié), `alter_in_place_before_install`
+  (intention écrite, aucune barrière), `alter_in_place_reconcile_after_merge` (dans l'exécuteur de
+  réconciliation : `B` committée et différentiel émis, `B+1` retenue),
+  `alter_in_place_before_catalog_commit` (`B` et `B+1` committées), `alter_in_place_after_catalog_commit`
+  (catalogue committé, tables supprimées pas encore retirées de Hummock). La construction de
+  l'ombre est interrompue sous `backfill_rate_limit`, pendant que `rw_ddl_progress` la montre.
+- **Forme testée.** Une jointure dont l'expression au-dessus (`a * 2`) et le filtre en dessous
+  (`a > 100`) changent tour à tour, avec deux MV en aval (agrégation par clé, puis total).
+  Changer l'expression reconstruit le consommateur de la coupe haute : la bascule suivante
+  porte sur des fragments chaînés (`chained_old_fragments`, `HighCut::consumer_in_place`).
+- **Vérifications après chaque reprise.** Issue attendue (retour en arrière jusqu'à `B+1`
+  non committée, avancée ensuite ; libre pendant l'ombre) ; réponse de l'instruction cohérente
+  (jamais un succès avec l'ancienne définition, jamais « rolled back » avec la nouvelle) ; MV et
+  MV en aval égales, multiplicités comprises, à des MV créées après coup avec la définition en
+  vigueur, avant et après de nouvelles écritures ; aucune ombre, aucun job en création, aucun
+  fragment ni table interne d'un job disparu, aucune table enregistrée dans Hummock hors des
+  fragments ; puis un nouvel `ALTER` de la même MV réussit et donne les mêmes résultats.
+- **Tests** (17). Première bascule, meta puis nœud de calcul tué à chacune des six étapes
+  (pendant l'ombre, avant la planification, avant `B`, entre `B` et `B+1`, avant le commit du
+  catalogue, après lui) : 12 tests. Deuxième bascule de la même MV, après une première qui laisse
+  des fragments chaînés, meta ou nœud de calcul tué entre `B` et `B+1` puis avant le commit du
+  catalogue, suivie de deux autres bascules : 4 tests. Issue forcée : avec
+  `RW_ALTER_IN_PLACE_FORCE_ROLLBACK=true` sur le meta, une avancée prouvée reste une avancée et
+  un retour en arrière reste un retour en arrière (les états inattendus ne se provoquent pas
+  sans valeur de test ; ils restent couverts par les tests unitaires de la décision).
+- **Défaut trouvé : ombre restante après un redémarrage du meta avant l'intention.** Tué pendant
+  la construction de l'ombre ou entre son rattrapage et l'écriture de l'intention, le meta
+  redémarrait sans rien à trancher : l'ombre restait (créée, ou en création puis créée, car un
+  job au premier plan survit aux reprises), et toute nouvelle modification de la MV était
+  refusée (« its shadow exists »). Le frontend tente bien de la supprimer après l'erreur, mais
+  le meta est alors indisponible. Reproduit par les deux tests correspondants avant la
+  correction.
+- **Correction.** Voir 6.5, « Ombre sans intention après un redémarrage du meta » : la première
+  reprise globale d'un meta qui démarre passe au statut `Initial` les ombres sans intention ; le
+  nettoyage des jobs sales de la même reprise les supprime avec leurs tables Hummock. Seulement
+  à la première reprise (drapeau dans le contexte du gestionnaire de barrières, recréé avec le
+  meta) : une reprise due à un nœud de calcul garde l'ombre, l'instruction vivante basculant
+  ensuite (vérifié par le test « nœud de calcul tué avant la planification », qui finit en
+  avancée).
+- **Résultats locaux (2026-12-17, profil `dev`, `--cfg madsim`).** 17 tests verts sur les
+  graines 1 à 5 (85 exécutions), de 11 à 43 s chacune. Avant la correction, les deux tests
+  « meta tué pendant l'ombre » et « meta tué avant la planification » échouaient (« still
+  returns 1 » sur le nombre d'ombres) ; les 15 autres passaient déjà. Les journaux confirment
+  chaque étape : pause atteinte, nœud tué, décision de la reprise (« rolled forward » ou
+  « rolled back by the recovery »), et ombres supprimées au démarrage du meta seulement dans les
+  deux cas sans intention. La construction pour madsim occupe 17 Go
+  (`/workspaces/risingwave/target-madsim`).
+- **Validation GitHub.** « Fork Validation » 50134273167 sur `f124330cd2`, verte à la deuxième
+  tentative. La première a échoué sur `views_more.slt` seul : le `Ctrl-C` envoyé pendant
+  l'ombre de `vm_c2` est arrivé après la fin de l'`ALTER VIEW` (réussi), une course de temps du
+  test sur un runner chargé, sans rapport avec ces changements (le nettoyage ne joue qu'au
+  démarrage du meta, et les points d'arrêt n'existent pas hors simulation).
+- **Points ouverts.** Les points d'arrêt ne couvrent que `ALTER MATERIALIZED VIEW` ; la bascule
+  de plusieurs MV d'un `ALTER VIEW` passe par le même code de reprise mais n'est pas tuée dans
+  ces tests. La validation GitHub (« Fork Validation ») n'exécute pas les tests de simulation :
+  ils tournent en local (`cargo build` avec `--cfg madsim`, puis le binaire `integration_tests`
+  filtré sur `recovery::alter_in_place::`).
 
 ##### Création planifiée avant le commit (2026-12-17)
 
