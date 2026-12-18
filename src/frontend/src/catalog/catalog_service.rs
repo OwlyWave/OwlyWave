@@ -141,23 +141,26 @@ pub trait CatalogWriter: Send + Sync {
 
     /// Fork: a step of an in-place alteration of the materialized view `table` (its new
     /// catalog) to the new plan `graph` ([`AlterInPlaceStep`]). Refused with nothing changed
-    /// when it cannot be done safely.
+    /// when it cannot be done safely. `bound_catalog` is what the planning of the new definition
+    /// bound, checked by the meta service.
     async fn alter_materialized_view_in_place(
         &self,
         table: PbTable,
         graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
         step: AlterInPlaceStep,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()>;
 
     /// Fork: replaces the materialized view `table` (its catalog in place) and its indexes by
     /// their shadows, built with its new definition, when its output signature changes. Each
-    /// pair of `replacements` is (object in place, shadow), the view first. Refused with nothing
-    /// changed when the catalog is not as planned.
+    /// pair of `replacements` is (object in place, shadow, what the planning of a shadow
+    /// materialized view bound), the view first. Refused with nothing changed when the catalog
+    /// is not as planned.
     async fn replace_materialized_view_in_place(
         &self,
         table: PbTable,
-        replacements: Vec<(ObjectId, ObjectId)>,
+        replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         test_failure: String,
     ) -> Result<()>;
 
@@ -170,13 +173,15 @@ pub trait CatalogWriter: Send + Sync {
 
     /// Fork: gives the simple view `view` its new query and columns, and switches every
     /// materialized view that reads it to its new plan (`jobs`) in one atomic switch-over.
-    /// Refused with nothing changed when that cannot be done safely.
+    /// Refused with nothing changed when that cannot be done safely. `bound_catalog` is what the
+    /// planning of the new query bound, checked by the meta service.
     async fn alter_view_in_place(
         &self,
         view: PbView,
         view_dependencies: HashSet<ObjectId>,
         jobs: Vec<PbAlterInPlaceJob>,
         test_failure: String,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()>;
 
     async fn create_table(
@@ -227,6 +232,7 @@ pub trait CatalogWriter: Send + Sync {
         bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()>;
 
+    /// `bound_catalog` (fork): what the planning bound, checked by the meta service.
     async fn replace_sink(
         &self,
         old_sink_id: SinkId,
@@ -234,6 +240,7 @@ pub trait CatalogWriter: Send + Sync {
         graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
         resource_type: streaming_job_resource_type::ResourceType,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()>;
 
     async fn create_subscription(&self, subscription: PbSubscription) -> Result<()>;
@@ -494,6 +501,7 @@ impl CatalogWriter for CatalogWriterImpl {
         graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
         step: AlterInPlaceStep,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         let (shadow_job_id, definition_only, dry_run, test_failure) = match step {
             AlterInPlaceStep::DryRun => (None, false, true, String::new()),
@@ -517,6 +525,7 @@ impl CatalogWriter for CatalogWriterImpl {
                         dry_run,
                         replacements: vec![],
                         drop_shadow: false,
+                        bound_catalog,
                     }),
                 }),
             )
@@ -528,7 +537,7 @@ impl CatalogWriter for CatalogWriterImpl {
     async fn replace_materialized_view_in_place(
         &self,
         table: PbTable,
-        replacements: Vec<(ObjectId, ObjectId)>,
+        replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         test_failure: String,
     ) -> Result<()> {
         let version = self
@@ -541,9 +550,12 @@ impl CatalogWriter for CatalogWriterImpl {
                         test_failure,
                         replacements: replacements
                             .into_iter()
-                            .map(|(old_object_id, new_object_id)| PbAlterInPlaceReplacement {
-                                old_object_id,
-                                new_object_id,
+                            .map(|(old_object_id, new_object_id, bound_catalog)| {
+                                PbAlterInPlaceReplacement {
+                                    old_object_id,
+                                    new_object_id,
+                                    bound_catalog,
+                                }
                             })
                             .collect(),
                         ..Default::default()
@@ -567,6 +579,7 @@ impl CatalogWriter for CatalogWriterImpl {
                         replacements: vec![PbAlterInPlaceReplacement {
                             old_object_id: view_id,
                             new_object_id: shadow,
+                            bound_catalog: None,
                         }],
                         drop_shadow: true,
                         ..Default::default()
@@ -597,10 +610,11 @@ impl CatalogWriter for CatalogWriterImpl {
         view_dependencies: HashSet<ObjectId>,
         jobs: Vec<PbAlterInPlaceJob>,
         test_failure: String,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         let version = self
             .meta_client
-            .alter_view_in_place(view, view_dependencies, jobs, test_failure)
+            .alter_view_in_place(view, view_dependencies, jobs, test_failure, bound_catalog)
             .await?;
         self.wait_version(version).await
     }
@@ -715,6 +729,7 @@ impl CatalogWriter for CatalogWriterImpl {
         graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
         resource_type: streaming_job_resource_type::ResourceType,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         let version = self
             .meta_client
@@ -727,6 +742,7 @@ impl CatalogWriter for CatalogWriterImpl {
                     resource_type: Some(StreamingJobResourceType {
                         resource_type: Some(resource_type),
                     }),
+                    bound_catalog,
                 }),
             )
             .await?;

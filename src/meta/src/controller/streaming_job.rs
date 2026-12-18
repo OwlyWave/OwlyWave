@@ -81,7 +81,10 @@ use thiserror_ext::AsReport;
 use super::rename::IndexItemRewriter;
 use crate::barrier::Command;
 use crate::controller::ObjectModel;
-use crate::controller::alter_in_place_guard::check_bound_catalog_snapshot;
+use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
+use crate::controller::alter_in_place_guard::{
+    BoundCatalogSubject, check_bound_catalog_snapshot_of, check_read_objects_exist,
+};
 use crate::controller::catalog::{
     CatalogController, DropTableConnectorContext, load_object_models,
 };
@@ -438,7 +441,25 @@ impl CatalogController {
             // Fork: nor one planned against a catalog that changed since (a simple view altered
             // in place, a materialized view replaced), whose alteration committed between the
             // planning and this transaction.
-            check_bound_catalog_snapshot(&txn, &read, bound_catalog).await?;
+            // The shadow of an in-place alteration (`<view>__alter_in_place_shadow`) is the
+            // new plan of the view it is named after: refused as such.
+            let job_name = streaming_job.name();
+            let subject = match job_name.strip_suffix(SHADOW_NAME_SUFFIX) {
+                Some(view_name) => BoundCatalogSubject::Alteration(view_name),
+                None => BoundCatalogSubject::Creation,
+            };
+            check_bound_catalog_snapshot_of(&txn, &read, bound_catalog, subject).await?;
+            // Fork: an index planned on a materialized view replaced since (new id) targets an
+            // id that no longer exists: refused with an invitation to retry, with or without a
+            // snapshot (an index binds no simple view).
+            if let StreamingJob::Index(index, _) = &*streaming_job {
+                check_read_objects_exist(
+                    &txn,
+                    &HashSet::from([index.primary_table_id.into()]),
+                    BoundCatalogSubject::Creation,
+                )
+                .await?;
+            }
         }
 
         // check if any dependency is in altering status.

@@ -23,7 +23,9 @@ use crate::catalog::subscription_catalog::{
     SubscriptionCatalog, SubscriptionId, SubscriptionState,
 };
 use crate::error::Result;
-use crate::handler::util::reject_internal_table_dependency;
+use crate::handler::util::{
+    delay_creation_after_planning_for_test, reject_internal_table_dependency,
+};
 use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
 use crate::{Binder, OptimizerContext, OptimizerContextRef};
@@ -101,6 +103,9 @@ pub async fn handle_create_subscription(
                 subscription_catalog.name.clone(),
             ));
 
+    // Fork, for tests: the meta service refuses a subscription on a materialized view replaced
+    // since the planning (new id), with an invitation to retry.
+    delay_creation_after_planning_for_test(&session).await?;
     let catalog_writer = session.catalog_writer()?;
     catalog_writer
         .create_subscription(subscription_catalog.to_proto())

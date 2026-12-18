@@ -61,6 +61,7 @@ use risingwave_common::util::alter_plan_diff::{
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::{JobStatus, ObjectId, TableId};
 use risingwave_pb::catalog::PbTable;
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::id::SinkId;
 use risingwave_pb::meta::list_table_fragments_response::{
     ActorInfo, FragmentInfo, TableFragmentInfo,
@@ -123,8 +124,11 @@ impl TestFailure {
 
     pub(super) fn parse(value: &str) -> MetaResult<Self> {
         let failure = match value {
-            // Honored by the frontend, at the creation of a new object.
-            "" | "delay_create_after_planning" => return Ok(Self::None),
+            // Honored by the frontend: at the creation of a new object, and between the
+            // planning of an in-place alteration and what it builds or sends.
+            "" | "delay_create_after_planning" | "delay_alter_after_planning" => {
+                return Ok(Self::None);
+            }
             "before_install" => Self::BeforeInstall,
             "hang_before_install" => Self::HangBeforeInstall,
             "missing_staging_before_install" => Self::MissingStagingBeforeInstall,
@@ -231,6 +235,7 @@ impl DdlController {
         view: PbTable,
         fragment_graph: StreamFragmentGraphProto,
         dependencies: HashSet<ObjectId>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         let catalog = &self.metadata_manager.catalog_controller;
         let view_job_id = view.id.as_job_id();
@@ -252,6 +257,15 @@ impl DdlController {
                 diff.explain_lines().join("\n")
             )));
         }
+        // The new definition was planned against the catalog of the frontend: refused if what
+        // it bound changed since.
+        catalog
+            .check_alteration_bound_catalogs(&[(
+                view.name.as_str(),
+                &dependencies,
+                bound_catalog.as_ref(),
+            )])
+            .await?;
         tracing::info!(
             view = %view.name,
             "in-place alteration with an unchanged plan: only the definition is updated"
@@ -466,11 +480,17 @@ impl DdlController {
         shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
         test_failure: String,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         let test_failure = TestFailure::parse(&test_failure)?;
         let Some(shadow_job_id) = shadow_job_id else {
             return self
-                .alter_materialized_view_definition_in_place(view, fragment_graph, dependencies)
+                .alter_materialized_view_definition_in_place(
+                    view,
+                    fragment_graph,
+                    dependencies,
+                    bound_catalog,
+                )
                 .await;
         };
         let view_job_id = view.id.as_job_id();
@@ -480,6 +500,7 @@ impl DdlController {
             shadow_job_id,
             dependencies,
             test_failure,
+            bound_catalog,
         ))
         .await
         {
@@ -571,12 +592,24 @@ impl DdlController {
         shadow_job_id: JobId,
         dependencies: HashSet<ObjectId>,
         test_failure: TestFailure,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         let catalog = &self.metadata_manager.catalog_controller;
         let view_job_id = view.id.as_job_id();
         test_pause_at("alter_in_place_before_switch").await;
         // No reschedule may change the actors between the planning and the barriers.
         let _reschedule_guard = self.stream_manager.reschedule_lock_write_guard().await;
+        // The new definition, and the shadow built from it, were planned against the catalog of
+        // the frontend. The creation of the shadow checked it; checked again here, before the
+        // intent, for what changed while the shadow was built. The lock held until the catalog
+        // commit keeps it so (see `check_alteration_bound_catalogs`).
+        catalog
+            .check_alteration_bound_catalogs(&[(
+                view.name.as_str(),
+                &dependencies,
+                bound_catalog.as_ref(),
+            )])
+            .await?;
         let PlannedSwitch {
             switch,
             catalog_switch,

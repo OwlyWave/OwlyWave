@@ -21,7 +21,9 @@ use risingwave_pb::meta::PbObjectDependency;
 
 use super::*;
 use crate::barrier::SnapshotBackfillInfo;
-use crate::controller::alter_in_place_guard::check_bound_catalog_snapshot;
+use crate::controller::alter_in_place_guard::{
+    BoundCatalogSubject, check_bound_catalog_snapshot, check_read_objects_exist,
+};
 
 impl CatalogController {
     pub(crate) async fn create_object(
@@ -194,6 +196,14 @@ impl CatalogController {
             pb_subscription.schema_id,
             false,
             &HashSet::from([pb_subscription.dependent_table_id.into()]),
+        )
+        .await?;
+        // Fork: nor on a table or materialized view dropped or replaced (in-place alteration,
+        // new id) since the statement was planned: refused with an invitation to retry.
+        check_read_objects_exist(
+            &txn,
+            &HashSet::from([pb_subscription.dependent_table_id.into()]),
+            BoundCatalogSubject::Creation,
         )
         .await?;
 

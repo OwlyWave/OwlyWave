@@ -890,6 +890,7 @@ impl DdlService for DdlServiceImpl {
                     old_sink_id,
                     dependencies,
                     resource_type,
+                    bound_catalog,
                 } = replace_sink;
                 DdlCommand::CreateStreamingJob {
                     stream_job: StreamingJob::Sink(sink.unwrap(), None),
@@ -902,7 +903,7 @@ impl DdlService for DdlServiceImpl {
                     refresh_interval_sec: None,
                     replace_sink: Some(old_sink_id),
                     since_timestamp_epoch: None,
-                    bound_catalog: None,
+                    bound_catalog,
                 }
             }
             // Fork: switch-over of an in-place alteration to its shadow job.
@@ -925,9 +926,10 @@ impl DdlService for DdlServiceImpl {
                 replacements: alter_in_place
                     .replacements
                     .into_iter()
-                    .map(|r| (r.old_object_id, r.new_object_id))
+                    .map(|r| (r.old_object_id, r.new_object_id, r.bound_catalog))
                     .collect(),
                 drop_shadow: alter_in_place.drop_shadow,
+                bound_catalog: alter_in_place.bound_catalog,
             },
             replace_job => {
                 DdlCommand::ReplaceStreamJob(Self::extract_replace_table_info(ReplaceJobPlan {
@@ -965,6 +967,7 @@ impl DdlService for DdlServiceImpl {
                     .ok_or_else(|| Status::invalid_argument("missing fragment graph"))?,
                 shadow_job_id: job.shadow_job_id.map(Into::into),
                 dependencies: job.dependencies.into_iter().map(Into::into).collect(),
+                bound_catalog: job.bound_catalog,
             });
         }
         let version = self
@@ -974,6 +977,7 @@ impl DdlService for DdlServiceImpl {
                 view_dependencies: req.view_dependencies.into_iter().map(Into::into).collect(),
                 jobs,
                 test_failure: req.test_failure,
+                bound_catalog: req.bound_catalog,
             })
             .await?;
         Ok(Response::new(AlterViewInPlaceResponse {

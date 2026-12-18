@@ -1349,6 +1349,142 @@ mod tests {
         Ok(())
     }
 
+    /// Fork: the new plans of an in-place alteration planned against a catalog that changed
+    /// since are refused (shadows, switch-overs, replacements), and a subscription on an object
+    /// dropped or replaced since its planning is refused with an invitation to retry.
+    #[tokio::test]
+    async fn test_bound_catalog_of_alterations() -> MetaResult<()> {
+        use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
+
+        use crate::controller::alter_in_place_guard::{
+            BoundCatalogSubject, check_bound_catalog_snapshot_of, check_read_objects_exist,
+        };
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        mgr.create_view(
+            PbView {
+                schema_id: TEST_SCHEMA_ID,
+                database_id: TEST_DATABASE_ID,
+                name: "w".to_owned(),
+                owner: TEST_OWNER_ID as _,
+                sql: "SELECT 1 AS a".to_owned(),
+                ..Default::default()
+            },
+            HashSet::new(),
+            None,
+        )
+        .await?;
+        let w = View::find()
+            .filter(view::Column::Name.eq("w"))
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap();
+        let w_id = w.view_id.as_raw_id();
+        let reads_w = HashSet::from([w.view_id.as_object_id()]);
+        let snapshot = |sql: &str| PbBoundCatalogSnapshot {
+            view_definitions: [(w_id, sql.to_owned())].into_iter().collect(),
+        };
+        let refused_with = |result: MetaResult<()>, texts: &[&str]| {
+            let err = result.expect_err("expected a refusal").to_string();
+            for text in texts {
+                assert!(err.contains(text), "unexpected error: {err}");
+            }
+        };
+
+        // The new plan of an alteration: current definition or no snapshot accepted.
+        mgr.check_alteration_bound_catalogs(&[
+            ("m", &reads_w, Some(&snapshot("SELECT 1 AS a"))),
+            ("n", &reads_w, None),
+        ])
+        .await?;
+        // Another view it reads, altered since: refused, naming the planned object.
+        refused_with(
+            mgr.check_alteration_bound_catalogs(&[
+                ("n", &reads_w, None),
+                ("m", &reads_w, Some(&snapshot("SELECT 2 AS a"))),
+            ])
+            .await,
+            &[
+                "the view \"w\" that the new plan of \"m\" reads was altered",
+                "nothing was changed; retry the statement",
+            ],
+        );
+        // An object it reads, dropped or replaced since.
+        refused_with(
+            mgr.check_alteration_bound_catalogs(&[(
+                "m",
+                &HashSet::from([ObjectId::new(w_id + 1000)]),
+                Some(&PbBoundCatalogSnapshot::default()),
+            )])
+            .await,
+            &["the object", "the new plan of \"m\"", "dropped or replaced"],
+        );
+        // The same check in a transaction (the replacement checks its shadows this way).
+        {
+            let inner = mgr.inner.read().await;
+            refused_with(
+                check_bound_catalog_snapshot_of(
+                    &inner.db,
+                    &reads_w,
+                    Some(&snapshot("SELECT 2 AS a")),
+                    BoundCatalogSubject::Alteration("m"),
+                )
+                .await,
+                &["was altered", "nothing was changed"],
+            );
+            // The existence of what a new object reads is checked without snapshot (index,
+            // subscription); system catalogs are ignored.
+            check_read_objects_exist(&inner.db, &reads_w, BoundCatalogSubject::Creation).await?;
+            check_read_objects_exist(
+                &inner.db,
+                &HashSet::from([ObjectId::new(
+                    risingwave_common::catalog::SYS_CATALOG_START_ID as u32 + 1,
+                )]),
+                BoundCatalogSubject::Creation,
+            )
+            .await?;
+            refused_with(
+                check_read_objects_exist(
+                    &inner.db,
+                    &HashSet::from([ObjectId::new(w_id + 1000)]),
+                    BoundCatalogSubject::Creation,
+                )
+                .await,
+                &[
+                    "dropped or replaced",
+                    "nothing was created; retry the statement",
+                ],
+            );
+        }
+
+        // A subscription on an object that no longer exists: refused with the retry message,
+        // nothing recorded.
+        let mut pb_subscription = PbSubscription {
+            name: "sub_on_dropped".to_owned(),
+            definition: "CREATE SUBSCRIPTION sub_on_dropped FROM gone".to_owned(),
+            retention_seconds: 86400,
+            database_id: TEST_DATABASE_ID,
+            schema_id: TEST_SCHEMA_ID,
+            dependent_table_id: ObjectId::new(w_id + 1000).as_table_id(),
+            owner: TEST_OWNER_ID as _,
+            subscription_state: SubscriptionState::Init as _,
+            ..Default::default()
+        };
+        refused_with(
+            mgr.create_subscription_catalog(&mut pb_subscription).await,
+            &["dropped or replaced", "retry the statement"],
+        );
+        assert!(
+            Subscription::find()
+                .filter(subscription::Column::Name.eq("sub_on_dropped"))
+                .one(&mgr.inner.read().await.db)
+                .await?
+                .is_none()
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_object_belong_to_cascade() -> MetaResult<()> {
         let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
