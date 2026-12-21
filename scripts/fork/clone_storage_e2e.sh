@@ -216,11 +216,12 @@ sleep 10
   || { cat "$OUT/repatriate-dry-run.log"; fail "repatriation dry run"; }
 TOTAL_BYTES=$(field total_bytes "$OUT/repatriate-dry-run.log")
 [ "${TOTAL_BYTES:-0}" -gt 0 ] || { cat "$OUT/repatriate-dry-run.log"; fail "dry run found no bytes"; }
+# Booleans concatenated into text read `true` / `false`.
 # Background job, throttled so that it lasts about 20 s, followed from SQL and risectl.
 status_sql() {
   q "select $1 from rw_catalog.rw_clone_base_repatriation_status"
 }
-[ "$(status_sql "state || ',' || has_base_layer")" = "idle,t" ] \
+[ "$(status_sql "state || ',' || has_base_layer")" = "idle,true" ] \
   || fail "unexpected repatriation status before the job: $(status_sql 'state')"
 "$BIN" risectl hummock repatriate-clone-base --background --concurrency 1 \
   --max-bytes-per-second $((TOTAL_BYTES / 20 + 1)) > "$OUT/repatriate-start.log" 2>&1 \
@@ -251,7 +252,7 @@ log "repatriation job running: $STATUS (state,processed,total); restarting the c
 # A meta restart drops the job: the new meta leader is idle, and a new job resumes the work.
 stop_node
 start_node "$C/store" clone2b || fail "clone did not restart during the repatriation"
-[ "$(status_sql "state || ',' || has_base_layer || ',' || (started_at is null)")" = "idle,t,t" ] \
+[ "$(status_sql "state || ',' || has_base_layer || ',' || (started_at is null)")" = "idle,true,true" ] \
   || fail "the repatriation status after a meta restart is $(status_sql state), expected idle"
 "$BIN" risectl hummock repatriate-clone-base --background --concurrency 4 \
   > "$OUT/repatriate-resume.log" 2>&1 \
@@ -262,7 +263,7 @@ start_node "$C/store" clone2b || fail "clone did not restart during the repatria
 GOT=$(status_sql "state || ',' || phase || ',' || (processed_objects = total_objects) || ',' \
   || (processed_bytes = total_bytes) || ',' || progress_percent || ',' || (finished_at >= started_at) \
   || ',' || coalesce(last_error, '')")
-[ "$GOT" = "done,finished,t,t,100,t," ] || fail "unexpected repatriation status from SQL: $GOT"
+[ "$GOT" = "done,finished,true,true,100,true," ] || fail "unexpected repatriation status from SQL: $GOT"
 INVENTORY=$(field inventory_objects "$OUT/repatriate.log")
 RESUMED_PRESENT=$(field already_present_objects "$OUT/repatriate.log")
 COPIED=$(( $(field copied_streaming_objects "$OUT/repatriate.log") + $(field copied_server_side_objects "$OUT/repatriate.log") ))
