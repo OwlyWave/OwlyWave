@@ -2008,6 +2008,28 @@ impl MetaClient {
         self.inner.rise_ctl_repatriate_clone_base(req).await
     }
 
+    /// Starts the repatriation of the clone base layer in the background, unless it runs.
+    pub async fn start_clone_base_repatriation(
+        &self,
+        concurrency: u32,
+        verify_checksum: bool,
+        max_bytes_per_second: u64,
+    ) -> Result<StartCloneBaseRepatriationResponse> {
+        let req = StartCloneBaseRepatriationRequest {
+            concurrency,
+            verify_checksum,
+            max_bytes_per_second,
+        };
+        self.inner.start_clone_base_repatriation(req).await
+    }
+
+    /// Progress of the repatriation job of the clone base layer.
+    pub async fn get_clone_base_repatriation_status(&self) -> Result<CloneBaseRepatriationStatus> {
+        let req = GetCloneBaseRepatriationStatusRequest {};
+        let resp = self.inner.get_clone_base_repatriation_status(req).await?;
+        Ok(resp.status.unwrap_or_default())
+    }
+
     /// Switches a cloned cluster whose base objects were repatriated to no-base mode.
     pub async fn detach_clone_base(
         &self,
@@ -2832,6 +2854,8 @@ macro_rules! for_all_meta_rpc {
             ,{ hummock_client, get_table_change_logs, GetTableChangeLogsRequest, GetTableChangeLogsResponse }
             ,{ hummock_client, rise_ctl_repatriate_clone_base, RiseCtlRepatriateCloneBaseRequest, RiseCtlRepatriateCloneBaseResponse }
             ,{ hummock_client, rise_ctl_detach_clone_base, RiseCtlDetachCloneBaseRequest, RiseCtlDetachCloneBaseResponse }
+            ,{ hummock_client, start_clone_base_repatriation, StartCloneBaseRepatriationRequest, StartCloneBaseRepatriationResponse }
+            ,{ hummock_client, get_clone_base_repatriation_status, GetCloneBaseRepatriationStatusRequest, GetCloneBaseRepatriationStatusResponse }
             ,{ user_client, create_user, CreateUserRequest, CreateUserResponse }
             ,{ user_client, update_user, UpdateUserRequest, UpdateUserResponse }
             ,{ user_client, drop_user, DropUserRequest, DropUserResponse }

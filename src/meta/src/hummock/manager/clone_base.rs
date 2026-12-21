@@ -36,18 +36,25 @@
 //! Deleting the old base directory is left to the operator, after the restart.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use risingwave_common::system_param::reader::SystemParamsRead;
+use risingwave_common::util::tokio_util::sync::CancellationToken;
 use risingwave_hummock_sdk::{
     HummockHnswGraphFileId, HummockObjectId, HummockSstableObjectId, HummockVectorFileId,
     get_object_data_path,
 };
 use risingwave_object_store::object::{ObjectStoreImpl, OverlayObjectStore, RepatriateOutcome};
+use risingwave_pb::hummock::CloneBaseRepatriationStatus as PbCloneBaseRepatriationStatus;
+use risingwave_pb::hummock::clone_base_repatriation_status::State as PbRepatriationState;
+use thiserror_ext::AsReport;
+use tokio::sync::watch;
 
 use crate::backup_restore::BackupManagerRef;
-use crate::hummock::HummockManager;
 use crate::hummock::error::{Error, Result};
+use crate::hummock::{HummockManager, HummockManagerRef};
 
 /// Base objects that a cloned cluster still references.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -104,6 +111,39 @@ pub struct RepatriateCloneBaseReport {
 }
 
 impl RepatriateCloneBaseReport {
+    fn processed_objects(&self) -> u64 {
+        self.already_present_objects
+            + self.copied_server_side_objects
+            + self.copied_streaming_objects
+    }
+
+    /// Copies the counters into a job status.
+    fn fill_status(&self, s: &mut PbCloneBaseRepatriationStatus) {
+        s.max_object_id = self.max_object_id;
+        s.inventory_objects = self.inventory_objects;
+        s.delta_objects = self.delta_objects;
+        s.processed_objects = self.processed_objects();
+        s.processed_bytes = self.total_bytes;
+        s.already_present_objects = self.already_present_objects;
+        s.copied_server_side_objects = self.copied_server_side_objects;
+        s.copied_streaming_objects = self.copied_streaming_objects;
+        s.copied_bytes = self.copied_bytes;
+    }
+
+    /// The report of a finished job, from its status.
+    pub fn from_status(s: &PbCloneBaseRepatriationStatus) -> Self {
+        Self {
+            max_object_id: s.max_object_id,
+            inventory_objects: s.inventory_objects,
+            delta_objects: s.delta_objects,
+            already_present_objects: s.already_present_objects,
+            copied_server_side_objects: s.copied_server_side_objects,
+            copied_streaming_objects: s.copied_streaming_objects,
+            total_bytes: s.processed_bytes,
+            copied_bytes: s.copied_bytes,
+        }
+    }
+
     fn add(&mut self, outcome: RepatriateOutcome) {
         let size = outcome.size() as u64;
         self.total_bytes += size;
@@ -131,6 +171,26 @@ pub struct DetachCloneBaseReport {
 }
 
 const PROGRESS_LOG_INTERVAL: u64 = 1000;
+
+const PHASE_INVENTORY: &str = "inventory";
+const PHASE_SIZING: &str = "sizing";
+const PHASE_COPYING: &str = "copying";
+const PHASE_DELTA: &str = "delta";
+const PHASE_FINISHED: &str = "finished";
+
+/// How long to wait after `copied_bytes` were copied since `start` so that the average rate stays
+/// at most `max_bytes_per_second` (0: no limit).
+fn throttle_pause(
+    copied_bytes: u64,
+    max_bytes_per_second: u64,
+    start: Instant,
+) -> Option<Duration> {
+    if max_bytes_per_second == 0 {
+        return None;
+    }
+    let due = Duration::from_secs_f64(copied_bytes as f64 / max_bytes_per_second as f64);
+    due.checked_sub(start.elapsed()).filter(|d| !d.is_zero())
+}
 
 impl HummockManager {
     /// Returns the overlay object store of this meta node, if the cluster still has a base
@@ -250,6 +310,34 @@ impl HummockManager {
         verify_checksum: bool,
         dry_run: bool,
     ) -> Result<RepatriateCloneBaseReport> {
+        self.repatriate_clone_base_with_progress(
+            backup_manager,
+            concurrency,
+            verify_checksum,
+            dry_run,
+            0,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::repatriate_clone_base`], with a throttle of the copied bytes
+    /// (`max_bytes_per_second`, 0 for none) and, when `progress` is given, a sizing pass of the
+    /// inventory followed by a progress update after each object.
+    async fn repatriate_clone_base_with_progress(
+        &self,
+        backup_manager: Option<&BackupManagerRef>,
+        concurrency: usize,
+        verify_checksum: bool,
+        dry_run: bool,
+        max_bytes_per_second: u64,
+        progress: Option<&watch::Sender<PbCloneBaseRepatriationStatus>>,
+    ) -> Result<RepatriateCloneBaseReport> {
+        let update = |f: &dyn Fn(&mut PbCloneBaseRepatriationStatus)| {
+            if let Some(progress) = progress {
+                progress.send_modify(|s| f(s));
+            }
+        };
         let Some(overlay) = self.clone_base_overlay().await? else {
             return Err(Error::Internal(anyhow::anyhow!(
                 "this cluster has no clone base layer"
@@ -261,6 +349,10 @@ impl HummockManager {
             max_object_id,
             ..Default::default()
         };
+        update(&|s| {
+            s.phase = PHASE_INVENTORY.to_owned();
+            s.max_object_id = max_object_id;
+        });
         let first = self
             .clone_base_inventory(max_object_id, backup_manager)
             .await?;
@@ -271,6 +363,7 @@ impl HummockManager {
             dry_run,
             "start repatriating the clone base layer"
         );
+        let throttle_start = Instant::now();
         let mut done: HashSet<u64> = HashSet::new();
         let mut inventory = first;
         for round in 0..2 {
@@ -281,7 +374,23 @@ impl HummockManager {
                 .into_iter()
                 .filter(|(id, _)| !done.contains(&id.as_raw().as_raw_id()))
                 .collect();
-            if round > 0 {
+            if round == 0 {
+                if progress.is_some() {
+                    // One metadata request per object, so that the progress has a total.
+                    update(&|s| s.phase = PHASE_SIZING.to_owned());
+                    let total_bytes = stream::iter(&objects)
+                        .map(|(_, own_path)| overlay.base_object_size(own_path))
+                        .buffer_unordered(concurrency)
+                        .try_fold(0u64, |acc, size| async move { Ok(acc + size as u64) })
+                        .await?;
+                    let total_objects = objects.len() as u64;
+                    update(&|s| {
+                        s.total_objects = total_objects;
+                        s.total_bytes = total_bytes;
+                        s.phase = PHASE_COPYING.to_owned();
+                    });
+                }
+            } else {
                 report.delta_objects = objects.len() as u64;
                 if !objects.is_empty() {
                     tracing::warn!(
@@ -289,6 +398,12 @@ impl HummockManager {
                         "the second inventory found base objects missing in the first one"
                     );
                 }
+                let delta_objects = report.delta_objects;
+                update(&|s| {
+                    s.phase = PHASE_DELTA.to_owned();
+                    s.delta_objects = delta_objects;
+                    s.total_objects += delta_objects;
+                });
             }
             let mut outcomes = stream::iter(objects)
                 .map(|(id, own_path)| async move {
@@ -311,12 +426,26 @@ impl HummockManager {
                 .buffer_unordered(concurrency);
             while let Some((id, outcome)) = outcomes.try_next().await? {
                 done.insert(id.as_raw().as_raw_id());
+                let size = outcome.size() as u64;
+                let copied = !matches!(outcome, RepatriateOutcome::AlreadyPresent { .. });
                 report.add(outcome);
-                let processed = report.already_present_objects
-                    + report.copied_server_side_objects
-                    + report.copied_streaming_objects;
+                update(&|s| {
+                    if round > 0 {
+                        // The delta objects were not sized.
+                        s.total_bytes += size;
+                    }
+                    report.fill_status(s);
+                });
+                let processed = report.processed_objects();
                 if processed.is_multiple_of(PROGRESS_LOG_INTERVAL) {
                     tracing::info!(processed, ?report, "repatriating the clone base layer");
+                }
+                if copied
+                    && !dry_run
+                    && let Some(pause) =
+                        throttle_pause(report.copied_bytes, max_bytes_per_second, throttle_start)
+                {
+                    tokio::time::sleep(pause).await;
                 }
             }
             if round == 0 {
@@ -395,6 +524,170 @@ impl HummockManager {
             max_object_id,
             verified_objects,
         })
+    }
+}
+
+/// Options of a repatriation job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloneBaseRepatriationOptions {
+    pub concurrency: usize,
+    pub verify_checksum: bool,
+    /// 0: no limit.
+    pub max_bytes_per_second: u64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// The repatriation of the clone base layer as a background job of the meta leader, so that a
+/// control plane can start it, disconnect, and poll its progress.
+///
+/// At most one job runs at a time. The status is kept in memory only: a meta node that starts
+/// (restart or new leader) reports `IDLE`, and the job of the previous leader stops with it (it
+/// is cancelled on the shutdown of the leader services). Starting again resumes the work, since
+/// copies are idempotent: objects already copied are counted as already present.
+pub struct CloneBaseRepatriationJob {
+    hummock_manager: HummockManagerRef,
+    backup_manager: Option<BackupManagerRef>,
+    status: watch::Sender<PbCloneBaseRepatriationStatus>,
+    shutdown: CancellationToken,
+}
+
+pub type CloneBaseRepatriationJobRef = Arc<CloneBaseRepatriationJob>;
+
+impl CloneBaseRepatriationJob {
+    pub fn new(
+        hummock_manager: HummockManagerRef,
+        backup_manager: Option<BackupManagerRef>,
+        shutdown: CancellationToken,
+    ) -> CloneBaseRepatriationJobRef {
+        let (status, _) = watch::channel(PbCloneBaseRepatriationStatus {
+            state: PbRepatriationState::Idle as i32,
+            ..Default::default()
+        });
+        Arc::new(Self {
+            hummock_manager,
+            backup_manager,
+            status,
+            shutdown,
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status.borrow().state() == PbRepatriationState::Running
+    }
+
+    /// Status of the last job, with whether the cluster still has a base layer.
+    pub async fn status(&self) -> PbCloneBaseRepatriationStatus {
+        let mut status = self.status.borrow().clone();
+        status.has_base_layer = !self
+            .hummock_manager
+            .env
+            .system_params_reader()
+            .await
+            .clone_base_state_store()
+            .expose()
+            .trim()
+            .is_empty();
+        status
+    }
+
+    /// Starts a job unless one is running. Returns whether a job was started, and the status.
+    /// Fails if the cluster has no base layer.
+    pub async fn start(
+        self: &Arc<Self>,
+        options: CloneBaseRepatriationOptions,
+    ) -> Result<(bool, PbCloneBaseRepatriationStatus)> {
+        if self.hummock_manager.clone_base_overlay().await?.is_none() {
+            return Err(Error::Internal(anyhow::anyhow!(
+                "this cluster has no clone base layer"
+            )));
+        }
+        let mut started = false;
+        self.status.send_if_modified(|s| {
+            if s.state() == PbRepatriationState::Running {
+                return false;
+            }
+            *s = PbCloneBaseRepatriationStatus {
+                state: PbRepatriationState::Running as i32,
+                phase: PHASE_INVENTORY.to_owned(),
+                started_at_ms: now_ms(),
+                concurrency: options.concurrency.max(1) as u32,
+                verify_checksum: options.verify_checksum,
+                max_bytes_per_second: options.max_bytes_per_second,
+                ..Default::default()
+            };
+            started = true;
+            true
+        });
+        if started {
+            tracing::info!(
+                ?options,
+                "starting the repatriation job of the clone base layer"
+            );
+            let this = self.clone();
+            tokio::spawn(async move { this.run(options).await });
+        }
+        Ok((started, self.status().await))
+    }
+
+    async fn run(&self, options: CloneBaseRepatriationOptions) {
+        let result = tokio::select! {
+            result = self.hummock_manager.repatriate_clone_base_with_progress(
+                self.backup_manager.as_ref(),
+                options.concurrency,
+                options.verify_checksum,
+                false,
+                options.max_bytes_per_second,
+                Some(&self.status),
+            ) => result,
+            _ = self.shutdown.cancelled() => Err(Error::Internal(anyhow::anyhow!(
+                "the meta leader services are shutting down"
+            ))),
+        };
+        if let Err(e) = &result {
+            tracing::error!(error = %e.as_report(), "the repatriation job of the clone base layer failed");
+        }
+        self.status.send_modify(|s| {
+            s.finished_at_ms = now_ms();
+            s.phase = PHASE_FINISHED.to_owned();
+            match &result {
+                Ok(report) => {
+                    report.fill_status(s);
+                    s.state = PbRepatriationState::Done as i32;
+                }
+                Err(e) => {
+                    s.state = PbRepatriationState::Failed as i32;
+                    s.last_error = e.to_report_string();
+                }
+            }
+        });
+    }
+
+    /// Starts a job, or joins the running one, and waits for its end: the unary repatriation
+    /// call. The job goes on if the caller goes away.
+    pub async fn run_to_completion(
+        self: &Arc<Self>,
+        options: CloneBaseRepatriationOptions,
+    ) -> Result<RepatriateCloneBaseReport> {
+        let mut receiver = self.status.subscribe();
+        self.start(options).await?;
+        let status = receiver
+            .wait_for(|s| s.state() != PbRepatriationState::Running)
+            .await
+            .map_err(|e| Error::Internal(e.into()))?
+            .clone();
+        match status.state() {
+            PbRepatriationState::Done => Ok(RepatriateCloneBaseReport::from_status(&status)),
+            _ => Err(Error::Internal(anyhow::anyhow!(
+                "repatriation failed: {}",
+                status.last_error
+            ))),
+        }
     }
 }
 
@@ -484,5 +777,241 @@ mod tests {
             hummock_manager.detach_clone_base(None, 4).await.unwrap(),
             DetachCloneBaseReport::default()
         );
+
+        // The background job refuses to start too, and stays idle.
+        let job =
+            CloneBaseRepatriationJob::new(hummock_manager.clone(), None, CancellationToken::new());
+        let options = CloneBaseRepatriationOptions {
+            concurrency: 4,
+            verify_checksum: true,
+            max_bytes_per_second: 0,
+        };
+        assert!(job.start(options).await.is_err());
+        assert!(job.run_to_completion(options).await.is_err());
+        let status = job.status().await;
+        assert_eq!(status.state(), PbRepatriationState::Idle);
+        assert!(!status.has_base_layer);
+        assert!(!job.is_running());
+    }
+
+    #[test]
+    fn test_throttle_pause() {
+        let start = Instant::now();
+        assert_eq!(throttle_pause(1 << 30, 0, start), None);
+        let pause = throttle_pause(1000, 100, start).unwrap();
+        assert!(pause > Duration::from_secs(9) && pause <= Duration::from_secs(10));
+        assert_eq!(throttle_pause(0, 100, start), None);
+    }
+
+    #[test]
+    fn test_report_status_round_trip() {
+        let report = RepatriateCloneBaseReport {
+            max_object_id: 100,
+            inventory_objects: 7,
+            delta_objects: 1,
+            already_present_objects: 2,
+            copied_server_side_objects: 3,
+            copied_streaming_objects: 3,
+            total_bytes: 800,
+            copied_bytes: 600,
+        };
+        let mut status = PbCloneBaseRepatriationStatus::default();
+        report.fill_status(&mut status);
+        assert_eq!(status.processed_objects, 8);
+        assert_eq!(status.processed_bytes, 800);
+        assert_eq!(RepatriateCloneBaseReport::from_status(&status), report);
+    }
+
+    /// The background job on a cluster with a base layer: progress, idempotent start while it
+    /// runs, stop on the shutdown of the leader services, and resume by a new job (what a new
+    /// meta leader does).
+    #[tokio::test]
+    async fn test_repatriation_job() {
+        use bytes::Bytes;
+        use risingwave_common::config::ObjectStoreConfig;
+        use risingwave_common::system_param::{
+            CLONE_BASE_DATA_DIRECTORY_KEY, CLONE_BASE_MAX_OBJECT_ID_KEY,
+            CLONE_BASE_STATE_STORE_KEY, system_params_for_test,
+        };
+        use risingwave_hummock_sdk::compaction_group::StaticCompactionGroupId;
+        use risingwave_meta_model::prelude::SystemParameter;
+        use risingwave_meta_model::system_parameter;
+        use risingwave_object_store::object::build_remote_object_store;
+        use risingwave_object_store::object::object_metrics::ObjectStoreMetrics;
+        use risingwave_rpc_client::HummockMetaClient;
+        use sea_orm::ActiveValue::Set;
+        use sea_orm::EntityTrait;
+
+        use crate::MetaOpts;
+        use crate::hummock::MockHummockMetaClient;
+        use crate::hummock::compaction::compaction_config::CompactionConfigBuilder;
+        use crate::hummock::test_utils::{add_test_tables, setup_compute_env_in};
+        use crate::manager::MetaSrvEnv;
+
+        // The base layer is the process-wide shared in-memory store, under a directory of its
+        // own; the clone's own store is an isolated in-memory store.
+        const BASE_DIR: &str = "repatriation_job_test_parent";
+        // As `restore-meta --as-clone` does: the base layer parameters are written in the meta
+        // store before the meta node starts (initial parameters cannot set them).
+        let meta_store = MetaSrvEnv::for_test().await.meta_store();
+        for (name, value) in [
+            (CLONE_BASE_STATE_STORE_KEY, "hummock+memory"),
+            (CLONE_BASE_DATA_DIRECTORY_KEY, BASE_DIR),
+            (CLONE_BASE_MAX_OBJECT_ID_KEY, "1000000"),
+        ] {
+            SystemParameter::update(system_parameter::ActiveModel {
+                name: Set(name.to_owned()),
+                value: Set(value.to_owned()),
+                is_mutable: Set(false),
+                description: Set(None),
+            })
+            .exec(&meta_store.conn)
+            .await
+            .unwrap();
+        }
+        let env = MetaSrvEnv::new(
+            MetaOpts::test(false),
+            system_params_for_test(),
+            Default::default(),
+            meta_store,
+        )
+        .await
+        .unwrap();
+        let (_env, hummock_manager, _cluster_manager, worker_id) = setup_compute_env_in(
+            env,
+            81,
+            // Same configuration as `setup_compute_env`, which `add_test_tables` relies on.
+            CompactionConfigBuilder::new()
+                .level0_tier_compact_file_number(1)
+                .level0_max_compact_file_number(130)
+                .level0_sub_level_compact_level_count(1)
+                .level0_overlapping_sub_level_compact_level_count(1)
+                .build(),
+            None,
+        )
+        .await;
+        let hummock_meta_client: Arc<dyn HummockMetaClient> = Arc::new(MockHummockMetaClient::new(
+            hummock_manager.clone(),
+            worker_id as _,
+        ));
+        add_test_tables(
+            hummock_manager.as_ref(),
+            hummock_meta_client,
+            StaticCompactionGroupId::StateDefault,
+        )
+        .await;
+
+        // The parent's copy of every referenced object.
+        let overlay = hummock_manager.clone_base_overlay().await.unwrap().unwrap();
+        let inventory = hummock_manager
+            .clone_base_inventory(overlay.max_object_id(), None)
+            .await
+            .unwrap();
+        let objects = hummock_manager
+            .resolve_clone_base_inventory(overlay, inventory, 4)
+            .await
+            .unwrap();
+        let count = objects.len() as u64;
+        assert!(count >= 2);
+        let base = build_remote_object_store(
+            "memory",
+            Arc::new(ObjectStoreMetrics::unused()),
+            "test base layer",
+            Arc::new(ObjectStoreConfig::default()),
+        )
+        .await;
+        let mut total_bytes = 0;
+        for (i, (_, own_path)) in objects.iter().enumerate() {
+            let file = own_path.rsplit('/').next().unwrap();
+            let size = 100 + i;
+            base.upload(&format!("{BASE_DIR}/{file}"), Bytes::from(vec![7u8; size]))
+                .await
+                .unwrap();
+            total_bytes += size as u64;
+        }
+
+        // A job throttled to 1 byte per second copies one object, then waits.
+        let shutdown = CancellationToken::new();
+        let job = CloneBaseRepatriationJob::new(hummock_manager.clone(), None, shutdown.clone());
+        let status = job.status().await;
+        assert_eq!(status.state(), PbRepatriationState::Idle);
+        assert!(status.has_base_layer);
+        let slow = CloneBaseRepatriationOptions {
+            concurrency: 1,
+            verify_checksum: true,
+            max_bytes_per_second: 1,
+        };
+        let (started, status) = job.start(slow).await.unwrap();
+        assert!(started);
+        assert_eq!(status.state(), PbRepatriationState::Running);
+        let mut receiver = job.status.subscribe();
+        let status = receiver
+            .wait_for(|s| s.processed_objects >= 1)
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(status.state(), PbRepatriationState::Running);
+        assert_eq!(status.phase, PHASE_COPYING);
+        assert_eq!(status.total_objects, count);
+        assert_eq!(status.total_bytes, total_bytes);
+        assert!(status.processed_objects < count);
+        assert!(status.started_at_ms > 0);
+        assert_eq!(status.max_bytes_per_second, 1);
+        // Starting again leaves the running job alone.
+        let (started, status) = job
+            .start(CloneBaseRepatriationOptions {
+                concurrency: 8,
+                verify_checksum: false,
+                max_bytes_per_second: 0,
+            })
+            .await
+            .unwrap();
+        assert!(!started);
+        assert_eq!(status.concurrency, 1);
+        assert!(job.is_running());
+
+        // The leader services stop: the job fails.
+        shutdown.cancel();
+        let status = receiver
+            .wait_for(|s| s.state() != PbRepatriationState::Running)
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(status.state(), PbRepatriationState::Failed);
+        assert!(status.last_error.contains("shutting down"), "{status:?}");
+        assert!(status.finished_at_ms >= status.started_at_ms);
+        let copied_before = status.processed_objects;
+
+        // A new leader starts idle; its job resumes the work.
+        let job =
+            CloneBaseRepatriationJob::new(hummock_manager.clone(), None, CancellationToken::new());
+        assert_eq!(job.status().await.state(), PbRepatriationState::Idle);
+        let fast = CloneBaseRepatriationOptions {
+            concurrency: 4,
+            verify_checksum: true,
+            max_bytes_per_second: 0,
+        };
+        let report = job.run_to_completion(fast).await.unwrap();
+        assert_eq!(report.inventory_objects, count);
+        assert_eq!(report.delta_objects, 0);
+        assert_eq!(report.already_present_objects, copied_before);
+        assert_eq!(
+            report.copied_server_side_objects + report.copied_streaming_objects,
+            count - copied_before
+        );
+        assert_eq!(report.total_bytes, total_bytes);
+        let status = job.status().await;
+        assert_eq!(status.state(), PbRepatriationState::Done);
+        assert_eq!(status.phase, PHASE_FINISHED);
+        assert_eq!(status.processed_objects, count);
+        assert_eq!(status.processed_bytes, status.total_bytes);
+        assert!(status.last_error.is_empty());
+
+        // Idempotent: everything is already present.
+        let report = job.run_to_completion(fast).await.unwrap();
+        assert_eq!(report.already_present_objects, count);
+        assert_eq!(report.copied_bytes, 0);
+        hummock_manager.detach_clone_base(None, 4).await.unwrap();
+        assert!(!job.status().await.has_base_layer);
     }
 }

@@ -74,7 +74,14 @@ cloning it, since at most one base layer is allowed):
      referenced base objects only shrinks).
    - The cluster keeps running and keeps reading the base layer meanwhile; both copies are
      identical.
-3. `risectl hummock detach-clone-base`: checks that every referenced base object exists in the own
+   - Background mode, for a control plane: `--background [--max-bytes-per-second N]` starts the
+     copy as a job of the meta leader and returns at once; follow it with
+     `risectl hummock clone-base-repatriation-status [--wait]` or
+     `rw_catalog.rw_clone_base_repatriation_status` (state, phase, objects and bytes processed
+     against the total, last error). The status is kept in memory: after a meta restart or a
+     leader change it is `idle` and the job must be started again (objects already copied are
+     skipped). See `docs/fork/evolutions/environment-clone-repatriation-progress.md`.
+3. `risectl hummock detach-clone-base` (refused while a repatriation job runs): checks that every referenced base object exists in the own
    directory with the size of the base object, then clears `clone_base_state_store`,
    `clone_base_data_directory` and `clone_base_max_object_id` (immutable to `ALTER SYSTEM`; this
    is the only path that changes them).

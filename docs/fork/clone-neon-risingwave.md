@@ -603,6 +603,12 @@ flowchart LR
 Commandes : `risectl hummock repatriate-clone-base [--dry-run] [--concurrency N] [--skip-checksum]` (étapes 2 à 4,
 idempotente), `risectl hummock detach-clone-base` (étape 5 : contrôle final puis effacement des
 paramètres de la base ; redémarrer ensuite tous les nœuds), suppression manuelle (étape 6).
+Pour un plan de contrôle, `repatriate-clone-base --background [--max-bytes-per-second N]` lance la
+copie comme tâche de fond du meta leader et rend la main ; l'avancement (état, phase, fichiers et
+octets traités sur le total, dernière erreur) se lit sans rescanner dans
+`rw_catalog.rw_clone_base_repatriation_status` ou par `risectl hummock
+clone-base-repatriation-status [--wait]`. Après un redémarrage du meta l'état repart à `idle` : on
+relance, les fichiers déjà copiés sont sautés ([détails](evolutions/environment-clone-repatriation-progress.md)).
 
 Cette procédure est sûre pendant que le système tourne : les fichiers de la base sont immuables, et
 aucune compaction ne crée de fichier avec un identifiant ≤ seuil. L'ensemble à rapatrier ne peut donc
@@ -698,7 +704,7 @@ servies, la fraîcheur des vues prend quelques secondes de retard puis rattrape.
 | **Garde-fou position du slot / position de reprise** | ✅ construit | refus de démarrer, coupure certifiée par `cdc.resume.cut.lsn` |
 | **Stockage superposé (copie sur écriture)** | ✅ construit | `restore-meta --as-clone`, paramètres `clone_base_*` |
 | **Décalage du compteur d'identifiants à la restauration** | ✅ construit | `--clone-base-object-id-floor`, `risectl hummock next-object-id` |
-| **Rapatriement et mode sans base** | ✅ construit | `risectl hummock repatriate-clone-base`, `risectl hummock detach-clone-base` |
+| **Rapatriement et mode sans base** | ✅ construit | `risectl hummock repatriate-clone-base [--background]`, `risectl hummock clone-base-repatriation-status`, `rw_catalog.rw_clone_base_repatriation_status`, `risectl hummock detach-clone-base` |
 | **Réécriture des connexions avant le premier démarrage** | ✅ construit | `restore-meta --clone-overrides` (voir section 9) |
 | **Outil de clonage** qui enchaîne les étapes | ✅ construit | `scripts/fork/clone_env.py` (`prepare-feed`, `branch`, `restore`, `finish`, `all`) : `risectl` + SQL, contrôles à chaque étape ; implémentation de référence exercée par la CI, l'orchestration en exploitation relève d'OwlyStack |
 

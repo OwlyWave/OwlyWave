@@ -18,6 +18,7 @@ mod rw_actors;
 mod rw_batch_cardinality_feedback;
 // Cardinality feedback learning of batch queries (`batch_cardinality_feedback_learning`).
 mod rw_batch_cardinality_learning;
+mod rw_clone_base_repatriation_status;
 mod rw_clone_bootstrap_status;
 mod rw_columns;
 mod rw_connections;

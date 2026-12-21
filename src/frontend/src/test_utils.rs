@@ -1540,6 +1540,12 @@ impl FrontendMetaClient for MockFrontendMetaClient {
         Ok(vec![])
     }
 
+    async fn get_clone_base_repatriation_status(
+        &self,
+    ) -> RpcResult<risingwave_pb::hummock::CloneBaseRepatriationStatus> {
+        Ok(Default::default())
+    }
+
     async fn list_cdc_progress(&self) -> RpcResult<HashMap<JobId, PbCdcProgress>> {
         Ok(HashMap::default())
     }

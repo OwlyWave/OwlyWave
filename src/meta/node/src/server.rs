@@ -614,6 +614,7 @@ pub async fn start_service_as_election_leader(
         metadata_manager.clone(),
         backup_manager.clone(),
         iceberg_compaction_mgr.clone(),
+        shutdown.clone(),
     );
 
     let health_srv = HealthServiceImpl::new();

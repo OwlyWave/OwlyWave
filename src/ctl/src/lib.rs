@@ -338,6 +338,19 @@ enum HummockCommands {
         /// Only compare sizes after each copy, not CRC32 checksums (which read both copies).
         #[clap(long)]
         skip_checksum: bool,
+        /// Start the repatriation as a background job of the meta leader and return at once
+        /// (no effect if a job is running); follow it with `clone-base-repatriation-status`.
+        #[clap(long)]
+        background: bool,
+        /// Throttle of the copied bytes of a background job, 0 for none.
+        #[clap(long, default_value_t = 0)]
+        max_bytes_per_second: u64,
+    },
+    /// Status and progress of the repatriation job of the clone base layer.
+    CloneBaseRepatriationStatus {
+        /// Poll while the job runs, then print the final status; fail if it failed.
+        #[clap(long)]
+        wait: bool,
     },
     /// Switch a cloned cluster to no-base mode: check that every base object it still references
     /// is in its own data directory, then clear the clone base system parameters. Every node must
@@ -936,9 +949,21 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
             dry_run,
             concurrency,
             skip_checksum,
+            background,
+            max_bytes_per_second,
         }) => {
-            cmd_impl::hummock::repatriate_clone_base(context, dry_run, concurrency, skip_checksum)
-                .await?
+            cmd_impl::hummock::repatriate_clone_base(
+                context,
+                dry_run,
+                concurrency,
+                skip_checksum,
+                background,
+                max_bytes_per_second,
+            )
+            .await?
+        }
+        Commands::Hummock(HummockCommands::CloneBaseRepatriationStatus { wait }) => {
+            cmd_impl::hummock::clone_base_repatriation_status(context, wait).await?
         }
         Commands::Hummock(HummockCommands::DetachCloneBase { concurrency }) => {
             cmd_impl::hummock::detach_clone_base(context, concurrency).await?

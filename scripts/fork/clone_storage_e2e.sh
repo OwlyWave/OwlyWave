@@ -13,8 +13,11 @@
 #    every object in C's own directory has an id above the threshold; P restarts and sees its own
 #    data (backup data plus the writes after the backup), not the clone's.
 # 6. Repatriation: C copies the base objects it still references (including the ones pinned by a
-#    backup C took while reading from the base) into its own directory, twice (the second run
-#    copies nothing), then switches to no-base mode. P's directory is still unchanged.
+#    backup C took while reading from the base) into its own directory, as a throttled background
+#    job followed from `rw_clone_base_repatriation_status`. C restarts while the job runs (the new
+#    meta leader is idle), a new job resumes the work and is polled to completion with risectl;
+#    a unary run then copies nothing, and C switches to no-base mode. P's directory is still
+#    unchanged.
 # 7. P's directory is deleted entirely. C restarts without base layer, reads everything, writes,
 #    compacts and collects garbage.
 # 8. At most one base layer: a backup C took while it had a base cannot be restored as a clone;
@@ -211,14 +214,65 @@ start_node "$C/store" clone2 || fail "clone did not restart"
 sleep 10
 "$BIN" risectl hummock repatriate-clone-base --dry-run > "$OUT/repatriate-dry-run.log" 2>&1 \
   || { cat "$OUT/repatriate-dry-run.log"; fail "repatriation dry run"; }
-"$BIN" risectl hummock repatriate-clone-base --concurrency 4 > "$OUT/repatriate.log" 2>&1 \
+TOTAL_BYTES=$(field total_bytes "$OUT/repatriate-dry-run.log")
+[ "${TOTAL_BYTES:-0}" -gt 0 ] || { cat "$OUT/repatriate-dry-run.log"; fail "dry run found no bytes"; }
+# Booleans concatenated into text read `true` / `false`.
+# Background job, throttled so that it lasts about 20 s, followed from SQL and risectl.
+status_sql() {
+  q "select $1 from rw_catalog.rw_clone_base_repatriation_status"
+}
+[ "$(status_sql "state || ',' || has_base_layer")" = "idle,true" ] \
+  || fail "unexpected repatriation status before the job: $(status_sql 'state')"
+"$BIN" risectl hummock repatriate-clone-base --background --concurrency 1 \
+  --max-bytes-per-second $((TOTAL_BYTES / 20 + 1)) > "$OUT/repatriate-start.log" 2>&1 \
+  || { cat "$OUT/repatriate-start.log"; fail "start the repatriation job"; }
+[ "$(field started "$OUT/repatriate-start.log")" = true ] \
+  || { cat "$OUT/repatriate-start.log"; fail "the repatriation job did not start"; }
+# Starting again while it runs is a no-op.
+"$BIN" risectl hummock repatriate-clone-base --background > "$OUT/repatriate-start-again.log" 2>&1 \
+  || { cat "$OUT/repatriate-start-again.log"; fail "start the repatriation job again"; }
+[ "$(field started "$OUT/repatriate-start-again.log")" = false ] \
+  || { cat "$OUT/repatriate-start-again.log"; fail "a second repatriation job started"; }
+PROCESSED=0
+for _ in $(seq 1 60); do
+  STATUS=$(status_sql "state || ',' || processed_objects || ',' || total_objects")
+  echo "$(date +%s) $STATUS" >> "$OUT/repatriation-progress.log"
+  PROCESSED=$(echo "$STATUS" | cut -d, -f2)
+  [ "${STATUS%%,*}" = running ] && [ "$PROCESSED" -gt 0 ] && break
+  sleep 1
+done
+[ "${STATUS%%,*}" = running ] && [ "$PROCESSED" -gt 0 ] \
+  || fail "the throttled repatriation job is not seen running with progress: $STATUS"
+# The base cannot be detached while the job runs.
+"$BIN" risectl hummock detach-clone-base > "$OUT/detach-while-running.log" 2>&1 \
+  && fail "the base layer was detached while the repatriation job ran"
+grep -q "is running" "$OUT/detach-while-running.log" \
+  || { cat "$OUT/detach-while-running.log"; fail "unexpected error of detach while running"; }
+log "repatriation job running: $STATUS (state,processed,total); restarting the clone"
+# A meta restart drops the job: the new meta leader is idle, and a new job resumes the work.
+stop_node
+start_node "$C/store" clone2b || fail "clone did not restart during the repatriation"
+[ "$(status_sql "state || ',' || has_base_layer || ',' || (started_at is null)")" = "idle,true,true" ] \
+  || fail "the repatriation status after a meta restart is $(status_sql state), expected idle"
+"$BIN" risectl hummock repatriate-clone-base --background --concurrency 4 \
+  > "$OUT/repatriate-resume.log" 2>&1 \
+  || { cat "$OUT/repatriate-resume.log"; fail "resume the repatriation"; }
+"$BIN" risectl hummock clone-base-repatriation-status --wait > "$OUT/repatriate.log" 2>&1 \
   || { cat "$OUT/repatriate.log"; fail "repatriation"; }
+[ "$(field state "$OUT/repatriate.log")" = done ] || { cat "$OUT/repatriate.log"; fail "repatriation not done"; }
+GOT=$(status_sql "state || ',' || phase || ',' || (processed_objects = total_objects) || ',' \
+  || (processed_bytes = total_bytes) || ',' || progress_percent || ',' || (finished_at >= started_at) \
+  || ',' || coalesce(last_error, '')")
+[ "$GOT" = "done,finished,true,true,100,true," ] || fail "unexpected repatriation status from SQL: $GOT"
 INVENTORY=$(field inventory_objects "$OUT/repatriate.log")
-COPIED=$(field copied_streaming_objects "$OUT/repatriate.log")
+RESUMED_PRESENT=$(field already_present_objects "$OUT/repatriate.log")
+COPIED=$(( $(field copied_streaming_objects "$OUT/repatriate.log") + $(field copied_server_side_objects "$OUT/repatriate.log") ))
 COPIED_BYTES=$(field copied_bytes "$OUT/repatriate.log")
-log "repatriation: inventory $INVENTORY objects, copied $COPIED ($COPIED_BYTES bytes)"
+log "repatriation: inventory $INVENTORY objects, $RESUMED_PRESENT copied before the restart, $COPIED after ($COPIED_BYTES bytes)"
 [ "${INVENTORY:-0}" -gt 0 ] || fail "empty inventory: the clone backup pins base objects"
-[ "${COPIED:-0}" -gt 0 ] || fail "nothing copied"
+# Objects copied before the restart are not copied again (unless compaction dropped them all).
+[ "${RESUMED_PRESENT:-0}" -gt 0 ] \
+  || fail "the resumed job found no object copied before the restart ($PROCESSED were)"
 # Idempotent: a second run finds every object already copied.
 "$BIN" risectl hummock repatriate-clone-base > "$OUT/repatriate-again.log" 2>&1 \
   || { cat "$OUT/repatriate-again.log"; fail "second repatriation"; }
@@ -229,6 +283,7 @@ log "repatriation: inventory $INVENTORY objects, copied $COPIED ($COPIED_BYTES b
 "$BIN" risectl hummock detach-clone-base > "$OUT/detach.log" 2>&1 \
   || { cat "$OUT/detach.log"; fail "detach the base layer"; }
 [ "$(field detached "$OUT/detach.log")" = true ] || { cat "$OUT/detach.log"; fail "not detached"; }
+[ "$(status_sql has_base_layer)" = f ] || fail "rw_clone_base_repatriation_status still shows a base layer"
 # Still reading correctly before the restart.
 GOT=$(q "select count(*) || ',' || sum(v) from t")
 [ "$GOT" = "$EXPECTED_CLONE" ] || fail "clone t = $GOT after detach, expected $EXPECTED_CLONE"
@@ -311,4 +366,4 @@ grep -q "repatriate its base objects" "$OUT/restore-grandchild-refused.log" \
 restore_grandchild "$DETACHED_BACKUP" restore-grandchild \
   || { tail -30 "$OUT/restore-grandchild.log"; fail "the detached clone cannot be cloned"; }
 
-log "PASSED: backup=$SNAPSHOT threshold=$THRESHOLD parent_seq=$PARENT_SEQ clone_objects=$OWN_COUNT repatriated=$COPIED detached_backup=$DETACHED_BACKUP"
+log "PASSED: backup=$SNAPSHOT threshold=$THRESHOLD parent_seq=$PARENT_SEQ clone_objects=$OWN_COUNT repatriated=$((RESUMED_PRESENT + COPIED)) detached_backup=$DETACHED_BACKUP"

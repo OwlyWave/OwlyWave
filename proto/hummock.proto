@@ -1096,6 +1096,69 @@ message RiseCtlDetachCloneBaseResponse {
   uint64 verified_objects = 3;
 }
 
+// Progress of the repatriation job of the clone base layer, run in the background by the meta
+// leader. Kept in memory: a new meta leader starts `IDLE`.
+message CloneBaseRepatriationStatus {
+  enum State {
+    UNSPECIFIED = 0;
+    // No job since the meta leader started.
+    IDLE = 1;
+    RUNNING = 2;
+    DONE = 3;
+    FAILED = 4;
+  }
+  State state = 1;
+  // Step of the last job: `inventory`, `sizing`, `copying`, `delta`, `finished`.
+  string phase = 2;
+  // The cluster still reads from a clone base layer (not detached).
+  bool has_base_layer = 3;
+  // Unix time in milliseconds, 0 when unknown.
+  uint64 started_at_ms = 4;
+  uint64 finished_at_ms = 5;
+  uint32 concurrency = 6;
+  bool verify_checksum = 7;
+  // 0: unlimited.
+  uint64 max_bytes_per_second = 8;
+  uint64 max_object_id = 9;
+  // Objects of the first inventory.
+  uint64 inventory_objects = 10;
+  // Objects and bytes to process, known at the end of the `sizing` phase; the delta of the
+  // second inventory is added to them.
+  uint64 total_objects = 11;
+  uint64 total_bytes = 12;
+  // Processed so far: already present plus copied.
+  uint64 processed_objects = 13;
+  uint64 processed_bytes = 14;
+  uint64 already_present_objects = 15;
+  uint64 copied_server_side_objects = 16;
+  uint64 copied_streaming_objects = 17;
+  uint64 copied_bytes = 18;
+  // Objects of the second inventory missing in the first one (expected 0).
+  uint64 delta_objects = 19;
+  // Error of the last job, when `FAILED`.
+  string last_error = 20;
+}
+
+// Starts the repatriation in the background. Idempotent: when a job is running, it is left
+// untouched (its options are kept) and `started` is false.
+message StartCloneBaseRepatriationRequest {
+  uint32 concurrency = 1;
+  bool verify_checksum = 2;
+  // Throttle of the copied bytes, 0 for unlimited.
+  uint64 max_bytes_per_second = 3;
+}
+
+message StartCloneBaseRepatriationResponse {
+  bool started = 1;
+  CloneBaseRepatriationStatus status = 2;
+}
+
+message GetCloneBaseRepatriationStatusRequest {}
+
+message GetCloneBaseRepatriationStatusResponse {
+  CloneBaseRepatriationStatus status = 1;
+}
+
 message MergeCompactionGroupRequest {
   uint64 left_group_id = 1;
   uint64 right_group_id = 2;
@@ -1139,6 +1202,8 @@ service HummockManagerService {
   rpc GetTableChangeLogs(GetTableChangeLogsRequest) returns (GetTableChangeLogsResponse);
   rpc RiseCtlRepatriateCloneBase(RiseCtlRepatriateCloneBaseRequest) returns (RiseCtlRepatriateCloneBaseResponse);
   rpc RiseCtlDetachCloneBase(RiseCtlDetachCloneBaseRequest) returns (RiseCtlDetachCloneBaseResponse);
+  rpc StartCloneBaseRepatriation(StartCloneBaseRepatriationRequest) returns (StartCloneBaseRepatriationResponse);
+  rpc GetCloneBaseRepatriationStatus(GetCloneBaseRepatriationStatusRequest) returns (GetCloneBaseRepatriationStatusResponse);
 
   // iceberg
   rpc SubscribeIcebergCompactionEvent(stream iceberg_compaction.SubscribeIcebergCompactionEventRequest) returns (stream iceberg_compaction.SubscribeIcebergCompactionEventResponse);

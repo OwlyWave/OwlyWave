@@ -176,8 +176,11 @@ Promote the clone to production (for example after testing a new version on it):
    the CDC sources already read the branch.
 5. Repatriate the base layer and detach it (`src/meta/src/backup_restore/README.md`):
    `risectl hummock trigger-manual-compaction` (optional), `risectl hummock
-   repatriate-clone-base`, `risectl hummock detach-clone-base`, restart every node, then delete
-   the old production directory and the backup of the cut.
+   repatriate-clone-base` (or `--background`, followed with
+   `rw_catalog.rw_clone_base_repatriation_status`, see
+   [repatriation progress](environment-clone-repatriation-progress.md)), `risectl hummock
+   detach-clone-base`, restart every node, then delete the old production directory and the
+   backup of the cut.
 
 Destroying a clone instead: stop its nodes, `DROP SUBSCRIPTION clone_follow` on the branch (or
 drop the slot `clone_feed` on production), delete the branch, the clone meta store and directory,
