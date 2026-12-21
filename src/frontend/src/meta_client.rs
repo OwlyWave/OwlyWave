@@ -29,7 +29,8 @@ use risingwave_pb::ddl_service::DdlProgress;
 use risingwave_pb::hummock::rise_ctl_update_compaction_config_request::mutable_config::MutableConfig as PbMutableConfig;
 use risingwave_pb::hummock::write_limits::WriteLimit;
 use risingwave_pb::hummock::{
-    BranchedObject, CompactTaskAssignment, CompactTaskProgress, CompactionGroupInfo,
+    BranchedObject, CloneBaseRepatriationStatus, CompactTaskAssignment, CompactTaskProgress,
+    CompactionGroupInfo,
 };
 use risingwave_pb::id::{ActorId, IcebergCompactionTaskId};
 use risingwave_pb::meta::cancel_creating_jobs_request::PbJobs;
@@ -168,6 +169,8 @@ pub trait FrontendMetaClient: Send + Sync {
     async fn get_cluster_limits(&self) -> Result<Vec<ClusterLimit>>;
 
     async fn list_rate_limits(&self) -> Result<Vec<RateLimitInfo>>;
+
+    async fn get_clone_base_repatriation_status(&self) -> Result<CloneBaseRepatriationStatus>;
 
     async fn list_cdc_progress(&self) -> Result<HashMap<JobId, PbCdcProgress>>;
 
@@ -474,6 +477,10 @@ impl FrontendMetaClient for FrontendMetaClientImpl {
 
     async fn list_rate_limits(&self) -> Result<Vec<RateLimitInfo>> {
         self.0.list_rate_limits().await
+    }
+
+    async fn get_clone_base_repatriation_status(&self) -> Result<CloneBaseRepatriationStatus> {
+        self.0.get_clone_base_repatriation_status().await
     }
 
     async fn list_cdc_progress(&self) -> Result<HashMap<JobId, PbCdcProgress>> {

@@ -19,9 +19,13 @@ use compact_task::PbTaskStatus;
 use futures::StreamExt;
 use itertools::Itertools;
 use risingwave_common::catalog::SYS_CATALOG_START_ID;
+use risingwave_common::util::tokio_util::sync::CancellationToken;
 use risingwave_hummock_sdk::key_range::KeyRange;
 use risingwave_hummock_sdk::version::HummockVersionDelta;
 use risingwave_meta::backup_restore::BackupManagerRef;
+use risingwave_meta::hummock::clone_base::{
+    CloneBaseRepatriationJob, CloneBaseRepatriationJobRef, CloneBaseRepatriationOptions,
+};
 use risingwave_meta::manager::MetadataManager;
 use risingwave_meta::manager::iceberg_compaction::IcebergCompactionManagerRef;
 use risingwave_pb::hummock::get_compaction_score_response::PickerInfo;
@@ -43,20 +47,30 @@ pub struct HummockServiceImpl {
     metadata_manager: MetadataManager,
     backup_manager: BackupManagerRef,
     iceberg_compaction_manager: IcebergCompactionManagerRef,
+    clone_base_repatriation: CloneBaseRepatriationJobRef,
 }
 
 impl HummockServiceImpl {
+    /// `shutdown` stops the background repatriation job of the clone base layer when the leader
+    /// services stop.
     pub fn new(
         hummock_manager: HummockManagerRef,
         metadata_manager: MetadataManager,
         backup_manager: BackupManagerRef,
         iceberg_compaction_manager: IcebergCompactionManagerRef,
+        shutdown: CancellationToken,
     ) -> Self {
+        let clone_base_repatriation = CloneBaseRepatriationJob::new(
+            hummock_manager.clone(),
+            Some(backup_manager.clone()),
+            shutdown,
+        );
         HummockServiceImpl {
             hummock_manager,
             metadata_manager,
             backup_manager,
             iceberg_compaction_manager,
+            clone_base_repatriation,
         }
     }
 }
@@ -689,15 +703,26 @@ impl HummockManagerService for HummockServiceImpl {
         request: Request<RiseCtlRepatriateCloneBaseRequest>,
     ) -> Result<Response<RiseCtlRepatriateCloneBaseResponse>, Status> {
         let req = request.into_inner();
-        let report = self
-            .hummock_manager
-            .repatriate_clone_base(
-                Some(&self.backup_manager),
-                req.concurrency as usize,
-                req.verify_checksum,
-                req.dry_run,
-            )
-            .await?;
+        let report = if req.dry_run {
+            self.hummock_manager
+                .repatriate_clone_base(
+                    Some(&self.backup_manager),
+                    req.concurrency as usize,
+                    req.verify_checksum,
+                    true,
+                )
+                .await?
+        } else {
+            // Runs as the background job (or joins the running one), so that its progress is
+            // visible and it survives a client disconnect.
+            self.clone_base_repatriation
+                .run_to_completion(CloneBaseRepatriationOptions {
+                    concurrency: req.concurrency as usize,
+                    verify_checksum: req.verify_checksum,
+                    max_bytes_per_second: 0,
+                })
+                .await?
+        };
         Ok(Response::new(RiseCtlRepatriateCloneBaseResponse {
             max_object_id: report.max_object_id,
             inventory_objects: report.inventory_objects,
@@ -715,6 +740,11 @@ impl HummockManagerService for HummockServiceImpl {
         request: Request<RiseCtlDetachCloneBaseRequest>,
     ) -> Result<Response<RiseCtlDetachCloneBaseResponse>, Status> {
         let req = request.into_inner();
+        if self.clone_base_repatriation.is_running() {
+            return Err(Status::failed_precondition(
+                "the repatriation of the clone base layer is running: wait for its end",
+            ));
+        }
         let report = self
             .hummock_manager
             .detach_clone_base(Some(&self.backup_manager), req.concurrency as usize)
@@ -723,6 +753,34 @@ impl HummockManagerService for HummockServiceImpl {
             detached: report.detached,
             max_object_id: report.max_object_id,
             verified_objects: report.verified_objects,
+        }))
+    }
+
+    async fn start_clone_base_repatriation(
+        &self,
+        request: Request<StartCloneBaseRepatriationRequest>,
+    ) -> Result<Response<StartCloneBaseRepatriationResponse>, Status> {
+        let req = request.into_inner();
+        let (started, status) = self
+            .clone_base_repatriation
+            .start(CloneBaseRepatriationOptions {
+                concurrency: req.concurrency as usize,
+                verify_checksum: req.verify_checksum,
+                max_bytes_per_second: req.max_bytes_per_second,
+            })
+            .await?;
+        Ok(Response::new(StartCloneBaseRepatriationResponse {
+            started,
+            status: Some(status),
+        }))
+    }
+
+    async fn get_clone_base_repatriation_status(
+        &self,
+        _request: Request<GetCloneBaseRepatriationStatusRequest>,
+    ) -> Result<Response<GetCloneBaseRepatriationStatusResponse>, Status> {
+        Ok(Response::new(GetCloneBaseRepatriationStatusResponse {
+            status: Some(self.clone_base_repatriation.status().await),
         }))
     }
 
