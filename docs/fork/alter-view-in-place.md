@@ -1530,6 +1530,7 @@ tranchée :
 | | |
 |---|---|
 | Branche | `fork/alter-view-in-place` |
+| Version cible | OwlyWave 1.1.0 (décision du 2026-12-21) |
 | Base | depuis le 2026-12-15, la version OwlyWave 1.0.1 (tag `owlywave-v1.0.1`, `9242ff90e6`), fusionnée dans la branche. Les lots 0 à 4 ont été développés sur le tag upstream `v3.1.2` |
 | Branches de travail | Une par lot, fusionnée dans la branche principale quand ses tests passent. La liste complète, avec l'état de chaque lot, est dans le premier tableau de la section 14.3.1 |
 | Intégration | la branche n'entre pas dans `scripts/fork/rebuild-integration.sh`, qui assemble les branches posées sur `v3.1.2`. Elle porte elle-même toute l'intégration avec OwlyWave 1.0.1 ; une version qui contiendra la fonctionnalité partira de cette branche |
