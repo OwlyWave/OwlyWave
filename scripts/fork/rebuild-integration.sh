@@ -32,6 +32,7 @@ BRANCHES=(
   fix-webhook-unready-worker
   fix-e2e-compaction-group-race
   fix-system-params-lock-deadlock
+  fix-shared-buffer-pending-imms
   upstream-sink-fixes
   fix-noop-update-equal-values
   upstream-backports
