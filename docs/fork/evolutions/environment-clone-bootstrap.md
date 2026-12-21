@@ -167,12 +167,31 @@ The keys are in alphabetical order; parse the line as JSON rather than matching 
 
 ## Tests
 
-- Unit tests (`backup_restore::bootstrap::tests`, SQLite): bootstrap on a meta store whose schema
-  was just created (rows of the migrations replaced, the clone on its own storage, status
-  recorded), restarts with and without parameters, a failure in the overrides rolled back and
-  restored on the next attempt, refusals (backup of another version, unknown backup, filled meta
-  store, restore in progress, unreadable status, restore-only without backup).
+- Unit tests (`backup_restore::bootstrap::tests::{sqlite,postgres,mysql}`), run on each backend
+  of the meta store: SQLite always, Postgres and MySQL when a server is given
+  (`RW_TEST_META_STORE_POSTGRES_URL`, `RW_TEST_META_STORE_MYSQL_URL`; the `unit-tests` job of the
+  validation workflow starts both and sets `RW_TEST_META_STORE_SERVERS_REQUIRED`, which turns a
+  missing server into a failure). The backup is taken from a parent meta store of the same
+  backend (users, database and schemas with their auto increment ids). They check: bootstrap on a
+  meta store whose schema was just created (rows of the migrations replaced, the clone on its own
+  storage, status recorded, new users and objects get ids above the restored ones), restarts with
+  and without parameters, a failure in the overrides rolled back, wipe included (`TRUNCATE ...
+  CASCADE` on Postgres, `DELETE` without foreign key checks on MySQL), and restored on the next
+  attempt, refusals (backup of another version, unknown backup, filled meta store left untouched,
+  restore in progress, unreadable status, restore-only without backup), and the two steps of the
+  restore: `complete` after the transaction on SQLite and Postgres; on MySQL `in_progress`, a
+  crash at that point refused as `half_written` with and without restore parameters, then
+  `complete` after the second step.
   `backup_restore::restore::tests` check the marker of `restore-meta`.
+- `scripts/fork/clone_meta_backends_e2e.sh` (job `clone-meta-backends`): the same on real
+  processes, for a Postgres and then a MySQL meta store: a parent cluster takes a backup; the
+  bootstrap is refused on the parent's filled meta store (which stays as it is), rolls back on
+  overrides naming a missing source (exit 78, `empty`, rows of the migrations still there),
+  restores (exit 0) and finds the store restored on the next run, and refuses a restore marked
+  `in_progress`; the clone then runs with two meta nodes on the restored store (same data as the
+  parent, new objects above the restored ids). The same script checks the deadline of a sink pause
+  across a full restart and a change of meta leader (see
+  [the deadline of the cut](environment-clone-cut-deadline.md#tests)).
 - `scripts/fork/clone_env_e2e.sh` (job `clone-env` of the validation workflow): the clone of the
   end-to-end check is now created by the bootstrap of its meta node (restore and start in one
   process), and reports its restore in `rw_clone_bootstrap_status` without the branch password.
