@@ -1131,9 +1131,12 @@ rien modifier, variable activée ou non. Il n'existe pas pour `ALTER VIEW`.
 | `Fragments:` | Pour chaque fragment du nouveau plan : `kept as fragment N`, `recomputed`, ou `split … part recomputed, part kept`. `absorbs the diff` marque le consommateur de la coupe haute. |
 | `Recomputed zone:`, `Low cuts:`, `High cuts:`, `NoShuffle insertions:`, `Reused state tables:` | Le détail de la zone, des coupes et des tables gardées. |
 | `Warnings:` | Fonctions non déterministes dans la zone. |
+| `Replacement: "mv" gets a new identifier`, puis `Downstream:` | Seulement quand la sortie change (section 8). Pour chaque objet en aval : MV `rewired onto the new view, keeps its identifier`, `rebuilt with a new identifier` avec la raison (colonne lue supprimée ou de type changé, scan sans backfill réparti, arête `NoShuffle`, lecture d'une MV reconstruite, opérateur en aval qui n'absorbe pas le différentiel…), ou `untouched` ; vue simple liée à nouveau ou intouchée ; index reconstruit ou gardé. |
+| `Replacement refused:` | Le refus que donnerait l'`ALTER`, trouvé de la même façon avant toute construction : lecteur refusé (sink, souscription, table, autre base, objet en création), MV reconstruite qui ne se planifie plus ou qui lirait d'autres relations dans cette session, vue simple qui ne se lie plus, index qui ne se planifie plus. |
 
 `EXPLAIN` ne fait pas l'essai à blanc : une modification `supported` peut encore être refusée
-par le meta, pour la forme de la bascule ou pour l'aval. `ALTER MATERIALIZED VIEW` et
+par le meta, pour la forme de la bascule ou pour l'aval. De même, le meta revérifie le
+rebranchement sur les fragments en place (nombre de vnodes de la nouvelle MV, aval réel). `ALTER MATERIALIZED VIEW` et
 `ALTER VIEW` font cet essai avant de construire quoi que ce soit. `EXPLAIN (VERBOSE)` ajoute le nouveau
 graphe de fragments.
 
@@ -1593,7 +1596,7 @@ Dernière pointe validée : `6aeabb020b` (« Fork Validation » 50367618052, sec
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery`, puis `work/alter-view-in-place-madsim` | fait le 2026-12-15 ; tests de simulation (madsim) qui tuent le meta ou un nœud de calcul faits le 2026-12-17 | Issue forcée sur un état inattendu : testée seulement par les tests unitaires. |
 | Jalon 1 | `work/alter-view-in-place-milestone-one` | atteint le 2026-12-15 : essai à blanc avant l'ombre, ombre supprimée par le meta après tout échec, fragments reconstruits sous une coupe basse adoptés | Les restes des lots 1 et 4 ci-dessus. |
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks qui lisent la vue directement : décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
-| 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) | Rebranchement à travers une vue simple, d'un scan `NoShuffle` ou sans backfill réparti : reconstruits. Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. `SELECT *` dans une vue simple. `EXPLAIN ALTER` ne dit pas qui est rebranché. |
+| 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) ; `EXPLAIN ALTER` dit qui est rebranché ou reconstruit le 2026-12-19 (`work/alter-view-in-place-rewire-more`) | Rebranchement à travers une vue simple : reconstruit. Scan `NoShuffle` ou sans backfill réparti (anciens jobs seulement) et type changé que le lecteur absorberait : reconstruits, décisions à prendre (14.3.3, « Lot 6 : suites du rebranchement »). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. `SELECT *` dans une vue simple. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
 | Plusieurs coupes hautes | `work/alter-view-in-place-multi-cut` | fait le 2026-12-17 (14.3.3) | Plusieurs coupes dans un même fragment reconstruit, deux coupes sur la même paire de fragments : refusées. |
@@ -3522,11 +3525,91 @@ Ce qui reste pour le lot 6 :
   d'une arête `NoShuffle` remplacée par une arête hash n'a pas été retenue.
 - **Nombre de vnodes différent** entre `A` et `A'` : vu seulement par le meta (refus après la
   construction des ombres), le catalogue planifié du frontend ne le connaît pas.
-- **`EXPLAIN ALTER`** ne dit pas quelles MV seraient rebranchées.
+- ~~**`EXPLAIN ALTER`** ne dit pas quelles MV seraient rebranchées.~~ Fait le 2026-12-19 (bloc
+  suivant).
 - **Sinks, souscriptions, lecteurs d'une autre base** en aval : toujours refusés, même sous une MV
   rebranchée.
 - **Aval jugé sur l'ancien plan** : le frontend juge l'aval d'une MV rebranchée sur les fragments
   des MV en place, y compris celles qui seront reconstruites ; le meta revérifie sur le graphe réel.
+
+##### Lot 6 : suites du rebranchement (2026-12-19)
+
+Branche de travail `work/alter-view-in-place-rewire-more` ;
+[alter_mv_output_signature.rs (frontend)](../../src/frontend/src/handler/alter_mv_output_signature.rs),
+[alter_mv_in_place.rs](../../src/frontend/src/handler/alter_mv_in_place.rs). Tests :
+[alter_in_place.yaml](../../src/frontend/planner_test/tests/testdata/input/alter_in_place.yaml),
+[replacement_rewire.slt](../../e2e_test/streaming/alter_in_place/replacement_rewire.slt).
+
+- **`EXPLAIN ALTER` montre le remplacement.** Quand la sortie change, le plan d'impact est suivi
+  de `Replacement: "mv" gets a new identifier` et d'un bloc `Downstream:` qui donne, dans l'ordre
+  topologique, le sort de chaque objet en aval : MV rebranchée (garde son identifiant),
+  reconstruite (avec la raison donnée par `rewire_refusal` ou `downstream_refusal`, ou « lit une
+  MV reconstruite »), intouchée ; vue simple liée à nouveau ou intouchée ; index reconstruit ou
+  gardé. Suit, s'il y a lieu, `Replacement refused:` avec le message exact de l'`ALTER`. Le
+  classement et les vérifications sont ceux de l'`ALTER`, partagés
+  (`classify_replacement`, `check_replacement`) : l'`EXPLAIN` ne peut pas annoncer autre chose
+  que ce que l'`ALTER` ferait, au meta près (nombre de vnodes de la nouvelle MV, aval réel,
+  catalogue qui change entre les deux). La raison d'un refus en aval nomme désormais la MV au lieu
+  de donner son identifiant.
+- **Ordre des refus.** Les lecteurs refusés (sink, souscription…) sont maintenant constatés après
+  la planification de la nouvelle MV et le classement, au lieu d'avant ; le message est inchangé,
+  et rien n'est construit dans les deux cas.
+- **Tests.** Planificateur : trois cas dans `alter_in_place.yaml` (lecteurs rebranché,
+  reconstruit, intouché, vue simple et index ; lecteur reconstruit qui ne se planifie plus, avec
+  le refus ; lecteur créé avec les variables de backfill dépréciées à `false`, rebranché).
+  `replacement_rewire.slt` : `EXPLAIN ALTER` avant la colonne ajoutée (tous rebranchés ou
+  intouchés), sous un sink (même refus que l'`ALTER`), avant le type changé (raison de la
+  reconstruction de `rr_c`).
+- **Résultats locaux (2026-12-21, build debug, un nœud).** 206 tests du planificateur verts.
+  `replacement_rewire.slt` 97 s, `replacement_downstream.slt` 108 s, `output_signature.slt`
+  61 s, `views.slt` 262 s, tous verts. Le chemin des pannes ne change pas (planification et
+  refus seulement, avant toute construction) : tests de simulation non relancés.
+
+Ce qui demande une décision (rien n'est implémenté) :
+
+- **Arête `NoShuffle`.** Elle n'existe, entre une MV et une MV qui la lit, que pour un scan sans
+  backfill réparti (`Backfill` hérité, `UpstreamOnly`, `Chain`) : `mv_on_mv_dispatch_strategy`
+  donne hash ou simple dès que le backfill est réparti, ce qui est le cas par défaut (arrangement
+  ou snapshot backfill). Les deux points de la liste ci-dessus sont donc un seul cas, celui des
+  jobs créés sans backfill réparti. Depuis la version amont de base, aucun `CREATE` n'en produit
+  plus : `streaming_use_arrangement_backfill = false` est ignoré (amont #25963, variable dépréciée
+  dans [session_config/mod.rs](../../src/common/src/session_config/mod.rs)). Le cas ne concerne
+  donc que des jobs créés par une version antérieure et gardés à la mise à jour. Le test du
+  planificateur « a reader created with the deprecated backfill switches off is rewired » le
+  vérifie : un lecteur créé avec les deux variables à `false` est rebranché. Les acteurs d'un tel lecteur sont alignés un à un sur ceux de
+  `A` ; ceux de `A'`, construite à part, ne le sont pas. Options :
+  1. **Arête hash à la fin du rebranchement** : R aligné sur le lecteur (`NoShuffle` R→`C`,
+     hash `A'`→R selon la répartition du lecteur, qui est celle de `A`), puis `A'`→`C` hash.
+     Petit changement (types d'arête dans `plan_rewire`, et un scan `Backfill` terminé qui ne fait
+     plus que transmettre), mais le lecteur devient un scan hérité à entrée hash, forme qu'aucun
+     `CREATE` ne produit : la mise à l'échelle et la reprise le traiteraient comme un fragment
+     indépendant. Cette option avait été écartée au rebranchement ; la reprendre est un choix.
+  2. **`A'` alignée sur `A`** : construire `A'` avec le parallélisme et la répartition des acteurs
+     de `A`, puis tout en `NoShuffle`. Forme normale, mais le meta ne sait pas imposer la
+     répartition d'un fragment à la création sans arête (le rendu des acteurs passe par les
+     ensembles `NoShuffle`) ; il faudrait aussi revérifier l'alignement au rebranchement (un
+     `ALTER … SET PARALLELISM` entre les deux le casserait). Travail notable dans le meta, pour un
+     cas rare.
+  3. **Garder la reconstruction** (aujourd'hui), désormais visible dans `EXPLAIN ALTER` (raison
+     `its scan of "a" is a … scan, without shuffled backfill`). Option recommandée, puisque seuls
+     d'anciens jobs sont concernés.
+- **Type changé que le lecteur absorberait.** Le plan du lecteur est typé sur l'ancien type :
+  ses expressions et ses tables d'état (clés mémo-comparables comprises) en dépendent. Aucune
+  conversion à l'entrée ne donne en général le résultat d'un lecteur recréé :
+  `INT → BIGINT` demande de rétrécir les valeurs de `A'` vers `INT` (erreur ou NULL au-delà) ;
+  `BIGINT → INT` élargit sans perte, mais le lecteur recréé calculerait en `INT` (débordements
+  différents) et sa sortie aurait un autre type que celle du lecteur gardé. Le répartiteur sait
+  déjà convertir (`DispatchOutputMapping.types`), mais seulement des champs ajoutés ou retirés
+  d'un struct identifiés par leurs identifiants, que les colonnes d'une MV n'ont pas. Options :
+  1. **Garder la reconstruction** (aujourd'hui) : le résultat est toujours celui d'un recréé.
+  2. **Accepter une dérive de type** pour les conversions sans perte (élargissement entier,
+     `VARCHAR` plus long…) : le lecteur garde son identifiant et ses types, sa définition ne
+     correspond plus exactement au plan qu'elle donnerait aujourd'hui. Demande une conversion
+     scalaire dans la réconciliation et le répartiteur, et une règle produit sur cette dérive.
+  3. **Rebrancher seulement si le plan du lecteur, replanifié sur `A'`, est le plan en place à la
+     conversion près** (par exemple `x::numeric` lu en `INT` puis en `BIGINT`) : sûr, mais demande
+     de comparer les plans à un nœud sans état près et de remplacer ce nœud dans le fragment du
+     lecteur. Cas étroit, coût élevé.
 
 ##### Tests de simulation des pannes : `ALTER VIEW`, coupes multiples et remplacements (2026-12-18)
 

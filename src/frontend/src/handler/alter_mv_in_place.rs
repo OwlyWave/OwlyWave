@@ -166,41 +166,37 @@ pub(super) async fn gen_alter_in_place_plan(
     })
 }
 
-/// Computes the impact plan of altering the materialized view `name` to `new_query`.
-/// With `verbose`, also returns the new fragment graph after the `NoShuffle` insertions.
-async fn gen_alter_plan_diff(
-    handler_args: HandlerArgs,
-    name: ObjectName,
-    new_query: Box<Query>,
-    verbose: bool,
-) -> Result<(AlterPlanDiff, Option<String>)> {
-    let AlterInPlacePlan {
-        diff,
-        table,
-        mut graph,
-        ..
-    } = gen_alter_in_place_plan(handler_args, name, new_query).await?;
-    let graph_text = if verbose {
-        diff.apply_no_shuffle_insertions(&mut graph)
-            .map_err(|e| ErrorCode::InternalError(e.0))?;
-        Some(explain_stream_graph(&graph, Some(table), false))
-    } else {
-        None
-    };
-    Ok((diff, graph_text))
-}
-
 /// `EXPLAIN ALTER MATERIALIZED VIEW name AS query`: prints the impact plan of altering the
-/// view in place.
+/// view in place. When the output signature changes, also prints what the replacement does
+/// downstream (`explain_replacement`). With `verbose`, also prints the new fragment graph after
+/// the `NoShuffle` insertions.
 pub async fn handle_explain_alter_mv(
     handler_args: HandlerArgs,
     name: ObjectName,
     new_query: Box<Query>,
     options: ExplainOptions,
 ) -> Result<RwPgResponse> {
-    let (diff, graph) = gen_alter_plan_diff(handler_args, name, new_query, options.verbose).await?;
+    let session = handler_args.session.clone();
+    let AlterInPlacePlan {
+        diff,
+        original,
+        table,
+        mut graph,
+        ..
+    } = gen_alter_in_place_plan(handler_args, name.clone(), new_query.clone()).await?;
     let mut lines = diff.explain_lines();
-    if let Some(graph) = graph {
+    if diff.changes_output() {
+        lines.extend(
+            super::alter_mv_output_signature::explain_replacement(
+                &session, &original, &name, &new_query,
+            )
+            .await?,
+        );
+    }
+    if options.verbose {
+        diff.apply_no_shuffle_insertions(&mut graph)
+            .map_err(|e| ErrorCode::InternalError(e.0))?;
+        let graph = explain_stream_graph(&graph, Some(table), false);
         lines.push("New fragment graph after NoShuffle insertions:".to_owned());
         lines.extend(graph.lines().map(str::to_owned));
     }

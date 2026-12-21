@@ -133,3 +133,38 @@
         join (select f.k, f.a, t3.c from f join t3 on f.k = t3.k) y on x.b = y.c;
   expected_outputs:
     - explain_output
+- name: the output of the view changes, readers rewired, rebuilt and untouched
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, sa from a;
+    create materialized view c as select k, mx from a;
+    create materialized view d as select k, sa from b where sa > 0;
+    create view v as select k from c;
+    create index ci on c(mx);
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::bigint as mx, count(*) as n from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a rebuilt reader no longer plans
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, sa from a;
+    create materialized view c as select k, mx + 1 as m1 from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::varchar as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a reader created with the deprecated backfill switches off is rewired
+  sql: |
+    create table t (k int, a int);
+    create materialized view a as select k, sum(a) as sa from t group by k;
+    create materialized view b as select k, sa from a;
+    set streaming_use_snapshot_backfill = false;
+    set streaming_use_arrangement_backfill = false;
+    create materialized view c as select k, sa from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, count(*) as n from t group by k;
+  expected_outputs:
+    - explain_output

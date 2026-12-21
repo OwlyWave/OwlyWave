@@ -244,6 +244,8 @@
       Materialize@f0: operator changed
     Low cuts:
       StreamScan@f1 backfills table 4
+    Replacement: "mv" gets a new identifier
+    Downstream: nothing
 - name: temporal filter in the recomputed zone, its bound changes
   sql: |
     create table t (k int, ts timestamptz);
@@ -428,3 +430,98 @@
       HashJoin@f1 HashJoinRight: table 7502 kept in place
       HashJoin@f1 HashJoinDegreeRight: table 7503 kept in place
       Materialize@f0 Materialize: table 7 kept in place
+- name: the output of the view changes, readers rewired, rebuilt and untouched
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, sa from a;
+    create materialized view c as select k, mx from a;
+    create materialized view d as select k, sa from b where sa > 0;
+    create view v as select k from c;
+    create index ci on c(mx);
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::bigint as mx, count(*) as n from t group by k;
+  explain_output: |
+    In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
+    Refused because:
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
+    Fragments:
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
+    Recomputed zone:
+      StreamScan@f1: unchanged, rebuilt for HashAgg@f0/0/0 (output not stored)
+      HashAgg@f0/0/0: operator changed
+      Project@f0/0: operator changed
+      Materialize@f0: operator changed
+    Low cuts:
+      StreamScan@f1 backfills table 4
+    Replacement: "a" gets a new identifier
+    Downstream:
+      materialized view "b": rewired onto the new view, keeps its identifier
+      materialized view "c": rebuilt with a new identifier: it reads the column "mx", dropped or with another type in the new definition
+      materialized view "d": untouched: it reads only rewired materialized views
+      view "v": bound again on the new materialized views
+      index "ci" on "c": rebuilt on the new materialized view
+- name: the output of the view changes, a rebuilt reader no longer plans
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, sa from a;
+    create materialized view c as select k, mx + 1 as m1 from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::varchar as mx from t group by k;
+  explain_output: |
+    In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
+    Refused because:
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
+    Fragments:
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
+    Recomputed zone:
+      StreamScan@f1: unchanged, rebuilt for HashAgg@f0/0/0 (output not stored)
+      HashAgg@f0/0/0: unchanged, rebuilt for Project@f0/0 (output not stored)
+      Project@f0/0: operator changed
+      Materialize@f0: operator changed
+    Low cuts:
+      StreamScan@f1 backfills table 4
+    Replacement: "a" gets a new identifier
+    Downstream:
+      materialized view "b": rewired onto the new view, keeps its identifier
+      materialized view "c": rebuilt with a new identifier: it reads the column "mx", dropped or with another type in the new definition
+    Replacement refused:
+      Not supported: changing the output signature of a materialized view that this materialized view reads
+      HINT: the materialized view "c" reads "a", directly or not, and cannot be planned again on the new definition: Failed to bind expression: mx + 1: function add(character varying, integer) does not exist. Alter or drop it first.
+- name: the output of the view changes, a reader created with the deprecated backfill switches off is rewired
+  sql: |
+    create table t (k int, a int);
+    create materialized view a as select k, sum(a) as sa from t group by k;
+    create materialized view b as select k, sa from a;
+    set streaming_use_snapshot_backfill = false;
+    set streaming_use_arrangement_backfill = false;
+    create materialized view c as select k, sa from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, count(*) as n from t group by k;
+  explain_output: |
+    In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
+    Refused because:
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
+    Fragments:
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
+    Recomputed zone:
+      StreamScan@f1: operator changed
+      HashAgg@f0/0/0: operator changed
+      Project@f0/0: operator changed
+      Materialize@f0: operator changed
+    Low cuts:
+      StreamScan@f1 backfills table 4
+    Replacement: "a" gets a new identifier
+    Downstream:
+      materialized view "b": rewired onto the new view, keeps its identifier
+      materialized view "c": rewired onto the new view, keeps its identifier

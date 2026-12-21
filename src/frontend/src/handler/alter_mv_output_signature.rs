@@ -276,11 +276,31 @@ struct Descendance {
     /// Every relation id of the catalog (tables, views, sources, sinks...), to compare the
     /// relations that a definition reads.
     relations: HashSet<ObjectId>,
+    /// The readers that make the replacement refuse (see [`refused_readers_error`]), sorted.
+    refused: Vec<String>,
 }
 
-/// Finds what reads `original`, directly or not. Refused if one of them cannot be rebuilt with
-/// the new definition: a sink (it would emit everything again), a subscription (its change log
-/// would change schema), a table, a reader in another database, a job or an index being created.
+/// The refusal of a replacement because of the readers `refused` of `original`.
+fn refused_readers_error(original: &TableCatalog, refused: &[String]) -> crate::error::RwError {
+    not_supported(
+        "changing the output signature of a materialized view that these objects read",
+        format!(
+            "\"{}\" is read by {}, directly or through the objects downstream of it. \
+             Materialized views, simple views and indexes are rebuilt with the new \
+             definition, but sinks (they would emit again), subscriptions (their change log \
+             would change schema), tables, readers in other databases, objects being \
+             created and other in-place alterations are not. Drop them first, or keep the \
+             output signature (same columns, types and primary key).",
+            original.name,
+            refused.join(", ")
+        ),
+    )
+}
+
+/// Finds what reads `original`, directly or not. Lists in `refused` the readers that cannot be
+/// rebuilt with the new definition: a sink (it would emit everything again), a subscription (its
+/// change log would change schema), a table, a reader in another database, a job or an index
+/// being created.
 fn find_descendance(session: &SessionImpl, original: &TableCatalog) -> Result<Descendance> {
     let reader = session.env().catalog_reader().read_guard();
     let mut readers_of: HashMap<ObjectId, BTreeSet<ObjectId>> = HashMap::new();
@@ -393,22 +413,6 @@ fn find_descendance(session: &SessionImpl, original: &TableCatalog) -> Result<De
             .cloned()
             .unwrap_or_else(|| ReaderKind::Refused(format!("object {oid}")))
     });
-    if !ids.refused.is_empty() {
-        return Err(not_supported(
-            "changing the output signature of a materialized view that these objects read",
-            format!(
-                "\"{}\" is read by {}, directly or through the objects downstream of it. \
-                 Materialized views, simple views and indexes are rebuilt with the new \
-                 definition, but sinks (they would emit again), subscriptions (their change log \
-                 would change schema), tables, readers in other databases, objects being \
-                 created and other in-place alterations are not. Drop them first, or keep the \
-                 output signature (same columns, types and primary key).",
-                original.name,
-                ids.refused.join(", ")
-            ),
-        ));
-    }
-
     let mut by_table: HashMap<TableId, Vec<Arc<IndexCatalog>>> = HashMap::new();
     for oid in &ids.indexes {
         let index = &indexes[oid];
@@ -433,6 +437,7 @@ fn find_descendance(session: &SessionImpl, original: &TableCatalog) -> Result<De
         indexes: by_table,
         reads,
         relations,
+        refused: ids.refused,
     })
 }
 
@@ -515,13 +520,14 @@ fn classify_descendance(
 /// of `original` is rewirable when each of its fragments can be rewired onto the new table
 /// (`rewire_refusal`), and when each fragment of it and of the materialized views downstream of
 /// it can absorb the diff in one epoch (`downstream_refusal`), as the meta service checks
-/// again on the fragments in place.
+/// again on the fragments in place. Also returns why each reader of `original` that is not
+/// rewired is rebuilt.
 async fn classify_consumers(
     session: &SessionImpl,
     original: &TableCatalog,
     new_table: &TableCatalog,
     descendance: &Descendance,
-) -> Result<Classification> {
+) -> Result<(Classification, HashMap<ObjectId, String>)> {
     let views: Vec<ObjectId> = descendance
         .views
         .iter()
@@ -591,7 +597,14 @@ async fn classify_consumers(
                     nodes_of(*v)
                         .iter()
                         .find_map(downstream_refusal)
-                        .map(|reason| format!("downstream materialized view {v}: {reason}"))
+                        .map(|reason| {
+                            let name = descendance
+                                .views
+                                .iter()
+                                .find(|t| t.id.as_object_id() == *v)
+                                .map_or_else(|| v.to_string(), |t| format!("\"{}\"", t.name));
+                            format!("the materialized view {name} downstream of it: {reason}")
+                        })
                 });
         }
         if let Some(refusal) = refusal {
@@ -606,12 +619,10 @@ async fn classify_consumers(
             "a consumer of the replaced materialized view is rebuilt, not rewired"
         );
     }
-    Ok(classify_descendance(
-        &views,
-        &simple_views,
-        &descendance.reads,
-        |oid| !refusals.contains_key(&oid),
-    ))
+    let classification = classify_descendance(&views, &simple_views, &descendance.reads, |oid| {
+        !refusals.contains_key(&oid)
+    });
+    Ok((classification, refusals))
 }
 
 /// The catalog that the binder resolves for `original` while checking the new definitions: its
@@ -879,38 +890,43 @@ fn relations_among(ids: &HashSet<ObjectId>, relations: &HashSet<ObjectId>) -> BT
         .collect()
 }
 
-/// `ALTER MATERIALIZED VIEW name AS query` with `alter_in_place`, when the output signature of
-/// the view changes: replaces the view, the materialized views downstream of it and their
-/// indexes by new ones built with the new definition, under the same names.
-pub(super) async fn handle_alter_mv_by_replacement(
-    session: Arc<SessionImpl>,
-    original: Arc<TableCatalog>,
-    name: ObjectName,
-    new_query: Box<Query>,
-    plan_text: String,
-) -> Result<RwPgResponse> {
-    if session.config().alter_in_place_keep_shadow() {
-        return Err(not_supported(
-            "keeping the shadow of this in-place alteration",
-            format!(
-                "the output signature of \"{}\" changes: the view is replaced by a new \
-                 materialized view, there is no shadow to keep.\n{plan_text}",
-                original.name
-            ),
-        ));
-    }
-
-    // Every refusal before anything is built.
-    let descendance = find_descendance(&session, &original)?;
+/// Finds the descendance of `original` and plans its new definition (`name`, `new_query`) as
+/// a new materialized view, to classify the materialized views downstream: rewired, rebuilt or
+/// untouched. Also returns why each reader of `original` that is not rewired is rebuilt. The
+/// readers that make the replacement refuse are in `refused` of the descendance.
+async fn classify_replacement(
+    session: &Arc<SessionImpl>,
+    original: &TableCatalog,
+    name: &ObjectName,
+    new_query: &Query,
+) -> Result<(Descendance, Classification, HashMap<ObjectId, String>)> {
+    let descendance = find_descendance(session, original)?;
     // The new view planned first: which consumers can be rewired onto it, which are rebuilt.
     let (root_table, ..) = plan_view_shadow(
-        &session,
-        &original,
-        &schema_name_of(&session, &original)?,
-        &name,
-        &new_query,
+        session,
+        original,
+        &schema_name_of(session, original)?,
+        name,
+        new_query,
     )?;
-    let classification = classify_consumers(&session, &original, &root_table, &descendance).await?;
+    let (classification, reasons) =
+        classify_consumers(session, original, &root_table, &descendance).await?;
+    Ok((descendance, classification, reasons))
+}
+
+/// Every refusal of the replacement of `original` that planning can find, before anything is
+/// built: each rebuilt materialized view must still plan on the new views and read the same
+/// relations, each affected simple view must still bind to its columns, and each index of a
+/// rebuilt view must still plan. Returns the materialized views to rebuild, in order, and the
+/// simple views to bind again.
+fn check_replacement(
+    session: &Arc<SessionImpl>,
+    original: &Arc<TableCatalog>,
+    name: &ObjectName,
+    new_query: &Query,
+    descendance: &Descendance,
+    classification: &Classification,
+) -> Result<(Vec<ToReplace>, Vec<Arc<ViewCatalog>>)> {
     let rebuilt: HashSet<ObjectId> = classification.rebuilt.iter().copied().collect();
     let affected_views: HashSet<ObjectId> = classification.simple_views.iter().copied().collect();
     let simple_views: Vec<Arc<ViewCatalog>> = descendance
@@ -927,7 +943,7 @@ pub(super) async fn handle_alter_mv_by_replacement(
         .enumerate()
     {
         let (name, query) = if position == 0 {
-            (name.clone(), (*new_query).clone())
+            (name.clone(), new_query.clone())
         } else {
             definition_of(view)?
         };
@@ -937,7 +953,7 @@ pub(super) async fn handle_alter_mv_by_replacement(
             } else {
                 view.clone()
             },
-            schema_name: schema_name_of(&session, view)?,
+            schema_name: schema_name_of(session, view)?,
             name,
             query,
             indexes: descendance
@@ -952,9 +968,9 @@ pub(super) async fn handle_alter_mv_by_replacement(
     // the altered view first, then each downstream view after what it reads.
     let mut overrides: HashMap<TableId, Arc<TableCatalog>> = HashMap::new();
     for (position, view) in to_replace.iter().enumerate() {
-        let guard = TableOverrideGuard::new(&session, overrides.clone());
+        let guard = TableOverrideGuard::new(session, overrides.clone());
         let planned = plan_view_shadow(
-            &session,
+            session,
             &view.original,
             &view.schema_name,
             &view.name,
@@ -1002,17 +1018,17 @@ pub(super) async fn handle_alter_mv_by_replacement(
         overrides.insert(view.original.id, as_view(&view.original, &table));
     }
     check_views(
-        &session,
+        session,
         original.database_id,
         &overrides,
         &simple_views,
         &descendance.reads,
     )?;
-    let guard = TableOverrideGuard::new(&session, overrides.clone());
+    let guard = TableOverrideGuard::new(session, overrides.clone());
     for view in &to_replace {
         for index in &view.indexes {
             if let Err(e) = plan_index_shadow(
-                &session,
+                session,
                 &view.schema_name,
                 index,
                 overrides[&view.original.id].clone(),
@@ -1030,6 +1046,127 @@ pub(super) async fn handle_alter_mv_by_replacement(
         }
     }
     drop(guard);
+    Ok((to_replace, simple_views))
+}
+
+/// The lines of `EXPLAIN ALTER MATERIALIZED VIEW` for a replacement: what happens to each object
+/// downstream of `original` (rewired, rebuilt and why, untouched, bound again, kept), and the
+/// refusal that `ALTER` would give, found the same way, before anything is built. The meta
+/// service checks the rewiring again on the fragments in place when it runs.
+pub(super) async fn explain_replacement(
+    session: &Arc<SessionImpl>,
+    original: &Arc<TableCatalog>,
+    name: &ObjectName,
+    new_query: &Query,
+) -> Result<Vec<String>> {
+    let (descendance, classification, reasons) =
+        classify_replacement(session, original, name, new_query).await?;
+    let mut lines = vec![format!(
+        "Replacement: \"{}\" gets a new identifier",
+        original.name
+    )];
+    let rebuilt: HashSet<ObjectId> = classification.rebuilt.iter().copied().collect();
+    let rewired: HashSet<ObjectId> = classification.rewired.iter().copied().collect();
+    let mut downstream = vec![];
+    for view in &descendance.views[1..] {
+        let oid = view.id.as_object_id();
+        let fate = if rewired.contains(&oid) {
+            "rewired onto the new view, keeps its identifier".to_owned()
+        } else if rebuilt.contains(&oid) {
+            match reasons.get(&oid) {
+                Some(reason) => format!("rebuilt with a new identifier: {reason}"),
+                None => {
+                    "rebuilt with a new identifier: it reads a rebuilt materialized view".to_owned()
+                }
+            }
+        } else {
+            "untouched: it reads only rewired materialized views".to_owned()
+        };
+        downstream.push(format!("  materialized view \"{}\": {fate}", view.name));
+    }
+    let affected: HashSet<ObjectId> = classification.simple_views.iter().copied().collect();
+    for view in &descendance.simple_views {
+        let fate = if affected.contains(&view.id.as_object_id()) {
+            "bound again on the new materialized views"
+        } else {
+            "untouched: it reads only rewired materialized views"
+        };
+        downstream.push(format!("  view \"{}\": {fate}", view.name));
+    }
+    for view in &descendance.views {
+        let replaced = rebuilt.contains(&view.id.as_object_id());
+        for index in descendance.indexes.get(&view.id).into_iter().flatten() {
+            let fate = if replaced {
+                "rebuilt on the new materialized view"
+            } else {
+                "kept, receives the diff of its materialized view"
+            };
+            downstream.push(format!(
+                "  index \"{}\" on \"{}\": {fate}",
+                index.name, view.name
+            ));
+        }
+    }
+    if downstream.is_empty() {
+        lines.push("Downstream: nothing".to_owned());
+    } else {
+        lines.push("Downstream:".to_owned());
+        lines.extend(downstream);
+    }
+    let refusal = if !descendance.refused.is_empty() {
+        Some(refused_readers_error(original, &descendance.refused))
+    } else {
+        check_replacement(
+            session,
+            original,
+            name,
+            new_query,
+            &descendance,
+            &classification,
+        )
+        .err()
+    };
+    if let Some(e) = refusal {
+        lines.push("Replacement refused:".to_owned());
+        lines.extend(e.to_string().lines().map(|l| format!("  {l}")));
+    }
+    Ok(lines)
+}
+
+/// `ALTER MATERIALIZED VIEW name AS query` with `alter_in_place`, when the output signature of
+/// the view changes: replaces the view, the materialized views downstream of it and their
+/// indexes by new ones built with the new definition, under the same names.
+pub(super) async fn handle_alter_mv_by_replacement(
+    session: Arc<SessionImpl>,
+    original: Arc<TableCatalog>,
+    name: ObjectName,
+    new_query: Box<Query>,
+    plan_text: String,
+) -> Result<RwPgResponse> {
+    if session.config().alter_in_place_keep_shadow() {
+        return Err(not_supported(
+            "keeping the shadow of this in-place alteration",
+            format!(
+                "the output signature of \"{}\" changes: the view is replaced by a new \
+                 materialized view, there is no shadow to keep.\n{plan_text}",
+                original.name
+            ),
+        ));
+    }
+
+    let (descendance, classification, _) =
+        classify_replacement(&session, &original, &name, &new_query).await?;
+    if !descendance.refused.is_empty() {
+        return Err(refused_readers_error(&original, &descendance.refused));
+    }
+    let (to_replace, simple_views) = check_replacement(
+        &session,
+        &original,
+        &name,
+        &new_query,
+        &descendance,
+        &classification,
+    )?;
     tracing::info!(
         mv = %original.name,
         downstream = to_replace.len() - 1,

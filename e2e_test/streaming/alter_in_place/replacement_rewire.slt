@@ -47,6 +47,36 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select f.table_id 
 
 ######## Column added: rr_b and rr_c are rewired, rr_d is not touched.
 
+# EXPLAIN ALTER says which readers are rewired, rebuilt or untouched, without altering.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx, min(b) as mi from rr_t group by k" | sed -n '/^Replacement/,$p'
+----
+Replacement: "rr_a" gets a new identifier
+Downstream:
+  materialized view "rr_b": rewired onto the new view, keeps its identifier
+  materialized view "rr_c": rewired onto the new view, keeps its identifier
+  materialized view "rr_d": untouched: it reads only rewired materialized views
+  view "rr_v": untouched: it reads only rewired materialized views
+
+
+# A sink under a rewired view: EXPLAIN ALTER gives the refusal that ALTER would give.
+statement ok
+create sink rr_s from rr_b with (connector = 'blackhole');
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx, min(b) as mi from rr_t group by k" | sed -n '/^Replacement refused:/,$p' | grep -c 'is read by sink "rr_s"'
+----
+1
+
+
+statement error is read by sink "rr_s"
+alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx, min(b) as mi from rr_t group by k;
+
+statement ok
+drop sink rr_s;
+
 statement ok
 alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx, min(b) as mi from rr_t group by k;
 
@@ -359,6 +389,19 @@ statement ok
 drop materialized view rr_fa;
 
 ######## Type of mx changed: rr_c reads it and is rebuilt, rr_b is rewired (mixed case).
+
+# EXPLAIN ALTER gives the reason why rr_c is rebuilt.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx from rr_t group by k" | sed -n '/^Replacement/,$p'
+----
+Replacement: "rr_a" gets a new identifier
+Downstream:
+  materialized view "rr_b": rewired onto the new view, keeps its identifier
+  materialized view "rr_c": rebuilt with a new identifier: it reads the column "mx", dropped or with another type in the new definition
+  materialized view "rr_d": untouched: it reads only rewired materialized views
+  view "rr_v": untouched: it reads only rewired materialized views
+
 
 statement ok
 alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx from rr_t group by k;
