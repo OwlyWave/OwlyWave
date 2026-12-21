@@ -3565,6 +3565,9 @@ Branche de travail `work/alter-view-in-place-rewire-more` ;
   `replacement_rewire.slt` 97 s, `replacement_downstream.slt` 108 s, `output_signature.slt`
   61 s, `views.slt` 262 s, tous verts. Le chemin des pannes ne change pas (planification et
   refus seulement, avant toute construction) : tests de simulation non relancés.
+- **Validation.** « Fork Validation » 50805728813 sur `0a23f1c5eb` (pointe de travail fusionnée
+  avec `fork/ci-validation`) : tous les travaux verts, tests de simulation des pannes compris
+  (graines 1 à 3).
 
 Ce qui demande une décision (rien n'est implémenté) :
 
