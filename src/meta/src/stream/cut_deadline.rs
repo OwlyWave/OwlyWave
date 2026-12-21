@@ -53,7 +53,20 @@ static DEADLINE_CHANGED: Notify = Notify::const_new();
 const RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// To call after setting a deadline.
+/// Serializes the changes of a sink rate limit or of the properties of a source with the expiries
+/// of this worker, each from its catalog update to the end of its barrier command. Without it,
+/// the commands of an expiry and of a concurrent `ALTER` could reach the actors in the other order
+/// than their catalog updates, leaving the actors with a rate limit (or a fence) that the catalog
+/// no longer has.
+static CATALOG_AND_COMMAND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Held from the catalog update to the end of the barrier command of a change of a sink rate
+/// limit or of the properties of a source.
+pub async fn lock_cut_deadline_changes() -> tokio::sync::MutexGuard<'static, ()> {
+    CATALOG_AND_COMMAND.lock().await
+}
+
+/// To call after setting a deadline, once its barrier command is done.
 pub fn notify_cut_deadline_changed() {
     DEADLINE_CHANGED.notify_one();
 }
@@ -102,6 +115,7 @@ async fn expire_deadlines(
     barrier_scheduler: &BarrierScheduler,
 ) -> MetaResult<Option<u64>> {
     let catalog = &metadata_manager.catalog_controller;
+    let _guard = lock_cut_deadline_changes().await;
     let now = now_ms();
 
     let (sources, next_fence_ms) = catalog.expire_cdc_fence_deadlines(now as i64).await?;

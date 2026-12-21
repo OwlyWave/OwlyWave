@@ -103,6 +103,13 @@ command barriers as the statements, which reach every actor concerned.
 
 The write lock and the re-read make the expiry atomic with respect to a concurrent statement:
 a fence set again or a sink paused again in the meantime is never lifted by an old deadline.
+The barrier commands keep the order of the catalog updates: the worker, a change of the rate limit
+of a sink (`ALTER SINK ... SET SINK_RATE_LIMIT`, `ALTER FRAGMENT`, `risectl throttle`) and a change
+of the properties of a source each hold one lock of the meta node from their catalog update to the
+end of their barrier command, and a statement that sets a deadline wakes the worker only once its
+own command is done. Without this, a deadline already past (or a statement concurrent with an
+expiry) could reach the actors after the expiry, leaving a sink paused or a source fenced while
+the catalog says resumed, until the next recovery.
 
 ### Clock: the wall clock of the meta node
 
@@ -158,6 +165,16 @@ usual idempotent thaw (G3); the thaw removes the deadlines and the expiry marks
   removes the deadline and the expiry, and `clone_cut.py --deadline-seconds` abandoned after
   `freeze`: the source and the sink resume by themselves and `fence` refuses to go on.
 
+- `scripts/fork/clone_meta_backends_e2e.sh` (job `clone-meta-backends`, on a Postgres and on a
+  MySQL meta store, the clone running with two meta nodes): a pause whose deadline passes while
+  every process is down (killed) is expired by the meta node at its start; a pause whose deadline
+  passes after the leader meta node is killed is expired by the new leader. In both cases the rate
+  limit of before is back on the actors (`paused_actor_count = 0`).
+- `scripts/fork/clone_env_e2e.sh` (job `clone-env`): the cut runs with `--deadline-seconds`;
+  production keeps no deadline after the thaw, and the clone, restored from the backup of the cut,
+  inherits neither the deadline of the fence nor those of the pauses: once they passed, it still
+  holds at the cut and its sinks stay paused until `finish`.
+
 ## Limits
 
 - The expiry happens at most about one second after the deadline (the worker is woken up at the
@@ -165,6 +182,6 @@ usual idempotent thaw (G3); the thaw removes the deadlines and the expiry marks
 - The `keep` policy of `clone_env.py` leaves the sinks of the clone as in the backup: a sink paused
   with a deadline by the cut of the parent would resume on the clone at the deadline. The other
   policies set the rate limit of every sink of the clone, which removes the deadline.
-- Two concurrent changes of the same source or sink (a statement and the expiry) are ordered in
-  the catalog, but their barrier commands are sent by different tasks: as with two concurrent
-  statements, the actors may receive them in the other order until the next recovery.
+- Two concurrent statements on the same source or sink (without the worker) keep the upstream
+  behaviour: their barrier commands may reach the actors in the other order than their catalog
+  updates, until the next recovery. Only the expiry is ordered with the statements.
