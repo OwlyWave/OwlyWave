@@ -24,6 +24,8 @@
 #   the clone reports its restore in `rw_catalog.rw_clone_bootstrap_status`, without secrets;
 # - the restored clone holds exactly the transactions committed before L (same rows as the branch
 #   before it follows production), its CDC source holds on the slot `rw_clone` of the branch;
+# - the cut carries deadlines (`--deadline-seconds`): production keeps none after the thaw, and the
+#   clone inherits none, so it still holds at the cut once they passed;
 # - after `finish --follow`: the clone receives the production writes after L through the branch
 #   (exactly once), and the writes made directly on the branch; its read sink writes into the
 #   branch; its fact sink stays paused and nothing of the clone reaches production;
@@ -46,6 +48,9 @@ PG_HOST=${PG_HOST:-localhost}
 PROD_PG_PORT=${PROD_PG_PORT:-5441}
 BRANCH_PG_PORT=${BRANCH_PG_PORT:-5442}
 SEQUENTIAL=${SEQUENTIAL:-0}
+# The deadline of the pauses and the fence of the cut: long enough for the cut, short enough to
+# pass while the clone still holds at the cut (it must not inherit them).
+CUT_DEADLINE_SECONDS=${CUT_DEADLINE_SECONDS:-120}
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -219,12 +224,18 @@ WRITER=$!
 wait_for "the first events in production" 120 equals t prod_rw "select count(*) > 200 from events_rw"
 RW_META_ADDR=http://127.0.0.1:5690 python3 "$HERE/clone_cut.py" cut --state "$OUT/cut.json" \
   --sinks read_sink --sources pg_src --create-slot-dsn "$PROD_DSN" --slot-name clone_feed \
+  --deadline-seconds "$CUT_DEADLINE_SECONDS" \
   --risectl "$BIN risectl" > "$OUT/cut.log" 2>&1 || { cat "$OUT/cut.log"; fail "cut"; }
 CUT_LSN=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["cut_lsn"])' "$OUT/cut.json")
 log "cut at $CUT_LSN"
 # Production is thawed: no rate limit left on its sinks.
 [ "$(prod_rw "select count(*) from rw_rate_limit where node_name = 'SINK'")" = 0 ] \
   || fail "production sinks still rate limited after the cut"
+# The thaw removed the deadlines of the cut: nothing of production expires later.
+[ "$(prod_rw "select count(*) from rw_catalog.rw_sink_pause_status where rate_limit_deadline is not null")" = 0 ] \
+  || fail "a pause of production keeps the deadline of the cut"
+[ "$(prod_rw "select count(*) from rw_catalog.rw_cdc_fence_status where fence_lsn is not null or fence_deadline is not null")" = 0 ] \
+  || fail "a fence of production remains after the cut: $(prod_rw "select * from rw_catalog.rw_cdc_fence_status")"
 PROD_SLOT_PID=$(prod_pg "select active_pid from pg_replication_slots where slot_name = 'rw_prod'")
 
 # 4. The branch: point-in-time recovery of the base backup up to L.
@@ -403,6 +414,22 @@ log "clone at the cut: events (count,max) = $CLONE_EVENTS"
 [ "$(clone_rw "select count(*) from notes_rw")" = 5 ] || fail "the clone sees branch writes before the fence is lifted"
 [ "$(clone_rw "select string_agg(s.name || '=' || r.rate_limit, ',' order by s.name) from rw_rate_limit r join rw_sinks s on r.table_id::int = s.id::int")" = "fact_sink=0,read_sink=0" ] \
   || fail "the sinks of the clone are not both paused at start"
+# The deadline of the cut passes while the clone holds at the cut: the clone inherited neither the
+# deadline of the fence nor those of the pauses (its overrides replaced them).
+CUT_DEADLINE=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("deadline", ""))' "$OUT/cut.json")
+[ -n "$CUT_DEADLINE" ] || fail "the cut has no deadline"
+[ "$(clone_rw "select count(*) from rw_catalog.rw_cdc_fence_status where fence_deadline is not null or expired_fence_lsn is not null")" = 0 ] \
+  || fail "the clone inherited the deadline of the fence: $(clone_rw "select * from rw_catalog.rw_cdc_fence_status")"
+[ "$(clone_rw "select count(*) from rw_catalog.rw_sink_pause_status where rate_limit_deadline is not null or rate_limit_expired")" = 0 ] \
+  || fail "the clone inherited the deadline of a pause: $(clone_rw "select * from rw_catalog.rw_sink_pause_status")"
+WAIT=$(python3 -I -c 'import datetime,sys; d=datetime.datetime.strptime(sys.argv[1], "%Y-%m-%d %H:%M:%S%z"); print(max(0, int((d - datetime.datetime.now(datetime.timezone.utc)).total_seconds()) + 10))' "$CUT_DEADLINE")
+log "waiting ${WAIT}s for the deadline of the cut ($CUT_DEADLINE) to pass"
+sleep "$WAIT"
+[ "$(clone_rw "select count(*) from notes_rw")" = 5 ] || fail "the fence of the clone was lifted at the deadline of the cut"
+[ "$(clone_rw "select string_agg(s.name || '=' || r.rate_limit, ',' order by s.name) from rw_rate_limit r join rw_sinks s on r.table_id::int = s.id::int")" = "fact_sink=0,read_sink=0" ] \
+  || fail "the pauses of the clone were lifted at the deadline of the cut"
+[ "$(clone_rw "select count(*) from rw_catalog.rw_cdc_fence_status where fence_lsn is not null")" = 1 ] \
+  || fail "the clone no longer holds at the cut: $(clone_rw "select * from rw_catalog.rw_cdc_fence_status")"
 
 # 8. Finish, follower mode.
 python3 "$HERE/clone_env.py" finish --state "$OUT/clone.json" --cut-state "$OUT/cut.json" \
