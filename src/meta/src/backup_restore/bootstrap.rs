@@ -488,19 +488,110 @@ pub async fn bootstrap_meta_store(
 #[cfg(test)]
 #[cfg(not(madsim))]
 mod tests {
+    //! The restore and the bootstrap are tested on every backend of the meta store: `SQLite`
+    //! always, Postgres and MySQL when a server is given (see [`PG_SERVER_ENV`] and
+    //! [`MYSQL_SERVER_ENV`]). Each backend writes the restore differently: one transaction that
+    //! deletes with deferred foreign keys (`SQLite`) or `TRUNCATE ... CASCADE` (Postgres), and two
+    //! steps on MySQL, whose `ALTER TABLE` commits implicitly.
+
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use risingwave_backup::meta_snapshot::MetaSnapshot;
+    use risingwave_backup::meta_snapshot_v2::MetadataV2;
     use risingwave_backup::storage::{MetaSnapshotStorage, unused};
+    use risingwave_common::config::MetaStoreConfig;
     use risingwave_common::system_param::reader::{SystemParamsRead, SystemParamsReader};
     use risingwave_common::system_param::restore_status::RestoreState;
-    use risingwave_meta_model::{cluster, serde_seaql_migration};
-    use sea_orm::{ActiveModelTrait, ActiveValue, PaginatorTrait};
+    use risingwave_hummock_sdk::version::HummockVersion;
+    use risingwave_meta_model::{
+        cluster, database, hummock_sequence, object, serde_seaql_migration, user,
+    };
+    use sea_orm::{
+        ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, PaginatorTrait, QueryFilter,
+        Statement,
+    };
 
     use super::*;
+    use crate::MetaStoreBackend;
+    use crate::backup_restore::meta_snapshot_builder::MetaSnapshotV2Builder;
     use crate::backup_restore::restore::tests::parent_metadata;
-    use crate::backup_restore::restore_impl::v2::set_system_param;
+    use crate::backup_restore::restore_impl::WritePlan;
+    use crate::backup_restore::restore_impl::v2::{
+        complete_restore, set_system_param, write_in_one_transaction,
+    };
     use crate::controller::system_param::system_params_from_db;
+
+    /// A Postgres server for the tests, as a URL without database, e.g.
+    /// `postgres://postgres:pw@localhost:5432`. Each test creates its own database.
+    const PG_SERVER_ENV: &str = "RW_TEST_META_STORE_POSTGRES_URL";
+    /// A MySQL server for the tests, as a URL without database, e.g.
+    /// `mysql://root:pw@127.0.0.1:3306`.
+    const MYSQL_SERVER_ENV: &str = "RW_TEST_META_STORE_MYSQL_URL";
+    /// When set, a test on a backend whose server is not given fails instead of being skipped.
+    const SERVERS_REQUIRED_ENV: &str = "RW_TEST_META_STORE_SERVERS_REQUIRED";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Backend {
+        Sqlite,
+        Postgres,
+        Mysql,
+    }
+
+    /// A meta store whose schema was just created: only the rows of the migrations. `None` when
+    /// the server of the backend is not given.
+    async fn fresh_meta_store(backend: Backend) -> Option<SqlMetaStore> {
+        let env = match backend {
+            Backend::Sqlite => {
+                let meta_store = SqlMetaStore::for_test().await;
+                assert!(is_empty(&meta_store).await.unwrap());
+                return Some(meta_store);
+            }
+            Backend::Postgres => PG_SERVER_ENV,
+            Backend::Mysql => MYSQL_SERVER_ENV,
+        };
+        let Some(server) = std::env::var(env).ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var_os(SERVERS_REQUIRED_ENV).is_none(),
+                "{env} is not set, and {SERVERS_REQUIRED_ENV} requires it"
+            );
+            eprintln!("skipped on {backend:?}: {env} is not set");
+            return None;
+        };
+        let server = server.trim_end_matches('/');
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "rw_restore_test_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let admin = sea_orm::Database::connect(server).await.unwrap();
+        let backend = admin.get_database_backend();
+        admin
+            .execute(Statement::from_string(
+                backend,
+                format!("DROP DATABASE IF EXISTS {name}"),
+            ))
+            .await
+            .unwrap();
+        admin
+            .execute(Statement::from_string(
+                backend,
+                format!("CREATE DATABASE {name}"),
+            ))
+            .await
+            .unwrap();
+        admin.close().await.unwrap();
+        let meta_store = SqlMetaStore::connect(MetaStoreBackend::Sql {
+            endpoint: format!("{server}/{name}"),
+            config: MetaStoreConfig::default(),
+        })
+        .await
+        .unwrap();
+        meta_store.up().await.unwrap();
+        assert!(is_empty(&meta_store).await.unwrap());
+        Some(meta_store)
+    }
 
     fn node_params() -> PbSystemParams {
         PbSystemParams {
@@ -522,9 +613,41 @@ mod tests {
         }
     }
 
-    async fn backup_store(
-        metadata: risingwave_backup::meta_snapshot_v2::MetadataV2,
-    ) -> MetaSnapshotStorageRef {
+    /// The meta backup of a parent cluster on the same backend: the rows of its schema
+    /// migrations (users, database `dev`, schemas, with explicit auto increment ids), its system
+    /// parameters and its object id sequence.
+    async fn parent_meta_store(backend: Backend) -> SqlMetaStore {
+        let parent = fresh_meta_store(backend).await.unwrap();
+        let rows = parent_metadata(42, "");
+        for p in rows.system_parameters {
+            system_parameter::ActiveModel::from(p)
+                .insert(&parent.conn)
+                .await
+                .unwrap();
+        }
+        for s in rows.hummock_sequences {
+            hummock_sequence::ActiveModel::from(s)
+                .insert(&parent.conn)
+                .await
+                .unwrap();
+        }
+        parent
+    }
+
+    /// A meta backup of the parent (`MetadataV2` cannot be cloned: each call builds one).
+    async fn snapshot(parent: &SqlMetaStore) -> MetadataV2 {
+        let mut builder = MetaSnapshotV2Builder::new(parent.clone());
+        builder
+            .build(1, async { HummockVersion::default() })
+            .await
+            .unwrap();
+        let metadata = builder.finish().unwrap().metadata;
+        assert!(!metadata.users.is_empty());
+        assert!(!metadata.objects.is_empty());
+        metadata
+    }
+
+    async fn backup_store(metadata: MetadataV2) -> MetaSnapshotStorageRef {
         let store = unused().await;
         store
             .create(
@@ -550,24 +673,62 @@ mod tests {
         .unwrap()
     }
 
-    /// A meta store whose schema was just created: only the rows of the migrations.
-    async fn fresh_meta_store() -> SqlMetaStore {
-        let meta_store = SqlMetaStore::for_test().await;
-        assert!(is_empty(&meta_store).await.unwrap());
-        assert_eq!(
-            cluster::Entity::find()
-                .count(&meta_store.conn)
-                .await
-                .unwrap(),
-            1
-        );
-        meta_store
+    async fn count<E: EntityTrait>(meta_store: &SqlMetaStore) -> u64
+    where
+        E::Model: Sync,
+    {
+        E::find().count(&meta_store.conn).await.unwrap()
     }
 
-    #[tokio::test]
-    async fn test_bootstrap_restore() {
-        let meta_store = fresh_meta_store().await;
-        let store = backup_store(parent_metadata(42, "")).await;
+    /// Creates a user and an object without giving their ids: the auto increment counters must
+    /// be above the restored ids.
+    async fn create_user_and_object(meta_store: &SqlMetaStore) {
+        let db = &meta_store.conn;
+        let user = user::ActiveModel {
+            user_id: ActiveValue::NotSet,
+            name: ActiveValue::Set("created_after_restore".to_owned()),
+            is_super: ActiveValue::Set(false),
+            can_create_db: ActiveValue::Set(false),
+            can_create_user: ActiveValue::Set(false),
+            can_login: ActiveValue::Set(true),
+            is_admin: ActiveValue::Set(false),
+            auth_info: ActiveValue::Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let db_object = object::Entity::find()
+            .filter(object::Column::ObjType.eq(object::ObjectType::Database))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let new_object = object::ActiveModel {
+            oid: ActiveValue::NotSet,
+            obj_type: ActiveValue::Set(object::ObjectType::Database),
+            owner_id: ActiveValue::Set(user.user_id),
+            schema_id: ActiveValue::Set(None),
+            database_id: ActiveValue::Set(None),
+            belong_to_oid: ActiveValue::Set(None),
+            initialized_at: ActiveValue::Set(db_object.initialized_at),
+            created_at: ActiveValue::Set(db_object.created_at),
+            initialized_at_cluster_version: ActiveValue::Set(None),
+            created_at_cluster_version: ActiveValue::Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        assert!(new_object.oid > db_object.oid);
+    }
+
+    /// Restore on an empty meta store, then restarts with and without the restore parameters.
+    async fn check_bootstrap_restore(backend: Backend) {
+        let Some(meta_store) = fresh_meta_store(backend).await else {
+            return;
+        };
+        let parent = parent_meta_store(backend).await;
+        let metadata = snapshot(&parent).await;
+        let store = backup_store(snapshot(&parent).await).await;
 
         // Nothing requested on an empty meta store: normal bootstrap.
         assert_eq!(
@@ -591,18 +752,24 @@ mod tests {
         assert!(status.as_clone);
         // The rows of the migrations were replaced by those of the backup.
         assert_eq!(
-            cluster::Entity::find()
-                .count(&meta_store.conn)
-                .await
-                .unwrap(),
-            0
+            count::<user::Entity>(&meta_store).await as usize,
+            metadata.users.len()
         );
         assert_eq!(
-            serde_seaql_migration::Entity::find()
-                .count(&meta_store.conn)
-                .await
-                .unwrap() as usize,
-            parent_metadata(42, "").seaql_migrations.len()
+            count::<object::Entity>(&meta_store).await as usize,
+            metadata.objects.len()
+        );
+        assert_eq!(
+            count::<database::Entity>(&meta_store).await as usize,
+            metadata.databases.len()
+        );
+        assert_eq!(
+            count::<cluster::Entity>(&meta_store).await as usize,
+            metadata.clusters.len()
+        );
+        assert_eq!(
+            count::<serde_seaql_migration::Entity>(&meta_store).await as usize,
+            metadata.seaql_migrations.len()
         );
         // The clone runs on its own storage, from the node's parameters.
         let params = params(&meta_store).await;
@@ -616,6 +783,7 @@ mod tests {
             RestoreStatus::parse(reader.restore_status()).unwrap(),
             Some(status.clone())
         );
+        create_user_and_object(&meta_store).await;
 
         // Restarts: the parameters are ignored, with or without them.
         assert_eq!(
@@ -628,14 +796,22 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_bootstrap_restore_failure_leaves_the_meta_store_empty() {
-        let meta_store = fresh_meta_store().await;
-        let store = backup_store(parent_metadata(42, "")).await;
+    /// A restore that fails at its last steps (overrides) rolls everything back, also the wipe
+    /// of the rows of the migrations, and the same meta store is restored on the next attempt.
+    async fn check_failed_restore_leaves_the_meta_store_empty(backend: Backend) {
+        let Some(meta_store) = fresh_meta_store(backend).await else {
+            return;
+        };
+        let parent = parent_meta_store(backend).await;
+        let store = backup_store(snapshot(&parent).await).await;
+        let migration_users = count::<user::Entity>(&meta_store).await;
+        let migration_objects = count::<object::Entity>(&meta_store).await;
         // The overrides name a source that the backup does not have: the restore fails after it
-        // has inserted the rows of the backup.
-        let path =
-            std::env::temp_dir().join(format!("bootstrap-overrides-{}.json", std::process::id()));
+        // has wiped the meta store and inserted the rows of the backup.
+        let path = std::env::temp_dir().join(format!(
+            "bootstrap-overrides-{backend:?}-{}.json",
+            std::process::id()
+        ));
         std::fs::write(
             &path,
             r#"{"sources": {"public.missing": {"hostname": "h"}}}"#,
@@ -659,12 +835,11 @@ mod tests {
         );
         // Rolled back: the rows of the migrations are still there, nothing else.
         assert!(is_empty(&meta_store).await.unwrap());
+        assert_eq!(count::<cluster::Entity>(&meta_store).await, 1);
+        assert_eq!(count::<user::Entity>(&meta_store).await, migration_users);
         assert_eq!(
-            cluster::Entity::find()
-                .count(&meta_store.conn)
-                .await
-                .unwrap(),
-            1
+            count::<object::Entity>(&meta_store).await,
+            migration_objects
         );
 
         // The same meta store can be restored again.
@@ -672,19 +847,23 @@ mod tests {
             run_bootstrap_with(&meta_store, &requested(), &node_params(), Some(store)).await,
             Ok(BootstrapOutcome::Restored(_))
         ));
+        create_user_and_object(&meta_store).await;
     }
 
-    #[tokio::test]
-    async fn test_bootstrap_refusals() {
+    async fn check_bootstrap_refusals(backend: Backend) {
+        let Some(meta_store) = fresh_meta_store(backend).await else {
+            return;
+        };
+        let parent = parent_meta_store(backend).await;
+
         // A backup of another version.
-        let meta_store = fresh_meta_store().await;
-        let mut metadata = parent_metadata(42, "");
-        metadata.seaql_migrations.pop();
+        let mut other_version = snapshot(&parent).await;
+        other_version.seaql_migrations.pop();
         let failure = run_bootstrap_with(
             &meta_store,
             &requested(),
             &node_params(),
-            Some(backup_store(metadata).await),
+            Some(backup_store(other_version).await),
         )
         .await
         .unwrap_err();
@@ -705,7 +884,7 @@ mod tests {
             &meta_store,
             &opts,
             &node_params(),
-            Some(backup_store(parent_metadata(42, "")).await),
+            Some(backup_store(snapshot(&parent).await).await),
         )
         .await
         .unwrap_err();
@@ -732,11 +911,21 @@ mod tests {
             run_bootstrap_with(&meta_store, &Default::default(), &node_params(), None).await,
             Ok(BootstrapOutcome::NotRequested)
         );
-        let failure = run_bootstrap_with(&meta_store, &requested(), &node_params(), None)
-            .await
-            .unwrap_err();
+        let failure = run_bootstrap_with(
+            &meta_store,
+            &requested(),
+            &node_params(),
+            Some(backup_store(snapshot(&parent).await).await),
+        )
+        .await
+        .unwrap_err();
         assert!(!failure.retryable);
         assert_eq!(failure.meta_store, MetaStoreState::Filled);
+        assert_eq!(
+            count::<system_parameter::Entity>(&meta_store).await,
+            1,
+            "the refused restore wrote into the meta store"
+        );
 
         // A restore in progress: never starts.
         let in_progress = RestoreStatus {
@@ -775,5 +964,112 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// The two steps of the restore: one transaction, then on MySQL only the auto increment
+    /// counters and the final state. A crash between the two leaves a meta store on which no
+    /// meta node starts (`half_written`); the second step makes it complete.
+    async fn check_restore_steps(backend: Backend) {
+        let Some(meta_store) = fresh_meta_store(backend).await else {
+            return;
+        };
+        let parent = parent_meta_store(backend).await;
+        let metadata = snapshot(&parent).await;
+        let plan = WritePlan {
+            wipe: true,
+            storage: None,
+            clone_base: None,
+            overrides: None,
+            backup_id: 1,
+        };
+        let status = write_in_one_transaction(&metadata, &plan, &meta_store.conn)
+            .await
+            .unwrap();
+        let expected_state = if backend == Backend::Mysql {
+            RestoreState::InProgress
+        } else {
+            RestoreState::Complete
+        };
+        assert_eq!(status.state, expected_state);
+        assert_eq!(
+            RestoreStatus::parse(
+                SystemParamsReader::new(&params(&meta_store).await).restore_status()
+            )
+            .unwrap(),
+            Some(status.clone())
+        );
+        if backend != Backend::Mysql {
+            create_user_and_object(&meta_store).await;
+            return;
+        }
+
+        // The process dies here, before the second step.
+        assert!(!is_empty(&meta_store).await.unwrap());
+        for opts in [Default::default(), requested()] {
+            let failure = run_bootstrap_with(
+                &meta_store,
+                &opts,
+                &node_params(),
+                Some(backup_store(snapshot(&parent).await).await),
+            )
+            .await
+            .unwrap_err();
+            assert!(!failure.retryable, "{failure:?}");
+            assert_eq!(failure.exit_code(), EXIT_DEFINITIVE);
+            assert_eq!(failure.meta_store, MetaStoreState::HalfWritten);
+            assert!(
+                failure.reason.contains("did not complete"),
+                "{}",
+                failure.reason
+            );
+        }
+
+        // The second step, as the restore runs it when the process survives.
+        let status = complete_restore(&metadata, &meta_store.conn, status)
+            .await
+            .unwrap();
+        assert!(status.is_complete());
+        assert_eq!(
+            run_bootstrap_with(&meta_store, &Default::default(), &node_params(), None).await,
+            Ok(BootstrapOutcome::AlreadyRestored(status))
+        );
+        create_user_and_object(&meta_store).await;
+    }
+
+    /// One test per check and backend, e.g. `tests::postgres::bootstrap_restore`.
+    macro_rules! backend_tests {
+        ($($check:ident => $name:ident),* $(,)?) => {
+            mod sqlite {
+                $(
+                    #[tokio::test]
+                    async fn $name() {
+                        super::$check(super::Backend::Sqlite).await;
+                    }
+                )*
+            }
+            mod postgres {
+                $(
+                    #[tokio::test]
+                    async fn $name() {
+                        super::$check(super::Backend::Postgres).await;
+                    }
+                )*
+            }
+            mod mysql {
+                $(
+                    #[tokio::test]
+                    async fn $name() {
+                        super::$check(super::Backend::Mysql).await;
+                    }
+                )*
+            }
+        };
+    }
+
+    backend_tests! {
+        check_bootstrap_restore => bootstrap_restore,
+        check_failed_restore_leaves_the_meta_store_empty => failed_restore_leaves_the_meta_store_empty,
+        check_bootstrap_refusals => bootstrap_refusals,
+        check_restore_steps => restore_steps,
     }
 }
