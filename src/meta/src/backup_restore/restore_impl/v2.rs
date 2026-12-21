@@ -27,6 +27,7 @@ use risingwave_common::system_param::restore_status::{RestoreState, RestoreStatu
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, EntityTrait, TransactionTrait,
 };
+use thiserror_ext::AsReport;
 
 use crate::backup_restore::clone_overrides::apply_clone_overrides;
 use crate::backup_restore::restore::CloneBasePlan;
@@ -114,28 +115,44 @@ impl Writer<MetadataV2> for WriterModelV2ToMetaStoreV2 {
     ) -> BackupResult<RestoreStatus> {
         let metadata = target_snapshot.metadata;
         let db = &self.meta_store.conn;
-        // `ALTER TABLE` commits implicitly on MySQL: its auto increment counters are reset after
-        // the transaction, which then records the restore as in progress only.
-        let is_mysql = db.get_database_backend() == DbBackend::MySql;
-        let mut status = RestoreStatus {
-            state: if is_mysql {
-                RestoreState::InProgress
-            } else {
-                RestoreState::Complete
-            },
-            backup_id: plan.backup_id,
-            restored_at: chrono::Utc::now().to_rfc3339(),
-            as_clone: plan.clone_base.is_some(),
-            overrides: vec![],
-        };
+        let status = write_in_one_transaction(&metadata, plan, db).await?;
+        if status.is_complete() {
+            return Ok(status);
+        }
+        complete_restore(&metadata, db, status).await
+    }
+}
 
-        let txn = db.begin().await.map_err(map_db_err)?;
+/// The transaction of a restore: writes the snapshot and everything in `plan`, and records the
+/// restore status last. On MySQL, whose `ALTER TABLE` commits implicitly, the auto increment
+/// counters are left to [`complete_restore`] and the recorded state is `in_progress`; on the
+/// other backends the restore is complete when this transaction commits.
+pub(crate) async fn write_in_one_transaction(
+    metadata: &MetadataV2,
+    plan: &WritePlan<'_>,
+    db: &sea_orm::DatabaseConnection,
+) -> BackupResult<RestoreStatus> {
+    let is_mysql = db.get_database_backend() == DbBackend::MySql;
+    let mut status = RestoreStatus {
+        state: if is_mysql {
+            RestoreState::InProgress
+        } else {
+            RestoreState::Complete
+        },
+        backup_id: plan.backup_id,
+        restored_at: chrono::Utc::now().to_rfc3339(),
+        as_clone: plan.clone_base.is_some(),
+        overrides: vec![],
+    };
+
+    let txn = db.begin().await.map_err(map_db_err)?;
+    let result = async {
         if plan.wipe {
             wipe_meta_store(&txn).await?;
         }
-        write_metadata(&metadata, &txn).await?;
+        write_metadata(metadata, &txn).await?;
         if !is_mysql {
-            update_auto_inc(&metadata, &txn).await?;
+            update_auto_inc(metadata, &txn).await?;
         }
         if let Some(storage) = &plan.storage {
             overwrite_storage(&txn, storage).await?;
@@ -147,16 +164,39 @@ impl Writer<MetadataV2> for WriterModelV2ToMetaStoreV2 {
             status.overrides = apply_clone_overrides(&txn, overrides).await?;
         }
         // The completion marker, last.
-        set_system_param(&txn, RESTORE_STATUS_KEY, status.to_param_value()).await?;
-        txn.commit().await.map_err(map_db_err)?;
-
-        if is_mysql {
-            update_auto_inc(&metadata, db).await?;
-            status.state = RestoreState::Complete;
-            set_system_param(db, RESTORE_STATUS_KEY, status.to_param_value()).await?;
-        }
-        Ok(status)
+        set_system_param(&txn, RESTORE_STATUS_KEY, status.to_param_value()).await
     }
+    .await;
+    match result {
+        Ok(()) => txn.commit().await.map_err(map_db_err)?,
+        Err(e) => {
+            // Roll back now rather than when the connection is reused: the wipe holds locks on
+            // every table of the meta store (Postgres), which the caller reads next. The wipe may
+            // also have left the foreign key checks off on the connection (MySQL).
+            if is_mysql {
+                let _ = txn.execute_unprepared("SET FOREIGN_KEY_CHECKS = 1").await;
+            }
+            if let Err(rollback_err) = txn.rollback().await {
+                tracing::warn!(error = %rollback_err.as_report(), "failed to roll back the restore");
+            }
+            return Err(e);
+        }
+    }
+    Ok(status)
+}
+
+/// The second step of a restore on MySQL: resets the auto increment counters, then records the
+/// restore as complete. A failure or a crash before its end leaves the state `in_progress`, on
+/// which a meta node refuses to start.
+pub(crate) async fn complete_restore(
+    metadata: &MetadataV2,
+    db: &sea_orm::DatabaseConnection,
+    mut status: RestoreStatus,
+) -> BackupResult<RestoreStatus> {
+    update_auto_inc(metadata, db).await?;
+    status.state = RestoreState::Complete;
+    set_system_param(db, RESTORE_STATUS_KEY, status.to_param_value()).await?;
+    Ok(status)
 }
 
 /// Inserts the rows of the snapshot. The meta store must be empty.
@@ -297,7 +337,7 @@ pub(crate) async fn set_system_param(
 }
 
 /// Deletes every row of the meta store, in the given transaction. The foreign keys forbid any
-/// deletion order on some backends, so they are deferred (SQLite), cascaded (Postgres) or
+/// deletion order on some backends, so they are deferred (`SQLite`), cascaded (Postgres) or
 /// disabled for the session (MySQL).
 async fn wipe_meta_store(txn: &DatabaseTransaction) -> BackupResult<()> {
     use sea_orm::{EntityName, Statement};
