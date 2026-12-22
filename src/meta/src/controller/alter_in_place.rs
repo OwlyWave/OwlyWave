@@ -621,6 +621,12 @@ impl CatalogController {
             .all(&txn)
             .await?;
 
+        // Fork: the evaluation error record of the view before the switch-over, merged into
+        // that of its table fragment afterwards.
+        let eval_error_record_before =
+            crate::controller::eval_error_record::read_eval_error_record(&txn, view_job_id)
+                .await?;
+
         // 1. The view adopts the recomputed fragments and their state tables.
         Fragment::update_many()
             .col_expr(fragment::Column::JobId, SimpleExpr::from(view_job_id))
@@ -762,6 +768,12 @@ impl CatalogController {
 
         // 4. The new definition and dependencies of the view.
         update_definition_in_txn(&txn, view_job_id, definition, dependencies, shadow_oid).await?;
+        crate::controller::eval_error_record::merge_eval_error_record(
+            &txn,
+            view_job_id,
+            eval_error_record_before,
+        )
+        .await?;
 
         // 5. The simple view of an `ALTER VIEW`, if this switch-over carries it.
         let view_update = match &view_update {

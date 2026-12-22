@@ -169,6 +169,14 @@ impl GlobalBarrierWorkerContext for MockBarrierWorkerContext {
         unimplemented!()
     }
 
+    async fn record_eval_errors(
+        &self,
+        _eval_error_fragment_ids: Vec<u32>,
+        _no_eval_error_jobs: Vec<JobId>,
+    ) -> MetaResult<()> {
+        unimplemented!()
+    }
+
     async fn load_batch_refresh_trigger_context(
         &self,
         _job_id: JobId,

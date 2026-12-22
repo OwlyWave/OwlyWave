@@ -652,6 +652,7 @@ impl TableCatalog {
                 .cdc_table_type
                 .clone()
                 .map(|t| PbCdcTableType::from(t) as i32),
+            alter_in_place_conversion: None,
         }
     }
 
@@ -1209,6 +1210,7 @@ mod tests {
             refreshable: false,
             vector_index_info: None,
             cdc_table_type: None,
+            alter_in_place_conversion: None,
         }
         .into();
 

@@ -579,15 +579,15 @@ message AlterMaterializedViewInPlace {
   // their identifier and type, and receive the diff between the two views projected on those
   // columns.
   repeated uint32 rewired_jobs = 8;
-  // With `rewired_jobs`: the rewired materialized views whose read columns widen losslessly
-  // (`INT` to `BIGINT`, to `NUMERIC`...). Each keeps its identifier and state tables, whose rows
-  // are converted to the new types; its fragments get the new nodes, planned by the frontend on
-  // the new view and checked again by the meta service against the fragments in place.
-  repeated AlterInPlaceConvertedJob converted_jobs = 9;
   // Fork: what the planning of the new definition bound (see `BoundCatalogSnapshot`), checked
   // again by the switch-over (or the definition update) under the lock that serializes the
   // in-place alterations, before anything changes. Absent from older frontends: not checked.
   optional BoundCatalogSnapshot bound_catalog = 1001;
+  // With `rewired_jobs`: the rewired materialized views whose read columns widen losslessly
+  // (`INT` to `BIGINT`, to `NUMERIC`...). Each keeps its identifier and state tables, whose rows
+  // are converted to the new types; its fragments get the new nodes, planned by the frontend on
+  // the new view and checked again by the meta service against the fragments in place.
+  repeated AlterInPlaceConvertedJob converted_jobs = 1002;
 }
 
 // Fork (alter a view in place): a rewired materialized view whose state is converted to widened
