@@ -3786,6 +3786,12 @@ Tests : [widening.slt](../../e2e_test/streaming/alter_in_place/widening.slt).
   `mc` lit `mx + 1` et est converti grâce au marqueur quand `mx` devient `BIGINT` ; panne du meta
   ou d'un nœud de calcul avant l'installation, entre les barrières, avant et après le commit du
   catalogue.
+- **Résultats locaux (2026-12-22, build debug, un nœud).** Tests unitaires : 61 `alter_plan_diff`
+  et `widening` (common), 30 `alter_` (frontend), 15 `alter_` et `eval_error` (meta),
+  `test_state_table_converts_widened_rows`, `reconcile` et `eval_error` (stream). Planificateur :
+  `alter_in_place` vert, trois cas nouveaux. `widening.slt` 85 s, `replacement_rewire.slt` 77 s,
+  `replacement_downstream.slt` 159 s, `views.slt` 132 s, tous verts. Simulation des pannes
+  (`recovery::alter_`, graine 1) : 63 tests verts, dont les 8 de la conversion.
 
 ##### Tests de simulation des pannes : `ALTER VIEW`, coupes multiples et remplacements (2026-12-18)
 
