@@ -521,13 +521,20 @@ step_sink_final_delete() {
 # Sinks downstream of the switch-over of an in-place alteration: an HTTP sink posts to a local
 # mock server, started here outside `risedev slt` and stopped after, so that nothing it keeps
 # open outlives the file.
+# Postgres sinks that read an altered view directly are tested when a Postgres is available.
 step_sink_alter_in_place() {
   local rc=0 log="$OUT/slt-sink-alter-in-place.log" body=/tmp/rw_alter_in_place_sinks_body.txt pid
   fresh selbar-on || return 1
   : >"$body"
   python3 e2e_test/sink/http_sink_mock_server.py "$body" 18093 </dev/null >"$OUT/http-mock-alter-in-place.log" 2>&1 &
   pid=$!
-  run_slt sink-alter-in-place "$log" -p $PORT -d dev './e2e_test/sink/alter_in_place_sinks.slt' || rc=1
+  local files=(./e2e_test/sink/alter_in_place_sinks.slt)
+  if [[ -n "${PGHOST:-}" ]]; then
+    files+=(./e2e_test/sink/alter_in_place_view_sinks_postgres.slt)
+  else
+    echo "no Postgres: alter_in_place_view_sinks_postgres.slt skipped"
+  fi
+  run_slt sink-alter-in-place "$log" -p $PORT -d dev "${files[@]}" || rc=1
   # The SIGTERM handler of the mock server can hang: kill it outright.
   kill -9 "$pid" 2>/dev/null || true
   echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
