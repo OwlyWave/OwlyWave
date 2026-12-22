@@ -42,7 +42,7 @@ statement ok
 create table vs_target3 (k int primary key, n bigint, s bigint);
 
 statement ok
-create table vs_target4 (id int, k int, c int, b int, primary key (id, k));
+create table vs_target4 (id int, k int, uk int, a int, b int, primary key (id, k, uk));
 
 statement ok
 create sink vs_s1 into vs_target1 from vs_v;
@@ -54,7 +54,7 @@ statement ok
 create sink vs_s3 into vs_target3 as select k, count(*) as n, sum(c) as s from vs_v group by k;
 
 statement ok
-create sink vs_s4 into vs_target4 as select v.id, u.k, v.c, u.b from vs_v v join vs_u u on v.k = u.k;
+create sink vs_s4 into vs_target4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_v v join vs_u u on v.k = u.k;
 
 statement ok
 create materialized view vs_m as select k, max(c) as mx from vs_v group by k;
@@ -101,7 +101,7 @@ statement ok
 create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
 
 statement ok
-create materialized view vs_fresh4 as select v.id, u.k, v.c, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
 
 statement ok
 create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
@@ -152,9 +152,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -209,9 +209,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -262,7 +262,7 @@ statement ok
 create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
 
 statement ok
-create materialized view vs_fresh4 as select v.id, u.k, v.c, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
 
 statement ok
 create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
@@ -304,9 +304,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -361,9 +361,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -410,7 +410,7 @@ statement ok
 create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
 
 statement ok
-create materialized view vs_fresh4 as select v.id, u.k, v.c, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
 
 statement ok
 create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
@@ -458,9 +458,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -515,9 +515,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -564,7 +564,7 @@ statement ok
 create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
 
 statement ok
-create materialized view vs_fresh4 as select v.id, u.k, v.c, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
 
 statement ok
 create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
@@ -572,7 +572,7 @@ create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v gro
 statement ok
 set alter_in_place_test_failure = 'before_install';
 
-statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
+statement error (?s)rolled back by the recovery
 alter view vs_v as select id, k, a, a * 2 as c from vs_t where a > 100;
 
 statement ok
@@ -618,9 +618,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -675,9 +675,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -694,7 +694,7 @@ where x.cnt is null or y.cnt is null;
 statement ok
 set alter_in_place_test_failure = 'between_barriers';
 
-statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
+statement error (?s)rolled back by the recovery
 alter view vs_v as select id, k, a, a * 2 as c from vs_t where a > 100;
 
 statement ok
@@ -740,9 +740,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -797,9 +797,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -846,7 +846,7 @@ statement ok
 create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
 
 statement ok
-create materialized view vs_fresh4 as select v.id, u.k, v.c, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
 
 statement ok
 create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
@@ -898,9 +898,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -955,9 +955,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -1034,6 +1034,18 @@ alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 80
 statement ok
 drop sink vs_pk;
 
+# The changed expression is computed above the join: no copy of what the sink received is stored,
+# and it is not a function of one row of a table.
+
+statement ok
+create sink vs_j as select v.id, v.k, u.k as uk, v.c, u.b from vs_v v join vs_u u on v.k = u.k with (connector = 'blackhole', type = 'upsert', primary_key = 'id,k');
+
+statement error (?s)sink "vs_j" cannot be altered in place.*separates the sink from the upstream table
+alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+statement ok
+drop sink vs_j;
+
 query T
 select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
 ----
@@ -1053,7 +1065,7 @@ statement ok
 create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
 
 statement ok
-create materialized view vs_fresh4 as select v.id, u.k, v.c, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
 
 statement ok
 create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
@@ -1090,9 +1102,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -1147,9 +1159,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, k, c, b, count(*) as cnt from vs_target4 group by id, k, c, b) x
-  full join (select id, k, c, b, count(*) as cnt from vs_fresh4 group by id, k, c, b) y
-  on x.id = y.id and x.k = y.k and x.c = y.c and x.b = y.b and x.cnt = y.cnt
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0

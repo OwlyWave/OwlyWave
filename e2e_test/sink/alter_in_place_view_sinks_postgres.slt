@@ -103,13 +103,18 @@ PGDATABASE=alter_view_direct_sinks psql -Atc "truncate audit"
 statement ok
 set alter_in_place_test_failure = 'between_barriers';
 
-statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
+statement error (?s)rolled back by the recovery
 alter view pvs_v as select id, k, a, case when a > 700 then a * 3 else a * 2 end as c from pvs_t where a > 50;
 
 statement ok
 set alter_in_place_test_failure = '';
 
 sleep 10s
+
+query I
+select count(*) from rw_streaming_jobs where name like '%alter_in_place_shadow';
+----
+0
 
 system ok
 PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) from audit where target = 't1' and (key <= 100 or v <> key * 2)"

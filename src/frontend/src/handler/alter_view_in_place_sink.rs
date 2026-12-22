@@ -24,14 +24,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use risingwave_common::catalog::TableId;
+use risingwave_common::catalog::{FragmentId, TableId};
+use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::ObjectId;
 use risingwave_common::util::alter_plan_diff::{
     AlterPlanDiff, PlanGraph, direct_sink_refusal, job_vnode_count,
 };
 use risingwave_connector::sink::SINK_SNAPSHOT_OPTION;
 use risingwave_connector::sink::catalog::SinkCatalog;
-use risingwave_pb::catalog::PbTable;
+use risingwave_pb::catalog::table::{PbEngine, PbTableType};
+use risingwave_pb::catalog::{PbCreateType, PbStreamJobStatus, PbTable};
 use risingwave_sqlparser::ast::{
     CreateSink, CreateSinkStatement, ObjectName, Query, SqlOption, SqlOptionValue, Statement,
 };
@@ -81,7 +83,9 @@ fn snapshot_refusal(options: &[SqlOption]) -> Option<String> {
     None
 }
 
-/// The common part of the catalog of every job, for a sink (see `AlterInPlaceJob.is_sink`).
+/// The common part of the catalog of every job, for a sink (see `AlterInPlaceJob.is_sink`). The
+/// other fields are those of a materialized view just planned: the staging table of the shadow
+/// takes them.
 fn as_job_table(sink: &SinkCatalog) -> PbTable {
     PbTable {
         id: TableId::new(sink.id.as_raw_id()),
@@ -90,6 +94,12 @@ fn as_job_table(sink: &SinkCatalog) -> PbTable {
         database_id: sink.database_id,
         owner: sink.owner(),
         definition: sink.definition.clone(),
+        table_type: PbTableType::MaterializedView as i32,
+        engine: Some(PbEngine::Hummock as i32),
+        fragment_id: FragmentId::placeholder(),
+        maybe_vnode_count: VnodeCount::Placeholder.to_protobuf(),
+        stream_job_status: PbStreamJobStatus::Creating as i32,
+        create_type: PbCreateType::Foreground as i32,
         ..Default::default()
     }
 }

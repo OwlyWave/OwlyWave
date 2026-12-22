@@ -597,12 +597,18 @@ impl DdlController {
         else {
             return annotate("No shadow of the in-place alteration is left.".to_owned());
         };
-        let Ok(view) = catalog.get_table_by_id(view_job_id.as_mv_table_id()).await else {
-            return error;
-        };
-        if shadow.name != format!("{}{SHADOW_NAME_SUFFIX}", view.name)
-            || shadow.schema_id != view.schema_id
-            || shadow.database_id != view.database_id
+        // A materialized view, or a sink that reads an altered simple view.
+        let (kind, name, schema_id, database_id) =
+            if let Ok(view) = catalog.get_table_by_id(view_job_id.as_mv_table_id()).await {
+                ("view", view.name, view.schema_id, view.database_id)
+            } else if let Ok(Some(sink)) = catalog.get_sink_by_id(view_job_id.as_sink_id()).await {
+                ("sink", sink.name, sink.schema_id, sink.database_id)
+            } else {
+                return error;
+            };
+        if shadow.name != format!("{name}{SHADOW_NAME_SUFFIX}")
+            || shadow.schema_id != schema_id
+            || shadow.database_id != database_id
         {
             // Not the shadow of this view: never touched.
             return error;
@@ -630,8 +636,8 @@ impl DdlController {
                     "dropped the shadow of a failed in-place alteration"
                 );
                 annotate(format!(
-                    "The shadow \"{}\" was dropped; the view \"{}\" is unchanged.",
-                    shadow.name, view.name
+                    "The shadow \"{}\" was dropped; the {kind} \"{name}\" is unchanged.",
+                    shadow.name
                 ))
             }
             Err(drop_err) => {
