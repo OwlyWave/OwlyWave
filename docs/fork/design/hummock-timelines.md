@@ -110,7 +110,7 @@ flowchart LR
 | L1 | **Une seule base** : la restauration refuse une sauvegarde prise sur un cluster qui lit encore une base (`restore.rs:213-220`). Cloner un clone, ou rebasculer après une bascule, impose d'abord un rapatriement complet. | [vérifié] |
 | L2 | **Le stockage finit multiplié par N** : la seule sortie est le rapatriement, qui copie tout ce que le clone lit encore. Dix clones d'un même parent finissent par stocker dix copies de ses données froides. | [vérifié] pour la copie ; volume à mesurer |
 | L3 | **La rétention du parent ne diminue jamais** : la sauvegarde protège la totalité de la version à la coupure, même quand le clone a tout réécrit par compaction. | [vérifié] (la sauvegarde est statique) |
-| L4 | **Le lien est invisible pour Hummock** : rien ne distingue une sauvegarde « point de branche » d'une sauvegarde ordinaire ; `delete_backups` la supprime sans contrôle (`backup_manager.rs:314`), et le GC suivant du parent casse le clone sans erreur visible côté parent. | [vérifié] |
+| L4 | **Le lien était invisible pour Hummock** : `delete_backups` supprimait sans contrôle la sauvegarde dont dépend un clone, et le GC suivant du parent cassait le clone. **Fermé dans 1.1.0** (`work/clone-combined`) : la sauvegarde est protégée au nom du clone dans le manifeste du parent, qui refuse de la supprimer ; un clone ne se restaure pas depuis une sauvegarde non protégée, sauf option explicite. La libération reste manuelle. | [vérifié] |
 | L5 | **Une sauvegarde complète comme épingle** : elle stocke aussi tout le catalogue ; c'est plus lourd que nécessaire et elle vit dans le stockage de sauvegarde, pas dans Hummock. | [vérifié] |
 | L6 | **Détacher demande un redémarrage** de tous les nœuds : les paramètres `clone_base_*` ne sont lus qu'au démarrage (`overlay.rs:124-133`). | [vérifié] |
 | L7 | **Isolation au niveau du code seulement** : la base est ouverte avec la même configuration et les mêmes identifiants (variables d'environnement) que le répertoire propre (`build_hummock_object_store`, `overlay.rs:538-571`). Si les deux répertoires sont dans le même compte, le processus du clone *pourrait* écrire chez le parent ; seul `ReadOnlyObjectStore` l'en empêche. | [vérifié] pour le code ; identifiants distincts par répertoire : [hypothèse] non pris en charge |
@@ -179,7 +179,7 @@ flowchart TB
 | Compaction | produit de nouvelles couches dans la timeline qui compacte | produit de nouveaux SST dans le répertoire du cluster qui compacte, **y compris à partir d'SST de l'ancêtre** | ❌ divergence : chaque descendant réécrit à son compte les données partagées qu'il compacte ; le partage s'érode (section 6, « compaction ») |
 | Métadonnées | `index_part.json` par timeline, dans le stockage distant | version Hummock (point de contrôle dans le répertoire, deltas et catalogue dans le méta-store SQL du cluster) | ⚠️ chaque timeline a **son propre méta-store** ; le catalogue (petit) est copié par la sauvegarde, pas partagé |
 | État de streaming | — | états des opérateurs, journaux des sinks, positions CDC : tous dans Hummock | ✅ partagés comme le reste ; mais l'alignement CDC impose la **coupure** (branche « maintenant » seulement, voir section 10) |
-| Suppression avec enfants | refusée | rien n'empêche aujourd'hui (L4) | à construire |
+| Suppression avec enfants | refusée | suppression de la sauvegarde refusée depuis 1.1.0 (L4) ; rien n'empêche de détruire le répertoire du parent | à construire pour le parent entier |
 | `detach_ancestor` | copie des couches nécessaires | rapatriement (`repatriate-clone-base`) | ✅ existe, à généraliser à un ancêtre de la chaîne |
 | GC | dans le pageserver, voit tout | **par cluster**, par liste du répertoire puis filtres (version, voyage dans le temps, sauvegardes) | ⚠️ le GC d'un ancêtre ne voit pas ses descendants : il faut le lui dire |
 
@@ -573,7 +573,7 @@ flowchart LR
 | Étape | Contenu | Livrable seul ? |
 |---|---|---|
 | 0 | Mesures de la section 10 (érosion du partage, taille des inventaires) | oui |
-| 1 | `timeline_id` ; sauvegarde de coupure étiquetée « point de branche » ; `delete-meta-snapshots` refuse de la supprimer sans libération explicite ; vue `rw_catalog.rw_hummock_branch_points` | oui : ferme L4 tout de suite |
+| 1 | `timeline_id` ; sauvegarde de coupure étiquetée « point de branche » ; `delete-meta-snapshots` refuse de la supprimer sans libération explicite ; vue `rw_catalog.rw_hummock_branch_points` | oui ; la protection de la sauvegarde est déjà livrée dans 1.1.0 (colonne `protected_by` de `rw_catalog.rw_meta_snapshot`) |
 | 2 | Chaîne d'ancêtres (routage, restauration sans refus, profondeur maximale) ; détachement d'un maillon ; détachement sans redémarrage | oui : ferme L1, L6 |
 | 3 | Registre, publication des `refs`, filtre de GC, manifeste de branche léger à la place de la sauvegarde | oui : ferme L3, rend L2 facultatif |
 | 4 | Archivage d'un ancêtre arrêté (balayage hors ligne + barrière) ; politique de compaction ménageant le partage si les mesures le justifient ; identifiants en lecture seule par maillon | partiellement |
