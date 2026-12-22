@@ -172,6 +172,11 @@ create schema ow_s authorization ow_carol;
 statement ok
 create materialized view ow_s.ow_e as select k, mx from ow_a;
 
+# ow_e has a reader: it is rebuilt, not converted in place.
+
+statement ok
+create materialized view ow_s.ow_f as select max(mx) as m from ow_s.ow_e;
+
 statement ok
 alter materialized view ow_a owner to ow_carol;
 
@@ -200,6 +205,9 @@ select name from rw_relations where name like '%alter_in_place_shadow%';
 
 statement ok
 set alter_in_place = false;
+
+statement ok
+drop materialized view ow_s.ow_f;
 
 statement ok
 drop materialized view ow_s.ow_e;

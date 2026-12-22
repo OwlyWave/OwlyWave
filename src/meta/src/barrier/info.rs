@@ -448,6 +448,10 @@ pub struct InflightDatabaseInfo {
     jobs: HashMap<JobId, InflightStreamingJobInfo>,
     fragment_location: HashMap<FragmentId, JobId>,
     pub(super) shared_actor_infos: SharedActorInfos,
+    /// Fork: `(prev epoch of the install barrier, jobs)` of the in-place conversions that hold
+    /// only if their jobs never had an evaluation error, drained by the completion of the
+    /// checkpoint that commits that epoch.
+    pub(super) alter_in_place_no_eval_error_gates: Vec<(u64, Vec<JobId>)>,
 }
 
 impl InflightDatabaseInfo {
@@ -873,6 +877,7 @@ impl InflightDatabaseInfo {
             jobs: Default::default(),
             fragment_location: Default::default(),
             shared_actor_infos,
+            alter_in_place_no_eval_error_gates: vec![],
         }
     }
 

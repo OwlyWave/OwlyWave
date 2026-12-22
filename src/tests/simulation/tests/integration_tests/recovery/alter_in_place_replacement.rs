@@ -19,6 +19,9 @@
 //! - with compatible consumers rewired onto the new view (intent, install barrier `B`, finish
 //!   barrier `B + 1`, catalog commit), killed at each phase;
 //! - with a mix of rewired and rebuilt consumers;
+//! - with a consumer that reads a widened column and is converted in place: its fragments are
+//!   rebuilt at `B` with the same identifiers of job and tables, and its state rows are rewritten
+//!   in the wider type at `B`, so a crash before the commit of `B` must leave the narrow rows;
 //! - without any rewired consumer (plain replacement: one catalog transaction, the descendance
 //!   rebuilt), killed before and after the catalog commit;
 //! - with an index on the replaced view, on a rewired consumer and on a rebuilt one: the indexes
@@ -48,7 +51,9 @@ use super::alter_in_place::{
 struct Def {
     /// A column `mi` added: read by no consumer, every consumer is rewired.
     mi: bool,
-    /// `mx` turned into a `BIGINT`: `mc`, which reads it, is rebuilt.
+    /// `mx` turned into a `BIGINT`: `mc`, which reads it, is converted in place when nothing
+    /// reads it (its `mx + 1` is exact in `BIGINT` as no evaluation error was ever recorded for
+    /// it), and rebuilt when it has an index (its own output widens).
     mx_big: bool,
     /// `n` turned into an `INT`: `mb` and `mc` read it and are rebuilt, `md` with `mb`.
     n_int: bool,
@@ -104,7 +109,11 @@ const CONSUMERS: [(&str, &str, &[&str]); 3] = [
         "SELECT k, sa, n * 2 AS n2 FROM {} WHERE k % 2 = 0",
         &["k", "sa", "n2"],
     ),
-    ("mc", "SELECT k, mx, n FROM {}", &["k", "mx", "n"]),
+    (
+        "mc",
+        "SELECT k, mx, mx + 1 AS mx1, n FROM {}",
+        &["k", "mx", "mx1", "n"],
+    ),
     (
         "md",
         "SELECT n2 % 3 AS g, sum(sa) AS ssa, count(*) AS c FROM {} GROUP BY n2 % 3",
@@ -119,8 +128,9 @@ const INDEXES: [(&str, &str, &str, &[&str]); 3] = [
     ("ma_idx", "ma", "sa", &["k", "sa", "n", "mx"]),
     // `mb` is rewired by `mi` and `mx_big`, rebuilt by `n_int`.
     ("mb_idx", "mb", "sa", &["k", "sa", "n2"]),
-    // `mc` is rewired by `mi`, rebuilt by `mx_big` and `n_int`.
-    ("mc_idx", "mc", "mx", &["k", "mx", "n"]),
+    // `mc` is rewired by `mi`, rebuilt by `mx_big` (its output widens and the index reads it)
+    // and `n_int`.
+    ("mc_idx", "mc", "mx", &["k", "mx", "mx1", "n"]),
 ];
 
 /// The relations whose identifiers are checked: the views, then the indexes if `indexes`.
@@ -149,12 +159,13 @@ fn input(name: &str, prefix: &str) -> String {
     }
 }
 
-/// What a roll forward from `BASE` to `to` does to a consumer: kept (rewired, or not touched)
-/// or rebuilt with a new identifier.
-fn rebuilt(to: Def, name: &str) -> bool {
+/// What a roll forward from `BASE` to `to` does to a consumer: kept (rewired, converted in
+/// place, or not touched) or rebuilt with a new identifier. With `indexes`, a consumer whose
+/// own output widens is rebuilt, since an index reads it.
+fn rebuilt(to: Def, name: &str, indexes: bool) -> bool {
     match name {
         "mb" | "md" => to.n_int,
-        "mc" => to.n_int || to.mx_big,
+        "mc" => to.n_int || (to.mx_big && indexes),
         _ => unreachable!(),
     }
 }
@@ -356,7 +367,7 @@ async fn check_recovered(
         let view = view_of(name);
         let changes = match outcome {
             Outcome::RolledBack => false,
-            Outcome::RolledForward => view == "ma" || rebuilt(to, view),
+            Outcome::RolledForward => view == "ma" || rebuilt(to, view, indexes),
         };
         if changes == (before[i] == after[i]) {
             bail!(
@@ -540,8 +551,8 @@ async fn rewire(phase: Phase, crash: Crash) -> Result<()> {
     replacement(to, phase, crash, expected(phase, crash), false).await
 }
 
-/// `mb` rewired, `mc` rebuilt.
-async fn mixed(phase: Phase, crash: Crash) -> Result<()> {
+/// `mb` rewired, `mc` converted in place.
+async fn converted(phase: Phase, crash: Crash) -> Result<()> {
     let to = Def {
         mx_big: true,
         ..BASE
@@ -549,8 +560,9 @@ async fn mixed(phase: Phase, crash: Crash) -> Result<()> {
     replacement(to, phase, crash, expected(phase, crash), false).await
 }
 
-/// `mb` rewired, `mc` rebuilt, with an index on `ma`, `mb` and `mc`: the indexes of `ma` and
-/// `mc` are rebuilt as shadows, the index of `mb` absorbs the diff of its view.
+/// `mb` rewired, `mc` rebuilt (its output widens), with an index on `ma`, `mb` and `mc`: the
+/// indexes of `ma` and `mc` are rebuilt as shadows, the index of `mb` absorbs the diff of its
+/// view.
 async fn mixed_indexes(phase: Phase, crash: Crash) -> Result<()> {
     let to = Def {
         mx_big: true,
@@ -600,10 +612,14 @@ crash_tests! {
     test_alter_in_place_rewire_compute_crash_before_catalog_commit: rewire(BeforeCatalogCommit, Compute);
     test_alter_in_place_rewire_meta_crash_after_catalog_commit: rewire(AfterCatalogCommit, Meta);
     test_alter_in_place_rewire_compute_crash_after_catalog_commit: rewire(AfterCatalogCommit, Compute);
-    test_alter_in_place_rewire_mixed_meta_crash_before_switch: mixed(BeforeSwitch, Meta);
-    test_alter_in_place_rewire_mixed_meta_crash_between_barriers: mixed(BetweenBarriers, Meta);
-    test_alter_in_place_rewire_mixed_compute_crash_between_barriers: mixed(BetweenBarriers, Compute);
-    test_alter_in_place_rewire_mixed_meta_crash_before_catalog_commit: mixed(BeforeCatalogCommit, Meta);
+    test_alter_in_place_conversion_meta_crash_before_switch: converted(BeforeSwitch, Meta);
+    test_alter_in_place_conversion_meta_crash_before_install: converted(BeforeInstall, Meta);
+    test_alter_in_place_conversion_compute_crash_before_install: converted(BeforeInstall, Compute);
+    test_alter_in_place_conversion_meta_crash_between_barriers: converted(BetweenBarriers, Meta);
+    test_alter_in_place_conversion_compute_crash_between_barriers: converted(BetweenBarriers, Compute);
+    test_alter_in_place_conversion_meta_crash_before_catalog_commit: converted(BeforeCatalogCommit, Meta);
+    test_alter_in_place_conversion_compute_crash_before_catalog_commit: converted(BeforeCatalogCommit, Compute);
+    test_alter_in_place_conversion_meta_crash_after_catalog_commit: converted(AfterCatalogCommit, Meta);
     test_alter_in_place_plain_replacement_meta_crash_before_catalog_commit: plain(BeforeCatalogCommit, Meta);
     test_alter_in_place_plain_replacement_compute_crash_before_catalog_commit: plain(BeforeCatalogCommit, Compute);
     test_alter_in_place_plain_replacement_meta_crash_after_catalog_commit: plain(AfterCatalogCommit, Meta);

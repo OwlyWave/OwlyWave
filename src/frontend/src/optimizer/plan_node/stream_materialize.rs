@@ -997,6 +997,8 @@ impl StreamNode for StreamMaterialize {
             refresh_progress_table: refresh_progress_table_prost,
             alter_in_place_switch_intent: None,
             alter_in_place_replacement_intent: None,
+            // Set by the meta service when it creates the job.
+            eval_error_record: None,
 
             column_orders: self
                 .table()

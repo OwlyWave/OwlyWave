@@ -56,6 +56,9 @@ statement ok
 create materialized view sv_m7 as select k, sa from sv_v5 where k < 10;
 
 statement ok
+create materialized view sv_m9 as select k, sa + 1 as s1 from sv_v2;
+
+statement ok
 create index sv_i on sv_m1(sa);
 
 skipif madsim
@@ -84,7 +87,7 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' '
 
 skipif madsim
 system ok
-for v in a m1 m4 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_0.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" || exit 1; done; for v in m2 m3 m5; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_0.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" || exit 1; done
+for v in a m1 m4 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_0.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" || exit 1; done; for v in m2 m3 m5 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_0.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" || exit 1; done
 
 query T
 select name from rw_relations where name like '%alter_in_place_shadow%';
@@ -172,6 +175,9 @@ create view svf_v5 as select * from svf_m1;
 statement ok
 create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
 
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
+
 # Same columns, types and positions as the fresh chain.
 
 query TTI
@@ -248,6 +254,11 @@ select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) fr
 ----
 t 0
 
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
 statement ok
 insert into sv_t select x % 23, x, x % 9 from generate_series(1000, 1199) t(x);
 
@@ -321,6 +332,14 @@ query II
 select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
 ----
 t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
 
 statement ok
 drop materialized view svf_m7;
@@ -417,6 +436,9 @@ create view svf_v5 as select * from svf_m1;
 statement ok
 create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
 
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
+
 # Same columns, types and positions as the fresh chain.
 
 query TTI
@@ -490,6 +512,11 @@ t 0
 
 query II
 select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
 ----
 t 0
 
@@ -567,6 +594,14 @@ select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) fr
 ----
 t 0
 
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
+
 statement ok
 drop materialized view svf_m7;
 
@@ -617,7 +652,7 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' '
 
 skipif madsim
 system ok
-for v in ; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" || exit 1; done; for v in a m1 m2 m3 m4 m5 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" || exit 1; done
+for v in ; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" || exit 1; done; for v in a m1 m2 m3 m4 m5 m6 m7 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" || exit 1; done
 
 query T
 select name from rw_relations where name like '%alter_in_place_shadow%';
@@ -649,7 +684,7 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' '
 
 skipif madsim
 system ok
-for v in a m1 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_3.txt)" || exit 1; done; for v in m2 m3 m5; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_3.txt)" || exit 1; done
+for v in a m1 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_3.txt)" || exit 1; done; for v in m2 m3 m5 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_3.txt)" || exit 1; done
 
 query TTTT
 describe sv_v2;
@@ -691,6 +726,9 @@ create view svf_v5 as select * from svf_m1;
 
 statement ok
 create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
 
 # Same columns, types and positions as the fresh chain.
 
@@ -755,6 +793,11 @@ t 0
 
 query II
 select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
 ----
 t 0
 
@@ -822,6 +865,14 @@ select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) fr
 ----
 t 0
 
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
+
 statement ok
 drop materialized view svf_m7;
 
@@ -856,6 +907,7 @@ statement ok
 drop materialized view svf_a;
 
 ######## The type of sa changed. sv_v4 names its columns: refused. Without it: the SELECT * views follow.
+######## sv_m6 and sv_m9, which nothing reads, are converted in place, sv_m9 through the SELECT * views.
 
 statement error (?s)the view "sv_v4" reads "sv_a" and would no longer have the same columns.*its columns would be \(k integer, sa numeric\) instead of \(k integer, sa bigint\)
 alter materialized view sv_a as select k, max(b) as mx, sum(a)::numeric as sa from sv_t group by k;
@@ -879,7 +931,7 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' '
 
 skipif madsim
 system ok
-for v in a m1 m2 m3 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_4.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" || exit 1; done; for v in ; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_4.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" || exit 1; done
+for v in a m1 m2 m3 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_4.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" || exit 1; done; for v in m6 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_4.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" || exit 1; done
 
 query TTTT
 describe sv_v5;
@@ -915,6 +967,9 @@ create view svf_v5 as select * from svf_m1;
 
 statement ok
 create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
 
 # Same columns, types and positions as the fresh chain.
 
@@ -972,6 +1027,11 @@ select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) fr
 ----
 t 0
 
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
 statement ok
 insert into sv_t select x % 23, x, x % 9 from generate_series(1600, 1799) t(x);
 
@@ -1025,6 +1085,14 @@ query II
 select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
 ----
 t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
 
 statement ok
 drop materialized view svf_m7;
@@ -1094,7 +1162,7 @@ select name from rw_relations where name like '%alter_in_place_shadow%';
 
 skipif madsim
 system ok
-for v in ; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" || exit 1; done; for v in a m1 m2 m3 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" || exit 1; done
+for v in ; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" || exit 1; done; for v in a m1 m2 m3 m6 m7 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" || exit 1; done
 
 query TTTT
 describe sv_v2;
@@ -1130,6 +1198,9 @@ create view svf_v5 as select * from svf_m1;
 
 statement ok
 create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
 
 # Same columns, types and positions as the fresh chain.
 
@@ -1184,6 +1255,11 @@ t 0
 
 query II
 select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
 ----
 t 0
 
@@ -1241,6 +1317,14 @@ select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) fr
 ----
 t 0
 
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
+
 statement ok
 drop materialized view svf_m7;
 
@@ -1294,7 +1378,7 @@ select name from rw_relations where name like '%alter_in_place_shadow%';
 
 skipif madsim
 system ok
-for v in a m1 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_7.txt)" || exit 1; done; for v in m2 m3; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_7.txt)" || exit 1; done
+for v in a m1 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_7.txt)" || exit 1; done; for v in m2 m3 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_7.txt)" || exit 1; done
 
 query TTTT
 describe sv_v2;
@@ -1331,6 +1415,9 @@ create view svf_v5 as select * from svf_m1;
 
 statement ok
 create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
 
 # Same columns, types and positions as the fresh chain.
 
@@ -1388,6 +1475,11 @@ select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) fr
 ----
 t 0
 
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
 statement ok
 insert into sv_t select x % 23, x, x % 9 from generate_series(2000, 2199) t(x);
 
@@ -1441,6 +1533,14 @@ query II
 select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
 ----
 t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
 
 statement ok
 drop materialized view svf_m7;
@@ -1638,6 +1738,9 @@ drop view sw_v;
 
 statement ok
 drop index sv_i;
+
+statement ok
+drop materialized view sv_m9;
 
 statement ok
 drop materialized view sv_m7;

@@ -1011,6 +1011,7 @@ impl AlterPlanDiff {
                 old_copy: Some(reconcile_side(&stored_copy)?),
                 new_copy: Some(reconcile_side(&staging)?),
                 merge_at_first_barrier: true,
+                widen_old_copy: false,
             })));
 
             staging_table_ids.push(staging.id.as_raw_id());

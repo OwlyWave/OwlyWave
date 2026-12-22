@@ -84,6 +84,7 @@ enum ManagedBarrierStateInner {
         iceberg_pk_index_sink_metadata: Vec<PbIcebergPkIndexSinkMetadata>,
         truncate_tables: Vec<TableId>,
         refresh_finished_tables: Vec<TableId>,
+        eval_error_fragments: Vec<FragmentId>,
     },
 }
 
@@ -350,6 +351,9 @@ pub(crate) struct PartialGraphManagedBarrierState {
     /// Record the tables that have finished refresh for each epoch of concurrent checkpoints.
     /// Used for materialized view refresh completion reporting.
     pub(crate) refresh_finished_tables: HashMap<u64, HashSet<TableId>>,
+    /// Fork (alter a view in place): the fragments with an actor that reported an evaluation
+    /// error, for each epoch of concurrent checkpoints.
+    pub(crate) eval_error_fragments: HashMap<u64, HashSet<FragmentId>>,
 
     state_store: StateStoreImpl,
 
@@ -409,6 +413,7 @@ impl PartialGraphManagedBarrierState {
             iceberg_pk_index_sink_metadata: Default::default(),
             truncate_tables: Default::default(),
             refresh_finished_tables: Default::default(),
+            eval_error_fragments: Default::default(),
             state_store,
             barrier_inflight_latency,
             barrier_sync_latency,
@@ -1023,6 +1028,13 @@ impl PartialGraphState {
                 } => {
                     self.report_refresh_finished(epoch, actor_id, table_id, staging_table_id);
                 }
+                LocalBarrierEvent::ReportEvalError {
+                    epoch,
+                    actor_id,
+                    fragment_id,
+                } => {
+                    self.report_eval_error(epoch, actor_id, fragment_id);
+                }
                 LocalBarrierEvent::RegisterBarrierSender {
                     actor_id,
                     barrier_sender,
@@ -1258,6 +1270,29 @@ impl PartialGraphState {
         }
     }
 
+    /// Fork (alter a view in place): an actor turned a value into NULL because an expression
+    /// failed in the epoch that `epoch` closes.
+    pub(super) fn report_eval_error(
+        &mut self,
+        epoch: EpochPair,
+        actor_id: ActorId,
+        fragment_id: FragmentId,
+    ) {
+        let Some(actor_state) = self.actor_states.get(&actor_id) else {
+            warn!(?epoch, %actor_id, "ignore evaluation error report: actor_state not found");
+            return;
+        };
+        if !actor_state.inflight_barriers.contains(&epoch.prev) {
+            warn!(?epoch, %actor_id, "ignore evaluation error report: epoch not in flight");
+            return;
+        }
+        self.graph_state
+            .eval_error_fragments
+            .entry(epoch.curr)
+            .or_default()
+            .insert(fragment_id);
+    }
+
     /// Report that a table has finished refreshing for a specific epoch
     pub(super) fn report_refresh_finished(
         &mut self,
@@ -1365,6 +1400,12 @@ impl PartialGraphManagedBarrierState {
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            let eval_error_fragments = self
+                .eval_error_fragments
+                .remove(&barrier_state.barrier.epoch.curr)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             let prev_state = replace(
                 &mut barrier_state.inner,
                 ManagedBarrierStateInner::AllCollected {
@@ -1373,6 +1414,7 @@ impl PartialGraphManagedBarrierState {
                     load_finished_source_ids,
                     truncate_tables,
                     refresh_finished_tables,
+                    eval_error_fragments,
                     cdc_table_backfill_progress,
                     cdc_source_offset_updated,
                     iceberg_pk_index_sink_metadata,
@@ -1408,17 +1450,19 @@ impl PartialGraphManagedBarrierState {
             iceberg_pk_index_sink_metadata,
             truncate_tables,
             refresh_finished_tables,
+            eval_error_fragments,
         ) = must_match!(barrier_state.inner, ManagedBarrierStateInner::AllCollected {
             create_mview_progress,
             list_finished_source_ids,
             load_finished_source_ids,
             truncate_tables,
             refresh_finished_tables,
+            eval_error_fragments,
             cdc_table_backfill_progress,
             cdc_source_offset_updated,
             iceberg_pk_index_sink_metadata,
         } => {
-            (create_mview_progress, list_finished_source_ids, load_finished_source_ids, cdc_table_backfill_progress, cdc_source_offset_updated, iceberg_pk_index_sink_metadata, truncate_tables, refresh_finished_tables)
+            (create_mview_progress, list_finished_source_ids, load_finished_source_ids, cdc_table_backfill_progress, cdc_source_offset_updated, iceberg_pk_index_sink_metadata, truncate_tables, refresh_finished_tables, eval_error_fragments)
         });
         BarrierToComplete {
             barrier: barrier_state.barrier,
@@ -1428,6 +1472,7 @@ impl PartialGraphManagedBarrierState {
             load_finished_source_ids,
             truncate_tables,
             refresh_finished_tables,
+            eval_error_fragments,
             cdc_table_backfill_progress,
             cdc_source_offset_updated,
             iceberg_pk_index_sink_metadata,
@@ -1448,6 +1493,7 @@ pub(crate) struct BarrierToComplete {
     pub load_finished_source_ids: Vec<PbLoadFinishedSource>,
     pub truncate_tables: Vec<TableId>,
     pub refresh_finished_tables: Vec<TableId>,
+    pub eval_error_fragments: Vec<FragmentId>,
     pub cdc_table_backfill_progress: Vec<PbCdcTableBackfillProgress>,
     pub cdc_source_offset_updated: Vec<PbCdcSourceOffsetUpdated>,
     pub iceberg_pk_index_sink_metadata: Vec<PbIcebergPkIndexSinkMetadata>,

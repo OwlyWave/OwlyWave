@@ -257,6 +257,27 @@ where
     /// barriers, a state table may skip epochs while its fragment sleeps, which is only valid if
     /// nothing was written in the epoch being sealed.
     written_in_epoch: bool,
+
+    /// Fork (alter a view in place): the rows of the table were written with narrower column
+    /// types; `init_epoch` converts them before anything else. Only set in the actors created
+    /// by the install barrier of a rewiring that converts a consumer.
+    conversion: Option<RowConversion<SD>>,
+}
+
+/// Fork (alter a view in place): how the rows of a state table written with narrower column
+/// types are read, to be converted (see `Table.alter_in_place_conversion`).
+struct RowConversion<SD> {
+    old_types: Vec<DataType>,
+    old_pk_serde: OrderedRowSerde,
+    old_row_serde: Arc<SD>,
+    /// All columns are stored in the value (`value_indices` covers every column).
+    value_indices: Vec<usize>,
+    /// A column of the distribution key widens: the vnode of a row may change, so every actor
+    /// reads the whole table and keeps the rows of its own vnodes.
+    redistribute: bool,
+    /// Positions of the distribution key in the primary key (empty: singleton).
+    dist_key_in_pk_indices: Vec<usize>,
+    table_option: TableOption,
 }
 
 /// `StateTable` will use `BasicSerde` as default
@@ -293,10 +314,167 @@ where
     /// In streaming executors, this methods must be called **after** receiving and yielding the first barrier,
     /// and otherwise, deadlock can be likely to happen.
     pub async fn init_epoch(&mut self, epoch: EpochPair) -> StreamExecutorResult<()> {
+        if let Some(conversion) = self.conversion.take() {
+            // Fork (alter a view in place): the rows are converted to the column types of the
+            // catalog in the first epoch, before the executor reads anything.
+            self.row_store
+                .state_store
+                .init(InitOptions::new(epoch))
+                .await?;
+            assert_eq!(None, self.epoch.replace(epoch), "should not init for twice");
+            self.convert_rows(epoch, conversion).await?;
+            let vnodes = self.distribution.vnodes().clone();
+            self.row_store.may_reload_all_rows(&vnodes).await?;
+            self.row_store.may_load_vnode_stats(&vnodes).await?;
+            return Ok(());
+        }
         self.row_store
             .init(epoch, self.distribution.vnodes())
             .await?;
         assert_eq!(None, self.epoch.replace(epoch), "should not init for twice");
+        Ok(())
+    }
+
+    /// Fork (alter a view in place): converts every row of the table, written with
+    /// `conversion.old_types` up to `epoch.prev`, to the column types of the catalog, at
+    /// `epoch.curr`. Deletes the rows of the vnodes of this actor first, then inserts the
+    /// converted rows that fall into its vnodes: when a distribution key column widens, its hash
+    /// changes and a row may move to a vnode of another actor, which reads the whole table to
+    /// find it. Each actor writes only into its own vnodes, deletions before insertions, so that
+    /// a converted key equal to an old key is an update of the same writer.
+    async fn convert_rows(
+        &mut self,
+        epoch: EpochPair,
+        conversion: RowConversion<SD>,
+    ) -> StreamExecutorResult<()> {
+        let start = Instant::now();
+        self.store
+            .try_wait_epoch(
+                HummockReadEpoch::Committed(epoch.prev),
+                TryWaitEpochOptions {
+                    table_id: self.table_id,
+                },
+            )
+            .await?;
+        let snapshot = self
+            .store
+            .new_read_snapshot(
+                HummockReadEpoch::Committed(epoch.prev),
+                NewReadSnapshotOptions {
+                    table_id: self.table_id,
+                    table_option: conversion.table_option,
+                },
+            )
+            .await?;
+        let read_options = || ReadOptions {
+            prefetch_options: PrefetchOptions::prefetch_for_large_range_scan(),
+            cache_policy: CachePolicy::Fill(Hint::Low),
+            ..Default::default()
+        };
+        let own_vnodes = self.distribution.vnodes().clone();
+        const FLUSH_EVERY: usize = 4096;
+
+        // Deletions of the rows of the own vnodes, with their stored values.
+        let mut deleted = 0usize;
+        for vnode in own_vnodes.iter_vnodes() {
+            let mut iter = snapshot
+                .iter(
+                    prefixed_range_with_vnode::<Bytes>(.., vnode),
+                    read_options(),
+                )
+                .await?;
+            while let Some((key, value)) = iter.try_next().await? {
+                let key = TableKey(Bytes::copy_from_slice(key.user_key.table_key.0));
+                let value = Bytes::copy_from_slice(value);
+                if let Err(e) = self.row_store.state_store.delete(key, value) {
+                    self.row_store.handle_mem_table_error(e);
+                }
+                deleted += 1;
+                if deleted % FLUSH_EVERY == 0 {
+                    self.row_store.try_flush().await?;
+                }
+            }
+        }
+
+        // Insertions of the converted rows that fall into the own vnodes.
+        let read_vnodes: Vec<VirtualNode> = if conversion.redistribute {
+            (0..self.distribution.vnode_count())
+                .map(VirtualNode::from_index)
+                .collect()
+        } else {
+            own_vnodes.iter_vnodes().collect()
+        };
+        let new_types = self.data_types.clone();
+        let mut inserted = 0usize;
+        for vnode in read_vnodes {
+            let mut iter = snapshot
+                .iter(
+                    prefixed_range_with_vnode::<Bytes>(.., vnode),
+                    read_options(),
+                )
+                .await?;
+            while let Some((key, value)) = iter.try_next().await? {
+                let (_, pk_bytes) = key.user_key.table_key.split_vnode();
+                let pk = conversion
+                    .old_pk_serde
+                    .deserialize(pk_bytes)
+                    .map_err(|e| anyhow!("conversion of table {}: {e}", self.table_id))?;
+                let values = conversion
+                    .old_row_serde
+                    .deserialize(value)
+                    .map_err(|e| anyhow!("conversion of table {}: {e}", self.table_id))?;
+                let mut row: Vec<risingwave_common::types::Datum> = vec![None; new_types.len()];
+                for (&i, datum) in conversion.value_indices.iter().zip(values) {
+                    row[i] = datum;
+                }
+                for (&i, datum) in self.pk_indices.iter().zip(pk.into_inner().into_vec()) {
+                    row[i] = datum;
+                }
+                for (i, datum) in row.iter_mut().enumerate() {
+                    if conversion.old_types[i] != new_types[i] {
+                        *datum = risingwave_common::util::widening::widen_datum(
+                            datum.take(),
+                            &new_types[i],
+                        )
+                        .ok_or_else(|| {
+                            StreamExecutorError::from(anyhow!(
+                                "conversion of table {}: a value of type {} does not convert to {}",
+                                self.table_id,
+                                conversion.old_types[i],
+                                new_types[i]
+                            ))
+                        })?;
+                    }
+                }
+                let row = OwnedRow::new(row);
+                // Computed without the check of the own vnodes: the row may belong to another
+                // actor.
+                if !conversion.dist_key_in_pk_indices.is_empty() {
+                    let new_vnode = VirtualNode::compute_row(
+                        (&row).project(&self.pk_indices),
+                        &conversion.dist_key_in_pk_indices,
+                        own_vnodes.len(),
+                    );
+                    if !own_vnodes.is_set(new_vnode.to_index()) {
+                        continue;
+                    }
+                }
+                self.insert(row);
+                inserted += 1;
+                if inserted % FLUSH_EVERY == 0 {
+                    self.row_store.try_flush().await?;
+                }
+            }
+        }
+        self.written_in_epoch = true;
+        tracing::info!(
+            table_id = %self.table_id,
+            deleted,
+            inserted,
+            redistribute = conversion.redistribute,
+            elapsed = ?start.elapsed(),
+            "alter in place: state table rows converted to the widened column types"
+        );
         Ok(())
     }
 
@@ -614,6 +792,8 @@ pub struct StateTableBuilder<S, SD, const IS_REPLICATED: bool, PreloadAllRow> {
     versioned: bool,
     fragment_id: FragmentId,
     clean_watermark_index: Option<usize>,
+    /// Fork (alter a view in place): the column types the rows were written with.
+    conversion_old_types: Option<Vec<DataType>>,
 
     // Builder configuration fields
     store: S,
@@ -652,6 +832,7 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
             versioned: self.versioned,
             fragment_id: self.fragment_id,
             clean_watermark_index: self.clean_watermark_index,
+            conversion_old_types: self.conversion_old_types,
             store: self.store,
             vnodes: self.vnodes,
             op_consistency_level: self.op_consistency_level,
@@ -851,6 +1032,10 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
             versioned: table_catalog.version.is_some(),
             fragment_id: table_catalog.fragment_id,
             clean_watermark_index,
+            conversion_old_types: table_catalog
+                .alter_in_place_conversion
+                .as_ref()
+                .map(|c| c.old_column_types.iter().map(DataType::from).collect()),
             store,
             vnodes,
             op_consistency_level: None,
@@ -880,6 +1065,11 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
         let vnode_col_idx_in_pk = self.vnode_col_idx_in_pk;
         let prefix_hint_len = self.prefix_hint_len;
         let metrics = self.metrics;
+        // Fork (alter a view in place): kept for the conversion, built below.
+        let conversion_keys = self
+            .conversion_old_types
+            .is_some()
+            .then(|| (dist_key_in_pk_indices.clone(), order_types.clone()));
 
         let op_consistency_level = self
             .op_consistency_level
@@ -936,6 +1126,44 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
             Arc::from_iter(input_value_indices.iter().copied()),
             Arc::from(table_columns.clone().into_boxed_slice()),
         ));
+
+        // Fork (alter a view in place): the serdes the rows were written with.
+        let conversion = self.conversion_old_types.map(|old_types| {
+            let (dist_key_in_pk_indices, order_types) = conversion_keys.unwrap();
+            assert_eq!(
+                old_types.len(),
+                table_columns.len(),
+                "conversion of table {table_id}: one old type per column expected"
+            );
+            let old_columns: Vec<ColumnDesc> = table_columns
+                .iter()
+                .zip(&old_types)
+                .map(|(c, t)| {
+                    let mut c = c.clone();
+                    c.data_type = t.clone();
+                    c
+                })
+                .collect();
+            let old_pk_serde = OrderedRowSerde::new(
+                pk_indices.iter().map(|&i| old_types[i].clone()).collect(),
+                order_types,
+            );
+            let redistribute = dist_key_in_pk_indices
+                .iter()
+                .any(|&k| old_types[pk_indices[k]] != table_columns[pk_indices[k]].data_type);
+            RowConversion {
+                old_row_serde: Arc::new(SD::new(
+                    Arc::from_iter(input_value_indices.iter().copied()),
+                    Arc::from(old_columns.into_boxed_slice()),
+                )),
+                old_types,
+                old_pk_serde,
+                value_indices: input_value_indices.clone(),
+                redistribute,
+                dist_key_in_pk_indices,
+                table_option: TableOption::new(self.retention_seconds),
+            }
+        });
 
         let state_table_op_consistency_level = op_consistency_level;
         let op_consistency_level = match state_table_op_consistency_level {
@@ -1086,6 +1314,7 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
             clean_watermark_index,
             on_post_commit: false,
             written_in_epoch: false,
+            conversion,
         }
     }
 }
@@ -1141,6 +1370,7 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
             versioned: table_desc.versioned,
             fragment_id,
             clean_watermark_index: None,
+            conversion_old_types: None,
             store,
             vnodes,
             op_consistency_level: None,

@@ -22,8 +22,8 @@ use risingwave_common::bitmap::{Bitmap, BitmapBuilder};
 use risingwave_common::catalog::{ColumnDesc, ColumnId, TableId};
 use risingwave_common::config::StreamingConfig;
 use risingwave_common::hash::VirtualNode;
-use risingwave_common::row::{self, OwnedRow};
-use risingwave_common::types::{DataType, ScalarImpl};
+use risingwave_common::row::{self, OwnedRow, Row};
+use risingwave_common::types::{DataType, ScalarImpl, ToOwnedDatum};
 use risingwave_common::util::epoch::{EpochExt, EpochPair, test_epoch};
 use risingwave_common::util::sort_util::OrderType;
 use risingwave_common::util::value_encoding::BasicSerde;
@@ -2619,4 +2619,147 @@ async fn test_state_table_pruned_key_range_with_two_pk_columns() {
         state_table.metrics().unwrap().get_vnode_pruned_count.get(),
         2
     );
+}
+
+/// Fork (alter a view in place): a state table whose catalog carries the old column types of a
+/// widened column converts the committed rows at its first epoch. The distribution key widens:
+/// each row moves to the vnode of its widened key, possibly owned by the other actor.
+#[tokio::test]
+async fn test_state_table_converts_widened_rows() {
+    const TEST_TABLE_ID: TableId = TableId::new(233);
+    let table_of = |key: DataType, value: DataType| {
+        gen_pbtable_with_dist_key(
+            TEST_TABLE_ID,
+            vec![
+                ColumnDesc::unnamed(ColumnId::from(0), key),
+                ColumnDesc::unnamed(ColumnId::from(1), value),
+                ColumnDesc::unnamed(ColumnId::from(2), DataType::Varchar),
+            ],
+            vec![OrderType::ascending()],
+            vec![0],
+            1,
+            vec![0],
+        )
+    };
+    let old_table = table_of(DataType::Int32, DataType::Int16);
+    let mut new_table = table_of(DataType::Int64, DataType::Decimal);
+    // The prefix column widens: the conversion disables the prefix hint (bloom filters).
+    new_table.read_prefix_len_hint = 0;
+    let mut install_table = new_table.clone();
+    install_table.alter_in_place_conversion =
+        Some(risingwave_pb::catalog::PbAlterInPlaceTableConversion {
+            old_column_types: vec![
+                DataType::Int32.to_protobuf(),
+                DataType::Int16.to_protobuf(),
+                DataType::Varchar.to_protobuf(),
+            ],
+        });
+
+    let test_env = prepare_hummock_test_env().await;
+    test_env.register_table(old_table.clone()).await;
+    let vnode_count = VirtualNode::COUNT_FOR_TEST;
+    let half = vnode_count / 2;
+    let bitmap_of = |range: std::ops::Range<usize>| {
+        let mut b = BitmapBuilder::zeroed(vnode_count);
+        range.for_each(|i| b.set(i, true));
+        Arc::new(b.finish())
+    };
+    const ROWS: i32 = 200;
+
+    // The rows written with the old types.
+    let mut epoch = EpochPair::new_test_epoch(test_epoch(1));
+    {
+        let mut state_table = StateTable::from_table_catalog_inconsistent_op(
+            &old_table,
+            test_env.storage.clone(),
+            Some(bitmap_of(0..vnode_count)),
+        )
+        .await;
+        test_env
+            .storage
+            .start_epoch(epoch.curr, HashSet::from_iter([TEST_TABLE_ID]));
+        state_table.init_epoch(epoch).await.unwrap();
+        for i in 0..ROWS {
+            state_table.insert(OwnedRow::new(vec![
+                Some(ScalarImpl::Int32(i)),
+                (i % 3 != 0).then_some(ScalarImpl::Int16(-(i as i16))),
+                Some(ScalarImpl::Utf8(format!("r{i}").into())),
+            ]));
+        }
+        epoch.inc_for_test();
+        test_env
+            .storage
+            .start_epoch(epoch.curr, HashSet::from_iter([TEST_TABLE_ID]));
+        state_table.commit_for_test(epoch).await.unwrap();
+        test_env.commit_epoch(epoch.prev).await;
+    }
+
+    // Two actors convert them, each on half of the vnodes, in the epoch after the committed one.
+    let mut low = StateTable::from_table_catalog_inconsistent_op(
+        &install_table,
+        test_env.storage.clone(),
+        Some(bitmap_of(0..half)),
+    )
+    .await;
+    let mut high = StateTable::from_table_catalog_inconsistent_op(
+        &install_table,
+        test_env.storage.clone(),
+        Some(bitmap_of(half..vnode_count)),
+    )
+    .await;
+    low.init_epoch(epoch).await.unwrap();
+    high.init_epoch(epoch).await.unwrap();
+    epoch.inc_for_test();
+    test_env
+        .storage
+        .start_epoch(epoch.curr, HashSet::from_iter([TEST_TABLE_ID]));
+    low.commit_for_test(epoch).await.unwrap();
+    high.commit_for_test(epoch).await.unwrap();
+    test_env.commit_epoch(epoch.prev).await;
+    drop((low, high));
+
+    // Read back with the new types: every row once, converted.
+    let mut reader = StateTable::from_table_catalog_inconsistent_op(
+        &new_table,
+        test_env.storage.clone(),
+        Some(bitmap_of(0..vnode_count)),
+    )
+    .await;
+    reader.init_epoch(epoch).await.unwrap();
+    let mut count = 0;
+    for vnode in 0..vnode_count {
+        let iter = reader
+            .iter_with_vnode(
+                VirtualNode::from_index(vnode),
+                &(Unbounded::<row::Empty>, Unbounded::<row::Empty>),
+                PrefetchOptions::default(),
+            )
+            .await
+            .unwrap();
+        pin_mut!(iter);
+        while let Some(row) = iter.next().await {
+            let row = row.unwrap();
+            let Some(ScalarImpl::Int64(i)) = row.datum_at(0).to_owned_datum() else {
+                panic!("the key is not converted: {row:?}");
+            };
+            let expected_value = (i % 3 != 0)
+                .then(|| ScalarImpl::Decimal(risingwave_common::types::Decimal::from(-i)));
+            assert_eq!(row.datum_at(1).to_owned_datum(), expected_value);
+            assert_eq!(
+                row.datum_at(2).to_owned_datum(),
+                Some(ScalarImpl::Utf8(format!("r{i}").into()))
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(count, ROWS);
+    for i in [0i64, 7, 199] {
+        assert!(
+            reader
+                .get_row(OwnedRow::new(vec![Some(ScalarImpl::Int64(i))]))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
 }

@@ -70,6 +70,9 @@ pub struct ReconcileSide<S: StateStore> {
     output_indices: Vec<usize>,
     /// Positions, in the rows read from `table`, of the primary key columns.
     pk_in_output_indices: Vec<usize>,
+    /// Types to convert the emitted values to (lossless widenings), for the old copy of a
+    /// rewiring whose read columns widen. `None`: emitted as read.
+    widen_to: Option<Vec<DataType>>,
 }
 
 impl<S: StateStore> ReconcileSide<S> {
@@ -92,15 +95,61 @@ impl<S: StateStore> ReconcileSide<S> {
             table,
             output_indices,
             pk_in_output_indices,
+            widen_to: None,
         })
     }
 
     fn output_data_types(&self) -> Vec<DataType> {
+        if let Some(types) = &self.widen_to {
+            return types.clone();
+        }
         let types = self.table.schema().data_types();
         self.output_indices
             .iter()
             .map(|&i| types[i].clone())
             .collect()
+    }
+
+    /// Makes the side emit its values converted to `types`, each the type it reads or a lossless
+    /// widening of it.
+    fn widen_to(&mut self, types: Vec<DataType>) -> StreamResult<()> {
+        let read = self.output_data_types();
+        if read.len() != types.len()
+            || read.iter().zip(&types).any(|(from, to)| {
+                from != to && !risingwave_common::util::widening::is_exact_widening(from, to)
+            })
+        {
+            return Err(anyhow!(
+                "reconcile: types {read:?} of table {} do not widen losslessly to {types:?}",
+                self.table.table_id()
+            )
+            .into());
+        }
+        self.widen_to = Some(types);
+        Ok(())
+    }
+
+    /// The emitted columns of `row`, read from the table, converted if needed.
+    fn emitted(&self, row: OwnedRow) -> StreamExecutorResult<OwnedRow> {
+        let projected = row.project(&self.output_indices).into_owned_row();
+        let Some(types) = &self.widen_to else {
+            return Ok(projected);
+        };
+        let datums = projected
+            .into_inner()
+            .into_vec()
+            .into_iter()
+            .zip(types)
+            .map(|(datum, to)| {
+                risingwave_common::util::widening::widen_datum(datum, to).ok_or_else(|| {
+                    StreamExecutorError::from(anyhow!(
+                        "reconcile: a value of table {} does not convert to {to}",
+                        self.table.table_id()
+                    ))
+                })
+            })
+            .collect::<StreamExecutorResult<Vec<_>>>()?;
+        Ok(OwnedRow::new(datums))
     }
 
     /// Reads the next row of `stream` and writes its memcomparable primary key into `key`.
@@ -144,11 +193,15 @@ impl<S: StateStore> ReconcileExecutor<S> {
     pub fn new(
         actor_ctx: ActorContextRef,
         input: Executor,
-        old_copy: ReconcileSide<S>,
+        mut old_copy: ReconcileSide<S>,
         new_copy: ReconcileSide<S>,
         chunk_size: usize,
         merge_at_first_barrier: bool,
+        widen_old_copy: bool,
     ) -> StreamResult<Self> {
+        if widen_old_copy {
+            old_copy.widen_to(new_copy.output_data_types())?;
+        }
         let old_pk = old_copy.table.pk_serializer();
         let new_pk = new_copy.table.pk_serializer();
         if old_pk.get_data_types() != new_pk.get_data_types()
@@ -395,7 +448,7 @@ async fn reconcile_changelog<'a, S: StateStore>(
                     old_row = old_copy.next_row(&mut old_stream, &mut old_key).await?;
                     stats.deletes += 1;
                     Some(Record::Delete {
-                        old_row: old.project(&old_copy.output_indices).into_owned_row(),
+                        old_row: old_copy.emitted(old)?,
                     })
                 }
                 Ordering::Greater => {
@@ -403,7 +456,7 @@ async fn reconcile_changelog<'a, S: StateStore>(
                     new_row = new_copy.next_row(&mut new_stream, &mut new_key).await?;
                     stats.inserts += 1;
                     Some(Record::Insert {
-                        new_row: new.project(&new_copy.output_indices).into_owned_row(),
+                        new_row: new_copy.emitted(new)?,
                     })
                 }
                 Ordering::Equal => {
@@ -411,16 +464,16 @@ async fn reconcile_changelog<'a, S: StateStore>(
                     let new = new_row.take().unwrap();
                     old_row = old_copy.next_row(&mut old_stream, &mut old_key).await?;
                     new_row = new_copy.next_row(&mut new_stream, &mut new_key).await?;
-                    let old = old.project(&old_copy.output_indices);
-                    let new = new.project(&new_copy.output_indices);
+                    let old = old_copy.emitted(old)?;
+                    let new = new_copy.emitted(new)?;
                     if identical_rows(&old, &new, &mut old_buf, &mut new_buf) {
                         stats.unchanged += 1;
                         None
                     } else {
                         stats.updates += 1;
                         Some(Record::Update {
-                            old_row: old.into_owned_row(),
-                            new_row: new.into_owned_row(),
+                            old_row: old,
+                            new_row: new,
                         })
                     }
                 }
@@ -601,6 +654,7 @@ mod tests {
             new_copy,
             chunk_size,
             merge_at_first_barrier,
+            false,
         )
         .unwrap();
         (tx, Box::new(executor).execute())
@@ -1071,6 +1125,7 @@ mod tests {
                 old_table.side(&store, &[0, 1], &[0, 1]),
                 other_pk.side(&store, &[0, 1], &[0, 1]),
                 16,
+                false,
                 false,
             )
             .is_err()

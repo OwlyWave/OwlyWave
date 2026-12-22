@@ -1029,7 +1029,8 @@ Ce qui diffère de la cible décrite ci-dessus :
   vues simples (depuis le 2026-12-22), par un scan à backfill réparti (arrangement ou snapshot backfill, arête hash ou
   simple), est rebranchée, et seulement si les deux tables ont la même clé primaire, la même
   distribution et le même nombre de vnodes, si l'ancienne n'est pas append-only et si aucune n'a
-  de colonne de watermark. Une MV qui lit une colonne supprimée ou dont le type change, ou qui lit
+  de colonne de watermark. Une MV qui lit une colonne supprimée ou dont le type change (sauf un
+  élargissement sans perte qu'elle supporte, converti en place : section 8.1), ou qui lit
   aussi une MV reconstruite, est reconstruite en entier sur les nouvelles MV, avec un nouvel
   identifiant, comme tout ce qui la lit. Un sink, une table, une souscription ou un lecteur d'une
   autre base en aval, même d'une MV rebranchée, fait refuser l'opération.
@@ -1056,6 +1057,108 @@ Ce qui diffère de la cible décrite ci-dessus :
   définition). Ses propres lecteurs sont vérifiés comme ceux de la MV modifiée.
 - **Droits** : la session doit pouvoir modifier chaque MV reconstruite (propriétaire de la MV ou
   de son schéma, ou superutilisateur). Rien n'est demandé pour une MV rebranchée ou intouchée.
+
+### 8.1 Colonne élargie : lecteurs convertis en place
+
+**Décision (2026-12-21).** Quand le remplacement élargit sans perte le type d'une colonne qu'une MV
+lectrice lit (`SMALLINT → INT → BIGINT`, un entier vers `NUMERIC`), le lecteur n'est plus
+reconstruit si l'on peut prouver qu'aucune valeur n'a débordé chez lui : ses états sont convertis
+en place au moment de la bascule et il garde son identifiant. Sinon il est reconstruit. Le
+débordement s'entend dans les deux sens (au-dessus du maximum comme en dessous du minimum) et,
+pour `NUMERIC`, comprend la perte d'échelle ou de précision. Les types flottants sont toujours
+recalculés, jamais convertis (`REAL → DOUBLE` compris) : l'arrondi d'un calcul en simple précision
+n'est pas celui du même calcul en double. Le résultat doit être celui d'une MV créée de zéro sur la
+nouvelle définition.
+
+**Deux preuves.** Le lecteur est replanifié sur la nouvelle MV ; son nouveau plan doit être
+l'ancien aux types près (mêmes opérateurs, mêmes tables d'état, mêmes colonnes, mêmes clés : la
+comparaison efface les types et les constantes réécrites dans le type large). Chaque opération
+qui touche une valeur élargie est ensuite classée (`check_conversion`, dans
+[widening.rs (alter_plan_diff)](../../src/common/src/util/alter_plan_diff/widening.rs)) :
+
+1. **Preuve statique** : l'opération donne le même résultat dans les deux types quelles que soient
+   les valeurs. C'est le cas du simple passage, des comparaisons, des clés d'égalité de jointure,
+   des clés de groupe, de l'ordre, de `min`, `max`, `count`, et d'une somme dont l'état et la
+   sortie sont déjà plus larges que le type élargi. Aucune condition sur l'historique.
+2. **Marqueur persistant** : l'opération peut déborder dans le type étroit (`+`, `-`, `*`, `sum`
+   dans le type de l'entrée, une fonction…) ; elle donne le même résultat dans le type large si et
+   seulement si aucune évaluation n'a jamais échoué. RisingWave transforme une erreur d'évaluation
+   en NULL (et un avertissement) au lieu d'arrêter le flux. Chaque job porte donc un marqueur
+   durable « une erreur d'évaluation a changé une valeur en NULL » (dépassement de capacité
+   numérique ou perte de précision, en pratique). Marqueur absent et job créé après son apparition
+   : conversion. Marqueur présent, ou job créé avant (inconnu) : reconstruction.
+
+Restent reconstruits : la division et le modulo d'une valeur qui devient `NUMERIC` (la division
+entière tronque, celle d'un `NUMERIC` non), toute opération non classée, et un lecteur dont la
+forme du plan change avec le type (par exemple une jointure avec une colonne `BIGINT` qui ajoute
+un cast dans l'ancien plan et pas dans le nouveau).
+
+**Sortie du lecteur.** Si le lecteur sort la colonne élargie, sa propre sortie change de type. Il
+est converti seulement si aucun objet ne le lit (MV, vue simple, index, sink) ; sinon il est
+reconstruit, comme ses lecteurs (pas de conversion en cascade dans cette version).
+
+**Le marqueur.** Champ `EvalErrorRecord eval_error_record = 302` du nœud `Materialize` du job
+(`error_observed`). Il est créé à `false` à la création du job : un job créé par une version
+antérieure n'en a pas, ce qui se lit « inconnu ». Côté calcul, chaque acteur a un booléen atomique
+mis à vrai par le chemin qui transforme une erreur d'évaluation en NULL (`on_compute_error`) ; à
+chaque barrière l'acteur le relit et le remet à faux, et la réponse de barrière porte la liste des
+fragments concernés (`eval_error_fragment_ids = 1001`). Les fragments des barrières sans
+checkpoint sont gardés jusqu'à la réponse du checkpoint suivant. Le meta écrit le marqueur dans
+le catalogue **avant** le commit de l'époque : une erreur dont les effets sont visibles est
+toujours enregistrée, même après une panne. Le marqueur ne repasse jamais à `false`, et il est
+gardé à travers les modifications en place du job.
+
+**Garde.** Entre la planification et la barrière d'installation, une erreur peut encore survenir.
+Pour chaque job converti grâce au marqueur, le meta relit le marqueur juste avant le commit de
+l'époque qui précède la barrière d'installation (les états convertis sont ceux de cette époque) :
+s'il est passé à vrai, la barrière échoue, la reprise ramène la bascule en arrière, et l'`ALTER`
+échoue ; une nouvelle tentative reconstruira le lecteur.
+
+**Conversion des états.** À la barrière d'installation `B`, chaque fragment d'un job converti
+est reconstruit avec des acteurs alignés sur les anciens (mêmes nœuds de calcul, mêmes vnodes,
+nouveaux identifiants), dont les tables d'état portent les anciens types de leurs colonnes
+(`alter_in_place_conversion.old_column_types`, champ 1001 de `Table`). À son initialisation,
+chaque table d'état attend que l'époque `B.prev` soit committée, lit ses lignes dans l'ancien
+format, supprime les anciennes clés de ses vnodes et écrit les lignes élargies, clés
+mémo-comparables comprises, dans l'époque `B`. Si une colonne de la clé de distribution est
+élargie, la vnode d'une ligne change (le hachage d'un `INT` n'est pas celui d'un `BIGINT`) :
+chaque acteur lit alors toutes les vnodes et n'écrit que les lignes qui tombent dans les siennes.
+Les écritures de l'époque `B` sont committées avec le critère de reprise de la bascule : une panne
+avant le commit laisse les anciens états intacts et ramène en arrière, une panne après laisse les
+états convertis et va de l'avant. Le catalogue (types des colonnes, nœuds des fragments) change
+dans la transaction de fin de bascule, qui notifie aussi Hummock et le compacteur.
+
+**Filtres de Bloom.** Les filtres de Bloom d'une table sont calculés sur un préfixe de sa clé ;
+le préfixe d'une clé élargie n'a plus la même forme. Une table convertie dont une colonne du
+préfixe change de type perd son indication de préfixe (`read_prefix_len_hint = 0`) : ses lectures
+ne consultent plus les filtres de Bloom (lectures ponctuelles un peu plus coûteuses). L'extracteur
+de clé de filtre ne s'arrête plus sur une clé qu'il ne sait pas décoder.
+
+**Coût quand `alter_in_place` est désactivé.** Aucun changement de plan. Par acteur et par
+barrière, une lecture atomique ; une écriture atomique seulement quand une erreur d'évaluation se
+produit (déjà accompagnée d'un avertissement journalisé) ; une liste vide dans la réponse de
+barrière ; une écriture dans le catalogue seulement pour les jobs qui ont eu une erreur, une fois
+par checkpoint.
+
+**`EXPLAIN ALTER`.** Le bloc `Downstream:` dit pour chaque lecteur `converted in place, keeps its
+identifier and state: it reads "v" integer to bigint (<preuve>)`, avec la preuve statique ou la
+condition du marqueur, ou `rebuilt with a new identifier: it reads …, and cannot be converted in
+place: <raison>` (par exemple `floating-point types are always recomputed`, `an evaluation error
+was recorded for it (numeric out of range or precision loss)`, `it was created before evaluation
+errors were recorded`).
+
+**Limites.**
+
+- Flottants toujours reconstruits.
+- Lecteur dont la sortie s'élargit et qui a lui-même des lecteurs : reconstruit, avec ses lecteurs.
+- Division ou modulo vers `NUMERIC`, opérateur non classé, plan dont la forme change : reconstruit.
+- Tables d'état nettoyées par watermark ou TTL : reconstruit.
+- Colonne élargie dans la clé primaire ou la distribution de la MV remplacée : pas de rebranchement
+  (règle du rebranchement, section 8).
+- Jobs créés avant le marqueur : reconstruits tant que le seul argument est le marqueur.
+- Entre le commit de l'époque `B` et la notification du catalogue, une lecture batch d'une MV
+  convertie peut lire les nouvelles lignes avec l'ancien schéma (fenêtre courte, la notification
+  suit le commit). Elle peut alors rendre des valeurs fausses sans erreur : **à corriger avant la 1.1.0**.
 
 ## 9. Garanties et limites
 
@@ -1153,7 +1256,7 @@ rien modifier, variable activée ou non. Il n'existe pas pour `ALTER VIEW`.
 | `Fragments:` | Pour chaque fragment du nouveau plan : `kept as fragment N`, `recomputed`, ou `split … part recomputed, part kept`. `absorbs the diff` marque le consommateur de la coupe haute. |
 | `Recomputed zone:`, `Low cuts:`, `High cuts:`, `NoShuffle insertions:`, `Reused state tables:` | Le détail de la zone, des coupes et des tables gardées. |
 | `Warnings:` | Fonctions non déterministes dans la zone. |
-| `Replacement: "mv" gets a new identifier`, puis `Downstream:` | Seulement quand la sortie change (section 8). Pour chaque objet en aval : MV `rewired onto the new view, keeps its identifier`, `rebuilt with a new identifier` avec la raison (colonne lue supprimée ou de type changé, scan sans backfill réparti, arête `NoShuffle`, lecture d'une MV reconstruite, opérateur en aval qui n'absorbe pas le différentiel…), ou `untouched` ; vue simple liée à nouveau ou intouchée ; index reconstruit ou gardé. |
+| `Replacement: "mv" gets a new identifier`, puis `Downstream:` | Seulement quand la sortie change (section 8). Pour chaque objet en aval : MV `rewired onto the new view, keeps its identifier`, `rewired onto the new view and converted in place, keeps its identifier and state` avec la colonne élargie et la preuve (section 8.1), `rebuilt with a new identifier` avec la raison (colonne lue supprimée ou de type changé, scan sans backfill réparti, arête `NoShuffle`, lecture d'une MV reconstruite, opérateur en aval qui n'absorbe pas le différentiel…), ou `untouched` ; vue simple liée à nouveau ou intouchée ; index reconstruit ou gardé. |
 | `Replacement refused:` | Le refus que donnerait l'`ALTER`, trouvé de la même façon avant toute construction : lecteur refusé (sink, souscription, table, autre base, objet en création), MV reconstruite qui ne se planifie plus ou qui lirait d'autres relations dans cette session, vue simple qui ne se lie plus, index qui ne se planifie plus. |
 
 `EXPLAIN` ne fait pas l'essai à blanc : une modification `supported` peut encore être refusée
@@ -1611,7 +1714,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `cfda915f5d` (« Fork Validation » 51059660990, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `e8d840f0bc` (« Fork Validation » 51079206986, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -1625,7 +1728,7 @@ Dernière pointe validée : `cfda915f5d` (« Fork Validation » 51059660990, sec
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery`, puis `work/alter-view-in-place-madsim` | fait le 2026-12-15 ; tests de simulation (madsim) qui tuent le meta ou un nœud de calcul faits le 2026-12-17 | Issue forcée sur un état inattendu : testée seulement par les tests unitaires. |
 | Jalon 1 | `work/alter-view-in-place-milestone-one` | atteint le 2026-12-15 : essai à blanc avant l'ombre, ombre supprimée par le meta après tout échec, fragments reconstruits sous une coupe basse adoptés | Les restes des lots 1 et 4 ci-dessus. |
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks qui lisent la vue directement : décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
-| 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) ; `EXPLAIN ALTER` dit qui est rebranché ou reconstruit le 2026-12-19 (`work/alter-view-in-place-rewire-more`) | Scan `NoShuffle` ou sans backfill réparti (anciens jobs seulement) et type changé que le lecteur absorberait : reconstruits, décisions à prendre (14.3.3, « Lot 6 : suites du rebranchement »). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. |
+| 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) ; `EXPLAIN ALTER` dit qui est rebranché ou reconstruit le 2026-12-19 (`work/alter-view-in-place-rewire-more`) ; lecteurs d'une colonne élargie convertis en place le 2026-12-22 (`work/alter-view-in-place-widening`, section 8.1) | Scan `NoShuffle` ou sans backfill réparti (anciens jobs seulement) : reconstruit, décision à prendre ; type changé autrement qu'un élargissement sans perte converti en place : reconstruit (14.3.3, « Lot 6 : suites du rebranchement »). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
 | Plusieurs coupes hautes | `work/alter-view-in-place-multi-cut`, puis `work/alter-view-in-place-cuts-singleton` | fait le 2026-12-17 ; plusieurs coupes dans un même fragment reconstruit le 2026-12-22 (14.3.3) | Deux coupes sur la même paire de fragments, deux coupes l'une sous l'autre dans un fragment reconstruit : refusées. |
@@ -1781,6 +1884,7 @@ est poussée telle quelle.
 | 2026-12-22 | fusion d'OwlyWave 1.0.2 | `9b3885f109` | 51015194153, vert du premier coup | sans objet |
 | 2026-12-22 | fusion d'OwlyWave 1.0.2 et réglages des jobs repris, ensemble | `d86b34e14e` | 51030364523, vert du premier coup | sans objet |
 | 2026-12-22 | plusieurs coupes hautes dans un même fragment reconstruit, ombre d'une vue singleton | `cfda915f5d` | 51059660990, vert du premier coup | sans objet |
+| 2026-12-22 | lecteurs d'une colonne élargie convertis en place | `e8d840f0bc` (fusionné dans la branche sans autre changement que la doc) | 51079206986, vert ; premier essai 51042084193 rouge sur `settings.slt`, corrigé | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
@@ -3565,7 +3669,8 @@ Ce qui reste pour le lot 6 :
 - **Consommateurs encore reconstruits** alors qu'ils pourraient être rebranchés : scan
   `NoShuffle` ou sans backfill réparti (anciens jobs), ~~lecture à travers une vue simple~~
   (rebranchée depuis le 2026-12-22), type
-  changé que le consommateur absorberait (pas de conversion dans la réconciliation). L'option
+  changé que le consommateur absorberait (élargissement sans perte : fait le 2026-12-22, section
+  8.1). L'option
   d'une arête `NoShuffle` remplacée par une arête hash n'a pas été retenue.
 - **Nombre de vnodes différent** entre `A` et `A'` : vu seulement par le meta (refus après la
   construction des ombres), le catalogue planifié du frontend ne le connaît pas.
@@ -3640,7 +3745,9 @@ Ce qui demande une décision (rien n'est implémenté) :
   3. **Garder la reconstruction** (aujourd'hui), désormais visible dans `EXPLAIN ALTER` (raison
      `its scan of "a" is a … scan, without shuffled backfill`). Option recommandée, puisque seuls
      d'anciens jobs sont concernés.
-- **Type changé que le lecteur absorberait.** Le plan du lecteur est typé sur l'ancien type :
+- **Type changé que le lecteur absorberait.** *Décidé le 2026-12-21 pour les élargissements sans
+  perte : conversion des états en place quand aucune valeur n'a pu déborder, reconstruction
+  sinon (section 8.1, et le bloc « colonne élargie » plus bas).* Le plan du lecteur est typé sur l'ancien type :
   ses expressions et ses tables d'état (clés mémo-comparables comprises) en dépendent. Aucune
   conversion à l'entrée ne donne en général le résultat d'un lecteur recréé :
   `INT → BIGINT` demande de rétrécir les valeurs de `A'` vers `INT` (erreur ou NULL au-delà) ;
@@ -3657,6 +3764,76 @@ Ce qui demande une décision (rien n'est implémenté) :
      conversion près** (par exemple `x::numeric` lu en `INT` puis en `BIGINT`) : sûr, mais demande
      de comparer les plans à un nœud sans état près et de remplacer ce nœud dans le fragment du
      lecteur. Cas étroit, coût élevé.
+
+##### Lot 6 : lecteurs d'une colonne élargie convertis en place (2026-12-22)
+
+Branche de travail `work/alter-view-in-place-widening` ;
+[widening.rs (common)](../../src/common/src/util/widening.rs),
+[widening.rs (alter_plan_diff)](../../src/common/src/util/alter_plan_diff/widening.rs),
+[rewire.rs](../../src/common/src/util/alter_plan_diff/rewire.rs),
+[state_table.rs](../../src/stream/src/common/table/state_table.rs),
+[actor.rs](../../src/stream/src/executor/actor.rs),
+[eval_error_record.rs](../../src/meta/src/controller/eval_error_record.rs),
+[alter_output_signature.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_output_signature.rs),
+[alter_output_signature.rs (catalogue)](../../src/meta/src/controller/alter_output_signature.rs),
+[state.rs (barrières)](../../src/meta/src/barrier/checkpoint/state.rs),
+[alter_mv_output_signature.rs (frontend)](../../src/frontend/src/handler/alter_mv_output_signature.rs).
+Tests : [widening.slt](../../e2e_test/streaming/alter_in_place/widening.slt).
+
+- **Choix retenu** : section 8.1 (décision du 2026-12-21, preuve statique et marqueur persistant,
+  flottants toujours recalculés, `NUMERIC` traité comme un entier plus large).
+- **Identifiants de colonne.** `align_column_ids` garde maintenant l'identifiant d'une colonne de
+  même nom quand les deux types sont numériques : le rebranchement voit le changement de type au
+  lieu d'une colonne supprimée, et `rewire_widening` dit quelles colonnes s'élargissent. Un
+  élargissement d'une colonne de la clé primaire ou de distribution de la MV remplacée empêche
+  toujours le rebranchement.
+- **Réconciliation.** Le fragment de réconciliation lit l'ancienne MV dans l'ancien type et
+  élargit ses lignes avant de les comparer à celles de la nouvelle (`widen_old_copy = 4` du nœud
+  `Reconcile`) : le différentiel est calculé dans le type large.
+- **Protobuf (ajouts seulement).** `MaterializeNode.eval_error_record = 302`,
+  `ReconcileNode.widen_old_copy = 4`, `AlterInPlaceReplacementIntent.conversions = 3`,
+  `Table.alter_in_place_conversion = 1001`, `BarrierCompleteResponse.eval_error_fragment_ids =
+  1001`, `AlterMaterializedViewInPlace.converted_jobs = 1002`.
+- **Meta.** Sous le verrou de replanification, le meta refait la vérification sur les nœuds en
+  place (`check_conversion`), relit le marqueur, construit pour chaque fragment du job converti un
+  nœud d'installation (tables avec les anciens types, `Merge` qui lit le fragment de
+  réconciliation) et un nœud final, et les écrit dans l'intention, pour que la reprise rejoue la
+  même transaction de catalogue. Un job converti dont la sortie s'élargit et qui est lu hors du
+  remplacement fait refuser l'opération.
+- **Tests.** Unitaires : `widening.rs` (élargissements exacts, conversion d'une valeur),
+  `alter_plan_diff::widening` (clé de groupe prouvée statiquement ; addition soumise au
+  marqueur ; refus : flottant, division vers `NUMERIC`, plan dont la forme change ; nœud
+  d'installation qui porte les anciens types), `test_rewire_widening`,
+  `test_eval_error_state_of_record` (meta), `test_eval_error_reported_once_per_barrier` (acteur),
+  `test_state_table_converts_widened_rows` (deux acteurs se partagent les vnodes, clé `INT →
+  BIGINT` dans la distribution, valeur `SMALLINT → NUMERIC`, lecture ponctuelle après conversion).
+  SLT [widening.slt](../../e2e_test/streaming/alter_in_place/widening.slt) : `wd_a` lue par une
+  agrégation groupée sur `v`, `min`/`max`, une auto-jointure sur `v`, un filtre, une addition,
+  une division (convertis), une jointure avec une table de dimension `BIGINT` (forme du plan
+  changée), une multiplication qui a déjà débordé (marqueur présent) et un lecteur dont la sortie
+  s'élargit et qui est lu par une autre MV (reconstruits) ; identifiants vérifiés, types des
+  colonnes, et égalité, multiplicités comprises, avec des MV créées de zéro, après la bascule et
+  après écritures ; puis `BIGINT → NUMERIC` (groupe et `min`/`max` convertis, division
+  reconstruite) ; puis `EXPLAIN ALTER` vers `DOUBLE PRECISION` (raison des flottants).
+  [replacement_rewire.slt](../../e2e_test/streaming/alter_in_place/replacement_rewire.slt) :
+  `rr_c`, qui ne fait que transmettre `mx`, est maintenant converti au lieu d'être reconstruit.
+  [settings.slt](../../e2e_test/streaming/alter_in_place/settings.slt) : `sa` devient `VARCHAR`
+  au lieu de `NUMERIC`, pour que `st_rb`, qui ne fait que le transmettre, reste un lecteur
+  reconstruit dont on vérifie les réglages.
+  Simulation des pannes
+  ([alter_in_place_replacement.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place_replacement.rs)) :
+  `mc` lit `mx + 1` et est converti grâce au marqueur quand `mx` devient `BIGINT` ; panne du meta
+  ou d'un nœud de calcul avant l'installation, entre les barrières, avant et après le commit du
+  catalogue.
+- **Résultats locaux (2026-12-22, build debug, un nœud).** Tests unitaires : 61 `alter_plan_diff`
+  et `widening` (common), 30 `alter_` (frontend), 15 `alter_` et `eval_error` (meta),
+  `test_state_table_converts_widened_rows`, `reconcile` et `eval_error` (stream). Planificateur :
+  `alter_in_place` vert, trois cas nouveaux. `widening.slt` 85 s, `replacement_rewire.slt` 77 s,
+  `replacement_downstream.slt` 159 s, `views.slt` 132 s, `settings.slt` 33 s, tous verts. Simulation des pannes
+  (`recovery::alter_`, graine 1) : 63 tests verts, dont les 8 de la conversion.
+- **Validation.** « Fork Validation » 51079206986 sur `e8d840f0bc` (fusionnée avec
+  `fork/alter-view-in-place` à `cfda915f5d`) : tous les travaux verts, tests de simulation des
+  pannes compris (graines 1 à 3).
 
 ##### Tests de simulation des pannes : `ALTER VIEW`, coupes multiples et remplacements (2026-12-18)
 

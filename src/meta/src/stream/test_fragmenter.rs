@@ -360,6 +360,7 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
             staging_table: None,
             alter_in_place_switch_intent: None,
             alter_in_place_replacement_intent: None,
+            eval_error_record: None,
             refresh_progress_table: None,
             cleaned_by_ttl_watermark: false,
         }))),

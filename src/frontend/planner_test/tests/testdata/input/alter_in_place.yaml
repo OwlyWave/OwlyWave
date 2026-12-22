@@ -202,3 +202,47 @@
     explain alter materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
   expected_outputs:
     - explain_output
+- name: the output of the view changes, readers of a widened column converted in place or rebuilt
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select mx, count(*) as c from a group by mx;
+    create materialized view c as select k, mx + 1 as m1 from a;
+    create materialized view d as select k, mx from a;
+    create materialized view e as select k, mx from d;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::bigint as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a widened column becomes NUMERIC
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, mx from a where mx > 3;
+    create materialized view c as select k, mx / 7 as q from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::numeric as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a floating-point column is always recomputed
+  sql: |
+    create table t (k int, a int, x real);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, mx from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::double precision as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a widened column read through SELECT * views
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create view v1 as select * from a;
+    create view v2 as select v.* from v1 v;
+    create materialized view b as select k, mx from v2;
+    create materialized view c as select * from v2;
+    create materialized view d as select * from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::bigint as mx from t group by k;
+  expected_outputs:
+    - explain_output

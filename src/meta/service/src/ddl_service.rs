@@ -937,6 +937,7 @@ impl DdlService for DdlServiceImpl {
                 drop_shadow: alter_in_place.drop_shadow,
                 bound_catalog: alter_in_place.bound_catalog,
                 rewired_jobs: alter_in_place.rewired_jobs,
+                converted_jobs: alter_in_place.converted_jobs,
                 views: alter_in_place.views,
             },
             replace_job => {
