@@ -3942,6 +3942,9 @@ Branche de travail `work/alter-view-in-place-cuts-singleton`. Code :
   `shadow.slt` 55 s, `switch_recovery.slt` 119 s, tous verts. Le chemin de reprise ne change
   pas (même intention, même décision) : les tests de simulation des pannes ne sont pas rejoués
   en local, « Fork Validation » les exécute.
+- **Validation.** « Fork Validation » 51040519278 sur `ff74c2f5b2` : verte (tests unitaires,
+  SLT streaming et batch, tests de simulation des pannes graines 1 à 3, époque géante, mise à
+  jour en place, connecteurs).
 
 ### 14.4 Lot 0 : ce qui est en place
 
