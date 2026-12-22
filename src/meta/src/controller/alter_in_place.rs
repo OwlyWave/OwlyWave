@@ -59,7 +59,9 @@ use crate::controller::ObjectModel;
 use crate::controller::alter_in_place_settings::{
     job_backfill_rate_limit_in_txn, set_job_backfill_rate_limit_in_txn,
 };
-use crate::controller::alter_view_in_place::{ViewUpdateNotification, apply_view_update_in_txn};
+use crate::controller::alter_view_in_place::{
+    ViewUpdateNotification, apply_view_update_in_txn, load_altered_job,
+};
 use crate::controller::catalog::CatalogController;
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::{
@@ -302,7 +304,7 @@ pub fn force_rollback_from_env() -> bool {
 /// Hummock.
 #[derive(Debug, Clone, Default)]
 pub struct AlterInPlaceSwitchEpochs {
-    /// The table of the view.
+    /// The table of the view. For a sink, which has none, one of the tables it adopts.
     pub view: Option<u64>,
     /// The staging table of the shadow (that of the first high cut: the table of the shadow
     /// job).
@@ -978,7 +980,7 @@ impl CatalogController {
             }
             updated_user_ids.extend(a.updated_user_ids.iter().copied());
             updated_tables.extend(a.adopted_table_ids.iter().copied());
-            updated_tables.push(a.view_job_id.as_mv_table_id());
+            updated_objects.push(load_altered_job(&txn, a.view_job_id).await?);
             dependencies.extend(
                 list_object_dependencies_by_object_id(&txn, a.view_job_id.as_object_id()).await?,
             );
@@ -1433,10 +1435,11 @@ impl CatalogController {
         hummock_manager: &HummockManager,
         switch: &AlterInPlaceSwitchInProgress,
     ) -> MetaResult<AlterInPlaceSwitchEpochs> {
-        let view_table = switch.view_job_id.as_mv_table_id();
+        let mut view_table = switch.view_job_id.as_mv_table_id();
         let staging_table = switch.shadow_job_id.as_mv_table_id();
         let (old_shape, adopted, other_stagings) = {
             let inner = self.inner.read().await;
+            let is_sink = is_sink_job(&inner.db, switch.view_job_id).await?;
             let mut old_shape: Vec<TableId> = Table::find()
                 .select_only()
                 .column(table::Column::TableId)
@@ -1444,7 +1447,9 @@ impl CatalogController {
                 .into_tuple()
                 .all(&inner.db)
                 .await?;
-            old_shape.push(view_table);
+            if !is_sink {
+                old_shape.push(view_table);
+            }
             old_shape.sort_unstable();
             old_shape.dedup();
             let intent =
@@ -1458,6 +1463,17 @@ impl CatalogController {
                 .flat_map(|intent| intent.adopted_table_ids.iter().copied())
                 .map(TableId::from)
                 .collect();
+            // A sink has no table. The tables that it adopts are committed by every checkpoint,
+            // before the switch-over with the staging table and afterwards with the sink: they
+            // tell as well whether the switch epoch is committed.
+            if is_sink {
+                view_table = adopted.iter().copied().min().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the switch-over of the sink {} adopts no state table",
+                        switch.view_job_id
+                    )
+                })?;
+            }
             // The staging tables of the other high cuts: the state tables of their staging
             // fragments.
             let extra_staging_fragments: Vec<FragmentId> = intent
@@ -1625,6 +1641,11 @@ async fn cross_db_readers_by_table<C: ConnectionTrait>(
     Ok(readers)
 }
 
+/// Whether the job `job_id` is a sink: it has no table of its own.
+async fn is_sink_job<C: ConnectionTrait>(db: &C, job_id: JobId) -> MetaResult<bool> {
+    Ok(Sink::find_by_id(job_id.as_sink_id()).count(db).await? > 0)
+}
+
 /// Sets the definition and the dependencies of the view `view_job_id`. `excluded` (the shadow
 /// job, about to be dropped) is never recorded as a dependency.
 async fn update_definition_in_txn(
@@ -1635,13 +1656,16 @@ async fn update_definition_in_txn(
     excluded: ObjectId,
 ) -> MetaResult<()> {
     let view_oid = view_job_id.as_object_id();
-    Table::update(table::ActiveModel {
-        table_id: Set(view_job_id.as_mv_table_id()),
-        definition: Set(definition),
-        ..Default::default()
-    })
-    .exec(txn)
-    .await?;
+    // A sink that reads an altered simple view keeps its definition, which names the view.
+    if !is_sink_job(txn, view_job_id).await? {
+        Table::update(table::ActiveModel {
+            table_id: Set(view_job_id.as_mv_table_id()),
+            definition: Set(definition),
+            ..Default::default()
+        })
+        .exec(txn)
+        .await?;
+    }
     ObjectDependency::delete_many()
         .filter(object_dependency::Column::UsedBy.eq(view_oid))
         .exec(txn)
@@ -1712,20 +1736,8 @@ impl CatalogController {
         view_job_id: JobId,
     ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.read().await;
-        let (table, obj) = Table::find_by_id(view_job_id.as_mv_table_id())
-            .find_also_related(Object)
-            .one(&inner.db)
-            .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found("table", view_job_id))?;
-        let job = streaming_job::Entity::find_by_id(table.job_id())
-            .one(&inner.db)
-            .await?;
+        let object = load_altered_job(&inner.db, view_job_id).await?;
         drop(inner);
-        let object = PbObject {
-            object_info: Some(PbObjectInfo::Table(
-                ObjectModel(table, obj.unwrap(), job).into(),
-            )),
-        };
         Ok(self
             .notify_frontend(
                 NotificationOperation::Update,
