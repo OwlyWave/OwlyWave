@@ -525,3 +525,98 @@
     Downstream:
       materialized view "b": rewired onto the new view, keeps its identifier
       materialized view "c": rewired onto the new view, keeps its identifier
+- name: the output of the view changes, SELECT * views refreshed, their readers rewired, rebuilt and untouched
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa from t group by k;
+    create view v1 as select * from a;
+    create view v2 as select v.* from v1 v;
+    create view v3 as select k from v1;
+    create materialized view b as select * from v2;
+    create materialized view c as select k, sa from v2;
+    create materialized view d as select k from c;
+    create materialized view e as select * from a;
+    create materialized view f as select count(*) as n from (select distinct * from v2) s;
+    create view v4 as select * from b;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x) as mx from t group by k;
+  explain_output: |
+    In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
+    Refused because:
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
+    Fragments:
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
+    Recomputed zone:
+      StreamScan@f1: operator changed
+      HashAgg@f0/0/0: operator changed
+      Project@f0/0: operator changed
+      Materialize@f0: operator changed
+    Low cuts:
+      StreamScan@f1 backfills table 4
+    Replacement: "a" gets a new identifier
+    Downstream:
+      materialized view "b": rebuilt with a new identifier: its own columns change, as it reads all the columns (SELECT *)
+      materialized view "c": rewired onto the new view, keeps its identifier
+      materialized view "d": untouched: it reads only rewired materialized views
+      materialized view "e": rebuilt with a new identifier: its own columns change, as it reads all the columns (SELECT *)
+      materialized view "f": rewired onto the new view, keeps its identifier
+      view "v1": bound again on the new materialized views, its columns become (k integer, sa bigint, mx integer)
+      view "v2": bound again on the new materialized views, its columns become (k integer, sa bigint, mx integer)
+      view "v3": bound again on the new materialized views
+      view "v4": bound again on the new materialized views, its columns become (k integer, sa bigint, mx integer)
+- name: the output of the view changes, a SELECT * EXCEPT view names a dropped column
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create view v as select * except (mx) from a;
+    explain alter materialized view a as select k, sum(a) as sa from t group by k;
+  explain_output: |
+    In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
+    Refused because:
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
+    Fragments:
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
+    Recomputed zone:
+      StreamScan@f1: operator changed
+      HashAgg@f0/0/0: operator changed
+      Project@f0/0: operator changed
+      Materialize@f0: operator changed
+    Low cuts:
+      StreamScan@f1 backfills table 4
+    Replacement: "a" gets a new identifier
+    Downstream:
+      view "v": bound again on the new materialized views
+    Replacement refused:
+      Not supported: changing the output signature of a materialized view that a simple view reads
+      HINT: the view "v" reads "a" and would no longer have the same columns with the new definition: Failed to bind expression: mx: Item not found: Invalid column: mx. Alter or drop the view first.
+- name: the output of the view changes, a view created with a list of column names cannot follow
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa from t group by k;
+    create view v (c1, c2) as select * from a;
+    explain alter materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+  explain_output: |
+    In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
+    Refused because:
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
+    Fragments:
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
+    Recomputed zone:
+      StreamScan@f1: operator changed
+      HashAgg@f0/0/0: operator changed
+      Project@f0/0: operator changed
+      Materialize@f0: operator changed
+    Low cuts:
+      StreamScan@f1 backfills table 4
+    Replacement: "a" gets a new identifier
+    Downstream:
+      view "v": bound again on the new materialized views, its columns become (k integer, sa bigint, mx integer)

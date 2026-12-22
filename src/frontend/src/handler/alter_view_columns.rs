@@ -166,7 +166,7 @@ pub(super) fn refreshed_view(
             .map_err(|e| e.to_string())?
             .0
     };
-    if new == in_place && itertools::equal(types(&new), types(&view.columns)) {
+    if same_columns(&new, &in_place) && itertools::equal(types(&new), types(&view.columns)) {
         return Ok(None);
     }
     let change = format!(
@@ -177,7 +177,7 @@ pub(super) fn refreshed_view(
     if !select_list_has_star(&query.body) {
         return Err(change);
     }
-    if in_place != view.columns {
+    if !same_columns(&in_place, &view.columns) {
         return Err(format!(
             "{change}, and it was created with a list of column names, which only fits the columns \
              in place"
@@ -187,6 +187,15 @@ pub(super) fn refreshed_view(
         columns: new,
         ..view.clone()
     }))
+}
+
+/// Whether two lists of columns have the same names and types (the equality of [`Field`] ignores
+/// the names).
+pub(super) fn same_columns(a: &[Field], b: &[Field]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip_eq(b)
+            .all(|(a, b)| a.name == b.name && a.data_type == b.data_type)
 }
 
 fn types(fields: &[Field]) -> impl Iterator<Item = &risingwave_common::types::DataType> {
@@ -372,6 +381,25 @@ mod tests {
         ] {
             assert!(!has_star(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn test_same_columns() {
+        use risingwave_common::types::DataType;
+        let columns = |names: [&str; 2]| names.map(|n| Field::new(n, DataType::Int32)).to_vec();
+        assert!(same_columns(&columns(["a", "b"]), &columns(["a", "b"])));
+        assert!(!same_columns(&columns(["a", "b"]), &columns(["a", "c"])));
+        assert!(!same_columns(
+            &columns(["a", "b"]),
+            &columns(["a", "b"])[..1]
+        ));
+        assert!(!same_columns(
+            &columns(["a", "b"]),
+            &[
+                Field::new("a", DataType::Int32),
+                Field::new("b", DataType::Int64)
+            ]
+        ));
     }
 
     /// A scan of the table 7 that reads the columns `ids`, under a projection.

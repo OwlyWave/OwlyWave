@@ -50,7 +50,8 @@ use super::alter_mv_in_place::{
     gen_alter_in_place_plan, not_supported, shadow_name,
 };
 use super::alter_view_columns::{
-    CatalogOverrideGuard, CatalogOverrides, describe_columns, refreshed_view, view_columns_change,
+    CatalogOverrideGuard, CatalogOverrides, describe_columns, refreshed_view, same_columns,
+    view_columns_change,
 };
 use super::create_view::plan_view_query;
 use super::util::{
@@ -234,7 +235,7 @@ pub async fn handle_alter_view_in_place(
         tables: HashMap::new(),
         views: HashMap::from([(view.id, ViewCatalog::from(&new_view))]),
     };
-    let columns_change = view.columns != fields;
+    let columns_change = !same_columns(&view.columns, &fields);
     let mut dependent_changes = vec![];
     if columns_change {
         let reads: HashMap<ObjectId, HashSet<ObjectId>> = references

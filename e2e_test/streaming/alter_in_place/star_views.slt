@@ -41,7 +41,7 @@ statement ok
 create materialized view sv_m3 as select count(*) as c, sum(sa) as s from sv_m2;
 
 statement ok
-create materialized view sv_m4 as select count(*) as c from (select distinct * from sv_v3) d;
+create materialized view sv_m4 as select count(*) as c from (select distinct * except (k) from sv_v3) d;
 
 statement ok
 create materialized view sv_m5 as select * from sv_v4;
@@ -72,7 +72,7 @@ set alter_in_place = true;
 
 ######## A column added in the middle. The SELECT * views get it, through the nested view and through
 ######## the rebuilt sv_m1. sv_m2 and sv_m5 read other columns: rewired through the views, they keep their
-######## identifier, and sv_m3 is not touched. sv_m4 counts distinct rows of all the columns: same output,
+######## identifier, and sv_m3 is not touched. sv_m4 counts distinct values of all the columns but k: same output,
 ######## other plan, rebuilt.
 
 statement ok
@@ -157,7 +157,7 @@ statement ok
 create materialized view svf_m3 as select count(*) as c, sum(sa) as s from svf_m2;
 
 statement ok
-create materialized view svf_m4 as select count(*) as c from (select distinct * from svf_v3) d;
+create materialized view svf_m4 as select count(*) as c from (select distinct * except (k) from svf_v3) d;
 
 statement ok
 create materialized view svf_m5 as select * from svf_v4;
@@ -401,7 +401,7 @@ statement ok
 create materialized view svf_m3 as select count(*) as c, sum(sa) as s from svf_m2;
 
 statement ok
-create materialized view svf_m4 as select count(*) as c from (select distinct * from svf_v3) d;
+create materialized view svf_m4 as select count(*) as c from (select distinct * except (k) from svf_v3) d;
 
 statement ok
 create materialized view svf_m5 as select * from svf_v4;
@@ -1510,6 +1510,28 @@ query TT
 show create view sw_v2;
 ----
 public.sw_v2 CREATE VIEW sw_v2 AS SELECT * FROM sw_v
+
+# A column renamed, with the same type. The names of the columns are visible: sw_m3 would change.
+
+statement ok
+create materialized view sw_m3 as select * from sw_v2;
+
+statement error (?s)materialized view "sw_m3" cannot be altered in place
+alter view sw_v as select k, b as b2, a from sv_t;
+
+statement ok
+drop materialized view sw_m3;
+
+statement ok
+alter view sw_v as select k, b as b2, a from sv_t;
+
+query TTTT
+describe sw_v3;
+----
+k integer false NULL
+b2 integer false NULL
+a integer false NULL
+d integer false NULL
 
 # The plan of sw_m changes as well as the columns: switched in the same commit.
 

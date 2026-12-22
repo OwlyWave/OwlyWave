@@ -180,6 +180,7 @@
     create materialized view d as select k from c;
     create materialized view e as select * from a;
     create materialized view f as select count(*) as n from (select distinct * from v2) s;
+    create materialized view g as select count(*) as n from (select distinct * except (k) from v2) s;
     create view v4 as select * from b;
     explain alter materialized view a as
       select k, sum(a) as sa, max(x) as mx from t group by k;

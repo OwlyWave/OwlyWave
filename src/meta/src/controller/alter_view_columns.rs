@@ -44,10 +44,11 @@ fn view_of(change: &PbAlterInPlaceViewColumns) -> MetaResult<&risingwave_pb::cat
 /// Whether two lists of stored columns have the same names and types.
 pub fn same_view_columns(left: &[PbField], right: &[PbField]) -> bool {
     left.len() == right.len()
+        // The equality of `Field` ignores the names.
         && left
             .iter()
-            .map(Field::from)
-            .eq(right.iter().map(Field::from))
+            .map(|f| (&f.name, Field::from(f).data_type))
+            .eq(right.iter().map(|f| (&f.name, Field::from(f).data_type)))
 }
 
 /// Refuses an alteration that changes the columns of simple views (`changes`) if one of them is
@@ -144,5 +145,33 @@ impl CatalogController {
         }
         let inner = self.inner.read().await;
         check_view_columns_as_planned(&inner.db, changes).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::types::DataType;
+
+    use super::*;
+
+    #[test]
+    fn test_same_view_columns() {
+        let columns = |names: &[&str], data_type: DataType| {
+            names
+                .iter()
+                .map(|name| Field::new(*name, data_type.clone()).to_prost())
+                .collect::<Vec<_>>()
+        };
+        let ab = columns(&["a", "b"], DataType::Int32);
+        assert!(same_view_columns(&ab, &ab.clone()));
+        assert!(!same_view_columns(
+            &ab,
+            &columns(&["a", "c"], DataType::Int32)
+        ));
+        assert!(!same_view_columns(
+            &ab,
+            &columns(&["a", "b"], DataType::Int64)
+        ));
+        assert!(!same_view_columns(&ab, &columns(&["a"], DataType::Int32)));
     }
 }
