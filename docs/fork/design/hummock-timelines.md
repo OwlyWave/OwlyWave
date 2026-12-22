@@ -48,9 +48,13 @@
      ancêtre arrêté peut être réduit à ce que ses descendants lisent ;
   4. le **rapatriement devient optionnel** (équivalent de `detach_ancestor` de Neon), réservé aux
      chaînes trop longues ou à la suppression complète d'un ancêtre.
-- Un espace de noms partagé avec un nettoyage de « famille » (alternative 3) et un service de
-  stockage partagé façon pageserver (alternative 4) sont évalués et écartés pour l'instant : trop
-  de Hummock à réécrire pour un gain marginal.
+- Un espace de noms partagé avec un nettoyage de « famille » (alternative 3) est écarté.
+- **Décision (22/12/2026) : le principe d'un service de stockage partagé façon pageserver
+  (alternative 4) est retenu pour une version ultérieure, 1.2 ou 1.3.** Les étapes ci-dessous
+  restent la voie la plus courte ; leur place par rapport à l'alternative 4 (étape intermédiaire ou
+  remplacée par elle) est à décider (Q11).
+- **Dans 1.1.0** : la sauvegarde dont dépend un clone ne peut plus être supprimée chez le parent
+  (première forme des points de branche protégés).
 - Effort estimé de la recommandation : **3 à 4 semaines** pour l'étape 1 (chaîne + points de
   branche), **3 à 4 semaines** de plus pour le registre de références, hors mesures.
 
@@ -393,7 +397,9 @@ font plus que calculer et écrire des SST, puis valider des versions auprès du 
 - Coût : le gestionnaire Hummock vit dans le nœud méta de chaque cluster, mêlé aux barrières, au
   catalogue et aux groupes de compaction ; l'en sortir revient à réécrire la moitié de Hummock.
   Effort **> 6 mois**, divergence amont **maximale**, nouveau point de défaillance unique.
-- Conclusion : écarté. À reconsidérer seulement si l'amont évolue vers un stockage multi-cluster.
+- Conclusion de l'analyse : le plus coûteux. **Décision de l'utilisateur (22/12/2026) : principe
+  retenu pour OwlyWave 1.2 ou 1.3**, comme cible à long terme. Sa conception détaillée (périmètre du
+  service, protocole de lecture, cache, haute disponibilité, effort) reste à faire.
 
 ### Variante écartée : la copie native du stockage
 
@@ -614,6 +620,7 @@ Le plan de contrôle est le seul à voir **l'arbre entier**. Ce qui suit reste g
 | Q8 | Neon : l'enfant crée-t-il des couches image recopiant l'ancêtre (même érosion) ? Comment `detach_ancestor` traite-t-il les frères ? | Lecture du code de Neon (pageserver), pour aligner le vocabulaire et les garanties |
 | Q9 | La politique de compaction « ménageant le partage » dégrade-t-elle les lectures du descendant (plus de niveaux, plus de pierres tombales) ? | Mesure après Q1, seulement si l'érosion est rapide |
 | Q10 | Profondeur maximale raisonnable et coût d'un client de stockage par maillon | Banc |
+| Q11 | Avec l'alternative 4 retenue pour 1.2 ou 1.3, faut-il encore construire les étapes 1 et 2 (chaîne d'ancêtres, registre de références) comme étape intermédiaire, ou aller directement au service partagé ? | Décision de l'utilisateur après la conception détaillée de l'alternative 4 |
 
 ---
 
