@@ -1453,6 +1453,7 @@ mod tests {
         let intent = ReplacementIntent {
             replacements: vec![(ObjectId::from(1), ObjectId::from(2))],
             rewires: vec![],
+            conversions: vec![],
             views: vec![PbAlterInPlaceViewColumns {
                 view: Some(risingwave_pb::catalog::PbView {
                     id: 3.into(),

@@ -4179,6 +4179,9 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
 - Rien n'est demandé pour les MV **rebranchées** ou **intouchées** : leur contenu, leur définition
   et leur identifiant ne changent pas. `ALTER VIEW` demandait déjà le droit de modifier chaque MV
   lectrice, qu'il change en place : inchangé.
+- Même règle pour une MV **convertie en place** (section 8.1) : elle n'est pas reconstruite, aucun
+  droit sur elle n'est demandé, bien que le type de sa sortie puisse s'élargir. À confirmer si l'on
+  veut l'exiger aussi dans ce cas.
 - Chaque MV reconstruite garde son propriétaire.
 
 **Colonnes des vues `SELECT *`.**
@@ -4197,6 +4200,10 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
   …)` aurait gardé un résultat faux. Quand la définition ne se planifie pas dans la session, même
   sans la modification, la comparaison est impossible : un lecteur direct reste rebranché, un
   lecteur à travers une vue simple est reconstruit.
+- **Colonne élargie** (section 8.1). Un lecteur qui la lit à travers une vue `SELECT *` est converti
+  en place comme un lecteur direct : son plan est fait sur les colonnes mises à jour de la vue. À
+  travers une vue qui nomme la colonne, l'opération est refusée, puisque le type de la colonne de
+  la vue changerait.
 - **Catalogue (meta).** Les vues voyagent avec le remplacement ou la bascule
   (`AlterInPlaceViewColumns` : vue, colonnes d'avant, dépendances) et sont dans l'intention
   persistée. Elles sont vérifiées avant l'essai à blanc et avant le commit : une vue supprimée,
@@ -4254,13 +4261,14 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
   (acteurs inchangés), acceptation avec le bon chemin, requête de la vue libre de lire ailleurs.
 - `views.slt` adapté : ajouter une colonne à une vue lue est désormais accepté.
 - Simulation des pannes : sept tests de plus (cinq de remplacement, deux d'`ALTER VIEW`), qui
-  comparent les colonnes stockées des vues à l'issue de la panne. Minimum attendu porté à 66.
-- **Résultats locaux (2026-12-22, build debug, un nœud).** 206 tests du planificateur verts.
-  `search_path.slt` 22 s, `star_views.slt` 201 s, `ownership.slt` 40 s, `replacement_rewire.slt`
-  78 s, `replacement_downstream.slt` 85 s, `switch.slt` 118 s, `output_signature.slt` 54 s,
-  `views.slt` 112 s, `views_more.slt` 130 s, tous verts. Simulation des pannes, graine 1 : 66 sur 66.
-  Arrêt et redémarrage complets d'un cluster : colonnes, définitions et contenu des vues inchangés
-  (`DESCRIBE`, `information_schema`, `SHOW CREATE VIEW`).
+  comparent les colonnes stockées des vues à l'issue de la panne. Minimum attendu porté à 70 avec ceux des lecteurs convertis.
+- **Résultats locaux (2026-12-22, build debug, un nœud)**, sur la fusion avec les lecteurs convertis
+  en place. 206 tests du planificateur verts. `ownership.slt` 51 s, `star_views.slt` 215 s,
+  `search_path.slt` 15 s, `widening.slt` 82 s, `replacement_rewire.slt` 76 s,
+  `replacement_downstream.slt` 85 s, `views.slt` 112 s, `views_more.slt` 132 s, tous verts.
+  Simulation des pannes, graine 1 : 70 sur 70. Avant cette fusion : `switch.slt` et
+  `output_signature.slt` verts ; arrêt et redémarrage complets d'un cluster : colonnes, définitions
+  et contenu des vues inchangés (`DESCRIBE`, `information_schema`, `SHOW CREATE VIEW`).
 
 **Défauts trouvés par ces tests.**
 
