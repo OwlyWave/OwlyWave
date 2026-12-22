@@ -1309,6 +1309,8 @@ async fn create_shadow_view(
                 // Refused if what its planning bound changed since (a view altered in place, a
                 // relation replaced).
                 Some(bound_catalog),
+                // It takes the settings of the view it replaces.
+                Some(original.id.as_job_id()),
             ),
             session,
             "ALTER MATERIALIZED VIEW (replacement, new view)",
@@ -1394,6 +1396,8 @@ async fn build_and_replace(
                         graph,
                         streaming_job_resource_type::ResourceType::Regular(true),
                         false,
+                        // It takes the settings of the index it replaces.
+                        Some(index.id.as_job_id()),
                     ),
                     session,
                     "ALTER MATERIALIZED VIEW (replacement, index)",

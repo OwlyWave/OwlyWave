@@ -277,9 +277,13 @@ for_all_wrapped_id_fields! (
             schema_id: SchemaId,
             owner_id: UserId,
         }
+        CreateIndexRequest {
+            settings_of_job_id: JobId,
+        }
         CreateMaterializedViewRequest {
             dependencies: ObjectId,
             owner_id: UserId,
+            settings_of_job_id: JobId,
         }
         CreateSecretRequest {
             database_id: DatabaseId,

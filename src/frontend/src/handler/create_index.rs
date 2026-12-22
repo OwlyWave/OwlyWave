@@ -717,6 +717,7 @@ pub async fn handle_create_index(
             graph,
             resource_type,
             if_not_exists,
+            None,
         ),
         &session,
         "CREATE INDEX",

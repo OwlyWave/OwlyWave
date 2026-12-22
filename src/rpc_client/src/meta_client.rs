@@ -424,6 +424,7 @@ impl MetaClient {
         if_not_exists: bool,
         refresh_interval_sec: Option<u64>,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        settings_of_job_id: Option<JobId>,
     ) -> Result<WaitVersion> {
         let request = CreateMaterializedViewRequest {
             materialized_view: Some(table),
@@ -435,6 +436,7 @@ impl MetaClient {
             if_not_exists,
             refresh_interval_sec,
             bound_catalog,
+            settings_of_job_id,
         };
         let resp = self.inner.create_materialized_view(request).await?;
         // TODO: handle error in `resp.status` here
@@ -901,6 +903,7 @@ impl MetaClient {
         graph: StreamFragmentGraph,
         resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        settings_of_job_id: Option<JobId>,
     ) -> Result<WaitVersion> {
         let request = CreateIndexRequest {
             index: Some(index),
@@ -910,6 +913,7 @@ impl MetaClient {
             resource_type: Some(PbStreamingJobResourceType {
                 resource_type: Some(resource_type),
             }),
+            settings_of_job_id,
         };
         let resp = self.inner.create_index(request).await?;
         // TODO: handle error in `resp.status` here
