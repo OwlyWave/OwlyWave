@@ -3800,6 +3800,9 @@ Tests : [widening.slt](../../e2e_test/streaming/alter_in_place/widening.slt).
   `alter_in_place` vert, trois cas nouveaux. `widening.slt` 85 s, `replacement_rewire.slt` 77 s,
   `replacement_downstream.slt` 159 s, `views.slt` 132 s, `settings.slt` 33 s, tous verts. Simulation des pannes
   (`recovery::alter_`, graine 1) : 63 tests verts, dont les 8 de la conversion.
+- **Validation.** « Fork Validation » 51079206986 sur `e8d840f0bc` (fusionnée avec
+  `fork/alter-view-in-place` à `cfda915f5d`) : tous les travaux verts, tests de simulation des
+  pannes compris (graines 1 à 3).
 
 ##### Tests de simulation des pannes : `ALTER VIEW`, coupes multiples et remplacements (2026-12-18)
 
