@@ -17,10 +17,10 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use futures::TryStreamExt;
-use risingwave_backup::MetaSnapshotId;
 use risingwave_backup::error::{BackupError, BackupResult};
 use risingwave_backup::meta_snapshot::Metadata;
 use risingwave_backup::storage::{MetaSnapshotStorage, MetaSnapshotStorageRef};
+use risingwave_backup::{MetaSnapshotId, MetaSnapshotMetadata};
 use risingwave_common::config::{MetaBackend, ObjectStoreConfig};
 use risingwave_common::system_param::CLONE_BASE_STATE_STORE_KEY;
 use risingwave_common::system_param::restore_status::RestoreStatus;
@@ -131,6 +131,11 @@ pub struct RestoreOpts {
     /// Costs a full listing of the parent's data directory.
     #[clap(long, default_value_t = false)]
     pub clone_base_scan_object_ids: bool,
+    /// Refuse to restore as a clone from a snapshot that the parent does not protect against
+    /// deletion (`risectl meta protect-meta-snapshot`, or `backup-meta --protect-for`). Without
+    /// it, an unprotected snapshot only logs a warning.
+    #[clap(long, default_value_t = false)]
+    pub clone_base_require_protection: bool,
     /// JSON file of connector overrides applied to the restored catalog before the first start:
     /// new properties of sources (and of the CDC tables created from them) and sinks, sink rate
     /// limits. A clone uses it so that it never connects to the upstream systems of the cluster
@@ -334,6 +339,9 @@ pub(crate) async fn restore_impl(
         }
         Some(s) => s,
     };
+    if opts.as_clone {
+        check_clone_base_protection(snapshot, opts.clone_base_require_protection)?;
+    }
 
     // A clone reads its objects from the base layer, which `dispatch` validates.
     if opts.validate_integrity && !opts.as_clone {
@@ -359,6 +367,37 @@ pub(crate) async fn restore_impl(
         wipe,
     )
     .await
+}
+
+/// A clone reads the objects pinned by the snapshot from the parent's data directory: the parent
+/// must not delete the snapshot while the clone has its base layer. The parent refuses to delete
+/// a protected snapshot; this checks, read-only, that the snapshot is protected.
+fn check_clone_base_protection(
+    snapshot: &MetaSnapshotMetadata,
+    require_protection: bool,
+) -> BackupResult<()> {
+    if snapshot.protections.is_empty() {
+        let message = format!(
+            "meta snapshot {} is not protected against deletion on the parent cluster: deleting \
+             it there would let the parent's GC delete the objects this clone reads. Protect it \
+             on the parent (`risectl meta protect-meta-snapshot --snapshot-id {} --holder \
+             <clone name>`)",
+            snapshot.id, snapshot.id
+        );
+        if require_protection {
+            return Err(BackupError::Other(anyhow::anyhow!(message)));
+        }
+        tracing::warn!("{message}");
+        println!("warning: {message}");
+    } else {
+        let holders = snapshot.protections.iter().map(|p| p.holder.as_str());
+        tracing::info!(
+            snapshot_id = snapshot.id,
+            holders = %holders.collect::<Vec<_>>().join(", "),
+            "the clone base snapshot is protected on the parent"
+        );
+    }
+    Ok(())
 }
 
 /// Checks that the snapshot was taken by a cluster whose meta store schema is the one of this
@@ -947,10 +986,33 @@ pub(crate) mod tests {
 
         let mut args = CLONE_ARGS.to_vec();
         args.extend(["--clone-base-object-id-floor", "777"]);
-        let status = restore_impl(
-            parse_opts(&args),
+        let backup_store = Arc::new(backup_store);
+        // The parent does not protect the snapshot: refused when the protection is required,
+        // before anything is written.
+        let mut strict = args.clone();
+        strict.push("--clone-base-require-protection");
+        let err = restore_impl(
+            parse_opts(&strict),
             Some(meta_store.clone()),
-            Some(Arc::new(backup_store)),
+            Some(backup_store.clone()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("is not protected"), "{err}");
+        assert!(
+            system_parameter::Entity::find()
+                .all(db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Protected by the parent: accepted.
+        backup_store.protect(1, "clone-a").await.unwrap();
+        let status = restore_impl(
+            parse_opts(&strict),
+            Some(meta_store.clone()),
+            Some(backup_store),
             false,
         )
         .await

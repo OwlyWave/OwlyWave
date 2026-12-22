@@ -1094,6 +1094,10 @@ message RiseCtlDetachCloneBaseResponse {
   bool detached = 1;
   uint64 max_object_id = 2;
   uint64 verified_objects = 3;
+  // The parent's meta backup this clone was restored from, when known: once every node of the
+  // clone has restarted, its protection on the parent can be released
+  // (`risectl meta release-meta-snapshot`).
+  optional uint64 parent_backup_id = 4;
 }
 
 // Progress of the repatriation job of the clone base layer, run in the background by the meta

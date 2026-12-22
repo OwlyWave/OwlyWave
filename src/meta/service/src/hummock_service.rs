@@ -753,6 +753,7 @@ impl HummockManagerService for HummockServiceImpl {
             detached: report.detached,
             max_object_id: report.max_object_id,
             verified_objects: report.verified_objects,
+            parent_backup_id: report.parent_backup_id,
         }))
     }
 

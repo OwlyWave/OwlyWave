@@ -45,7 +45,13 @@ meta store for a new cluster C, without copying P's Hummock objects.
 - C's GC (vacuum, full GC, time travel cleanup, backup deletion) only lists and deletes in C's own
   directory. It never deletes anything in the base layer.
 - **P must keep the backup** used for the restore as long as C reads from its base layer: the
-  backup pins the objects C reads. Deleting it lets P's GC delete them and breaks C.
+  backup pins the objects C reads. Deleting it would let P's GC delete them and break C. Protect it
+  on P: `risectl meta protect-meta-snapshot --snapshot-id <id> --holder <clone name>` (or take it
+  with `risectl meta backup-meta --protect-for <clone name>`; `scripts/fork/clone_cut.py` does it
+  at the cut). P then refuses to delete it (`delete-meta-snapshots`, `DELETE META SNAPSHOTS`) and
+  to change its backup storage. `--clone-base-require-protection` makes the restore refuse an
+  unprotected snapshot (otherwise it warns). See
+  `docs/fork/evolutions/environment-clone-backup-protection.md`.
 - A cluster that still reads from a base layer cannot be cloned (at most one base layer). Copy the
   remaining base objects into its own directory first (repatriation), then clear the three
   parameters (no-base mode, the default).
@@ -87,8 +93,10 @@ cloning it, since at most one base layer is allowed):
    is the only path that changes them).
 4. Restart every node (meta, compute, compactor). They then build a plain object store, without
    base layer. Until the restart the running nodes still read the base layer.
-5. Delete the old base directory, manually; RisingWave never deletes it. On the parent side, the
-   backup that pinned the clone's objects can be deleted too.
+5. On the parent, release the protection of the backup the clone was restored from (the output of
+   `detach-clone-base` names it): `risectl meta release-meta-snapshot --snapshot-id <id> --holder
+   <clone name>` (`--all-holders` for a stale protection). The backup can then be deleted.
+6. Delete the old base directory, manually; RisingWave never deletes it.
 
 Notes:
 - After the switch the clone can be cloned in turn (its new backups record no base layer). Backups

@@ -122,6 +122,18 @@ pub async fn detach_clone_base(context: &CtlContext, concurrency: u32) -> anyhow
              compactor): they will no longer read from the base directory. Delete the base \
              directory only after the restart."
         );
+        match resp.parent_backup_id {
+            Some(id) => println!(
+                "After the restart, release the protection of the parent's meta backup {id} on \
+                 the parent cluster: `risectl meta release-meta-snapshot --snapshot-id {id} \
+                 --holder <name of this clone>`."
+            ),
+            None => println!(
+                "After the restart, release the protection of the parent's meta backup this \
+                 clone was restored from, on the parent cluster (`risectl meta \
+                 release-meta-snapshot`)."
+            ),
+        }
     } else {
         println!("This cluster has no clone base layer.");
     }

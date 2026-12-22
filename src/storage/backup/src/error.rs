@@ -53,6 +53,9 @@ pub enum BackupError {
     ChecksumMismatch { expected: u64, found: u64 },
     #[error("Meta storage is not empty before being restored")]
     NonemptyMetaStorage,
+    /// A deletion refused because a snapshot is protected (see `MetaSnapshotProtection`).
+    #[error("{0}")]
+    Protected(String),
     #[error(transparent)]
     Other(
         #[from]

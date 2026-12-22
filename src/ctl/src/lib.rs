@@ -477,11 +477,45 @@ enum MetaCommands {
         #[clap(long, default_value = "false")]
         resolve_no_shuffle: bool,
     },
-    /// backup meta by taking a meta snapshot
+    /// backup meta by taking a meta snapshot; prints the snapshot id on the last line
     BackupMeta {
         #[clap(long)]
         remarks: Option<String>,
+        /// Protect the new snapshot against deletion on behalf of this holder (e.g. the name of
+        /// the clone that will be restored from it), see `protect-meta-snapshot`.
+        #[clap(long)]
+        protect_for: Option<String>,
     },
+    /// Protect a meta snapshot against deletion on behalf of a holder, typically a clone
+    /// restored from it that still reads the objects it pins from this cluster's data directory.
+    /// `delete-meta-snapshots` (and `DELETE META SNAPSHOTS`) refuse to delete it while it is
+    /// protected. Idempotent.
+    ProtectMetaSnapshot {
+        #[clap(long)]
+        snapshot_id: u64,
+        /// Who depends on the snapshot: 1 to 128 ASCII letters, digits, `_`, `-`, `.`, `:`.
+        #[clap(long)]
+        holder: String,
+    },
+    /// Release the protection of a meta snapshot, once the clone that held it has detached its
+    /// base layer (`risectl hummock detach-clone-base`, then a restart of all its nodes) or has
+    /// been deleted. Idempotent.
+    ReleaseMetaSnapshot {
+        #[clap(long)]
+        snapshot_id: u64,
+        /// The holder to release.
+        #[clap(
+            long,
+            required_unless_present = "all_holders",
+            conflicts_with = "all_holders"
+        )]
+        holder: Option<String>,
+        /// Release every holder: for a stale protection whose clone is gone without releasing it.
+        #[clap(long)]
+        all_holders: bool,
+    },
+    /// List the meta snapshots with their protections
+    ListMetaSnapshots,
     /// restore meta by recovering from a meta snapshot
     RestoreMeta {
         #[command(flatten)]
@@ -1037,8 +1071,21 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
             cmd_impl::meta::reschedule(context, plan, revision, from, dry_run, resolve_no_shuffle)
                 .await?
         }
-        Commands::Meta(MetaCommands::BackupMeta { remarks }) => {
-            cmd_impl::meta::backup_meta(context, remarks).await?
+        Commands::Meta(MetaCommands::BackupMeta {
+            remarks,
+            protect_for,
+        }) => cmd_impl::meta::backup_meta(context, remarks, protect_for).await?,
+        Commands::Meta(MetaCommands::ProtectMetaSnapshot {
+            snapshot_id,
+            holder,
+        }) => cmd_impl::meta::protect_meta_snapshot(context, snapshot_id, holder).await?,
+        Commands::Meta(MetaCommands::ReleaseMetaSnapshot {
+            snapshot_id,
+            holder,
+            all_holders: _,
+        }) => cmd_impl::meta::release_meta_snapshot(context, snapshot_id, holder).await?,
+        Commands::Meta(MetaCommands::ListMetaSnapshots) => {
+            cmd_impl::meta::list_meta_snapshots(context).await?
         }
         Commands::Meta(MetaCommands::RestoreMeta { opts }) => {
             risingwave_meta::backup_restore::restore(opts).await?

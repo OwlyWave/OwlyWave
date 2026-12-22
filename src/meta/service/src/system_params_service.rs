@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use async_trait::async_trait;
-use risingwave_common::system_param::LICENSE_KEY_KEY;
+use itertools::Itertools;
+use risingwave_common::system_param::{
+    BACKUP_STORAGE_DIRECTORY_KEY, BACKUP_STORAGE_URL_KEY, LICENSE_KEY_KEY,
+};
 use risingwave_meta::controller::system_param::SystemParamsControllerRef;
 use risingwave_pb::meta::system_params_service_server::SystemParamsService;
 use risingwave_pb::meta::{
@@ -21,8 +24,13 @@ use risingwave_pb::meta::{
 };
 use tonic::{Request, Response, Status};
 
+use crate::backup_restore::BackupManagerRef;
+
 pub struct SystemParamsServiceImpl {
     system_params_manager: SystemParamsControllerRef,
+
+    /// To refuse moving the backup storage away from protected meta snapshots.
+    backup_manager: BackupManagerRef,
 
     /// Whether the license key is managed by license key file, i.e., `--license-key-path` is set.
     managed_license_key: bool,
@@ -31,10 +39,12 @@ pub struct SystemParamsServiceImpl {
 impl SystemParamsServiceImpl {
     pub fn new(
         system_params_manager: SystemParamsControllerRef,
+        backup_manager: BackupManagerRef,
         managed_license_key: bool,
     ) -> Self {
         Self {
             system_params_manager,
+            backup_manager,
             managed_license_key,
         }
     }
@@ -67,6 +77,26 @@ impl SystemParamsService for SystemParamsServiceImpl {
                 argument `--license-key-path` (or env var `RW_LICENSE_KEY_PATH`) is set, \
                 please update the license key file instead",
             ));
+        }
+
+        // The meta snapshots of the current backup storage pin the objects that GC must keep. A
+        // new backup storage does not hold them: the protected snapshots would stop protecting
+        // the objects of the clones restored from them, as if they were deleted.
+        if req.param == BACKUP_STORAGE_URL_KEY || req.param == BACKUP_STORAGE_DIRECTORY_KEY {
+            let protected = self.backup_manager.protected_backups().await;
+            if !protected.is_empty() {
+                let details = protected
+                    .iter()
+                    .map(|(id, holders)| format!("{} by {}", id, holders.join(", ")))
+                    .join("; ");
+                return Err(Status::permission_denied(format!(
+                    "cannot change {} while meta snapshots of the current backup storage are \
+                     protected ({details}): the new backup storage would not pin the objects \
+                     that the clones restored from them read. Release the protections first \
+                     (`risectl meta release-meta-snapshot`).",
+                    req.param
+                )));
+            }
         }
 
         let params = self

@@ -162,6 +162,15 @@ pub struct BootstrapRestoreOpts {
     )]
     pub validate_integrity: bool,
 
+    /// Refuse to restore from a backup that the parent does not protect against deletion
+    /// (`risectl meta protect-meta-snapshot` on the parent).
+    #[clap(
+        id = "bootstrap_restore_require_protection",
+        long = "bootstrap-restore-require-protection",
+        env = "RW_BOOTSTRAP_RESTORE_REQUIRE_PROTECTION"
+    )]
+    pub require_protection: bool,
+
     /// Exit with code 0 once the meta store is restored (or found already restored), without
     /// starting. Lets a container of the parent's version restore the backup before the
     /// cluster starts with another version, which migrates the meta store.
@@ -237,6 +246,7 @@ impl BootstrapRestoreOpts {
             clone_base_storage_directory: self.clone_base_storage_directory.clone(),
             clone_base_object_id_floor: self.object_id_floor,
             clone_base_scan_object_ids: false,
+            clone_base_require_protection: self.require_protection,
             clone_overrides: self.clone_overrides.clone(),
         })
     }
@@ -890,6 +900,27 @@ mod tests {
         .unwrap_err();
         assert!(!failure.retryable);
         assert!(failure.reason.contains("not found"), "{}", failure.reason);
+
+        // A backup that the parent does not protect, with the protection required.
+        let opts = BootstrapRestoreOpts {
+            require_protection: true,
+            ..requested()
+        };
+        let failure = run_bootstrap_with(
+            &meta_store,
+            &opts,
+            &node_params(),
+            Some(backup_store(snapshot(&parent).await).await),
+        )
+        .await
+        .unwrap_err();
+        assert!(!failure.retryable);
+        assert_eq!(failure.meta_store, MetaStoreState::Empty);
+        assert!(
+            failure.reason.contains("is not protected"),
+            "{}",
+            failure.reason
+        );
 
         // Restore only, without a backup.
         let opts = BootstrapRestoreOpts {

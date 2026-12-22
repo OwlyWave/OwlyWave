@@ -41,6 +41,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use risingwave_common::system_param::reader::SystemParamsRead;
+use risingwave_common::system_param::restore_status::RestoreStatus;
 use risingwave_common::util::tokio_util::sync::CancellationToken;
 use risingwave_hummock_sdk::{
     HummockHnswGraphFileId, HummockObjectId, HummockSstableObjectId, HummockVectorFileId,
@@ -168,6 +169,9 @@ pub struct DetachCloneBaseReport {
     pub detached: bool,
     pub max_object_id: u64,
     pub verified_objects: u64,
+    /// The parent's meta backup this clone was restored from (`restore_status`), if known: its
+    /// protection on the parent can be released once every node of the clone has restarted.
+    pub parent_backup_id: Option<u64>,
 }
 
 const PROGRESS_LOG_INTERVAL: u64 = 1000;
@@ -487,6 +491,12 @@ impl HummockManager {
             .resolve_clone_base_inventory(overlay, inventory, concurrency)
             .await?;
         let verified_objects = objects.len() as u64;
+        let parent_backup_id =
+            RestoreStatus::parse(self.env.system_params_reader().await.restore_status())
+                .ok()
+                .flatten()
+                .filter(|s| s.as_clone)
+                .map(|s| s.backup_id);
         let missing: Vec<String> = stream::iter(objects)
             .map(|(_, own_path)| async move {
                 let base = overlay.base_object_size(&own_path).await?;
@@ -517,12 +527,15 @@ impl HummockManager {
             max_object_id,
             verified_objects,
             detached,
-            "detached the clone base layer: restart every node of the cluster"
+            parent_backup_id,
+            "detached the clone base layer: restart every node of the cluster, then release the \
+             protection of the parent's meta backup"
         );
         Ok(DetachCloneBaseReport {
             detached,
             max_object_id,
             verified_objects,
+            parent_backup_id,
         })
     }
 }

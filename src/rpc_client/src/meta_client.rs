@@ -1507,9 +1507,48 @@ impl MetaClient {
     }
 
     pub async fn backup_meta(&self, remarks: Option<String>) -> Result<u64> {
-        let req = BackupMetaRequest { remarks };
+        self.backup_meta_with_protection(remarks, None).await
+    }
+
+    /// Starts a backup job whose snapshot is protected against deletion on behalf of
+    /// `protect_for` (e.g. the clone that will be restored from it).
+    pub async fn backup_meta_with_protection(
+        &self,
+        remarks: Option<String>,
+        protect_for: Option<String>,
+    ) -> Result<u64> {
+        let req = BackupMetaRequest {
+            remarks,
+            protect_for,
+        };
         let resp = self.inner.backup_meta(req).await?;
         Ok(resp.job_id)
+    }
+
+    /// Protects a meta snapshot against deletion on behalf of `holder`. Returns `false` if the
+    /// holder already protected it.
+    pub async fn protect_meta_snapshot(&self, snapshot_id: u64, holder: String) -> Result<bool> {
+        let req = ProtectMetaSnapshotRequest {
+            snapshot_id,
+            holder,
+        };
+        let resp = self.inner.protect_meta_snapshot(req).await?;
+        Ok(resp.added)
+    }
+
+    /// Releases the protection of a meta snapshot by `holder`, or by every holder if `None`.
+    pub async fn release_meta_snapshot(
+        &self,
+        snapshot_id: u64,
+        holder: Option<String>,
+    ) -> Result<ReleaseMetaSnapshotResponse> {
+        let req = ReleaseMetaSnapshotRequest {
+            snapshot_id,
+            all_holders: holder.is_none(),
+            holder: holder.unwrap_or_default(),
+        };
+        let resp = self.inner.release_meta_snapshot(req).await?;
+        Ok(resp)
     }
 
     pub async fn get_backup_job_status(&self, job_id: u64) -> Result<(BackupJobStatus, String)> {
@@ -2869,6 +2908,8 @@ macro_rules! for_all_meta_rpc {
             ,{ backup_client, get_backup_job_status, GetBackupJobStatusRequest, GetBackupJobStatusResponse }
             ,{ backup_client, delete_meta_snapshot, DeleteMetaSnapshotRequest, DeleteMetaSnapshotResponse}
             ,{ backup_client, get_meta_snapshot_manifest, GetMetaSnapshotManifestRequest, GetMetaSnapshotManifestResponse}
+            ,{ backup_client, protect_meta_snapshot, ProtectMetaSnapshotRequest, ProtectMetaSnapshotResponse}
+            ,{ backup_client, release_meta_snapshot, ReleaseMetaSnapshotRequest, ReleaseMetaSnapshotResponse}
             ,{ telemetry_client, get_telemetry_info, GetTelemetryInfoRequest, TelemetryInfoResponse}
             ,{ system_params_client, get_system_params, GetSystemParamsRequest, GetSystemParamsResponse }
             ,{ system_params_client, set_system_param, SetSystemParamRequest, SetSystemParamResponse }

@@ -277,6 +277,30 @@ async fn publish_while_gc_is_running(
     .await
     .unwrap();
     if let (GcKind::Full, Some(job)) = (kind, backup_job) {
+        // A protected backup (the base of a clone) cannot be deleted, so it keeps pinning the
+        // object through GC.
+        assert!(backup.protect_backup(job, "clone-a").await.unwrap());
+        let err = backup.delete_backups(&[job]).await.unwrap_err();
+        assert!(
+            matches!(
+                err.inner(),
+                crate::error::MetaErrorInner::PermissionDenied(_)
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("protected by: clone-a"), "{err}");
+        assert_eq!(
+            backup.protected_backups().await,
+            vec![(job, vec!["clone-a".to_owned()])]
+        );
+        kind.run(manager, backup.clone()).await;
+        assert!(
+            gc.store.metadata(&path).await.is_ok(),
+            "GC deleted an object pinned by a protected backup"
+        );
+        let (released, remaining) = backup.release_backup(job, Some("clone-a")).await.unwrap();
+        assert_eq!(released, vec!["clone-a".to_owned()]);
+        assert!(remaining.is_empty());
         backup.delete_backups(&[job]).await.unwrap();
         kind.run(manager, backup.clone()).await;
         assert!(
@@ -895,4 +919,32 @@ async fn test_full_gc_filters_older_backup_version_before_publication() {
             .is_ok()
     );
     assert!(gc.store.metadata(&garbage_path).await.is_err());
+}
+
+#[tokio::test]
+async fn test_backup_job_protects_its_snapshot() {
+    let fixture = RetentionFixture::new(GcKind::Full, false).await;
+    let backup = &fixture.backup;
+    assert!(
+        backup
+            .start_backup_job_with_protection(None, Some("bad holder".to_owned()))
+            .await
+            .is_err()
+    );
+    let job = backup
+        .start_backup_job_with_protection(None, Some("clone-a".to_owned()))
+        .await
+        .unwrap();
+    wait_for_backup(backup, job).await;
+    assert_eq!(
+        backup.protected_backups().await,
+        vec![(job, vec!["clone-a".to_owned()])]
+    );
+    assert!(backup.delete_backups(&[job]).await.is_err());
+    // Stale protection: release every holder.
+    let (released, remaining) = backup.release_backup(job, None).await.unwrap();
+    assert_eq!(released, vec!["clone-a".to_owned()]);
+    assert!(remaining.is_empty());
+    backup.delete_backups(&[job]).await.unwrap();
+    assert!(backup.manifest().await.snapshot_metadata.is_empty());
 }
