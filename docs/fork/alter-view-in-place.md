@@ -1585,7 +1585,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `6aeabb020b` (« Fork Validation » 50367618052, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `9b3885f109` (« Fork Validation » 51015194153, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -1748,6 +1748,9 @@ est poussée telle quelle.
 | 2026-12-18 | époque de bascule géante sous mémoire contrainte (nouvelle étape), correctif de l'interblocage du tampon partagé Hummock, annulation déterministe | `ecf444b40f` | 50333562826, vert du premier coup ; nouvelle étape « Giant switch epoch under constrained memory » verte | sans objet |
 | 2026-12-18 | tests de simulation des pannes pour `ALTER VIEW`, les coupes multiples et les remplacements, ombres dépendantes abandonnées ensemble ; sinks lisant une vue : analyse, index retirés des refus | `ab23106a5b` | 50360692343, vert du premier coup | sans objet |
 | 2026-12-18 | tests de simulation des pannes avec index, job « Crash tests of in-place alterations (madsim) » (une machine par graine, 1 à 3) | `6aeabb020b` (fusionné dans la branche sans autre changement que la doc) | 50367618052, vert ; 59 tests sur chacune des trois graines | sans objet |
+| 2026-12-21 | `EXPLAIN ALTER` : lecteurs rebranchés ou reconstruits | `0a23f1c5eb` (pointe de travail fusionnée avec `fork/ci-validation`) | 50805728813, vert du premier coup | sans objet |
+| 2026-12-22 | réglages des jobs repris (parallélisme, groupe de ressources, configuration, limite de débit du backfill) | `8cbcfb0af1` (pointe de travail fusionnée avec `fork/ci-validation`) | 51002800244, vert du premier coup | sans objet |
+| 2026-12-22 | fusion d'OwlyWave 1.0.2 | `9b3885f109` | 51015194153, vert du premier coup | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
