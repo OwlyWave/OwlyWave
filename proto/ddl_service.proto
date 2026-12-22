@@ -594,6 +594,9 @@ message AlterMaterializedViewInPlace {
   // are converted to the new types; its fragments get the new nodes, planned by the frontend on
   // the new view and checked again by the meta service against the fragments in place.
   repeated AlterInPlaceConvertedJob converted_jobs = 1002;
+  // With `replacements`: the simple views whose columns change with the replacement (`SELECT *`
+  // over a replaced view), updated in the same catalog transaction.
+  repeated stream_plan.AlterInPlaceViewColumns views = 1003;
 }
 
 // Fork (alter a view in place): a rewired materialized view whose state is converted to widened
@@ -677,6 +680,10 @@ message AlterViewInPlaceRequest {
   // changes has no `shadow_job_id` yet, a job whose plan does not change neither: which one it is
   // follows from its plan.
   bool dry_run = 1004;
+  // When the columns of altered simple views change: every simple view that reads one of them,
+  // directly or not, and is not altered itself, with its columns after the alteration (`SELECT *`
+  // over an altered view), updated in the same catalog commit. Refused if one is missing.
+  repeated stream_plan.AlterInPlaceViewColumns dependent_views = 1002;
 }
 
 message AlterViewInPlaceResponse {

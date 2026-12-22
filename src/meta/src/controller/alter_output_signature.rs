@@ -56,7 +56,7 @@ use risingwave_pb::stream_plan::alter_in_place_replacement_intent::{
 };
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_pb::stream_plan::{
-    PbAlterInPlaceReplacementIntent, PbDispatchStrategy, PbStreamNode,
+    PbAlterInPlaceReplacementIntent, PbAlterInPlaceViewColumns, PbDispatchStrategy, PbStreamNode,
 };
 use risingwave_pb::user::PbUserInfo;
 use sea_orm::ActiveValue::Set;
@@ -77,12 +77,13 @@ use crate::controller::alter_in_place_guard::{
 use crate::controller::alter_in_place_settings::{
     job_backfill_rate_limit_in_txn, set_job_backfill_rate_limit_in_txn,
 };
+use crate::controller::alter_view_columns::{check_view_columns_as_planned, store_view_columns};
 use crate::controller::catalog::{CatalogController, CatalogControllerInner, load_object_models};
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, get_belong_objects_by_ids,
-    get_fragments_for_jobs, get_referring_objects, get_referring_objects_cascade,
-    insert_fragment_relations, list_object_dependencies_by_object_id, list_user_info_by_ids,
-    rename_relation, rename_relation_refer,
+    get_fragments_for_jobs, get_referring_objects, insert_fragment_relations,
+    list_object_dependencies_by_object_id, list_user_info_by_ids, rename_relation,
+    rename_relation_refer,
 };
 use crate::hummock::HummockManager;
 use crate::manager::NotificationVersion;
@@ -162,6 +163,8 @@ pub struct ReplacementIntent {
     pub replacements: Vec<(ObjectId, ObjectId)>,
     pub rewires: Vec<ReplacementRewire>,
     pub conversions: Vec<ReplacementConversion>,
+    /// The simple views whose columns change with the replacement.
+    pub views: Vec<PbAlterInPlaceViewColumns>,
 }
 
 impl ReplacementIntent {
@@ -212,6 +215,7 @@ impl ReplacementIntent {
                         .collect(),
                 })
                 .collect(),
+            views: self.views.clone(),
         }
     }
 
@@ -272,6 +276,7 @@ impl ReplacementIntent {
                 .collect(),
             rewires,
             conversions,
+            views: pb.views.clone(),
         })
     }
 }
@@ -514,7 +519,8 @@ struct StagedReplacement {
 
 /// The catalog changes of a replacement, in `txn`: each object of `replacements` (old, new) is
 /// replaced by its shadow, and each consumer of `rewires` reads the new view (the new object of
-/// the first pair). Refused, with nothing changed once the transaction is dropped, if an object
+/// the first pair). The simple views of `views` get their new columns; the caller checks them
+/// first (`check_view_columns_as_planned`), before anything else changes. Refused, with nothing changed once the transaction is dropped, if an object
 /// is not what the frontend planned, or if anything but a simple view, a replaced object or a
 /// rewired consumer of the altered view reads a replaced object, directly or through simple
 /// views.
@@ -524,6 +530,7 @@ async fn stage_replacement(
     bound_catalogs: &HashMap<ObjectId, PbBoundCatalogSnapshot>,
     rewires: &[ReplacementRewire],
     conversions: &[ReplacementConversion],
+    views: &[PbAlterInPlaceViewColumns],
 ) -> MetaResult<StagedReplacement> {
     let mut pairs = Vec::with_capacity(replacements.len());
     for &(old_id, new_id) in replacements {
@@ -634,17 +641,27 @@ async fn stage_replacement(
     }
 
     // A job that reads a replaced view through simple views reads it after the switch by
-    // name, through the views that stay: it must be replaced too. (The binder records the
-    // tables read through a view as dependencies, so this only guards the frontend's walk.)
-    for &(view, _, _) in &retargeted_views {
-        for reader in get_referring_objects_cascade(view, txn).await? {
-            if reader.obj_type != ObjectType::View
-                && !olds.contains(&reader.oid)
+    // name, through the views that stay: it must be replaced too, or rewired. (The binder
+    // records the tables read through a view as dependencies, so this only guards the
+    // frontend's walk.) The walk stops at the jobs: those that read a replaced or rewired job
+    // are checked above, or keep reading it.
+    let mut to_visit: Vec<ObjectId> = retargeted_views.iter().map(|(view, ..)| *view).collect();
+    let mut visited: HashSet<ObjectId> = to_visit.iter().copied().collect();
+    while let Some(view) = to_visit.pop() {
+        for reader in get_referring_objects(view, txn).await? {
+            if reader.obj_type == ObjectType::View {
+                if visited.insert(reader.oid) {
+                    to_visit.push(reader.oid);
+                }
+                continue;
+            }
+            if !olds.contains(&reader.oid)
                 && !news.contains(&reader.oid)
+                && !rewired_jobs.contains(&reader.oid)
             {
                 return Err(refused(format!(
-                    "the {} {} reads a replaced view through the view {view}, and is not \
-                     replaced",
+                    "the {} {} reads a replaced view through the view {view}, and is neither \
+                     replaced nor rewired",
                     reader.obj_type.as_str(),
                     reader.oid
                 )));
@@ -779,6 +796,13 @@ async fn stage_replacement(
             .await?;
         view_ids.insert(view);
     }
+    // The columns of those whose `SELECT *` gives other columns now.
+    view_ids.extend(
+        store_view_columns(txn, views)
+            .await?
+            .into_iter()
+            .map(|view| view.as_object_id()),
+    );
     // Each rewired consumer reads the new view: its scan fragment gets its new node and the
     // edge from the new table fragment, its dependency on the view moves to the new view.
     let mut rewire_relations = FragmentDownstreamRelation::new();
@@ -1031,11 +1055,13 @@ impl CatalogController {
         &self,
         replacements: &[(ObjectId, ObjectId)],
         bound_catalogs: &HashMap<ObjectId, PbBoundCatalogSnapshot>,
+        views: &[PbAlterInPlaceViewColumns],
         notification_delay: Option<std::time::Duration>,
     ) -> MetaResult<(ReplacementRelease, NotificationVersion)> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        let staged = stage_replacement(&txn, replacements, bound_catalogs, &[], &[]).await?;
+        check_view_columns_as_planned(&txn, views).await?;
+        let staged = stage_replacement(&txn, replacements, bound_catalogs, &[], &[], views).await?;
         txn.commit().await?;
         Ok(self
             .notify_replacement(inner, staged, notification_delay)
@@ -1054,12 +1080,14 @@ impl CatalogController {
     ) -> MetaResult<()> {
         let inner = self.inner.write().await;
         let dry_run = inner.db.begin().await?;
+        check_view_columns_as_planned(&dry_run, &intent.views).await?;
         stage_replacement(
             &dry_run,
             &intent.replacements,
             bound_catalogs,
             &intent.rewires,
             &intent.conversions,
+            &intent.views,
         )
         .await?;
         dry_run.rollback().await?;
@@ -1115,6 +1143,7 @@ impl CatalogController {
             &HashMap::new(),
             &intent.rewires,
             &intent.conversions,
+            &intent.views,
         )
         .await?;
         txn.commit().await?;
@@ -1415,6 +1444,34 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// The intent persisted before the first barrier of a rewiring carries the new columns of the
+    /// simple views, and an intent written before they existed is read with none.
+    #[test]
+    fn test_replacement_intent_round_trip() {
+        let intent = ReplacementIntent {
+            replacements: vec![(ObjectId::from(1), ObjectId::from(2))],
+            rewires: vec![],
+            conversions: vec![],
+            views: vec![PbAlterInPlaceViewColumns {
+                view: Some(risingwave_pb::catalog::PbView {
+                    id: 3.into(),
+                    sql: "SELECT * FROM a".to_owned(),
+                    ..Default::default()
+                }),
+                old_columns: vec![Default::default()],
+                dependencies: vec![1],
+            }],
+        };
+        let round_trip = |pb: PbAlterInPlaceReplacementIntent| {
+            let bytes = prost::Message::encode_to_vec(&pb);
+            ReplacementIntent::from_pb(&prost::Message::decode(bytes.as_slice()).unwrap()).unwrap()
+        };
+        assert_eq!(round_trip(intent.to_pb()), intent);
+        let mut old = intent.to_pb();
+        old.views.clear();
+        assert!(round_trip(old).views.is_empty());
     }
 
     #[test]

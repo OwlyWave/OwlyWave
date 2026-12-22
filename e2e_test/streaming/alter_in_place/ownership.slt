@@ -1,0 +1,246 @@
+# Who may rebuild the readers of a materialized view whose output signature changes
+# (`alter_in_place`, docs/fork/alter-view-in-place.md, section 8): the session user must be able to
+# alter each materialized view that the alteration rebuilds (its owner, the owner of its schema or
+# a superuser, as for ALTER MATERIALIZED VIEW). The readers that are rewired or not touched are not
+# concerned. EXPLAIN ALTER shows the same refusal, and nothing is built.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table ow_t (k int, a int, b int);
+
+statement ok
+insert into ow_t select x % 20, x, x % 7 from generate_series(1, 300) t(x);
+
+statement ok
+create materialized view ow_a as select k, sum(a) as sa, max(b) as mx from ow_t group by k;
+
+statement ok
+create materialized view ow_b as select k, mx from ow_a;
+
+statement ok
+create materialized view ow_c as select k, sa from ow_a;
+
+statement ok
+create materialized view ow_d as select count(*) as n, sum(mx) as s from ow_b;
+
+statement ok
+create user ow_alice;
+
+statement ok
+create user ow_bob;
+
+statement ok
+create user ow_carol;
+
+statement ok
+grant create, usage on schema public to ow_alice;
+
+statement ok
+grant select on all tables in schema public to ow_alice;
+
+statement ok
+grant select on all materialized views in schema public to ow_alice;
+
+statement ok
+grant create, usage on schema public to ow_carol;
+
+statement ok
+grant select on all tables in schema public to ow_carol;
+
+statement ok
+grant select on all materialized views in schema public to ow_carol;
+
+statement ok
+alter materialized view ow_a owner to ow_alice;
+
+statement ok
+alter materialized view ow_b owner to ow_bob;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select m.name || ' ' || m.id || ' ' || u.name from rw_materialized_views m join rw_users u on m.owner = u.id where m.name like 'ow_%' order by 1" > /tmp/rw_ow_0.txt
+
+######## ow_alice owns ow_a only. The type of mx changes: ow_b, which reads it, and ow_d, which reads
+######## ow_b, would be rebuilt. Refused, naming both, with nothing built.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter materialized view ow_a as select k, sum(a) as sa, max(b)::bigint as mx from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -F 'rebuilds materialized views downstream of it that the user "ow_alice" does not own: "ow_b", "ow_d"' /tmp/rw_ow_out.txt
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select m.name || ' ' || m.id || ' ' || u.name from rw_materialized_views m join rw_users u on m.owner = u.id where m.name like 'ow_%' order by 1" | diff /tmp/rw_ow_0.txt -
+
+# EXPLAIN ALTER says the same.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "explain alter materialized view ow_a as select k, sum(a) as sa, max(b)::bigint as mx from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -F 'Replacement refused:' /tmp/rw_ow_out.txt && grep -F 'rebuilds materialized views downstream of it that the user "ow_alice" does not own: "ow_b", "ow_d"' /tmp/rw_ow_out.txt
+
+# A user that does not own the altered view cannot alter it at all, as before.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_carol -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter materialized view ow_a as select k, sum(a) as sa, max(b)::bigint as mx from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -i 'only the relation owner' /tmp/rw_ow_out.txt
+
+######## A column added: every reader is rewired or not touched. Their owners are not asked for.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter materialized view ow_a as select k, sum(a) as sa, max(b) as mx, count(*) as n from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select m.name || ' ' || m.id || ' ' || u.name from rw_materialized_views m join rw_users u on m.owner = u.id where m.name like 'ow_%' order by 1" > /tmp/rw_ow_1.txt
+
+skipif madsim
+system ok
+test "$(grep -v '^ow_a ' /tmp/rw_ow_0.txt)" = "$(grep -v '^ow_a ' /tmp/rw_ow_1.txt)" && test "$(grep '^ow_a ' /tmp/rw_ow_0.txt)" != "$(grep '^ow_a ' /tmp/rw_ow_1.txt)" && grep '^ow_a .* ow_alice$' /tmp/rw_ow_1.txt
+
+######## Once ow_alice owns all the rebuilt views, the type change is accepted. ow_c, owned by root,
+######## is rewired.
+
+statement ok
+alter materialized view ow_b owner to ow_alice;
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter materialized view ow_a as select k, sum(a) as sa, max(b)::bigint as mx from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -F 'does not own: "ow_d". Only' /tmp/rw_ow_out.txt
+
+statement ok
+alter materialized view ow_d owner to ow_alice;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter materialized view ow_a as select k, sum(a) as sa, max(b)::bigint as mx from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select m.name || ' ' || m.id || ' ' || u.name from rw_materialized_views m join rw_users u on m.owner = u.id where m.name like 'ow_%' order by 1" > /tmp/rw_ow_2.txt
+
+skipif madsim
+system ok
+test "$(grep '^ow_c ' /tmp/rw_ow_1.txt)" = "$(grep '^ow_c ' /tmp/rw_ow_2.txt)" && for v in ow_a ow_b ow_d; do test "$(grep "^$v " /tmp/rw_ow_1.txt)" != "$(grep "^$v " /tmp/rw_ow_2.txt)" && grep "^$v .* ow_alice$" /tmp/rw_ow_2.txt || exit 1; done
+
+######## A superuser rebuilds views of any owner, and each keeps its owner.
+
+statement ok
+alter materialized view ow_b owner to ow_bob;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+alter materialized view ow_a as select k, sum(a) as sa, max(b) as mx, count(*) as n from ow_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select m.name || ' ' || m.id || ' ' || u.name from rw_materialized_views m join rw_users u on m.owner = u.id where m.name like 'ow_%' order by 1" > /tmp/rw_ow_3.txt; grep '^ow_a .* ow_alice$' /tmp/rw_ow_3.txt && grep '^ow_b .* ow_bob$' /tmp/rw_ow_3.txt && grep '^ow_d .* ow_alice$' /tmp/rw_ow_3.txt
+
+query III
+select b.n, b.s = f.s, b.n = f.n from ow_d b, (select count(*) as n, sum(mx) as s from (select k, max(b) as mx from ow_t group by k) x) f;
+----
+20 t t
+
+######## The owner of the schema of a rebuilt view may rebuild it, as it may alter it.
+
+statement ok
+create schema ow_s authorization ow_carol;
+
+statement ok
+create materialized view ow_s.ow_e as select k, mx from ow_a;
+
+# ow_e has a reader: it is rebuilt, not converted in place.
+
+statement ok
+create materialized view ow_s.ow_f as select max(mx) as m from ow_s.ow_e;
+
+statement ok
+alter materialized view ow_a owner to ow_carol;
+
+statement ok
+alter materialized view ow_b owner to ow_carol;
+
+statement ok
+alter materialized view ow_d owner to ow_carol;
+
+statement ok
+grant select on all materialized views in schema public to ow_carol;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_carol -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter materialized view ow_a as select k, sum(a) as sa, max(b)::bigint as mx from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1
+
+query TT
+select column_name, data_type from information_schema.columns where table_name = 'ow_e' order by ordinal_position;
+----
+k integer
+mx bigint
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+drop materialized view ow_s.ow_f;
+
+statement ok
+drop materialized view ow_s.ow_e;
+
+statement ok
+drop materialized view ow_d;
+
+statement ok
+drop materialized view ow_c;
+
+statement ok
+drop materialized view ow_b;
+
+statement ok
+drop materialized view ow_a;
+
+statement ok
+drop schema ow_s;
+
+statement ok
+drop table ow_t;
+
+statement ok
+revoke all on schema public from ow_alice;
+
+statement ok
+revoke all on schema public from ow_carol;
+
+statement ok
+drop user ow_alice;
+
+statement ok
+drop user ow_bob;
+
+statement ok
+drop user ow_carol;
