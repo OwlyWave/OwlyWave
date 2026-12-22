@@ -421,10 +421,6 @@ impl DdlTransaction {
         self.failed
     }
 
-    fn alteration(&self, oid: ObjectId) -> Option<&PendingAlteration> {
-        self.alterations.iter().find(|a| a.id() == oid)
-    }
-
     /// What each object reads on the pending catalog.
     fn references(&self, session: &SessionImpl) -> HashMap<ObjectId, HashSet<ObjectId>> {
         let mut references = catalog_references(session);

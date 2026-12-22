@@ -1365,16 +1365,39 @@ l'instruction est refusée avant toute construction. Ce que lit `v` elle-même p
 
 ## 11. V2 : plusieurs modifications dans une transaction DDL
 
-Réalisation : la couche SQL (lots 7 et 8) n'est pas commencée. Le moteur qu'elle appellera
-existe depuis le 2026-12-22 : il prend un ensemble de vues simples et de MV avec leurs nouvelles
-définitions, et les bascule par une seule paire de barrières et une seule transaction de
-catalogue, chaînes comprises (14.3.3, « Chaînes de MV à basculer »). À connaître avant de s'y
-mettre :
+Réalisation : la couche SQL (`src/frontend/src/handler/ddl_transaction.rs`) suit les sections 11.1
+à 11.5. La section 11.6 (deux phases) est reportée. Ce que fait la version 1.1.0, là où le tableau
+de 11.4 laissait un choix ou n'est pas suivi :
 
-- La vue `rw_alter_progress` citée en 11.4 n'existe pas. La progression d'une ombre se lit
-  dans `rw_ddl_progress`.
-- Une MV de l'ensemble dont la **sortie** change (section 8) est refusée : une transaction ne peut
-  pas encore remplacer une MV.
+- **Prérequis.** Le `COMMIT` passe par le moteur en place : `alter_in_place = true` est exigé dès la
+  première modification, et vérifié à nouveau au `COMMIT`. `alter_in_place_keep_shadow` est refusé.
+- **`background_ddl` est refusé** : la vue `rw_alter_progress` citée en 11.4 n'existe pas, et rien ne
+  suivrait la bascule. La progression d'une ombre se lit dans `rw_ddl_progress`.
+- **`CREATE OR REPLACE VIEW`** ne remplace qu'une vue qui existe. Créer une vue dans la transaction
+  est refusé.
+- **Sortie d'une MV modifiée** (colonnes, types, clé). Dès que la signature d'une MV change, toute
+  l'opération passe par un remplacement : les MV modifiées et toutes les MV en aval sont
+  reconstruites et prennent de nouveaux identifiants, avec leurs index, dans une seule transaction de
+  catalogue. Les vues simples prennent leur nouvelle définition dans la même transaction. Aucun
+  lecteur n'est seulement rebranché, même s'il ne lit que des colonnes inchangées : le coût est celui
+  d'une reconstruction de tout l'aval. Un sink, une souscription ou un lecteur d'une autre base en
+  aval fait refuser le `COMMIT`, qui les liste tous.
+- **Même définition.** Un objet dont la dernière définition est celle en place est retiré de
+  l'ensemble. S'il ne reste rien, le `COMMIT` ne fait rien.
+- **`search_path`** ne peut plus changer après la première modification : le `COMMIT` planifie tout
+  à nouveau, avec un seul chemin. `SET database` est refusé.
+- **Variables de session.** Celles qui changent dans une transaction annulée ou dont le `COMMIT`
+  échoue reprennent leur valeur du `BEGIN`.
+- **Concurrence.** La transaction retient le nom, le propriétaire, la définition et les colonnes de
+  chaque objet modifié ou lu. L'erreur `40001` vient de cette comparaison, ou du meta s'il voit le
+  changement plus tard. Un `COMMIT` en échec termine la transaction.
+- **Transaction implicite.** Plusieurs modifications envoyées dans une seule requête simple, sans
+  `BEGIN`, forment une transaction. Si la requête contient aussi une instruction refusée, chacune
+  s'exécute seule, comme sans la variable, et une notice le dit.
+- **Protocole étendu.** Une instruction refusée met la transaction en échec dès son analyse. Sans
+  `BEGIN`, chaque `Execute` est validé seul.
+- **Cycle.** Une définition ne peut pas lire un objet qui la lit avec sa définition en place, même si
+  la transaction a déjà retiré cette lecture.
 
 ### 11.1 Idée
 
