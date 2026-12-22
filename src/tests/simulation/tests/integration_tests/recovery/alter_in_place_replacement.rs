@@ -393,7 +393,7 @@ async fn check_recovered(
 /// Reads `mc` in a loop, in committed and uncommitted mode, while nothing writes: returns the
 /// results that differ from `expected`. `mx`, converted in place by `mx_big`, is followed by other
 /// columns, which a plan with the types of before the conversion would read at a wrong offset.
-fn read_loop(cluster: &Cluster, expected: String) -> (tokio::task::JoinHandle<()>, WrongReads) {
+fn read_loop(cluster: &mut Cluster, expected: String) -> (tokio::task::JoinHandle<()>, WrongReads) {
     let wrong = WrongReads::default();
     let mut session = cluster.start_session();
     let result = wrong.clone();
@@ -439,7 +439,7 @@ async fn replacement(
     let before = ids(&mut session, indexes).await?;
 
     let expected_read = session.run(READ_MC).await?;
-    let (reader, wrong_reads) = read_loop(&cluster, expected_read.clone());
+    let (reader, wrong_reads) = read_loop(&mut cluster, expected_read.clone());
     let answer = interrupt(
         &mut cluster,
         format!("ALTER MATERIALIZED VIEW ma AS {}", to.query()),
