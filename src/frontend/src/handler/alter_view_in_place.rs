@@ -365,7 +365,7 @@ pub async fn handle_alter_view_in_place(
                 Ident::from_real_value(&shadow_name),
                 dependent.query
             ),
-            vnode_count: plan.original.vnode_count() as u32,
+            vnode_count: plan.vnode_count,
         };
         match plan.diff.build_shadow(plan.graph.clone(), &options) {
             Ok(shadow) => {

@@ -1592,7 +1592,7 @@ Dernière pointe validée : `d86b34e14e` (« Fork Validation » 51030364523, sec
 | Lot | Branche de travail | État | Ce qui reste |
 |---|---|---|---|
 | 0. Appariement et coupes | `work/alter-view-in-place-matching` | fait le 2026-12-14 (14.4) | Gabarit de planification. Estimation du volume dans `EXPLAIN`. `EXPLAIN` d'un `ALTER VIEW`. |
-| 1. Ombre | `work/alter-view-in-place-shadow` | fait le 2026-12-14 ; plusieurs coupes hautes le 2026-12-17 | Coupes hautes refusées : deux dans un même fragment reconstruit, deux sur la même paire de fragments. Les états internes ne sont pas lus : le producteur est reconstruit sous la coupe basse. Pas de vue `rw_alter_progress`. |
+| 1. Ombre | `work/alter-view-in-place-shadow` | fait le 2026-12-14 ; plusieurs coupes hautes le 2026-12-17 ; plusieurs coupes dans un même fragment reconstruit et vue singleton le 2026-12-22 | Coupes hautes refusées : deux sur la même paire de fragments, l'une sous l'autre dans un fragment reconstruit. Les états internes ne sont pas lus : le producteur est reconstruit sous la coupe basse. Pas de vue `rw_alter_progress`. |
 | 2. Exécuteur de réconciliation | `work/alter-view-in-place-reconcile` | fait le 2026-12-14 | Le différentiel projeté existe dans l'exécuteur, la bascule ne s'en sert pas encore (lot 6). |
 | 3. Bascule | `work/alter-view-in-place-switch`, puis `work/alter-view-in-place-intra-fragment` | fait le 2026-12-14, complété le 2026-12-15 (coupe dans un fragment, définition seule) | Voir les refus ci-dessous. |
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs`, puis `work/alter-view-in-place-giant-epoch` | partiel, fait le 2026-12-14 (14.5) ; test d'époque géante sous mémoire contrainte fait le 2026-12-18 | Débordement du sink non activé par la bascule : ces sinks sont refusés. Corrections de `TemporalJoin` et `Changelog` (refusés). Audit des connecteurs de sink. |
@@ -1602,7 +1602,7 @@ Dernière pointe validée : `d86b34e14e` (« Fork Validation » 51030364523, sec
 | 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) ; `EXPLAIN ALTER` dit qui est rebranché ou reconstruit le 2026-12-19 (`work/alter-view-in-place-rewire-more`) | Rebranchement à travers une vue simple : reconstruit. Scan `NoShuffle` ou sans backfill réparti (anciens jobs seulement) et type changé que le lecteur absorberait : reconstruits, décisions à prendre (14.3.3, « Lot 6 : suites du rebranchement »). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. `SELECT *` dans une vue simple. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
-| Plusieurs coupes hautes | `work/alter-view-in-place-multi-cut` | fait le 2026-12-17 (14.3.3) | Plusieurs coupes dans un même fragment reconstruit, deux coupes sur la même paire de fragments : refusées. |
+| Plusieurs coupes hautes | `work/alter-view-in-place-multi-cut`, puis `work/alter-view-in-place-cuts-singleton` | fait le 2026-12-17 ; plusieurs coupes dans un même fragment reconstruit le 2026-12-22 (14.3.3) | Deux coupes sur la même paire de fragments, deux coupes l'une sous l'autre dans un fragment reconstruit : refusées. |
 | 7 et 8 (V2), 9 | | à faire | |
 
 **Ce qui marche**, avec `SET alter_in_place = true` :
@@ -1627,7 +1627,9 @@ tests de simulation : meta ou nœud de calcul tué, première et deuxième bascu
 deux coupes hautes, `ALTER VIEW` de deux MV, remplacement avec rebranchement ou simple, index
 sur la MV remplacée et sur les MV rebranchées, reconstruites ou lectrices de la vue modifiée),
 filtres temporels `ts > now() - X` et `ts + X < now()` (borne changée, filtre en dessous changé,
-agrégat au-dessus changé ; section 14.3.3).
+agrégat au-dessus changé ; section 14.3.3), deux coupes hautes dans un même fragment
+reconstruit, ou l'une dans ce fragment et l'autre sur une de ses arêtes, vue dont le fragment du
+haut est un singleton (2026-12-22).
 
 **Ce qui est refusé.** Un refus ne change jamais rien. La colonne « Quand » dit ce qui a déjà
 été construit au moment du refus.
@@ -1636,7 +1638,7 @@ agrégat au-dessus changé ; section 14.3.3).
 |---|---|
 | Plan d'impact (frontend, visible dans `EXPLAIN ALTER`) : rien n'est construit | Source, backfill de source, CDC ou fichier dans la zone. Scan sans backfill. Opérateur de la zone, ou opérateur qui absorbe le différentiel, dépendant du temps (filtre de watermark, EOWC, `Sort`, `Now` en `generate_series` ou qui alimente autre chose que la borne d'un filtre temporel, filtre dynamique nettoyé par un watermark qui ne vient pas de `now()`) ou à état nettoyé par watermark ou TTL. Un filtre temporel piloté par `now()` est accepté dans la zone, jamais comme opérateur qui absorbe. Opérateur qui absorbe un différentiel et produit un flux append-only. Entrée de la zone qui ne peut pas être lue en entier. Opérateurs gardés répartis autrement qu'un fragment partiel au plus (« not laid out as one fragment in place », « come from several fragments in place »). |
 | Construction de l'ombre (frontend) : rien n'est construit | Deux coupes hautes entre le même producteur et le même consommateur. Copie stockée distribuée par colonne de vnode. Sortie du producteur qui ne correspond pas colonne à colonne à la copie stockée. Opérateur à reconstruire sous une coupe basse qui est lui-même refusé (source, watermark…). `ALTER` d'une ombre. Modification en place déjà en cours sur la MV (son ombre existe). |
-| Essai à blanc (meta, pour chaque MV qui bascule, `ALTER VIEW` compris) : rien n'est construit | Forme de la bascule : plusieurs coupes hautes dans un même fragment reconstruit, fragment reconstruit qui reçoit aussi une autre coupe, deux coupes sur la même arête en place, fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus, y compris les MV d'une autre base qui lisent par change log une table de l'aval : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
+| Essai à blanc (meta, pour chaque MV qui bascule, `ALTER VIEW` compris) : rien n'est construit | Forme de la bascule : deux coupes hautes l'une sous l'autre dans un fragment reconstruit, coupe dans un fragment sans échange `NoShuffle` inséré dans le nouveau plan, deux coupes sur la même arête en place, fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus, y compris les MV d'une autre base qui lisent par change log une table de l'aval : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
 | Bascule (meta) : l'ombre est construite, puis supprimée | Tout ce que l'essai à blanc vérifie, revérifié sous le verrou. En plus : flux en pause, ombre avec abonnés ou dépendants, catalogue changé pendant le rattrapage (l'ombre n'est plus celle du plan), job qui n'est plus `Created`. Pour `ALTER VIEW`, ce qui concerne plusieurs MV à la fois (plans disjoints). |
 | Création de l'ombre (meta) : rien n'est construit | Job en aval de la MV encore en création. MV renommée depuis la planification. |
 | Pendant l'opération, pour les autres sessions (meta) | Nouveau job de streaming, vue simple ou souscription qui lit la MV modifiée, directement ou à travers l'aval. Renommage (`RENAME TO`, `SWAP WITH`) de la MV, de son ombre, d'un objet lu par la nouvelle définition, ou de la vue d'un `ALTER VIEW`. L'opération continue. |
@@ -1703,8 +1705,8 @@ Voici ce qui en diffère aujourd'hui :
    2026-12-17).
    Sinks qui lisent une vue simple : décision à prendre entre les options de 14.3.3
    (« Sinks qui lisent une vue simple »).
-5. ~~Plusieurs coupes hautes par modification~~ (fait le 2026-12-17, sauf plusieurs coupes
-   dans un même fragment reconstruit).
+5. ~~Plusieurs coupes hautes par modification~~ (fait le 2026-12-17 ; plusieurs coupes dans un
+   même fragment reconstruit faites le 2026-12-22).
 6. Lots 7 à 9.
 
 Divers : Clippy n'est passé qu'en local, en autorisant les lints déjà en
@@ -1881,7 +1883,8 @@ Code : [shadow.rs](../../src/common/src/util/alter_plan_diff/shadow.rs),
   un fragment de staging (`Materialize` sur un échange hash selon la clé de distribution de la
   copie stockée, `Simple` si elle est vide). La table de ce job **est** le staging : colonnes,
   pk, clé de distribution, `value_indices`, `read_prefix_len_hint` et `dist_key_in_pk` de la
-  copie stockée, conflit `NoCheck`, `max_parallelism` égal au nombre de vnodes de la vue. Les
+  copie stockée, conflit `NoCheck`, `max_parallelism` égal au nombre de vnodes de la vue (des fragments hash de
+  la vue depuis le 2026-12-22, 14.3.3, « Vue singleton »). Les
   identifiants locaux des fragments et des tables internes sont renumérotés `0..n` (le meta
   l'exige) ; `ShadowFragment::plan_fragment_id` garde le lien avec le nouveau plan. Le meta
   attribue les identifiants globaux par décalage : l'ordre des fragments est conservé.
@@ -3069,6 +3072,8 @@ Branche `work/alter-view-in-place-multi-cut`. Code :
   chaînés dans le fragment de la jointure), et un fragment reconstruit qui reçoit en plus une
   autre coupe : la reconstruction ne sait remplacer qu'un chaînage par fragment. Le message dit
   « N high cuts go into fragment X of the new plan ». Tous les autres refus sont inchangés.
+  (Ces deux formes sont acceptées depuis le 2026-12-22 : entrée « Plusieurs coupes dans un
+  fragment reconstruit, vue singleton ».)
 - **Correction en chemin.** La bascule reconnaît l'ombre en place en la comparant à l'ombre du
   plan avec l'appariement des opérateurs, dont la passe descendante ne partait que de la racine
   du job. Un staging qui n'est pas la racine, alimenté par des opérateurs ambigus en remontant
@@ -3095,9 +3100,8 @@ Branche `work/alter-view-in-place-multi-cut`. Code :
   `shadow.slt` 31 s, `successive.slt` 292 s, `switch_recovery.slt` 99 s, `views.slt` 113 s, tous
   verts, avec la correction ci-dessus ; clippy (`--tests`, lints déjà en échec ailleurs
   autorisés) sans nouvel avertissement sur common, meta et frontend.
-- **Points ouverts.** Plusieurs coupes dans un même fragment reconstruit : il faudrait remplacer
-  plusieurs chaînages dans la reconstruction, et que chaque réconciliation sache vers quelle
-  entrée du fragment elle écrit. Deux coupes sur la même paire de fragments : il faudrait
+- **Points ouverts.** ~~Plusieurs coupes dans un même fragment reconstruit~~ (fait le
+  2026-12-22, entrée « Plusieurs coupes dans un fragment reconstruit, vue singleton »). Deux coupes sur la même paire de fragments : il faudrait
   distinguer les arêtes par autre chose que la paire. `EXPLAIN ALTER` n'indique pas quelle coupe
   a le staging principal ; le volume du différentiel n'est pas estimé par coupe.
 
@@ -3822,7 +3826,7 @@ Tests : [settings.slt](../../e2e_test/streaming/alter_in_place/settings.slt).
 | Limite de débit par fragment (`ALTER FRAGMENT … SET RATE_LIMIT`) | nœuds d'un fragment | Non | Les fragments du nouveau job ne correspondent pas un à un aux anciens. Quand les nœuds de backfill de l'objet portent des valeurs différentes, rien n'est repris (journal du meta). |
 | Parallélisme d'un fragment (`ALTER FRAGMENT … SET PARALLELISM`) | `fragment.parallelism` | Non | Même raison. Les fragments gardés par une bascule gardent le leur. |
 | Parallélisme de backfill (`SET BACKFILL_PARALLELISM`) | `streaming_job.backfill_parallelism` | Non | Ne vaut que pendant le backfill ; upstream ne le reprend pas non plus. La reconstruction suit `streaming_parallelism_for_backfill` de la session. |
-| Parallélisme maximal (nombre de vnodes) | `streaming_job.max_parallelism` | Inchangé | Non modifiable. Une ombre prend déjà le nombre de vnodes de la vue ; une MV de remplacement prend celui de la session (le rebranchement exige le même nombre de vnodes, le défaut est le même). |
+| Parallélisme maximal (nombre de vnodes) | `streaming_job.max_parallelism` | Inchangé | Non modifiable. Une ombre prend le nombre de vnodes des fragments hash de la vue (corrigé le 2026-12-22 pour une vue singleton, 14.3.3, « Vue singleton ») ; une MV de remplacement prend celui de la session (le rebranchement exige le même nombre de vnodes, le défaut est le même). |
 | Fuseau horaire | `streaming_job.timezone` | Non | Il fait partie du plan de la nouvelle définition, planifiée dans la session. |
 | Limites de débit de source, de DML, de sink | nœuds de source, de table, de sink | Sans objet | La limite d'une source est lue dans son catalogue à la planification ; tables et sinks en aval sont refusés. |
 | Jointure non alignée (`SET STREAMING_ENABLE_UNALIGNED_JOIN`) | nœuds `SyncLogStore` | Non | Commande de debug seulement (refusée en build release). |
@@ -3854,6 +3858,97 @@ Tests : [settings.slt](../../e2e_test/streaming/alter_in_place/settings.slt).
   pour un parallélisme fixe) donnent exactement les valeurs d'avant. Le groupe de ressources est
   fixé à la création (`WITH (resource_group = 'default')`) : `ALTER … SET RESOURCE_GROUP` ne
   peut pas nommer le groupe par défaut, et écrit le même champ du job.
+
+##### Plusieurs coupes dans un fragment reconstruit, vue singleton (2026-12-22)
+
+Branche de travail `work/alter-view-in-place-cuts-singleton`. Code :
+[switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs),
+[shadow.rs](../../src/common/src/util/alter_plan_diff/shadow.rs) (`job_vnode_count`),
+[graph.rs](../../src/common/src/util/alter_plan_diff/graph.rs) (`simulate_deployment`),
+[state.rs](../../src/meta/src/barrier/checkpoint/state.rs) (`pre_apply_alter_in_place_cuts`),
+[alter_in_place.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_in_place.rs),
+[alter_mv_in_place.rs](../../src/frontend/src/handler/alter_mv_in_place.rs). Tests :
+[multi_cut.slt](../../e2e_test/streaming/alter_in_place/multi_cut.slt) (sections 3 et 4),
+[singleton.slt](../../e2e_test/streaming/alter_in_place/singleton.slt).
+
+**Plusieurs coupes hautes dans un même fragment reconstruit.**
+
+- **Avant.** Refusé à l'essai à blanc : deux filtres chaînés dans le fragment d'une jointure
+  (« 2 high cuts go into fragment X of the new plan »), ou un fragment reconstruit pour une
+  coupe qui en reçoit une autre sur une arête (« is rebuilt for one high cut and consumes
+  another one »).
+- **Modèle inchangé.** Toujours une seule commande `AlterInPlaceSwitch` en deux barrières, une
+  réconciliation par coupe, une intention persistée avec les mêmes champs, la même reprise
+  (avancer ou revenir en arrière selon les époques des stagings) et une seule tentative.
+- **Un nœud pour le fragment.** Le fragment reconstruit reçoit un seul nouveau nœud : le nœud en
+  place, où le sous-arbre sous chaque coupe est remplacé par un `Merge` depuis le producteur de
+  cette coupe. Chaque coupe qui entre dans ce fragment porte ce même nœud
+  (`CutSwitch::rebuilt_consumer`), y compris dans l'intention : le commit du catalogue l'écrit
+  une fois par coupe, à l'identique, et une intention écrite avant ce changement se relit telle
+  quelle. `SwitchPlan::rebuilt_consumers` ne rend chaque fragment qu'une fois.
+- **Coupe dans le fragment ou sur une arête.** Une coupe qui tombe dans le fragment (portée par
+  un échange `NoShuffle` inséré dans le nouveau plan) devient un `Merge` marqué comme un
+  chaînage, réparti comme sa copie stockée, comme avant. Une coupe sur une arête d'un fragment
+  reconstruit pour une autre coupe garde l'arête du nouveau plan : seul son `Merge` lit le
+  producteur adopté au lieu de l'ancien, comme pour un consommateur gardé ; les acteurs recréés
+  gardent les vnodes des anciens, la répartition reste valable. Sans ce dernier point, la
+  modification suivante voyait un chaînage à la place de l'échange (« edge signature changed »),
+  relevé par le test unitaire des bascules successives.
+- **Contrôles.** Chaque échange inséré dans le fragment doit être une coupe haute (comparaison
+  du chemin et de l'entrée), et le fragment en place scindé doit porter les consommateurs de
+  toutes les coupes qui y entrent. Refusés : deux coupes l'une sous l'autre dans le fragment
+  reconstruit, une coupe dans un fragment sans échange `NoShuffle` dans le nouveau plan.
+- **Meta.** À la barrière d'installation, les coupes d'un même fragment reconstruit sont
+  appliquées ensemble (`pre_apply_alter_in_place_cuts`) : une réconciliation par coupe, les
+  nouveaux acteurs du fragment une seule fois, chaque `Merge` vers la réconciliation de sa
+  coupe. La vérification de l'étape exige que toutes les coupes d'un fragment reconstruit
+  portent le même nœud. La barrière de fin et le commit du catalogue traitaient déjà les coupes
+  une à une.
+
+**Vue singleton.**
+
+- **Constat.** L'ombre prenait comme parallélisme maximal le nombre de vnodes de la table de la
+  vue. Pour une vue dont le fragment du haut est un singleton (agrégat global sur une jointure),
+  c'est 1, alors que ses fragments hash ont le nombre de vnodes du job (256 par défaut). Reproduit
+  par `singleton.slt` avant la correction : une modification du filtre sous la jointure est
+  refusée à l'essai à blanc, « the staging table … has 1 vnodes but the stored copy … has 256 »
+  (le staging, dans un fragment hash de l'ombre, ne se fusionne pas avec le côté de la jointure).
+  Par lecture du code, une coupe directement dans le fragment singleton passait, mais les
+  fragments hash de l'ombre, puis de la vue qui les adopte, auraient eu une seule vnode, donc un
+  seul acteur.
+- **Correction.** Le nombre de vnodes de l'ombre est celui des tables d'état hash du job en
+  place (`job_vnode_count` : le plus grand nombre de vnodes de ses tables), calculé de la même
+  façon par le frontend (sur les fragments qu'il lit déjà pour le plan d'impact) et par le meta
+  (essai à blanc et bascule). Si aucune table du job n'est répartie, aucune copie stockée ne
+  l'est non plus : le parallélisme maximal du nouveau plan (celui de la session) est pris.
+  L'essai à blanc simule maintenant une vnode pour un fragment singleton et ce nombre pour les
+  autres, staging compris.
+
+**Tests.**
+
+- Unitaires (`cargo test -p risingwave_common --lib alter_plan_diff`, 57 tests) : deux coupes
+  dans le fragment d'une jointure, une coupe dans le fragment et une sur une arête du même
+  fragment reconstruit (nœud commun, arêtes, fragments remplacés), bascules successives depuis
+  ces deux formes, ombre d'une vue singleton (nombre de vnodes du job, refus avec celui de la
+  table, job sans table répartie).
+- `multi_cut.slt`, section 3 : tables à clé primaire sur la clé de jointure, filtres des deux
+  côtés chaînés dans le fragment de la jointure ; section 4 : un côté chaîné, l'autre dans son
+  fragment de scan. Pour chacune : crash entre les deux barrières (retour en arrière, vue égale à
+  une copie de l'ancienne définition après des écritures), bascule complète (MV en aval sans
+  redémarrage, vue et aval égaux à des MV recréées avant et après insertions, suppressions,
+  mises à jour), puis crash avant le commit du catalogue depuis la vue basculée (avancée).
+- `singleton.slt` : agrégat global sur une jointure, filtre d'un côté modifié, puis filtre ajouté
+  de l'autre ; vue et MV en aval égales à des MV recréées avant et après écritures ; fragments
+  hash de la vue avec le même nombre de vnodes et le même parallélisme qu'avant.
+- **Résultats locaux (2026-12-22, build debug, un nœud).** 57 tests `alter_plan_diff`, 7 tests
+  `alter_in_place` du meta, planner `alter_in_place` inchangé (`EXPLAIN ALTER` ne fait pas
+  l'essai à blanc) ; `multi_cut.slt` 136 s, `singleton.slt` 17 s, `switch.slt` 162 s,
+  `shadow.slt` 55 s, `switch_recovery.slt` 119 s, tous verts. Le chemin de reprise ne change
+  pas (même intention, même décision) : les tests de simulation des pannes ne sont pas rejoués
+  en local, « Fork Validation » les exécute.
+- **Validation.** « Fork Validation » 51040519278 sur `ff74c2f5b2` : verte (tests unitaires,
+  SLT streaming et batch, tests de simulation des pannes graines 1 à 3, époque géante, mise à
+  jour en place, connecteurs).
 
 ### 14.4 Lot 0 : ce qui est en place
 
