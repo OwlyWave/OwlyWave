@@ -131,6 +131,8 @@ pub trait CatalogWriter: Send + Sync {
         if_not_exists: bool,
         refresh_interval_sec: Option<u64>,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        // Fork: the job replaced by this one in an in-place alteration, whose settings it takes.
+        settings_of_job_id: Option<JobId>,
     ) -> Result<()>;
 
     async fn replace_materialized_view(
@@ -213,6 +215,8 @@ pub trait CatalogWriter: Send + Sync {
         graph: StreamFragmentGraph,
         resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        // Fork: see `create_materialized_view`.
+        settings_of_job_id: Option<JobId>,
     ) -> Result<()>;
 
     async fn create_source(
@@ -454,6 +458,7 @@ impl CatalogWriter for CatalogWriterImpl {
         if_not_exists: bool,
         refresh_interval_sec: Option<u64>,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        settings_of_job_id: Option<JobId>,
     ) -> Result<()> {
         let create_type = table.get_create_type().unwrap_or(PbCreateType::Foreground);
         let version = self
@@ -466,6 +471,7 @@ impl CatalogWriter for CatalogWriterImpl {
                 if_not_exists,
                 refresh_interval_sec,
                 bound_catalog,
+                settings_of_job_id,
             )
             .await?;
         if matches!(create_type, PbCreateType::Foreground) {
@@ -631,10 +637,18 @@ impl CatalogWriter for CatalogWriterImpl {
         graph: StreamFragmentGraph,
         resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        settings_of_job_id: Option<JobId>,
     ) -> Result<()> {
         let version = self
             .meta_client
-            .create_index(index, table, graph, resource_type, if_not_exists)
+            .create_index(
+                index,
+                table,
+                graph,
+                resource_type,
+                if_not_exists,
+                settings_of_job_id,
+            )
             .await?;
         self.wait_version(version).await
     }

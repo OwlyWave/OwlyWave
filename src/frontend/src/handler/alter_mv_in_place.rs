@@ -389,6 +389,8 @@ pub async fn handle_alter_mv_in_place(
                 // The shadow is planned with the new definition: refused if what it bound
                 // changed since (another view altered in place, a relation replaced).
                 Some(bound_catalog.clone()),
+                // It runs with the settings of the view, whose fragments it becomes.
+                Some(original.id.as_job_id()),
             ),
             &session,
             "ALTER MATERIALIZED VIEW (in place, shadow)",

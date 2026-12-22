@@ -392,6 +392,7 @@ pub async fn handle_create_mv_bound(
             if_not_exists,
             refresh_interval_sec,
             Some(bound_catalog),
+            None,
         ),
         &session,
         "CREATE MATERIALIZED VIEW",

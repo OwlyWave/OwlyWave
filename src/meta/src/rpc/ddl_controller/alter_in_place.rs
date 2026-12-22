@@ -59,9 +59,9 @@ use risingwave_common::util::alter_plan_diff::{
     cross_db_downstream_refusal, downstream_refusal, sinks_held_until_committed,
 };
 use risingwave_meta_model::object::ObjectType;
-use risingwave_meta_model::{JobStatus, ObjectId, TableId};
+use risingwave_meta_model::{JobStatus, ObjectId, StreamingParallelism, TableId};
 use risingwave_pb::catalog::PbTable;
-use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
+use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, streaming_job_resource_type};
 use risingwave_pb::id::SinkId;
 use risingwave_pb::meta::list_table_fragments_response::{
     ActorInfo, FragmentInfo, TableFragmentInfo,
@@ -168,6 +168,55 @@ pub(super) fn refused(reason: impl std::fmt::Display) -> MetaError {
 }
 
 impl DdlController {
+    /// Fork: a job built by an in-place alteration (the shadow of a materialized view, a
+    /// replacing or rebuilt materialized view, the shadow of an index) takes the settings of the
+    /// job `job_id` that it replaces, as upstream's replacement of a job does
+    /// (`create_job_catalog_for_replace`): its parallelism (returned, for the catalog of the new
+    /// job), its adaptive parallelism strategy, its resource group and its streaming config
+    /// override. Without them, the new job would run with the settings of the session, and the
+    /// fragments adopted by a switch-over would keep the actors rendered for them.
+    ///
+    /// Not taken: the max parallelism, which the frontend chose already (the vnode count of the
+    /// view for a shadow), the timezone, part of the plan of the new definition, and the
+    /// backfill parallelism, which only applies while the new job backfills (as upstream, which
+    /// does not inherit it either). The resource group of a serverless backfill is temporary:
+    /// the request's resource type is kept then.
+    pub(super) async fn inherit_alter_in_place_settings(
+        &self,
+        job_id: JobId,
+        fragment_graph: &mut StreamFragmentGraphProto,
+        resource_type: &mut streaming_job_resource_type::ResourceType,
+    ) -> MetaResult<StreamingParallelism> {
+        let job = self
+            .metadata_manager
+            .catalog_controller
+            .alter_in_place_job_settings(job_id)
+            .await?;
+        fragment_graph.adaptive_parallelism_strategy = job
+            .adaptive_parallelism_strategy
+            .clone()
+            .unwrap_or_default();
+        if let Some(ctx) = fragment_graph.ctx.as_mut() {
+            ctx.config_override = job.config_override.clone().unwrap_or_default();
+        }
+        if !job.is_serverless_backfill {
+            *resource_type = match job.specific_resource_group {
+                Some(group) => {
+                    streaming_job_resource_type::ResourceType::SpecificResourceGroup(group)
+                }
+                None => streaming_job_resource_type::ResourceType::Regular(true),
+            };
+        }
+        tracing::info!(
+            %job_id,
+            parallelism = ?job.parallelism,
+            adaptive_parallelism_strategy = ?job.adaptive_parallelism_strategy,
+            ?resource_type,
+            "a job built by an in-place alteration takes the settings of the job it replaces"
+        );
+        Ok(job.parallelism)
+    }
+
     /// The fragments of a job in place, in the form returned by `ListTableFragments`.
     pub(super) async fn alter_in_place_fragment_info(
         &self,

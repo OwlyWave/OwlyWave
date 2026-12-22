@@ -357,15 +357,22 @@ impl CatalogController {
         replace_sink: Option<&SinkId>,
         refresh_interval_sec: Option<u64>,
         bound_catalog: Option<&PbBoundCatalogSnapshot>,
+        // Fork: the parallelism of the job that an in-place alteration replaces by this one.
+        parallelism_override: Option<StreamingParallelism>,
     ) -> MetaResult<streaming_job::Model> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
         let create_type = streaming_job.create_type();
 
-        let streaming_parallelism = match (parallelism, self.env.opts.default_parallelism) {
-            (None, DefaultParallelism::Full) => StreamingParallelism::Adaptive,
-            (None, DefaultParallelism::Default(n)) => StreamingParallelism::Fixed(n.get()),
-            (Some(n), _) => StreamingParallelism::Fixed(n.parallelism as _),
+        let streaming_parallelism = match (
+            parallelism_override,
+            parallelism,
+            self.env.opts.default_parallelism,
+        ) {
+            (Some(parallelism), _, _) => parallelism,
+            (None, None, DefaultParallelism::Full) => StreamingParallelism::Adaptive,
+            (None, None, DefaultParallelism::Default(n)) => StreamingParallelism::Fixed(n.get()),
+            (None, Some(n), _) => StreamingParallelism::Fixed(n.parallelism as _),
         };
         let backfill_parallelism = backfill_parallelism
             .as_ref()
