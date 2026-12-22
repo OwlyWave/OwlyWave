@@ -220,12 +220,14 @@ curl -sf http://127.0.0.1:1222/metrics | grep -E '^postgres_sink_wal_(retention_
 
 
 # A CDC source of RisingWave on the target database. Its host is spelled 127.0.0.1, the sinks
-# use localhost: the server is the same, its slot counts.
+# use localhost: the server is the same, its slot counts. Its heartbeat, which moves the slot to
+# the end of the WAL and would end a hold at any moment of the test, is pushed out of the test.
 statement ok
 CREATE SOURCE wr_cdc WITH (
     connector = 'postgres-cdc', hostname = '127.0.0.1', port = '${PGPORT:5432}',
     username = '${PGUSER:postgres}', password = '${PGPASSWORD:}', database.name = 'sink_wal_retention',
-    schema.name = 'public', slot.name = 'sink_wal_retention_rw', publication.name = 'sink_wal_retention_pub'
+    schema.name = 'public', slot.name = 'sink_wal_retention_rw', publication.name = 'sink_wal_retention_pub',
+    debezium.heartbeat.interval.ms = '3600000'
 );
 
 statement ok
@@ -249,8 +251,8 @@ curl -sf http://127.0.0.1:1222/metrics | grep -E '^postgres_sink_wal_retention_(
 16777216 1073741824
 
 
-# 25MB of writes to a table that the source does not capture: its slot does not move until its
-# heartbeat, the sinks hold.
+# 25MB of writes to a table that the source does not capture: its slot does not move (no
+# heartbeat during the test), the sinks hold.
 system ok
 PGDATABASE=sink_wal_retention psql -c "INSERT INTO filler SELECT repeat(md5(i::text), 32) FROM generate_series(1, 25000) AS s(i)"
 

@@ -61,12 +61,16 @@ default,wal_sinks
 statement ok
 CREATE SECRET wc_password WITH (backend = 'meta') AS 'not-needed';
 
-# The CDC source and its table run in the default resource group.
+# The CDC source and its table run in the default resource group. Its heartbeat is pushed out
+# of the test: a heartbeat moves the slot to the end of the WAL, and one that falls between the
+# start of a hold and the checks below would end the hold (the default heartbeat interval can be
+# as short as 60 s). Only the changes of the captured table move the slot here.
 statement ok
 CREATE SOURCE wc_cdc WITH (
     connector = 'postgres-cdc', hostname = '127.0.0.1', port = '${PGPORT:5432}',
     username = '${PGUSER:postgres}', password = secret wc_password, database.name = 'sink_wal_cluster',
-    schema.name = 'public', slot.name = 'sink_wal_cluster_rw', publication.name = 'sink_wal_cluster_pub'
+    schema.name = 'public', slot.name = 'sink_wal_cluster_rw', publication.name = 'sink_wal_cluster_pub',
+    debezium.heartbeat.interval.ms = '3600000'
 );
 
 statement ok
@@ -122,8 +126,8 @@ curl -sf http://127.0.0.1:1223/metrics | grep '^postgres_sink_wal_retention_slot
 1
 
 
-# 25MB of writes to a table that the source does not capture: its slot does not move until its
-# heartbeat, the sink holds.
+# 25MB of writes to a table that the source does not capture: its slot does not move (no
+# heartbeat during the test), the sink holds.
 system ok
 PGDATABASE=sink_wal_cluster psql -c "INSERT INTO filler SELECT repeat(md5(i::text), 32) FROM generate_series(1, 25000) AS s(i)"
 
