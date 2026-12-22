@@ -485,8 +485,12 @@ flowchart LR
   la production : aucune collision possible, et l'identifiant suffit à savoir où lire.
 - Le clone **ne supprime jamais** rien dans le répertoire de la production.
 - La production **conserve la sauvegarde** tant que le clone existe : ses fichiers ne sont pas nettoyés.
+  La coupure **protège** cette sauvegarde au nom du clone : la production refuse de la supprimer
+  (`DELETE META SNAPSHOTS`, `risectl meta delete-meta-snapshots`) tant que la protection n'est pas
+  levée ([protection de la sauvegarde](evolutions/environment-clone-backup-protection.md)).
 - Au fil des compactions, le clone réécrit ses données dans son propre répertoire et dépend de moins en
-  moins de la production. À la destruction du clone, on supprime la sauvegarde et la production
+  moins de la production. Au détachement de la base ou à la destruction du clone, on lève la
+  protection (`risectl meta release-meta-snapshot`), on supprime la sauvegarde et la production
   récupère l'espace.
 
 C'est exactement le modèle des branches Neon, appliqué au stockage de RisingWave.
@@ -658,6 +662,7 @@ propriétés et `SINK_RATE_LIMIT`). La restauration refuse un fichier qui laisse
 | Le clone écrit dans les cibles de la production | doublons ou données de test en production (sinks de faits), tables de read de la production écrasées (sinks de read) | sinks de faits redirigés ou désactivés et sinks de read pointés vers la branche avant reprise, isolation réseau |
 | Le nœud meta du clone contacte les nœuds de la production enregistrés dans la sauvegarde | il prend le flux de contrôle d'un nœud de calcul de la production, qui part en récupération | `restore-meta --as-clone` supprime les workers du parent ; les nœuds du clone s'enregistrent à neuf |
 | Le clone partage le répertoire de données de la production | **corruption de la production** | répertoire propre au clone, compteur d'identifiants décalé (section 8) |
+| La sauvegarde de coupure est supprimée sur la production alors que le clone lit encore sa base | le nettoyage de la production supprime des fichiers lus par le clone : **clone cassé, sans erreur côté production** | sauvegarde protégée au nom du clone à la coupure ; suppression et changement du stockage de sauvegarde refusés tant que la protection n'est pas levée explicitement ([détail](evolutions/environment-clone-backup-protection.md)) |
 | Slot `rw_clone` créé trop tard, ou mauvais L | trou silencieux dans les données du clone | garde-fou : le lecteur CDC refuse de démarrer si la position du slot dépasse sa position de reprise sans coupure certifiée (`cdc.resume.cut.lsn`) |
 | Le clone suiveur s'arrête longtemps | `clone_feed` retient le WAL de la production (disque local du nœud de calcul, coût de stockage), plafonné par `max_slot_wal_keep_size` au-delà duquel le slot est invalidé ; le moniteur de réplication logique de Neon supprime des slots, **même actifs**, dès que `neon.logical_replication_max_snap_files` ou `neon.logical_replication_max_logicalsnapdir_size` est dépassé | supervision du retard de `clone_feed` et du nombre de fichiers `pg_logical/snapshots` ; limites élevées plutôt que désactivées (`-1`) ; suppression du slot à la destruction du clone |
 | Clone démarré longtemps après la coupure (fork divergent) | les filtres temporels (`now()`) retirent d'un coup tout ce qui a expiré entre-temps | démarrer le clone rapidement après la coupure, ou prévoir la charge |

@@ -38,6 +38,9 @@ being served.
    An offset above `L` means the source passed `L`: the cut fails.
 5. **`FLUSH`, then `BACKUP`**: record the backup id. With `risectl hummock next-object-id`,
    also record the object id floor for `restore-meta --as-clone --clone-base-object-id-floor`.
+   With risectl, also protect the backup against deletion on behalf of the clone
+   (`risectl meta protect-meta-snapshot`, holder `--clone-name`): production then refuses to
+   delete it until `clone_cut.py release` ([backup protection](environment-clone-backup-protection.md)).
 6. **Lift the fences** (`cdc.fence.lsn = ''`) and give each sink back its previous rate limit
    (`DEFAULT` when it had none).
 
@@ -47,11 +50,14 @@ being served.
 # all in one, creating the slot itself (on failure: thaw and drop the slot)
 scripts/fork/clone_cut.py cut --state cut.json --sinks read_a,read_b --sources pg_src \
     --create-slot-dsn 'host=... dbname=app user=...' --slot-name clone_feed \
-    --risectl 'risingwave risectl'          # with RW_META_ADDR, for the object id floor
+    --risectl 'risingwave risectl' \
+    --clone-name clone-a                    # with RW_META_ADDR: object id floor, protection
 # or step by step, the operator creating the slot between freeze and fence
 scripts/fork/clone_cut.py freeze --state cut.json --sinks read_a,read_b --sources pg_src
 scripts/fork/clone_cut.py fence  --state cut.json --lsn 16/B374D848
 scripts/fork/clone_cut.py thaw   --state cut.json    # also the way back after any failure
+# once the clone has detached its base layer and restarted, or has been deleted
+scripts/fork/clone_cut.py release --state cut.json --risectl 'risingwave risectl'
 ```
 
 RisingWave connection: `--rw-host`, `--rw-port`, `--rw-user`, `--rw-password`, `--rw-database`.
@@ -65,6 +71,7 @@ The state file, also printed as JSON, is the input of the clone-side tool:
   "slot": {"name": "clone_feed", "lsn": "16/B374D848"},
   "cut_lsn": "16/B374D848",
   "backup_id": 42,
+  "protection": {"holder": "clone-a", "released": false},
   "object_id_floor": 123456
 }
 ```

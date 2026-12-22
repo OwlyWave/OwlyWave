@@ -179,12 +179,16 @@ Promote the clone to production (for example after testing a new version on it):
    repatriate-clone-base` (or `--background`, followed with
    `rw_catalog.rw_clone_base_repatriation_status`, see
    [repatriation progress](environment-clone-repatriation-progress.md)), `risectl hummock
-   detach-clone-base`, restart every node, then delete the old production directory and the
-   backup of the cut.
+   detach-clone-base`, restart every node, then release the protection of the backup of the cut on
+   the old production (`clone_cut.py release`, see
+   [backup protection](environment-clone-backup-protection.md)), and delete the old production
+   directory and that backup.
 
 Destroying a clone instead: stop its nodes, `DROP SUBSCRIPTION clone_follow` on the branch (or
 drop the slot `clone_feed` on production), delete the branch, the clone meta store and directory,
-then the backup of the cut on production (`risectl meta delete-meta-snapshots`).
+then release the protection of the backup of the cut on production (`clone_cut.py release`) and
+delete it (`risectl meta delete-meta-snapshots`): production refuses to delete it while it is
+protected ([backup protection](environment-clone-backup-protection.md)).
 
 ## Tests
 
