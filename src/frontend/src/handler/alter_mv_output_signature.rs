@@ -50,7 +50,9 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use pgwire::pg_response::{PgResponse, StatementType};
-use risingwave_common::catalog::{ColumnId, CreateType, DatabaseId, ObjectId, TableId, USER_COLUMN_ID_OFFSET};
+use risingwave_common::catalog::{
+    ColumnId, CreateType, DatabaseId, ObjectId, TableId, USER_COLUMN_ID_OFFSET,
+};
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{
@@ -694,7 +696,12 @@ fn plan_consumer_conversion(
         let reader = descendance
             .views
             .iter()
-            .map(|v| (v.id.as_object_id(), format!("materialized view \"{}\"", v.name)))
+            .map(|v| {
+                (
+                    v.id.as_object_id(),
+                    format!("materialized view \"{}\"", v.name),
+                )
+            })
             .chain(
                 descendance
                     .simple_views
@@ -1226,14 +1233,15 @@ struct ViewChange {
 }
 
 impl ViewChange {
-    fn to_pb(
-        &self,
-        reads: &HashMap<ObjectId, HashSet<ObjectId>>,
-    ) -> PbAlterInPlaceViewColumns {
+    fn to_pb(&self, reads: &HashMap<ObjectId, HashSet<ObjectId>>) -> PbAlterInPlaceViewColumns {
         let mut change = view_columns_change(&self.in_place, &self.new, reads);
         if let Some(new_reads) = &self.new_reads {
             change.new_query = Some(self.new.sql.clone());
-            change.new_dependencies = new_reads.iter().map(|oid| oid.as_raw_id()).sorted().collect();
+            change.new_dependencies = new_reads
+                .iter()
+                .map(|oid| oid.as_raw_id())
+                .sorted()
+                .collect();
         }
         change
     }
@@ -1661,12 +1669,8 @@ pub(super) async fn handle_alter_mv_by_replacement(
                 // it created.
                 return Err(e);
             }
-            let detail = drop_built_shadows(
-                &session,
-                &built,
-                &format!("\"{}\" is", original.name),
-            )
-            .await?;
+            let detail =
+                drop_built_shadows(&session, &built, &format!("\"{}\" is", original.name)).await?;
             Err(not_supported(
                 "replacing the materialized view by its new definition",
                 format!("{e}\n{detail}"),
@@ -1689,36 +1693,38 @@ async fn drop_built_shadows(
     // depend on it, only if it is still the shadow of its view, serialized with the
     // replacement. It drops them itself after a refusal; this covers the other failures.
     let (root, root_shadow) = &built[0];
-    Ok(match catalog_writer
-        .drop_replacement_shadow(root.to_prost(), *root_shadow)
-        .await
-    {
-        Ok(()) => {
-            // The shadows downstream read the new view and went with it; dropping them
-            // again only covers a shadow that would not depend on it.
-            for (view, shadow) in &built[1..] {
-                if let Err(cleanup) = catalog_writer
-                    .drop_replacement_shadow(view.to_prost(), *shadow)
-                    .await
-                {
-                    tracing::debug!(
-                        error = %cleanup,
-                        view = %view.name,
-                        "no shadow left downstream of a failed replacement"
-                    );
+    Ok(
+        match catalog_writer
+            .drop_replacement_shadow(root.to_prost(), *root_shadow)
+            .await
+        {
+            Ok(()) => {
+                // The shadows downstream read the new view and went with it; dropping them
+                // again only covers a shadow that would not depend on it.
+                for (view, shadow) in &built[1..] {
+                    if let Err(cleanup) = catalog_writer
+                        .drop_replacement_shadow(view.to_prost(), *shadow)
+                        .await
+                    {
+                        tracing::debug!(
+                            error = %cleanup,
+                            view = %view.name,
+                            "no shadow left downstream of a failed replacement"
+                        );
+                    }
                 }
+                format!("The shadows were dropped; {altered} unchanged.")
             }
-            format!("The shadows were dropped; {altered} unchanged.")
-        }
-        Err(cleanup) => {
-            tracing::info!(
-                error = %cleanup,
-                shadow = %root_shadow,
-                "the shadow of a failed replacement was not dropped by the frontend"
-            );
-            format!("{cleanup}")
-        }
-    })
+            Err(cleanup) => {
+                tracing::info!(
+                    error = %cleanup,
+                    shadow = %root_shadow,
+                    "the shadow of a failed replacement was not dropped by the frontend"
+                );
+                format!("{cleanup}")
+            }
+        },
+    )
 }
 
 /// Creates the materialized view `table` with `graph`, for the replacement.

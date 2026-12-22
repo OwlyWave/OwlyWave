@@ -37,12 +37,7 @@ use super::alter_in_place::{
 type Chain = [(&'static str, bool, &'static str, &'static [&'static str]); 5];
 
 const BASE: Chain = [
-    (
-        "v",
-        true,
-        "SELECT k, a FROM t WHERE a > 100",
-        &["k", "a"],
-    ),
+    ("v", true, "SELECT k, a FROM t WHERE a > 100", &["k", "a"]),
     (
         "ma",
         false,

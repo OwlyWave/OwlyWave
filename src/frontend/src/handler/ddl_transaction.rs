@@ -461,7 +461,9 @@ impl DdlTransaction {
         match self
             .seen
             .iter()
-            .filter(|(oid, seen)| SeenObject::in_catalog(&reader, &db_name, **oid).as_ref() != Some(seen))
+            .filter(|(oid, seen)| {
+                SeenObject::in_catalog(&reader, &db_name, **oid).as_ref() != Some(seen)
+            })
             .map(|(_, seen)| seen.name.as_str())
             .min()
         {
@@ -576,11 +578,7 @@ impl DdlTransaction {
                 .or_default()
                 .extend(&pending.dependencies);
         }
-        if reaches(
-            &references,
-            alteration.dependencies.iter().copied(),
-            oid,
-        ) {
+        if reaches(&references, alteration.dependencies.iter().copied(), oid) {
             return Err(ErrorCode::NotSupported(
                 format!("a new definition of the {} that reads itself", alteration.describe()),
                 "the new query reads it directly, or an object that reads it, with its definition in \
@@ -617,7 +615,9 @@ impl DdlTransaction {
         let db_name = session.database();
         let mut readers: Vec<ObjectId> = references
             .iter()
-            .filter(|(oid, read)| **oid != changed && reaches(&references, read.iter().copied(), changed))
+            .filter(|(oid, read)| {
+                **oid != changed && reaches(&references, read.iter().copied(), changed)
+            })
             .map(|(oid, _)| *oid)
             .collect();
         readers.sort_unstable();
@@ -654,7 +654,13 @@ impl DdlTransaction {
             };
             let Some(view) = view else { continue };
             self.overrides.views.remove(&view.id);
-            match refreshed_view(session, &view, &in_place_references, &self.overrides, &altered) {
+            match refreshed_view(
+                session,
+                &view,
+                &in_place_references,
+                &self.overrides,
+                &altered,
+            ) {
                 Ok(None) => {}
                 Ok(Some(new)) => {
                     self.overrides.views.insert(view.id, new);
@@ -762,9 +768,7 @@ impl DdlTransaction {
         let set = self.into_set(&session)?;
         if set.is_empty() {
             return Ok(RwPgResponse::builder(StatementType::COMMIT)
-                .notice(
-                    "the new definitions are those in place: nothing was changed or recomputed",
-                )
+                .notice("the new definitions are those in place: nothing was changed or recomputed")
                 .into());
         }
         alter_set_in_place(handler_args, set, StatementType::COMMIT).await
