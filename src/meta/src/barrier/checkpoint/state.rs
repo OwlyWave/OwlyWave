@@ -24,7 +24,6 @@ use risingwave_common::catalog::{FragmentTypeMask, TableId};
 use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_common::util::epoch::Epoch;
-use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::stream_graph_visitor::{visit_stream_node, visit_stream_node_mut};
 use risingwave_meta_model::fragment::DistributionType;
 use risingwave_meta_model::{DispatcherType, WorkerId, streaming_job};
@@ -47,8 +46,9 @@ use crate::barrier::checkpoint::{
     DatabaseCheckpointControl, IndependentCheckpointJobControl,
 };
 use crate::barrier::command::{
-    AlterInPlaceCutSwitch, AlterInPlaceRewirePlan, AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep,
-    CreateStreamingJobCommandInfo, PostCollectCommand, ReschedulePlan, ThrottleConfigMap,
+    AlterInPlaceRebuiltConsumer, AlterInPlaceRewirePlan, AlterInPlaceSwitchPlan,
+    AlterInPlaceSwitchStep, CreateStreamingJobCommandInfo, PostCollectCommand, ReschedulePlan,
+    ThrottleConfigMap,
 };
 use crate::barrier::context::CreateSnapshotBackfillJobCommandInfo;
 use crate::barrier::edge_builder::{
@@ -2568,14 +2568,15 @@ impl DatabaseCheckpointControl {
                 ),
             );
         }
-        let reconcile_actors_of = |reconciles: &'_ HashMap<FragmentId, (InflightFragmentInfo, Vec<StreamActor>)>,
-                                   fragment_id: FragmentId| {
-            let (info, actors) = &reconciles[&fragment_id];
-            actors
-                .iter()
-                .map(|actor| (actor.clone(), info.actors[&actor.actor_id].worker_id))
-                .collect::<Vec<_>>()
-        };
+        let reconcile_actors_of =
+            |reconciles: &'_ HashMap<FragmentId, (InflightFragmentInfo, Vec<StreamActor>)>,
+             fragment_id: FragmentId| {
+                let (info, actors) = &reconciles[&fragment_id];
+                actors
+                    .iter()
+                    .map(|actor| (actor.clone(), info.actors[&actor.actor_id].worker_id))
+                    .collect::<Vec<_>>()
+            };
 
         // Kept consumers: the consumer reads the reconcile fragment instead of the old view.
         for cut in plan
@@ -2650,8 +2651,10 @@ impl DatabaseCheckpointControl {
         // same state tables, which convert their rows at the first epoch.
         let mut rebuilt_post_applies = vec![];
         if !plan.conversions.is_empty() {
-            let mut rebuilt: HashMap<FragmentId, (InflightFragmentInfo, Vec<StreamActor>, Vec<ActorId>)> =
-                HashMap::new();
+            let mut rebuilt: HashMap<
+                FragmentId,
+                (InflightFragmentInfo, Vec<StreamActor>, Vec<ActorId>),
+            > = HashMap::new();
             for conversion in &plan.conversions {
                 for fragment in &conversion.fragments {
                     let old = self.database_info.fragment(fragment.fragment_id);
@@ -3103,7 +3106,12 @@ impl DatabaseCheckpointControl {
         // Actors to create: the reconcile fragments and the rebuilt consumers.
         let mut to_create: Vec<ActorsOfFragment<'_>> = vec![];
         for (_, info, actors) in &reconciles {
-            to_create.push((info.fragment_id, &info.nodes, with_workers(info, actors), vec![]));
+            to_create.push((
+                info.fragment_id,
+                &info.nodes,
+                with_workers(info, actors),
+                vec![],
+            ));
         }
         for r in &rebuilts {
             to_create.push((
@@ -3143,7 +3151,11 @@ impl DatabaseCheckpointControl {
             );
             post_applies.push((
                 r.fragment_id,
-                (r.old_actors, r.info.state_table_ids, r.info.fragment_type_mask),
+                (
+                    r.old_actors,
+                    r.info.state_table_ids,
+                    r.info.fragment_type_mask,
+                ),
             ));
         }
         for cut in plans.iter().flat_map(|plan| &plan.cuts) {
@@ -3405,7 +3417,7 @@ fn alter_in_place_update_mutation(
 #[cfg(test)]
 mod alter_in_place_tests {
     use super::*;
-    use crate::barrier::AlterInPlaceRebuiltConsumer;
+    use crate::barrier::AlterInPlaceCutSwitch;
 
     fn hash() -> risingwave_pb::stream_plan::DispatchStrategy {
         risingwave_pb::stream_plan::DispatchStrategy {
@@ -3416,7 +3428,12 @@ mod alter_in_place_tests {
     }
 
     /// A plan whose only consumer is rebuilt, with edges to `downstreams`.
-    fn rebuilt_plan(view: u32, shadow: u32, base: u32, downstreams: &[u32]) -> AlterInPlaceSwitchPlan {
+    fn rebuilt_plan(
+        view: u32,
+        shadow: u32,
+        base: u32,
+        downstreams: &[u32],
+    ) -> AlterInPlaceSwitchPlan {
         let mut plan = plan(view, shadow, base);
         plan.cuts[0].old_producer_fragment = None;
         plan.cuts[0].rebuilt_consumer = Some(AlterInPlaceRebuiltConsumer {
@@ -3475,13 +3492,9 @@ mod alter_in_place_tests {
             .rebuilt_consumer
             .as_mut()
             .unwrap()
-            .upstream_relations = vec![(
-            FragmentId::from(11),
-            (FragmentId::from(24), hash()).into(),
-        )];
-        assert!(
-            check_alter_in_place_plans_compatible(&[plan(1, 2, 10), fed_by_stopped]).is_err()
-        );
+            .upstream_relations =
+            vec![(FragmentId::from(11), (FragmentId::from(24), hash()).into())];
+        assert!(check_alter_in_place_plans_compatible(&[plan(1, 2, 10), fed_by_stopped]).is_err());
         // Two high cuts of one plan into the same kept consumer (both inputs of a join), from
         // two producers.
         let mut two_cuts = plan(1, 2, 10);
@@ -3551,17 +3564,18 @@ mod alter_in_place_tests {
         let upstream = rebuilt_plan(3, 4, 20, &[11, 14]);
         let mut downstream = rebuilt_plan(1, 2, 10, &[99]);
         let (edges, replaced) = install_edges(&[downstream.clone(), upstream.clone()]);
-        assert_eq!(edges, vec![(12, 15), (14, 99), (15, 14), (22, 25), (25, 24)]);
+        assert_eq!(
+            edges,
+            vec![(12, 15), (14, 99), (15, 14), (22, 25), (25, 24)]
+        );
         assert_eq!(replaced, vec![(99, 14, 14)]);
 
         downstream.cuts[0]
             .rebuilt_consumer
             .as_mut()
             .unwrap()
-            .upstream_relations = vec![(
-            FragmentId::from(24),
-            (FragmentId::from(14), hash()).into(),
-        )];
+            .upstream_relations =
+            vec![(FragmentId::from(24), (FragmentId::from(14), hash()).into())];
         assert!(
             check_alter_in_place_plans_compatible(&[downstream.clone(), upstream.clone()]).is_ok()
         );

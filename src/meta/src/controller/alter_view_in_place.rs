@@ -227,13 +227,13 @@ pub fn alter_in_place_view_updates(
         }
         updates[0].unchanged_jobs = unchanged_jobs
             .into_iter()
-            .map(|job| {
-                risingwave_pb::stream_plan::alter_in_place_view_update::PbDependencyUpdate {
+            .map(
+                |job| risingwave_pb::stream_plan::alter_in_place_view_update::PbDependencyUpdate {
                     job_id: job.job_id.as_raw_id(),
                     dependencies: sorted(&job.dependencies),
                     definition: Some(job.definition),
-                }
-            })
+                },
+            )
             .collect();
     }
     updates

@@ -311,13 +311,9 @@ pub async fn alter_set_in_place(
         .collect();
     for (alteration, planned) in set.views.iter().zip_eq_fast(&planned_views) {
         let view = &alteration.view;
-        let has_readers = collect_readers(
-            session.as_ref(),
-            view,
-            &references,
-            &mut materialized_views,
-        )?
-        .map_err(&refuse)?;
+        let has_readers =
+            collect_readers(session.as_ref(), view, &references, &mut materialized_views)?
+                .map_err(&refuse)?;
         if has_readers {
             check_same_columns(view, &planned.view).map_err(&refuse)?;
         }
@@ -563,9 +559,7 @@ pub async fn alter_set_in_place(
                     format!(
                         "shadow \"{shadow_name}\": {e}\n{}",
                         if dropped {
-                            format!(
-                                "No shadow is left; {subject} and {readers} are unchanged."
-                            )
+                            format!("No shadow is left; {subject} and {readers} are unchanged.")
                         } else {
                             "Some shadows already built could not be dropped: drop them with \
                              DROP MATERIALIZED VIEW."
@@ -619,9 +613,7 @@ pub async fn alter_set_in_place(
             format!(
                 "{e}\n{}",
                 if dropped {
-                    format!(
-                        "The shadows were dropped; {subject} and {readers} are unchanged."
-                    )
+                    format!("The shadows were dropped; {subject} and {readers} are unchanged.")
                 } else {
                     format!(
                         "Some shadows could not be dropped. If they no longer exist, the \
@@ -660,11 +652,7 @@ fn capitalize(text: &str) -> String {
 }
 
 /// Whether `from` reads `to`, directly or not.
-fn reads(
-    references: &HashMap<ObjectId, HashSet<ObjectId>>,
-    from: ObjectId,
-    to: ObjectId,
-) -> bool {
+fn reads(references: &HashMap<ObjectId, HashSet<ObjectId>>, from: ObjectId, to: ObjectId) -> bool {
     let mut seen = HashSet::new();
     let mut queue = vec![from];
     while let Some(oid) = queue.pop() {

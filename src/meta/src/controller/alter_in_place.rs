@@ -675,8 +675,7 @@ async fn apply_switch_in_txn(
     // Fork: the evaluation error record of the view before the switch-over, merged into
     // that of its table fragment afterwards.
     let eval_error_record_before =
-        crate::controller::eval_error_record::read_eval_error_record(txn, view_job_id)
-            .await?;
+        crate::controller::eval_error_record::read_eval_error_record(txn, view_job_id).await?;
 
     // The backfill rate limit of the view, read before it adopts the recomputed fragments,
     // which were built with the one of the session (see `alter_in_place_settings`).
@@ -697,9 +696,7 @@ async fn apply_switch_in_txn(
             .await?;
         Object::update_many()
             .col_expr(object::Column::BelongToOid, SimpleExpr::from(view_oid))
-            .filter(
-                object::Column::Oid.is_in(adopted_table_ids.iter().map(|id| id.as_object_id())),
-            )
+            .filter(object::Column::Oid.is_in(adopted_table_ids.iter().map(|id| id.as_object_id())))
             .exec(txn)
             .await?;
     }
@@ -812,12 +809,13 @@ async fn apply_switch_in_txn(
                 .await?;
             }
         }
-        relations.entry(cut.producer_fragment).or_default().push(
-            DownstreamFragmentRelation::from((
+        relations
+            .entry(cut.producer_fragment)
+            .or_default()
+            .push(DownstreamFragmentRelation::from((
                 consumer_fragment,
                 cut.high_cut_strategy.clone(),
-            )),
-        );
+            )));
     }
     insert_fragment_relations(txn, &relations).await?;
 
@@ -1804,6 +1802,72 @@ mod tests {
             let e = epochs(Some(42), Some(7), Some(42), Some(7), Some(42));
             assert_eq!(decide_alter_in_place_switch(&e, force), Proven(RollForward));
         }
+    }
+
+    #[test]
+    fn test_decision_of_a_statement() {
+        use AlterInPlaceSwitchDecision::*;
+        use AlterInPlaceSwitchOutcome::*;
+        let anyway = |forced| RollBackAnyway {
+            reason: "unexpected".to_owned(),
+            forced,
+        };
+        assert_eq!(
+            combine_decisions(vec![Proven(RollForward), Proven(RollForward)]),
+            Proven(RollForward)
+        );
+        assert_eq!(
+            combine_decisions(vec![Proven(RollBack), Proven(RollBack)]),
+            Proven(RollBack)
+        );
+        // One unexpected state: all of them are rolled back, and forced if one needs it.
+        assert_eq!(
+            combine_decisions(vec![Proven(RollBack), anyway(false)]),
+            anyway(false)
+        );
+        assert_eq!(
+            combine_decisions(vec![anyway(false), Proven(RollBack), anyway(true)]),
+            anyway(true)
+        );
+        // Never one forward and another back.
+        for other in [Proven(RollBack), anyway(false), anyway(true)] {
+            for decisions in [
+                vec![Proven(RollForward), other.clone()],
+                vec![other.clone(), Proven(RollForward)],
+            ] {
+                assert!(matches!(combine_decisions(decisions), Unresolvable { .. }));
+            }
+        }
+        let unresolvable = Unresolvable {
+            reason: "lost".to_owned(),
+        };
+        assert_eq!(
+            combine_decisions(vec![Proven(RollBack), unresolvable.clone()]),
+            unresolvable
+        );
+    }
+
+    #[test]
+    fn test_group_switches_by_statement() {
+        let switch = |shadow: u32, statement: &[u32]| AlterInPlaceSwitchInProgress {
+            view_job_id: (shadow - 1).into(),
+            shadow_job_id: shadow.into(),
+            staging_fragment: (shadow + 100).into(),
+            statement_shadow_jobs: statement.iter().map(|id| JobId::from(*id)).collect(),
+        };
+        // Two statements, and a switch-over recorded without its statement (a single one).
+        let groups = group_by_statement(vec![
+            switch(11, &[11, 21]),
+            switch(31, &[]),
+            switch(41, &[41, 51]),
+            switch(21, &[11, 21]),
+            switch(51, &[41, 51]),
+        ]);
+        let ids: Vec<Vec<u32>> = groups
+            .iter()
+            .map(|g| g.iter().map(|s| s.shadow_job_id.as_raw_id()).collect())
+            .collect();
+        assert_eq!(ids, vec![vec![11, 21], vec![31], vec![41, 51]]);
     }
 
     #[test]

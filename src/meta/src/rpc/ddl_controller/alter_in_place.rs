@@ -352,7 +352,9 @@ impl DdlController {
         // The fragments must not change while they are read.
         let _reschedule_guard = self.stream_manager.reschedule_lock_read_guard().await;
         let ComputedSwitch {
-            view_in_place, plan, ..
+            view_in_place,
+            plan,
+            ..
         } = self
             .compute_alter_in_place_switch(view, fragment_graph, None)
             .await?;
@@ -409,9 +411,7 @@ impl DdlController {
                 .alter_in_place_downstream_fragments(consumer.into())
                 .await?
             {
-                if seen.insert(fragment.fragment_id)
-                    && !elsewhere.contains(&fragment.fragment_id)
-                {
+                if seen.insert(fragment.fragment_id) && !elsewhere.contains(&fragment.fragment_id) {
                     downstream.push(fragment);
                 }
             }

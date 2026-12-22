@@ -564,7 +564,13 @@ mod tests {
     use super::*;
 
     fn order(before: &[(u32, &[u32])], altered: &[(u32, &[u32])]) -> SetOrder {
-        let ids = |reads: &[u32]| reads.iter().copied().map(ObjectId::from).collect::<Vec<_>>();
+        let ids = |reads: &[u32]| {
+            reads
+                .iter()
+                .copied()
+                .map(ObjectId::from)
+                .collect::<Vec<_>>()
+        };
         let altered: Vec<(ObjectId, HashSet<ObjectId>)> = altered
             .iter()
             .map(|(o, r)| (ObjectId::from(*o), ids(r).into_iter().collect()))
@@ -594,7 +600,11 @@ mod tests {
         assert!(o.check().is_ok());
         assert!(!o.reads(id(4), id(2)));
         // An independent object starts reading an altered one.
-        assert!(order(&[(2, &[1]), (5, &[1])], &[(2, &[1]), (5, &[2])]).check().is_ok());
+        assert!(
+            order(&[(2, &[1]), (5, &[1])], &[(2, &[1]), (5, &[2])])
+                .check()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -603,7 +613,12 @@ mod tests {
         let e = order(&[(2, &[1]), (5, &[1])], &[(2, &[5]), (5, &[2])]);
         assert!(e.check().unwrap_err().contains("form a cycle"));
         // Through an unmodified object.
-        assert!(order(CHAIN, &[(2, &[4])]).check().unwrap_err().contains("form a cycle"));
+        assert!(
+            order(CHAIN, &[(2, &[4])])
+                .check()
+                .unwrap_err()
+                .contains("form a cycle")
+        );
         // 4 read 2, now 2 reads 4.
         let e = order(CHAIN, &[(2, &[4]), (4, &[1]), (3, &[1])]);
         assert!(e.check().unwrap_err().contains("reversing a dependency"));

@@ -708,7 +708,11 @@ mod tests {
         // A consumer that does not read the widened column needs no conversion.
         let unread = consumer(10, vec![1, 3], 100);
         assert_eq!(rewire_refusal(&old_view(), &widened, &unread), None);
-        assert!(rewire_widening(&old_view(), &widened, &unread).unwrap().is_empty());
+        assert!(
+            rewire_widening(&old_view(), &widened, &unread)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

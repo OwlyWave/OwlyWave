@@ -62,7 +62,8 @@ use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
 use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{MetaSrvEnv, StreamingJob};
 use crate::rpc::ddl_controller::{
-    AlterInPlaceSet, AlterInPlaceSetView, AlterViewInPlaceJob, DdlCommand, DdlController, DropMode, ReplaceStreamJobInfo, StreamingJobId,
+    AlterInPlaceSet, AlterInPlaceSetView, AlterViewInPlaceJob, DdlCommand, DdlController, DropMode,
+    ReplaceStreamJobInfo, StreamingJobId,
 };
 use crate::stream::{GlobalStreamManagerRef, SourceManagerRef};
 
