@@ -3425,6 +3425,93 @@ fn test_successive_alterations_of_a_join() {
     assert!(switches[2].cuts[0].rebuilt_consumer.is_some());
 }
 
+/// `[HashAgg <-] Project(c0, c1 * factor, ..) <- HashJoin(HashJoin(f1, f2), f3)`, all under the
+/// `Materialize` in one fragment: a view that joins two tables, joined with a third one on the
+/// same key. `f1 = Filter(c0 > threshold) <- scan of t1`.
+fn project_over_two_joins(factor: i64, threshold: i64, agg: bool) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    let s1 = b.scan(T1, 2);
+    let filter = b.filter_gt(s1, threshold);
+    b.fragment(1, filter);
+    let s2 = b.scan(T2, 2);
+    b.fragment(2, s2);
+    let s3 = b.scan(T1, 2);
+    b.fragment(3, s3);
+    let x1 = b.exchange(1, 0, DispatcherType::Hash, 2);
+    let x2 = b.exchange(2, 0, DispatcherType::Hash, 2);
+    let x3 = b.exchange(3, 0, DispatcherType::Hash, 2);
+    let lower = b.hash_join(x1, x2);
+    let upper = b.hash_join(lower, x3);
+    let project = b.project(
+        upper,
+        vec![
+            input_ref(0),
+            call(ExprType::Multiply, vec![input_ref(1), constant(factor)]),
+            input_ref(2),
+            input_ref(5),
+        ],
+    );
+    let top = if agg {
+        b.hash_agg(project, None)
+    } else {
+        project
+    };
+    let mat = b.materialize(top);
+    b.fragment(0, mat);
+    b.build()
+}
+
+/// The expression above two joins of one fragment changes: the upper join is recomputed, and
+/// the lower one, unchanged, is below a low cut inside the fragment. The shadow rebuilds it from
+/// its scans, so the whole subtree under the materialize is replaced. The next alterations find
+/// the parts laid out in several fragments: the lower join is replaced by its copy again when
+/// the expression changes, and absorbs the diff without restarting when only the filter does.
+#[test]
+fn test_successive_alterations_above_two_joins_of_one_fragment() {
+    for agg in [false, true] {
+        let old = project_over_two_joins(2, 10, agg);
+        let job_table = mv_table(if agg { 2 } else { 4 });
+        let new = project_over_two_joins(3, 10, agg);
+        let d = diff(&old, &job_table, &new, &job_table);
+        // What the plan prints is what the switch-over does: nothing below the high cut is
+        // reused.
+        let lines = d.explain_lines().join("\n");
+        assert!(
+            lines.contains("f1: unchanged, rebuilt in the shadow"),
+            "{lines}"
+        );
+        assert!(
+            !lines
+                .lines()
+                .any(|l| l.contains("HashJoin") && l.contains("kept in place")),
+            "{lines}"
+        );
+
+        let switches = alter_successively(
+            &[
+                old,
+                new,
+                project_over_two_joins(4, 10, agg),
+                project_over_two_joins(4, 20, agg),
+                project_over_two_joins(5, 20, agg),
+                project_over_two_joins(6, 30, agg),
+            ],
+            &job_table,
+        );
+        let first = &switches[0];
+        assert_eq!(first.cuts.len(), 1);
+        assert_eq!(first.cuts[0].consumer_fragment, 100);
+        assert!(first.cuts[0].rebuilt_consumer.is_some());
+        assert_eq!(first.replaced_fragments, vec![101, 102, 103]);
+        assert!(first.kept_fragments.is_empty());
+        // The eight tables of both joins go with them.
+        assert!(first.dropped_state_table_ids.len() >= 8);
+        // The filter alone: only its fragment is replaced.
+        assert_eq!(switches[2].adopted_fragments.len(), 1);
+        assert_eq!(switches[2].replaced_fragments.len(), 1);
+    }
+}
+
 /// `Materialize <- HashJoin(HashAgg [FILTER] <- f3, Filter(c0 > threshold) <- f2)`: an aggregation
 /// and a filter chained under the join.
 fn join_agg_filter(agg_filter: Option<i64>, threshold: i64) -> PbStreamFragmentGraph {

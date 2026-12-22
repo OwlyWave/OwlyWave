@@ -113,6 +113,10 @@ pub(super) struct AlterInPlacePlan {
     /// What the planning of the new definition bound, sent with the shadow and the switch-over
     /// for the meta service to refuse them if it changed since (see `PbBoundCatalogSnapshot`).
     pub bound_catalog: PbBoundCatalogSnapshot,
+    /// Why the switch-over could not apply this plan to the fragments in place, although the plan
+    /// is supported (see `AlterPlanDiff::check_switch`). The meta service checks it again, with
+    /// what is downstream, before anything is built.
+    pub switch_refusal: Option<String>,
     /// Vnode count of the hash fragments of the view in place, for its shadow (`job_vnode_count`):
     /// not that of its table, which has one vnode when the view is a singleton.
     pub vnode_count: u32,
@@ -144,6 +148,7 @@ pub(super) async fn gen_alter_in_place_plan(
         graph: graph.clone(),
         dependencies: dependencies.clone(),
         bound_catalog: bound_catalog.clone(),
+        switch_refusal: None,
         vnode_count: original.vnode_count() as u32,
     };
     let Some(in_place) = in_place.remove(&job_id) else {
@@ -161,6 +166,19 @@ pub(super) async fn gen_alter_in_place_plan(
     };
     let diff = AlterPlanDiff::compute(&old, &new);
     let vnode_count = job_vnode_count(&in_place, graph.max_parallelism);
+    let switch_refusal = if diff.is_supported() && !diff.is_unchanged() {
+        let options = ShadowOptions {
+            job_table: &table,
+            name: shadow_name(&original.name),
+            definition: String::new(),
+            vnode_count,
+        };
+        AlterPlanDiff::check_switch(&in_place, graph.clone(), &options)
+            .err()
+            .map(|e| e.to_string())
+    } else {
+        None
+    };
     Ok(AlterInPlacePlan {
         diff,
         original,
@@ -168,6 +186,7 @@ pub(super) async fn gen_alter_in_place_plan(
         graph,
         dependencies,
         bound_catalog,
+        switch_refusal,
         vnode_count,
     })
 }
@@ -188,9 +207,15 @@ pub async fn handle_explain_alter_mv(
         original,
         table,
         mut graph,
+        switch_refusal,
         ..
     } = gen_alter_in_place_plan(handler_args, name.clone(), new_query.clone()).await?;
     let mut lines = diff.explain_lines();
+    if let Some(reason) = switch_refusal {
+        lines.push(format!(
+            "ALTER MATERIALIZED VIEW would be refused, with nothing built: {reason}"
+        ));
+    }
     if diff.changes_output() {
         lines.extend(
             super::alter_mv_output_signature::explain_replacement(
@@ -233,6 +258,7 @@ pub async fn handle_alter_mv_in_place(
         mut dependencies,
         bound_catalog,
         vnode_count,
+        switch_refusal: _,
     } = gen_alter_in_place_plan(handler_args, name.clone(), new_query.clone()).await?;
 
     if original.name.ends_with(SHADOW_NAME_SUFFIX) {

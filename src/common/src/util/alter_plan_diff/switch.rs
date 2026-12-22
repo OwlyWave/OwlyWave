@@ -546,9 +546,9 @@ impl AlterPlanDiff {
 
         // Fragments of the view: every fragment is kept as is, replaced, or, for the fragment
         // of the consumer of a high cut, rebuilt. A fragment of the new plan that splits a
-        // fragment in place is either the kept part of that fragment above a cut, which must
-        // hold the consumer with the cut as the only exchange inserted into it, or a fragment
-        // whose parts are all built in the shadow.
+        // fragment in place is either the kept part of that fragment above its high cuts, which
+        // must hold their consumers, everything below them being built in the shadow, or a
+        // fragment whose parts are all built in the shadow.
         //
         // A fragment in place whose operators are all built in the shadow, part of them as
         // unchanged operators rebuilt below a low cut (its *counterpart*), is replaced when it
@@ -572,6 +572,46 @@ impl AlterPlanDiff {
             .iter()
             .map(|c| c.high_cut.consumer_in_place.fragment_id)
             .collect();
+        // The fragments in place that feed the inputs of high cuts, directly or not.
+        let view_edges = job_edges(view);
+        let view_fragments: HashMap<u32, &FragmentInfo> = view
+            .fragments
+            .iter()
+            .map(|f| (f.id.as_raw_id(), f))
+            .collect();
+        let fragments_below_cuts = |cuts: &[usize]| -> Result<BTreeSet<u32>> {
+            let mut stack = vec![];
+            for &c in cuts {
+                let high_cut = &shadow.cuts[c].high_cut;
+                let consumer = &high_cut.consumer_in_place;
+                let input = view_fragments
+                    .get(&consumer.fragment_id)
+                    .map(|f| fragment_node(f))
+                    .transpose()?
+                    .and_then(|node| node_at(node, &consumer.path))
+                    .and_then(|node| node.input.get(high_cut.input as usize))
+                    .ok_or_else(|| {
+                        refuse!(
+                            "{} has no input {} in place",
+                            high_cut.consumer,
+                            high_cut.input
+                        )
+                    })?;
+                stack.extend(merge_upstreams(input));
+            }
+            let mut below = BTreeSet::new();
+            while let Some(f) = stack.pop() {
+                if view_fragments.contains_key(&f) && below.insert(f) {
+                    stack.extend(
+                        view_edges
+                            .keys()
+                            .filter(|(_, downstream)| *downstream == f)
+                            .map(|(upstream, _)| *upstream),
+                    );
+                }
+            }
+            Ok(below)
+        };
         for fragment in diff.fragments() {
             let id = fragment.new_fragment_id;
             match &fragment.status {
@@ -603,7 +643,6 @@ impl AlterPlanDiff {
                                 .map(|(_, f)| *f),
                         )
                         .collect();
-                    let insertions = parts.len() - 1;
                     let cuts_here: Vec<usize> = shadow
                         .cuts
                         .iter()
@@ -625,12 +664,27 @@ impl AlterPlanDiff {
                             })
                         })
                         .collect();
-                    if insertions >= 1 && inside.len() == insertions {
-                        // Every exchange inserted into the fragment is a high cut. The whole
-                        // fragments in place keep running; the split one, if any, must hold
-                        // the consumers of all the high cuts into this fragment, and is rebuilt
-                        // below, once for all of them.
-                        kept.extend(chained_old_fragments.iter().copied());
+                    if !inside.is_empty()
+                        && !in_shadow.contains(&id)
+                        && parts[1..].iter().all(|p| in_shadow.contains(p))
+                    {
+                        // Everything below the high cuts is built in the shadow. An inserted
+                        // exchange that is not a high cut is a low cut inside the fragment: the
+                        // unchanged operators below it are rebuilt in the shadow from their
+                        // scans, and their state in place is dropped.
+                        //
+                        // The whole fragments in place keep running, except those below a high
+                        // cut (laid out apart by an earlier switch-over), which have a
+                        // counterpart in the shadow. The split one, if any, must hold the
+                        // consumers of all the high cuts into this fragment, and is rebuilt
+                        // below, once for all of them, unless it is below them too.
+                        let below = fragments_below_cuts(&cuts_here)?;
+                        let (olds_below, olds_kept): (Vec<u32>, Vec<u32>) = chained_old_fragments
+                            .iter()
+                            .copied()
+                            .partition(|f| below.contains(f));
+                        counterparts.extend(olds_below);
+                        kept.extend(olds_kept);
                         match old_fragment_id {
                             Some(old)
                                 if cuts_here.iter().all(|&c| consumers_in_place[c] == *old) =>
@@ -640,6 +694,12 @@ impl AlterPlanDiff {
                                 }
                             }
                             None => {}
+                            Some(old)
+                                if below.contains(old)
+                                    && cuts_here.iter().all(|&c| consumers_in_place[c] != *old) =>
+                            {
+                                split_in_shadow.insert(*old);
+                            }
                             Some(old) => {
                                 return Err(refuse!(
                                     "fragment {id} of the new plan splits the fragment {old} in \
@@ -656,7 +716,7 @@ impl AlterPlanDiff {
                     } else {
                         return Err(refuse!(
                             "fragment {} of the new plan splits a fragment in place \
-                             elsewhere than at a high cut: rebuilding it is not supported \
+                             below a part that keeps running: rebuilding it is not supported \
                              by the switch-over yet",
                             fragment.new_fragment_id
                         ));
@@ -718,13 +778,6 @@ impl AlterPlanDiff {
                 ));
             }
         }
-        let view_edges = job_edges(view);
-
-        let view_fragments: HashMap<u32, &FragmentInfo> = view
-            .fragments
-            .iter()
-            .map(|f| (f.id.as_raw_id(), f))
-            .collect();
 
         // For each high cut: the fragment that fed the consumer before the switch, if the cut is
         // an edge; for a rebuilt consumer, its inputs below the cut, which disappear, and those

@@ -618,6 +618,33 @@ impl<'a> Ctx<'a> {
         }
         diff.no_shuffle_insertions.sort();
 
+        // The unchanged operators below the zone, rebuilt in the shadow, and those among them that
+        // a kept operator still reads in place.
+        let mut below = HashSet::new();
+        let mut stack: Vec<OpIdx> = (0..new.ops.len()).filter(|&n| self.in_zone(n)).collect();
+        while let Some(n) = stack.pop() {
+            for input in &new.ops[n].inputs {
+                if !self.in_zone(input.from) && below.insert(input.from) {
+                    stack.push(input.from);
+                }
+            }
+        }
+        let mut read_in_place = HashSet::new();
+        let mut stack: Vec<OpIdx> = (0..new.ops.len())
+            .filter(|&n| !self.in_zone(n) && !below.contains(&n))
+            .collect();
+        while let Some(n) = stack.pop() {
+            for input in &new.ops[n].inputs {
+                if below.contains(&input.from) && read_in_place.insert(input.from) {
+                    stack.push(input.from);
+                }
+            }
+        }
+        diff.rebuilt_below = below
+            .iter()
+            .map(|&n| (new.ops[n].pos.clone(), read_in_place.contains(&n)))
+            .collect();
+
         // Reused state tables.
         for &n in &self.order {
             let op = &new.ops[n];
