@@ -70,6 +70,18 @@ Décision prise le 2026-12-16 :
 |---|---|---|
 | `now()` dans la zone recalculée | **Accepter** l'opérateur `Now` et le filtre dynamique qu'il alimente (filtres temporels `ts > now() - X`, `ts < now()`) : l'ombre et l'ancien fragment évaluent le filtre avec le même `now()`, celui de la barrière, et l'ombre recalcule depuis une entrée complète. Restent refusés : watermark d'événement, EOWC, `Sort`, entrée sans historique complet, consommateur qui purge son état par watermark. Activation conditionnée à des SLT qui comparent ligne à ligne à une MV recréée au même instant, avant et après l'écoulement du temps. | Fait le 2026-12-17 (`work/alter-view-in-place-now`, 14.3.3) : filtre dynamique nettoyé par le watermark d'une borne calculée depuis un `Now` de l'heure de barrière, et ce `Now`, acceptés dans la zone. Un filtre temporel n'absorbe jamais de différentiel : il est recalculé. Restent refusés : `Now` en `generate_series`, `Now` qui alimente autre chose que la borne d'un filtre temporel, et le reste de la liste. Validé par `temporal_filter.slt`. |
 
+Décisions prises le 2026-12-22 :
+
+| Sujet | Décision | Réalisation au 2026-12-22 |
+|---|---|---|
+| Sinks qui lisent directement une vue simple modifiée | **Pris en charge.** Opérateur à état dans le job du sink : il absorbe le différentiel. Plan sans état : relecture de la table amont pendant l'époque de bascule, seuls les écarts sont émis (section 6.4). | À faire. |
+| Droits sur les MV reconstruites | La session doit être **propriétaire** de chaque MV reconstruite avec la MV remplacée. | À faire. |
+| `SELECT *` dans une vue simple | **Accepté.** La liste des colonnes est fixée à la création de la vue, puis mise à jour quand un `ALTER` change les colonnes de la relation qu'elle lit. | À faire (refusé jusque-là). |
+| Identifiant d'une MV qui change (question 9) | **Accepté seulement si tous les consommateurs** de l'ancien identifiant passent au nouveau dans la même opération ou transaction. Refusé sinon. | À vérifier cas par cas. |
+| Ombre après une reprise sans rapport (question 10) | **Supprimée** dans la 1.1.0. À revoir ensuite. | Comportement actuel. |
+| Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | À faire (lot 7). |
+| Verrou des DDL pendant la bascule (question 12) | **Global** dans la 1.1.0. | Comportement actuel. |
+
 ## 2. Vocabulaire
 
 | Terme | Sens |
