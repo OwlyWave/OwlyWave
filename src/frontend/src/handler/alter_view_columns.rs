@@ -33,6 +33,7 @@ use std::sync::Arc;
 use itertools::Itertools;
 use risingwave_common::catalog::{Field, SYS_CATALOG_START_ID, TableId};
 use risingwave_common::id::ObjectId;
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::catalog::PbView;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbStreamFragmentGraph, PbStreamNode};
@@ -312,7 +313,7 @@ pub(super) fn refreshed_view(
 pub(super) fn same_columns(a: &[Field], b: &[Field]) -> bool {
     a.len() == b.len()
         && a.iter()
-            .zip_eq(b)
+            .zip_eq_fast(b)
             .all(|(a, b)| a.name == b.name && a.data_type == b.data_type)
 }
 
