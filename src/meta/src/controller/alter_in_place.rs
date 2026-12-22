@@ -63,7 +63,8 @@ use crate::controller::alter_view_in_place::apply_view_update_in_txn;
 use crate::controller::catalog::CatalogController;
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::{
-    PartialObject, build_object_group_for_delete, insert_fragment_relations, list_user_info_by_ids,
+    PartialObject, build_object_group_for_delete, insert_fragment_relations,
+    list_object_dependencies_by_object_id, list_user_info_by_ids,
 };
 use crate::hummock::HummockManager;
 use crate::manager::NotificationVersion;
@@ -807,6 +808,8 @@ impl CatalogController {
             });
         }
         let user_infos = list_user_info_by_ids(updated_user_ids, &txn).await?;
+        let updated_dependencies =
+            list_object_dependencies_by_object_id(&txn, view_job_id.as_object_id()).await?;
 
         txn.commit().await?;
         drop(inner);
@@ -836,7 +839,7 @@ impl CatalogController {
             NotificationOperation::Update,
             NotificationInfo::ObjectGroup(PbObjectGroup {
                 objects: updated_objects,
-                dependencies: vec![],
+                dependencies: updated_dependencies,
             }),
         )
         .await;
@@ -1485,6 +1488,7 @@ impl CatalogController {
                 ObjectModel(table, obj.unwrap(), job).into(),
             )),
         };
+        let dependencies = list_object_dependencies_by_object_id(&txn, view_oid).await?;
         txn.commit().await?;
         drop(inner);
         let version = self
@@ -1492,7 +1496,7 @@ impl CatalogController {
                 NotificationOperation::Update,
                 NotificationInfo::ObjectGroup(PbObjectGroup {
                     objects: vec![object],
-                    dependencies: vec![],
+                    dependencies,
                 }),
             )
             .await;

@@ -81,7 +81,7 @@ Décisions prises le 2026-12-22 :
 | Ombre après une reprise sans rapport (question 10) | **Supprimée** dans la 1.1.0. À revoir ensuite. | Comportement actuel. |
 | Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | À faire (lot 7). |
 | Verrou des DDL pendant la bascule (question 12) | **Global** dans la 1.1.0. | Comportement actuel. |
-| `search_path` | Celui de la **session** qui lance l'`ALTER`. **Refus** si une MV que l'instruction ne redéfinit pas désignerait alors d'autres relations que dans le catalogue. | Fait pour les MV en aval d'un remplacement. À faire pour `ALTER VIEW`. |
+| `search_path` | Celui de la **session** qui lance l'`ALTER`. **Refus** si une MV que l'instruction ne redéfinit pas désignerait alors d'autres relations que dans le catalogue. | Fait pour les MV en aval d'un remplacement et, depuis le 2026-12-22, pour `ALTER VIEW` (14.3.3, « Droits et `SELECT *` des lecteurs »). |
 | Plan qui s'écarte à chaque bascule (question 13) | **Nettoyage automatique après chaque bascule**, dans la 1.1.0 : les fragments reliés par un échange marqué sont fusionnés en un seul, avec les mêmes tables d'état, sans recalcul ni copie. Un échec du nettoyage laisse la MV juste, avec son échange en trop. Les fragments gardés en double ne sont pas concernés. | À faire, après les transactions et les sinks. Faisabilité établie par lecture du code seulement. |
 
 ## 2. Vocabulaire
@@ -1254,6 +1254,10 @@ colonnes doivent garder les mêmes. Chaque MV lectrice est replanifiée : si une
 nomme a disparu, ou si sa propre sortie change (cas d'une MV `SELECT *`), l'instruction est
 refusée, car `ALTER VIEW` ne remplace pas de MV.
 
+Les MV lectrices sont replanifiées avec le `search_path` de la session. Si la définition de l'une
+d'elles, que l'instruction ne change pas, désignait alors d'autres relations que dans le catalogue,
+l'instruction est refusée avant toute construction. Ce que lit `v` elle-même peut changer.
+
 ## 11. V2 : plusieurs modifications dans une transaction DDL
 
 Réalisation : rien de cette section n'est commencé (lots 7 et 8). Trois points à connaître
@@ -1665,7 +1669,7 @@ haut est un singleton (2026-12-22).
 | Création de l'ombre (meta) : rien n'est construit | Job en aval de la MV encore en création. MV renommée depuis la planification. |
 | Pendant l'opération, pour les autres sessions (meta) | Nouveau job de streaming, vue simple ou souscription qui lit la MV modifiée, directement ou à travers l'aval. Renommage (`RENAME TO`, `SWAP WITH`) de la MV, de son ombre, d'un objet lu par la nouvelle définition, ou de la vue d'un `ALTER VIEW`. L'opération continue. |
 | Après l'opération, pour les autres sessions (meta, dans la transaction qui enregistre l'objet) | MV, sink ou vue simple planifiés avant le commit d'une modification et enregistrés après : vue liée dont la définition a changé (`ALTER VIEW`, `CREATE OR REPLACE VIEW`, renommage d'un objet qu'elle nomme), ou objet lu qui n'existe plus (MV remplacée, avec un nouvel identifiant). Rien n'est créé ; le message invite à relancer l'instruction. |
-| `ALTER VIEW` (frontend puis meta) | Lecteur qui n'est ni une MV ni une vue simple. Colonnes de la vue changées alors qu'une vue simple lectrice nomme les siennes et qu'elles changeraient, ou qu'une MV lectrice ne se planifie plus ou changerait de sortie. Nouvelle requête qui lit la vue ou un de ses lecteurs. MV lectrice en création, ou déjà en cours de modification. Chaîne de MV à basculer. MV lectrice dont la sortie serait recalculée (pas de remplacement par cette voie). MV dans une autre base que la vue. MV créée sur la vue pendant la construction des ombres. Pendant la bascule, c'est la **création** d'un nouveau lecteur qui est refusée. |
+| `ALTER VIEW` (frontend puis meta) | Lecteur qui n'est ni une MV ni une vue simple. Colonnes de la vue changées alors qu'une vue simple lectrice nomme les siennes et qu'elles changeraient, ou qu'une MV lectrice ne se planifie plus ou changerait de sortie. MV lectrice dont la définition désignerait d'autres relations dans la session (chemin de recherche). Nouvelle requête qui lit la vue ou un de ses lecteurs. MV lectrice en création, ou déjà en cours de modification. Chaîne de MV à basculer. MV lectrice dont la sortie serait recalculée (pas de remplacement par cette voie). MV dans une autre base que la vue. MV créée sur la vue pendant la construction des ombres. Pendant la bascule, c'est la **création** d'un nouveau lecteur qui est refusée. |
 | Remplacement (sortie modifiée) : rien n'est construit | En aval, directement ou non : sink, table, souscription, lecteur d'une autre base, job ou index en création, ombre d'une autre modification en place. MV en aval qui ne se planifie plus sur les nouvelles MV (colonne supprimée qu'elle lit, type qu'elle n'absorbe pas), ou dont la définition désigne d'autres objets dans la session (chemin de recherche). MV à reconstruire que la session n'a pas le droit de modifier. Vue simple lectrice, de la MV ou d'une MV en aval, dont les colonnes changeraient alors qu'elle les nomme, ou qui a été créée avec une liste de noms de colonnes. Index impossible sur la nouvelle définition. `alter_in_place_keep_shadow`. MV en rafraîchissement batch, en aval comprise. |
 | Rebranchement (meta, sous le verrou) : la nouvelle MV et les ombres sont construites, puis supprimées | Tout ce que le frontend a vérifié pour choisir les MV rebranchées, revérifié sur les fragments en place : scan qui n'est pas à backfill réparti ou qui a une plage de clé, arête qui n'est ni hash ni simple, colonne lue absente de la nouvelle table ou de type différent, clé primaire, distribution ou nombre de vnodes différents, MV append-only, colonnes de watermark. Aval d'une MV rebranchée (MV reconstruites comprises) : job en création, lecteur d'une autre base, opérateur qui n'absorbe pas un différentiel dans l'époque (comme pour la bascule), sink. Transaction de catalogue qui serait refusée (essai dans une transaction annulée avant d'écrire l'intention). |
 
@@ -2506,7 +2510,7 @@ Limites et suites du lot 5 :
   précédente était refusée par l'appariement : levé, voir « Bascules successives » ci-dessous.
 - Les MV sont replanifiées avec le `search_path` de la session courante, comme l'`ALTER
   MATERIALIZED VIEW` d'upstream : un nom non qualifié pourrait se résoudre autrement qu'à la
-  création.
+  création. Refusé depuis le 2026-12-22 (« Droits et `SELECT *` des lecteurs »).
 
 ##### Lot 6 : signature de sortie d'une MV, première tranche (2026-12-15)
 
@@ -3986,6 +3990,7 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
 [alter_output_signature.rs (meta)](../../src/meta/src/controller/alter_output_signature.rs). Tests :
 [ownership.slt](../../e2e_test/streaming/alter_in_place/ownership.slt),
 [star_views.slt](../../e2e_test/streaming/alter_in_place/star_views.slt),
+[search_path.slt](../../e2e_test/streaming/alter_in_place/search_path.slt),
 [alter_in_place.yaml](../../src/frontend/planner_test/tests/testdata/input/alter_in_place.yaml).
 
 **Droits.**
@@ -4024,6 +4029,23 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
 - **`ALTER VIEW`** suit la même règle pour les vues qui lisent la vue modifiée (section 10). C'est
   plus large qu'avant : une colonne ajoutée à une vue lue, que personne ne lit, est acceptée et ne
   change que le catalogue.
+
+**Chemin de recherche et `ALTER VIEW`.**
+
+- **Risque.** Les noms sans schéma de la définition d'une MV sont résolus de nouveau quand elle est
+  replanifiée. Avec un autre `search_path`, `t` peut désigner `sp_2.t` au lieu de `sp_1.t` : la MV
+  aurait changé de source sans que l'instruction le dise. Le contrôle existait pour les MV en aval
+  d'un remplacement ; `ALTER VIEW` ne l'avait pas.
+- **Contrôle.** Chaque MV lectrice est liée dans la session avec la vue modifiée réduite à ses
+  colonnes (une surcharge sans requête, que le binder n'ouvre pas). Ce qu'elle lit alors doit être
+  ce que le catalogue enregistre, sans compter ce qui venait de la vue. L'ancienne et la nouvelle
+  requête de la vue n'entrent donc pas en compte. Même message que pour un remplacement.
+- **Vues simples lectrices** : contrôlées quand elles sont liées de nouveau, donc quand les colonnes
+  de la vue changent. Sinon rien n'en est calculé, sauf à travers les MV, qui sont contrôlées.
+- **Limite.** Le catalogue enregistre un ensemble de relations, pas quel nom désigne laquelle : un
+  chemin de recherche qui **échange** deux relations déjà lues par la même MV n'est pas vu. Pour
+  une vue simple, une relation déjà lue par la vue modifiée ne se distingue pas non plus.
+- `EXPLAIN` n'existe que pour `ALTER MATERIALIZED VIEW` : ce refus n'y apparaît pas pour une vue.
 
 **Ce qui reste refusé.**
 

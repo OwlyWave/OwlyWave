@@ -180,7 +180,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
 ----
 
 query II
@@ -425,7 +425,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
 ----
 
 query II
@@ -700,7 +700,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
 ----
 
 query II
@@ -924,7 +924,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
 ----
 
 query II
@@ -1139,7 +1139,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
 ----
 
 query II
@@ -1340,7 +1340,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
 ----
 
 query II
