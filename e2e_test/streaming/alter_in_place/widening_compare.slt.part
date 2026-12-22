@@ -30,9 +30,9 @@ where x.cnt is null or y.cnt is null;
 
 query I
 select count(*) from
-  (select id, v, name, count(*) as cnt from wd_j group by id, v, name) x
-  full join (select id, v, name, count(*) as cnt from wd_fj group by id, v, name) y
-  on x.id is not distinct from y.id and x.v is not distinct from y.v and x.name is not distinct from y.name and x.cnt = y.cnt
+  (select id, v, id2, count(*) as cnt from wd_j group by id, v, id2) x
+  full join (select id, v, id2, count(*) as cnt from wd_fj group by id, v, id2) y
+  on x.id is not distinct from y.id and x.v is not distinct from y.v and x.id2 is not distinct from y.id2 and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0
@@ -60,6 +60,15 @@ select count(*) from
   (select id, q, count(*) as cnt from wd_d group by id, q) x
   full join (select id, q, count(*) as cnt from wd_fd group by id, q) y
   on x.id is not distinct from y.id and x.q is not distinct from y.q and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, v, name, count(*) as cnt from wd_jd group by id, v, name) x
+  full join (select id, v, name, count(*) as cnt from wd_fjd group by id, v, name) y
+  on x.id is not distinct from y.id and x.v is not distinct from y.v and x.name is not distinct from y.name and x.cnt = y.cnt
 where x.cnt is null or y.cnt is null;
 ----
 0

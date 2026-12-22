@@ -388,9 +388,11 @@ drop materialized view rr_fb;
 statement ok
 drop materialized view rr_fa;
 
-######## Type of mx changed: rr_c reads it and is rebuilt, rr_b is rewired (mixed case).
+######## Type of mx widened: rr_c reads it and is converted in place (it only passes mx
+######## through, and nothing reads rr_c), rr_b is rewired. widening.slt covers the readers of a
+######## widened column that are rebuilt.
 
-# EXPLAIN ALTER gives the reason why rr_c is rebuilt.
+# EXPLAIN ALTER says why rr_c is converted.
 skipif madsim
 system ok
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx from rr_t group by k" | sed -n '/^Replacement/,$p'
@@ -398,7 +400,7 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter mate
 Replacement: "rr_a" gets a new identifier
 Downstream:
   materialized view "rr_b": rewired onto the new view, keeps its identifier
-  materialized view "rr_c": rebuilt with a new identifier: it reads the column "mx", dropped or with another type in the new definition
+  materialized view "rr_c": rewired onto the new view and converted in place, keeps its identifier and state: it reads "mx" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
   materialized view "rr_d": untouched: it reads only rewired materialized views
   view "rr_v": untouched: it reads only rewired materialized views
 
@@ -420,11 +422,7 @@ test "$(grep '^rr_a ' /tmp/rw_rr_ids_2.txt | cut -d' ' -f2)" != "$(grep '^rr_a '
 
 skipif madsim
 system ok
-test "$(grep '^rr_c ' /tmp/rw_rr_ids_2.txt | cut -d' ' -f2)" != "$(grep '^rr_c ' /tmp/rw_rr_ids_3.txt | cut -d' ' -f2)" && id=$(grep '^rr_c ' /tmp/rw_rr_ids_2.txt | cut -d' ' -f2) && test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
-
-skipif madsim
-system ok
-test "$(grep '^rr_b \|^rr_d ' /tmp/rw_rr_ids_2.txt | wc -l)" = 2 && test "$(grep '^rr_b \|^rr_d ' /tmp/rw_rr_ids_2.txt)" = "$(grep '^rr_b \|^rr_d ' /tmp/rw_rr_ids_3.txt)"
+test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_2.txt | wc -l)" = 3 && test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_2.txt)" = "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_3.txt)"
 
 skipif madsim
 system ok

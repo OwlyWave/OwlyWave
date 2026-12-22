@@ -260,6 +260,24 @@ fn tables_of(node: &StreamNode) -> Vec<(String, PbTable)> {
 
 /// The canonical encoding of `node` without its inputs, types and constants erased.
 fn erased(node: &StreamNode) -> Vec<u8> {
+    erased_node(node).encode_to_vec()
+}
+
+/// Which part of two nodes differs once erased, for the reason given to the user.
+fn erased_difference(old: &StreamNode, new: &StreamNode) -> &'static str {
+    let (o, n) = (erased_node(old), erased_node(new));
+    if o.fields != n.fields {
+        "output fields"
+    } else if o.stream_key != n.stream_key {
+        "stream key"
+    } else if o.stream_kind != n.stream_kind {
+        "stream kind"
+    } else {
+        "parameters"
+    }
+}
+
+fn erased_node(node: &StreamNode) -> StreamNode {
     let mut n = node.clone();
     n.input.clear();
     n.operator_id = Default::default();
@@ -314,7 +332,7 @@ fn erased(node: &StreamNode) -> Vec<u8> {
         Some(NodeBody::BatchPlan(b)) => b.table_desc = None,
         _ => {}
     }
-    n.encode_to_vec()
+    n
 }
 
 /// What an operation on a widened value requires.
@@ -602,8 +620,9 @@ fn compare_trees(
     }
     if erased(old) != erased(new) {
         return Err(format!(
-            "its operator {} differs in the new plan by more than the widened types",
-            body_name(old)
+            "its operator {} differs in the new plan by more than the widened types ({})",
+            body_name(old),
+            erased_difference(old, new)
         ));
     }
     classify_body(old, new, need)?;
@@ -847,8 +866,9 @@ impl NodeBuilder<'_> {
                 let mut node = old.clone();
                 node.fields = planned.fields.clone();
                 if let Some(NodeBody::Merge(m)) = node.node_body.as_mut() {
+                    // Deprecated: only retyped when the node in place fills it.
                     #[expect(deprecated)]
-                    {
+                    if m.fields.len() == planned.fields.len() {
                         m.fields = planned.fields.clone();
                     }
                 }

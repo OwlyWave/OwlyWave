@@ -39,7 +39,11 @@ statement ok
 create materialized view wd_m as select k, min(v) as mi, max(v) as ma from wd_a group by k;
 
 statement ok
-create materialized view wd_j as select a.id, a.v, d.name from wd_a a join wd_dim d on a.v = d.v;
+create materialized view wd_j as select x.id, x.v, y.id as id2 from wd_a x join wd_a y on x.v = y.v where x.id % 7 = 0 and y.id % 5 = 0;
+
+# Join with a BIGINT column: the plan in place casts the INT key, the new plan does not.
+statement ok
+create materialized view wd_jd as select a.id, a.v, d.name from wd_a a join wd_dim d on a.v = d.v;
 
 statement ok
 create materialized view wd_p as select id, v from wd_a where v > 10;
@@ -67,7 +71,7 @@ create materialized view wd_d as select id, v / 7 as q from wd_a;
 query I
 select count(*) from wd_o where big is null;
 ----
-248
+224
 
 statement ok
 set alter_in_place = true;
@@ -80,13 +84,14 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' '
 
 skipif madsim
 system ok
-psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view wd_a as select id, k, v::bigint as v from wd_t" | sed -n '/^Replacement/,$p'
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view wd_a as select id, k, v::bigint as v from wd_t" | sed -n '/^Replacement/,$p' | sed -E 's/state table [0-9]+/state table N/'
 ----
 Replacement: "wd_a" gets a new identifier
 Downstream:
   materialized view "wd_g": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
   materialized view "wd_m": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
   materialized view "wd_j": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
+  materialized view "wd_jd": rebuilt with a new identifier: it reads "v" integer to bigint, and cannot be converted in place: its state table N has 4 columns in the new plan instead of 5
   materialized view "wd_p": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
   materialized view "wd_q": rebuilt with a new identifier: it reads "v" integer to bigint, and cannot be converted in place: its own output columns would widen, and the materialized view "wd_q2" reads it
   materialized view "wd_q2": rebuilt with a new identifier: it reads a rebuilt materialized view
@@ -109,7 +114,7 @@ for v in wd_g wd_m wd_j wd_p wd_s wd_d; do test "$(grep "^$v " /tmp/rw_wd_ids_0.
 
 skipif madsim
 system ok
-for v in wd_a wd_q wd_q2 wd_o; do test "$(grep "^$v " /tmp/rw_wd_ids_0.txt)" != "$(grep "^$v " /tmp/rw_wd_ids_1.txt)" || exit 1; done
+for v in wd_a wd_q wd_q2 wd_o wd_jd; do test "$(grep "^$v " /tmp/rw_wd_ids_0.txt)" != "$(grep "^$v " /tmp/rw_wd_ids_1.txt)" || exit 1; done
 
 query TT
 select table_name, data_type from information_schema.columns where table_name in ('wd_g', 'wd_m', 'wd_j', 'wd_p', 'wd_s', 'wd_d') and column_name in ('v', 'mi', 'ma', 'v1', 'q') order by 1, column_name;
@@ -137,7 +142,10 @@ statement ok
 create materialized view wd_fm as select k, min(v) as mi, max(v) as ma from wd_fa group by k;
 
 statement ok
-create materialized view wd_fj as select a.id, a.v, d.name from wd_fa a join wd_dim d on a.v = d.v;
+create materialized view wd_fj as select x.id, x.v, y.id as id2 from wd_fa x join wd_fa y on x.v = y.v where x.id % 7 = 0 and y.id % 5 = 0;
+
+statement ok
+create materialized view wd_fjd as select a.id, a.v, d.name from wd_fa a join wd_dim d on a.v = d.v;
 
 statement ok
 create materialized view wd_fp as select id, v from wd_fa where v > 10;
@@ -184,6 +192,9 @@ drop materialized view wd_fs;
 
 statement ok
 drop materialized view wd_fp;
+
+statement ok
+drop materialized view wd_fjd;
 
 statement ok
 drop materialized view wd_fj;
@@ -284,6 +295,9 @@ drop materialized view wd_m;
 
 statement ok
 drop materialized view wd_j;
+
+statement ok
+drop materialized view wd_jd;
 
 statement ok
 drop materialized view wd_p;

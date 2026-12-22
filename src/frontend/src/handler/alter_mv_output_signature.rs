@@ -746,6 +746,9 @@ async fn classify_consumers(
                 .collect::<std::result::Result<Vec<_>, _>>()
             {
                 Ok(widened) if widened.iter().any(|w| !w.is_empty()) => {
+                    // A column read by several fragments (a self-join) is named once.
+                    let widened: Vec<String> =
+                        widened.into_iter().flatten().sorted().dedup().collect();
                     let table = descendance
                         .views
                         .iter()
@@ -758,7 +761,7 @@ async fn classify_consumers(
                             new_table,
                             &table,
                             info,
-                            widened.concat(),
+                            widened.clone(),
                             descendance,
                         ),
                         _ => Err("its catalog or fragments were not found".to_owned()),
@@ -771,7 +774,7 @@ async fn classify_consumers(
                         Err(reason) => {
                             refusal = Some(format!(
                                 "it reads {}, and cannot be converted in place: {reason}",
-                                widened.concat().join(", ")
+                                widened.join(", ")
                             ));
                         }
                     }
