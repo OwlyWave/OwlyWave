@@ -1094,7 +1094,7 @@ mod tests {
                 alteration("v", "SELECT k, a FROM w"),
                 alteration("w", "SELECT k, a + 1 AS a FROM v"),
             ],
-            materialized_views: vec![],
+            ..Default::default()
         };
         let error = alter_set_in_place(handler_args, set, StatementType::ALTER_VIEW)
             .await
