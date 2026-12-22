@@ -54,11 +54,12 @@ use risingwave_pb::ddl_service::PbBackfillType;
 
 pub use self::checkpoint::snapshot_backfill_max_pending_barrier_num;
 pub use self::command::{
-    AlterInPlaceConversion, AlterInPlaceConvertedFragment, AlterInPlaceCutSwitch,
-    AlterInPlaceRebuiltConsumer, AlterInPlaceRewireCut, AlterInPlaceRewirePlan,
-    AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep, BarrierKind, BatchRefreshInfo, Command,
-    CreateStreamingJobCommandInfo, CreateStreamingJobType, ReplaceStreamJobPlan, Reschedule,
-    ReschedulePlan, ResumeBackfillTarget, SinceEpochInfo, SnapshotBackfillInfo,
+    AlterInPlaceCutSwitch, AlterInPlaceRebuiltConsumer, AlterInPlaceRewireCut,
+    AlterInPlaceConversion, AlterInPlaceConvertedFragment, AlterInPlaceRewirePlan,
+    AlterInPlaceSwitchPlan, AlterInPlaceSwitchStep, BarrierKind,
+    BatchRefreshInfo, Command, CreateStreamingJobCommandInfo, CreateStreamingJobType,
+    ReplaceStreamJobPlan, Reschedule, ReschedulePlan, ResumeBackfillTarget, SinceEpochInfo,
+    SnapshotBackfillInfo,
 };
 pub(crate) use self::info::{SharedActorInfos, SharedFragmentInfo};
 pub use self::manager::{BarrierManagerRef, GlobalBarrierManager};
