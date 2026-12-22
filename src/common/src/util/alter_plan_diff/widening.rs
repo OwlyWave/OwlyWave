@@ -180,6 +180,8 @@ fn erase_agg(call: &PbAggCall) -> PbAggCall {
 fn erase_table(table: &PbTable) -> PbTable {
     let mut t = canonical_table(table, true);
     t.id = table.id;
+    // Disabled by a conversion that widens a prefix column (see `retype_table`).
+    t.read_prefix_len_hint = 0;
     for column in &mut t.columns {
         if let Some(desc) = column.column_desc.as_mut() {
             erase_type(&mut desc.column_type);
@@ -320,6 +322,20 @@ enum Need {
     NoEvalError(String),
 }
 
+/// The operation `t` in a sentence.
+fn operation_name(t: ExprType) -> String {
+    match t {
+        ExprType::Add => "the addition".to_owned(),
+        ExprType::Subtract => "the subtraction".to_owned(),
+        ExprType::Multiply => "the multiplication".to_owned(),
+        ExprType::Neg => "the negation".to_owned(),
+        ExprType::Abs => "abs".to_owned(),
+        ExprType::Divide => "the division".to_owned(),
+        ExprType::Modulus => "the modulo".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
 fn expr_name(expr: &ExprNode) -> String {
     match &expr.rex_node {
         Some(RexNode::Udf(udf)) => format!("the function {}", udf.name),
@@ -369,21 +385,21 @@ fn classify_expr(old: &ExprNode, new: &ExprNode, need: &mut Vec<Need>) -> Result
                     | ExprType::Neg
                     | ExprType::Abs => {
                         need.push(Need::NoEvalError(format!(
-                            "{:?} on a widened value",
-                            old.function_type()
+                            "{} of a widened value",
+                            operation_name(old.function_type())
                         )));
                     }
                     ExprType::Divide | ExprType::Modulus if !decimal => {
                         need.push(Need::NoEvalError(format!(
-                            "{:?} on a widened value",
-                            old.function_type()
+                            "{} of a widened value",
+                            operation_name(old.function_type())
                         )));
                     }
                     ExprType::Divide | ExprType::Modulus => {
                         return Err(format!(
-                            "it applies {:?} to a value that becomes numeric: the result differs \
-                             from the integer one",
-                            old.function_type()
+                            "it applies {} to a value that becomes NUMERIC, whose result \
+                             differs from that of an integer type",
+                            operation_name(old.function_type())
                         ));
                     }
                     _ => {
@@ -415,10 +431,9 @@ fn classify_agg(old: &PbAggCall, new: &PbAggCall, need: &mut Vec<Need>) -> Resul
     if changed {
         match old.kind() {
             AggKind::Min | AggKind::Max | AggKind::Count | AggKind::FirstValue | AggKind::LastValue => {}
-            AggKind::Sum | AggKind::Sum0 => need.push(Need::NoEvalError(format!(
-                "{:?} on a widened value",
-                old.kind()
-            ))),
+            AggKind::Sum | AggKind::Sum0 => need.push(Need::NoEvalError(
+                "the sum of a widened value".to_owned(),
+            )),
             kind => {
                 return Err(format!(
                     "it computes the aggregate {kind:?} of a widened value, whose result may \
@@ -761,6 +776,16 @@ fn retype_table(old: &PbTable, planned: &PbTable) -> Result<PbTable, String> {
             desc.column_type = planned_type;
         }
     }
+    // The bloom filters of the files written before the catalog changes hash the key prefix
+    // encoded with the old types: a prefix column that changes type disables the prefix hint of
+    // the table for good, reads then never consult bloom filters (correct with any file).
+    let prefix_len = t.read_prefix_len_hint as usize;
+    if t.pk.iter().take(prefix_len).any(|order| {
+        let i = order.column_index as usize;
+        column_types(old).get(i) != column_types(&t).get(i)
+    }) {
+        t.read_prefix_len_hint = 0;
+    }
     Ok(t)
 }
 
@@ -970,3 +995,265 @@ pub fn converted_table_catalogs<'a>(
     tables
 }
 
+
+#[cfg(test)]
+mod tests {
+    use risingwave_pb::expr::FunctionCall;
+    use risingwave_pb::plan_common::{PbColumnCatalog, PbColumnDesc, PbField};
+    use risingwave_pb::stream_plan::{
+        PbHashAggNode, PbMaterializeNode, PbMergeNode, PbProjectNode, PbStreamNode,
+    };
+
+    use super::*;
+
+    fn ty(type_name: TypeName) -> PbDataType {
+        PbDataType {
+            type_name: type_name as i32,
+            is_nullable: true,
+            ..Default::default()
+        }
+    }
+
+    fn table(id: u32, types: &[TypeName]) -> PbTable {
+        PbTable {
+            id: id.into(),
+            name: format!("t{id}"),
+            columns: types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| PbColumnCatalog {
+                    column_desc: Some(PbColumnDesc {
+                        name: format!("c{i}"),
+                        column_id: i as i32,
+                        column_type: Some(ty(*t)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn node(body: NodeBody, types: &[TypeName], input: Vec<PbStreamNode>) -> PbStreamNode {
+        PbStreamNode {
+            node_body: Some(body),
+            fields: types
+                .iter()
+                .map(|t| PbField {
+                    data_type: Some(ty(*t)),
+                    name: String::new(),
+                })
+                .collect(),
+            input,
+            ..Default::default()
+        }
+    }
+
+    fn merge(v: TypeName) -> PbStreamNode {
+        node(
+            NodeBody::Merge(Box::new(PbMergeNode {
+                upstream_fragment_id: 7.into(),
+                ..Default::default()
+            })),
+            &[TypeName::Int32, v],
+            vec![],
+        )
+    }
+
+    fn input_ref(i: u32, t: TypeName) -> ExprNode {
+        ExprNode {
+            function_type: ExprType::Unspecified as i32,
+            return_type: Some(ty(t)),
+            rex_node: Some(RexNode::InputRef(i)),
+        }
+    }
+
+    fn constant(t: TypeName) -> ExprNode {
+        ExprNode {
+            function_type: ExprType::Unspecified as i32,
+            return_type: Some(ty(t)),
+            rex_node: Some(RexNode::Constant(risingwave_pb::data::PbDatum {
+                body: serialize_datum(widen_datum(
+                    Some(crate::types::ScalarImpl::Int16(7)),
+                    &DataType::from(&ty(t)),
+                )
+                .unwrap()),
+            })),
+        }
+    }
+
+    fn call(f: ExprType, t: TypeName, children: Vec<ExprNode>) -> ExprNode {
+        ExprNode {
+            function_type: f as i32,
+            return_type: Some(ty(t)),
+            rex_node: Some(RexNode::FuncCall(FunctionCall { children })),
+        }
+    }
+
+    /// `SELECT v, count(*) FROM view GROUP BY v`, `v` of type `v`.
+    fn group_by(v: TypeName) -> PbStreamNode {
+        let agg = node(
+            NodeBody::HashAgg(Box::new(PbHashAggNode {
+                group_key: vec![1],
+                agg_calls: vec![PbAggCall {
+                    kind: AggKind::Count as i32,
+                    return_type: Some(ty(TypeName::Int64)),
+                    ..Default::default()
+                }],
+                agg_call_states: vec![risingwave_pb::stream_plan::PbAggCallState {
+                    inner: Some(
+                        risingwave_pb::stream_plan::agg_call_state::Inner::ValueState(
+                            Default::default(),
+                        ),
+                    ),
+                }],
+                intermediate_state_table: Some(table(2, &[v, TypeName::Int64])),
+                ..Default::default()
+            })),
+            &[v, TypeName::Int64],
+            vec![merge(v)],
+        );
+        node(
+            NodeBody::Materialize(Box::new(PbMaterializeNode {
+                table: Some(table(3, &[v, TypeName::Int64])),
+                ..Default::default()
+            })),
+            &[v, TypeName::Int64],
+            vec![agg],
+        )
+    }
+
+    /// `SELECT f(v, 7) FROM view`, `v` of type `v`, result of type `r`.
+    fn project(f: ExprType, v: TypeName, r: TypeName) -> PbStreamNode {
+        let project = node(
+            NodeBody::Project(Box::new(PbProjectNode {
+                select_list: vec![call(f, r, vec![input_ref(1, v), constant(v)])],
+                ..Default::default()
+            })),
+            &[r],
+            vec![merge(v)],
+        );
+        node(
+            NodeBody::Materialize(Box::new(PbMaterializeNode {
+                table: Some(table(3, &[r])),
+                ..Default::default()
+            })),
+            &[r],
+            vec![project],
+        )
+    }
+
+    fn conv(old: PbStreamNode, new: PbStreamNode) -> Result<ConversionCheck, String> {
+        check_conversion(&BTreeMap::from([(1, old)]), &BTreeMap::from([(1, new)]))
+    }
+
+    #[test]
+    fn test_group_key_widening_is_proven_statically() {
+        let check = conv(group_by(TypeName::Int32), group_by(TypeName::Int64)).unwrap();
+        assert_eq!(check.needs_no_eval_error, None);
+        assert!(check.output_changes);
+        assert_eq!(check.converted_tables, vec![2, 3]);
+        let check = check_conversion(
+            &BTreeMap::from([(1, group_by(TypeName::Int64))]),
+            &BTreeMap::from([(1, group_by(TypeName::Decimal))]),
+        )
+        .unwrap();
+        assert_eq!(check.needs_no_eval_error, None);
+    }
+
+    #[test]
+    fn test_arithmetic_needs_no_eval_error() {
+        let check = conv(
+            project(ExprType::Add, TypeName::Int32, TypeName::Int32),
+            project(ExprType::Add, TypeName::Int64, TypeName::Int64),
+        )
+        .unwrap();
+        assert_eq!(
+            check.needs_no_eval_error.as_deref(),
+            Some("the addition of a widened value")
+        );
+        // Comparisons are exact in both types.
+        let check = conv(
+            project(ExprType::LessThan, TypeName::Int32, TypeName::Boolean),
+            project(ExprType::LessThan, TypeName::Int64, TypeName::Boolean),
+        )
+        .unwrap();
+        assert_eq!(check.needs_no_eval_error, None);
+        assert!(!check.output_changes);
+        // Integer division in BIGINT, but not in NUMERIC.
+        assert!(
+            conv(
+                project(ExprType::Divide, TypeName::Int32, TypeName::Int32),
+                project(ExprType::Divide, TypeName::Int64, TypeName::Int64),
+            )
+            .unwrap()
+            .needs_no_eval_error
+            .is_some()
+        );
+        let reason = conv(
+            project(ExprType::Divide, TypeName::Int64, TypeName::Int64),
+            project(ExprType::Divide, TypeName::Decimal, TypeName::Decimal),
+        )
+        .unwrap_err();
+        assert!(reason.contains("NUMERIC"), "{reason}");
+        // Any other function on a widened value: rebuilt.
+        assert!(
+            conv(
+                project(ExprType::BitwiseAnd, TypeName::Int32, TypeName::Int32),
+                project(ExprType::BitwiseAnd, TypeName::Int64, TypeName::Int64),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_conversion_refusals() {
+        // Floating-point and narrowing changes are not conversions.
+        assert!(conv(group_by(TypeName::Float), group_by(TypeName::Double)).is_err());
+        assert!(conv(group_by(TypeName::Int64), group_by(TypeName::Int32)).is_err());
+        // Another operator.
+        assert!(
+            conv(
+                group_by(TypeName::Int32),
+                project(ExprType::Add, TypeName::Int64, TypeName::Int64)
+            )
+            .is_err()
+        );
+        // Another fragment set.
+        assert!(
+            check_conversion(
+                &BTreeMap::from([(1, group_by(TypeName::Int32))]),
+                &BTreeMap::from([(2, group_by(TypeName::Int64))]),
+            )
+            .is_err()
+        );
+        assert!(
+            read_column_refusal("x", &ty(TypeName::Float), &ty(TypeName::Double))
+                .unwrap()
+                .contains("floating-point")
+        );
+        assert_eq!(
+            read_column_refusal("x", &ty(TypeName::Int16), &ty(TypeName::Decimal)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_conversion_install_node_carries_old_types() {
+        let (old, new) = (group_by(TypeName::Int32), group_by(TypeName::Int64));
+        let install = conversion_install_node(&new, &old);
+        let mut marked = vec![];
+        let mut n = install.clone();
+        visit_stream_node_tables_inner(&mut n, false, true, |t, _| {
+            if let Some(c) = &t.alter_in_place_conversion {
+                marked.push((t.id.as_raw_id(), c.old_column_types[0].type_name()));
+            }
+        });
+        marked.sort();
+        assert_eq!(marked, vec![(2, TypeName::Int32), (3, TypeName::Int32)]);
+        let tables = converted_table_catalogs([&new], &[2]);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].id.as_raw_id(), 2);
+    }
+}

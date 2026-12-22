@@ -385,3 +385,22 @@ pub async fn spawn_blocking_drop_stream<T: Send + 'static>(stream: T) {
         .instrument_await("drop_stream")
         .await;
 }
+
+#[cfg(test)]
+mod eval_error_tests {
+    use risingwave_expr::ExprError;
+
+    use super::ActorContext;
+
+    /// Fork (alter a view in place): an evaluation error turned into `NULL` is reported once,
+    /// with the next barrier.
+    #[test]
+    fn test_eval_error_reported_once_per_barrier() {
+        let ctx = ActorContext::for_test(1);
+        assert!(!ctx.take_eval_error());
+        ctx.on_compute_error(ExprError::NumericOutOfRange, "ProjectExecutor 1");
+        ctx.on_compute_error(ExprError::DivisionByZero, "ProjectExecutor 1");
+        assert!(ctx.take_eval_error());
+        assert!(!ctx.take_eval_error());
+    }
+}

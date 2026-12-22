@@ -670,6 +670,48 @@ mod tests {
     }
 
     #[test]
+    fn test_rewire_widening() {
+        let node = consumer(10, vec![1, 2], 100);
+        // `sa` widens from BIGINT to NUMERIC and keeps its id: not rewirable as it is, but
+        // rewirable with a conversion of the consumer.
+        let mut widened = old_view();
+        widened.id = 20.into();
+        widened.columns[1] = column("sa", 2, TypeName::Decimal);
+        assert!(rewire_refusal(&old_view(), &widened, &node).is_some());
+        assert_eq!(
+            rewire_widening(&old_view(), &widened, &node).unwrap(),
+            vec!["\"sa\" bigint to numeric".to_owned()]
+        );
+        let cut = plan_rewire(&old_view(), &widened, &node, 100, 200, &hash_edge(), true).unwrap();
+        let Some(NodeBody::Reconcile(reconcile)) = cut.reconcile_node.node_body.as_ref() else {
+            panic!("not a reconcile node");
+        };
+        assert!(reconcile.widen_old_copy);
+        assert!(plan_rewire(&old_view(), &widened, &node, 100, 200, &hash_edge(), false).is_err());
+        // A floating-point type is always recomputed.
+        let mut float = old_view();
+        float.id = 20.into();
+        float.columns[1] = column("sa", 2, TypeName::Double);
+        let reason = rewire_widening(&old_view(), &float, &node).unwrap_err();
+        assert!(reason.contains("floating-point"), "{reason}");
+        // A narrowing is refused.
+        let mut narrowed = old_view();
+        narrowed.id = 20.into();
+        narrowed.columns[1] = column("sa", 2, TypeName::Int32);
+        assert!(rewire_widening(&old_view(), &narrowed, &node).is_err());
+        // A key column of the view that changes type refuses the rewiring.
+        let mut key = old_view();
+        key.id = 20.into();
+        key.columns[0] = column("k", 1, TypeName::Int64);
+        let reason = rewire_widening(&old_view(), &key, &node).unwrap_err();
+        assert!(reason.contains("primary key"), "{reason}");
+        // A consumer that does not read the widened column needs no conversion.
+        let unread = consumer(10, vec![1, 3], 100);
+        assert_eq!(rewire_refusal(&old_view(), &widened, &unread), None);
+        assert!(rewire_widening(&old_view(), &widened, &unread).unwrap().is_empty());
+    }
+
+    #[test]
     fn test_rewire_refusals() {
         let node = consumer(10, vec![1, 2], 100);
         // The column read changes type (it gets a new id in the new view).

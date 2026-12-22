@@ -1,0 +1,39 @@
+# Each view equals the one created from scratch with the definitions in force (multiplicities
+# included). Included by widening.slt.
+
+query I
+select count(*) from
+  (select id, k, v, count(*) as cnt from wd_a group by id, k, v) x
+  full join (select id, k, v, count(*) as cnt from wd_fa group by id, k, v) y
+  on x.id is not distinct from y.id and x.k is not distinct from y.k and x.v is not distinct from y.v and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select v, c, count(*) as cnt from wd_g group by v, c) x
+  full join (select v, c, count(*) as cnt from wd_fg group by v, c) y
+  on x.v is not distinct from y.v and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mi, ma, count(*) as cnt from wd_m group by k, mi, ma) x
+  full join (select k, mi, ma, count(*) as cnt from wd_fm group by k, mi, ma) y
+  on x.k is not distinct from y.k and x.mi is not distinct from y.mi and x.ma is not distinct from y.ma and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, q, count(*) as cnt from wd_d group by id, q) x
+  full join (select id, q, count(*) as cnt from wd_fd group by id, q) y
+  on x.id is not distinct from y.id and x.q is not distinct from y.q and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+

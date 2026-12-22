@@ -149,15 +149,25 @@ impl FilterKeyExtractor for SchemaFilterKeyExtractor {
         let (_table_prefix, key) = user_key.split_at(TABLE_PREFIX_LEN);
         let (_vnode_prefix, pk) = key.split_at(VirtualNode::SIZE);
 
-        // if the key with table_id deserializer fail from schema, that should panic here for early
-        // detection.
-
-        let filter_key_len = self
+        // Fork (alter a view in place): a state table converted to widened column types writes
+        // keys of the new schema while this extractor may still have the old one, until the
+        // catalog commit notifies the new one. Its new readers use no prefix hint, so such a key
+        // only needs no filter entry: an undecodable key gets none instead of a panic.
+        let filter_key_len = match self
             .deserializer
             .deserialize_prefix_len(pk, self.read_prefix_len)
-            .unwrap();
+        {
+            Ok(len) => len,
+            Err(e) => {
+                tracing::debug!(error = %e, "filter key not decodable with the table schema");
+                return &[];
+            }
+        };
 
         let end_position = TABLE_PREFIX_LEN + VirtualNode::SIZE + filter_key_len;
+        if end_position > user_key.len() {
+            return &[];
+        }
         &user_key[TABLE_PREFIX_LEN + VirtualNode::SIZE..end_position]
     }
 }

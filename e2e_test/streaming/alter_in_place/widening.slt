@@ -1,0 +1,310 @@
+# Widening the type of a column of a materialized view that other materialized views read
+# (`alter_in_place`, docs/fork/alter-view-in-place.md, section on widening): the view is replaced
+# by a new one, and a reader of the widened column is converted in place instead of being
+# rebuilt when its result in the wider type is the same as the conversion of its result in the
+# narrow type. It keeps its identifier and its state, whose rows are converted to the new types.
+#
+# - static proof: the column only goes through operations that are exact in both types (join
+#   and group keys, comparisons, min/max, count, pass-through);
+# - evaluation error record: an operation that can go out of range in the narrow type (here
+#   `v + 1`) is exact only if it never did; the record of the reader says so;
+# - floating-point types are always recomputed: their readers are rebuilt.
+#
+# Acceptance criterion: each result equals a materialized view created from scratch with the
+# definitions in force, after the alteration and after new writes.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table wd_t (id int primary key, k int, v int);
+
+statement ok
+insert into wd_t select x, x % 10, x % 50 from generate_series(1, 400) t(x);
+
+statement ok
+create table wd_dim (v bigint, name varchar);
+
+statement ok
+insert into wd_dim select x, 'n' || x::varchar from generate_series(0, 49, 3) t(x);
+
+statement ok
+create materialized view wd_a as select id, k, v from wd_t;
+
+# Group key, min/max, join key and pass-through: static proof.
+statement ok
+create materialized view wd_g as select v, count(*) as c from wd_a group by v;
+
+statement ok
+create materialized view wd_m as select k, min(v) as mi, max(v) as ma from wd_a group by k;
+
+statement ok
+create materialized view wd_j as select a.id, a.v, d.name from wd_a a join wd_dim d on a.v = d.v;
+
+statement ok
+create materialized view wd_p as select id, v from wd_a where v > 10;
+
+# Pass-through read by another view: its own output widens, so it is rebuilt, and so is its
+# reader.
+statement ok
+create materialized view wd_q as select id, v from wd_a;
+
+statement ok
+create materialized view wd_q2 as select v, count(*) as c from wd_q group by v;
+
+# Arithmetic that can overflow in the narrow type: converted only without evaluation error.
+statement ok
+create materialized view wd_s as select id, v + 1 as v1 from wd_a;
+
+statement ok
+create materialized view wd_o as select id, v * 100000000 as big from wd_a;
+
+# Division: integer division in the narrow types, exact division in NUMERIC.
+statement ok
+create materialized view wd_d as select id, v / 7 as q from wd_a;
+
+# `v * 100000000` overflows for v >= 22: an evaluation error turned it into NULL.
+query I
+select count(*) from wd_o where big is null;
+----
+248
+
+statement ok
+set alter_in_place = true;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'wd\_%' order by 1" > /tmp/rw_wd_ids_0.txt
+
+######## INT to BIGINT.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view wd_a as select id, k, v::bigint as v from wd_t" | sed -n '/^Replacement/,$p'
+----
+Replacement: "wd_a" gets a new identifier
+Downstream:
+  materialized view "wd_g": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
+  materialized view "wd_m": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
+  materialized view "wd_j": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
+  materialized view "wd_p": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
+  materialized view "wd_q": rebuilt with a new identifier: it reads "v" integer to bigint, and cannot be converted in place: its own output columns would widen, and the materialized view "wd_q2" reads it
+  materialized view "wd_q2": rebuilt with a new identifier: it reads a rebuilt materialized view
+  materialized view "wd_s": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (the addition of a widened value is exact only if no value went out of range or lost precision, and no evaluation error was ever recorded for it), its own output columns widen too
+  materialized view "wd_o": rebuilt with a new identifier: it reads "v" integer to bigint, and cannot be converted in place: the multiplication of a widened value is exact in the narrow type only if no value went out of range or lost precision, and an evaluation error was recorded for it (numeric out of range or precision loss)
+  materialized view "wd_d": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" integer to bigint (the division of a widened value is exact only if no value went out of range or lost precision, and no evaluation error was ever recorded for it), its own output columns widen too
+
+
+statement ok
+alter materialized view wd_a as select id, k, v::bigint as v from wd_t;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'wd\_%' order by 1" > /tmp/rw_wd_ids_1.txt
+
+# Converted readers keep their identifier; the others get a new one.
+skipif madsim
+system ok
+for v in wd_g wd_m wd_j wd_p wd_s wd_d; do test "$(grep "^$v " /tmp/rw_wd_ids_0.txt)" = "$(grep "^$v " /tmp/rw_wd_ids_1.txt)" || exit 1; done
+
+skipif madsim
+system ok
+for v in wd_a wd_q wd_q2 wd_o; do test "$(grep "^$v " /tmp/rw_wd_ids_0.txt)" != "$(grep "^$v " /tmp/rw_wd_ids_1.txt)" || exit 1; done
+
+query TT
+select table_name, data_type from information_schema.columns where table_name in ('wd_g', 'wd_m', 'wd_j', 'wd_p', 'wd_s', 'wd_d') and column_name in ('v', 'mi', 'ma', 'v1', 'q') order by 1, column_name;
+----
+wd_d bigint
+wd_g bigint
+wd_j bigint
+wd_m bigint
+wd_m bigint
+wd_p bigint
+wd_s bigint
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+# Fresh views on the definitions in force.
+statement ok
+create materialized view wd_fa as select id, k, v::bigint as v from wd_t;
+
+statement ok
+create materialized view wd_fg as select v, count(*) as c from wd_fa group by v;
+
+statement ok
+create materialized view wd_fm as select k, min(v) as mi, max(v) as ma from wd_fa group by k;
+
+statement ok
+create materialized view wd_fj as select a.id, a.v, d.name from wd_fa a join wd_dim d on a.v = d.v;
+
+statement ok
+create materialized view wd_fp as select id, v from wd_fa where v > 10;
+
+statement ok
+create materialized view wd_fs as select id, v + 1 as v1 from wd_fa;
+
+statement ok
+create materialized view wd_fd as select id, v / 7 as q from wd_fa;
+
+include ./widening_compare.slt.part
+
+# New writes, beyond the range of INT for some.
+statement ok
+insert into wd_t select x, x % 10, x % 50 from generate_series(401, 600) t(x);
+
+statement ok
+update wd_t set v = v + 3 where id % 5 = 0;
+
+statement ok
+delete from wd_t where id % 11 = 0;
+
+statement ok
+insert into wd_dim values (51, 'n51'), (12, 'twelve');
+
+include ./widening_compare.slt.part
+
+######## BIGINT to NUMERIC: the division is no longer integer division, its reader is rebuilt.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view wd_a as select id, k, v::numeric as v from wd_t" | grep -E '"wd_(g|m|d)"'
+----
+  materialized view "wd_g": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" bigint to numeric (static proof, every operation on them is exact in the wider type), its own output columns widen too
+  materialized view "wd_m": rewired onto the new view and converted in place, keeps its identifier and state: it reads "v" bigint to numeric (static proof, every operation on them is exact in the wider type), its own output columns widen too
+  materialized view "wd_d": rebuilt with a new identifier: it reads "v" bigint to numeric, and cannot be converted in place: it applies the division to a value that becomes NUMERIC, whose result differs from that of an integer type
+
+
+statement ok
+drop materialized view wd_fd;
+
+statement ok
+drop materialized view wd_fs;
+
+statement ok
+drop materialized view wd_fp;
+
+statement ok
+drop materialized view wd_fj;
+
+statement ok
+drop materialized view wd_fm;
+
+statement ok
+drop materialized view wd_fg;
+
+statement ok
+drop materialized view wd_fa;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'wd\_%' order by 1" > /tmp/rw_wd_ids_2.txt
+
+statement ok
+alter materialized view wd_a as select id, k, v::numeric as v from wd_t;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'wd\_%' order by 1" > /tmp/rw_wd_ids_3.txt
+
+skipif madsim
+system ok
+for v in wd_g wd_m; do test "$(grep "^$v " /tmp/rw_wd_ids_2.txt)" = "$(grep "^$v " /tmp/rw_wd_ids_3.txt)" || exit 1; done
+
+skipif madsim
+system ok
+test "$(grep "^wd_d " /tmp/rw_wd_ids_2.txt)" != "$(grep "^wd_d " /tmp/rw_wd_ids_3.txt)"
+
+query TT
+select table_name, data_type from information_schema.columns where table_name in ('wd_g', 'wd_m', 'wd_d') and column_name in ('v', 'mi', 'ma', 'q') order by 1, column_name;
+----
+wd_d numeric
+wd_g numeric
+wd_m numeric
+wd_m numeric
+
+statement ok
+create materialized view wd_fa as select id, k, v::numeric as v from wd_t;
+
+statement ok
+create materialized view wd_fg as select v, count(*) as c from wd_fa group by v;
+
+statement ok
+create materialized view wd_fm as select k, min(v) as mi, max(v) as ma from wd_fa group by k;
+
+statement ok
+create materialized view wd_fd as select id, v / 7 as q from wd_fa;
+
+include ./widening_compare_numeric.slt.part
+
+statement ok
+insert into wd_t select x, x % 10, x % 50 from generate_series(601, 700) t(x);
+
+statement ok
+update wd_t set v = v * 2 where id % 7 = 0;
+
+include ./widening_compare_numeric.slt.part
+
+######## NUMERIC to DOUBLE PRECISION: floating-point types are always recomputed.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view wd_a as select id, k, v::double precision as v from wd_t" | grep -E '"wd_(g|m)"'
+----
+  materialized view "wd_g": rebuilt with a new identifier: it reads the column "v", which changes from numeric to double precision: floating-point types are always recomputed
+  materialized view "wd_m": rebuilt with a new identifier: it reads the column "v", which changes from numeric to double precision: floating-point types are always recomputed
+
+
+######## Cleanup.
+
+statement ok
+drop materialized view wd_fd;
+
+statement ok
+drop materialized view wd_fm;
+
+statement ok
+drop materialized view wd_fg;
+
+statement ok
+drop materialized view wd_fa;
+
+statement ok
+drop materialized view wd_q2;
+
+statement ok
+drop materialized view wd_q;
+
+statement ok
+drop materialized view wd_g;
+
+statement ok
+drop materialized view wd_m;
+
+statement ok
+drop materialized view wd_j;
+
+statement ok
+drop materialized view wd_p;
+
+statement ok
+drop materialized view wd_s;
+
+statement ok
+drop materialized view wd_o;
+
+statement ok
+drop materialized view wd_d;
+
+statement ok
+drop materialized view wd_a;
+
+statement ok
+drop table wd_dim;
+
+statement ok
+drop table wd_t;
+
+statement ok
+set alter_in_place = false;

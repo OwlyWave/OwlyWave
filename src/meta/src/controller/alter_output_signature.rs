@@ -504,6 +504,9 @@ struct StagedReplacement {
     updated_infos: Vec<PbObjectInfo>,
     dependencies: Vec<PbObjectDependency>,
     user_infos: Vec<PbUserInfo>,
+    /// The state tables of the converted consumers whose catalog changed (widened column
+    /// types): the compute nodes and compactors take their new key schema.
+    converted_table_ids: HashSet<TableId>,
 }
 
 /// The catalog changes of a replacement, in `txn`: each object of `replacements` (old, new) is
@@ -836,6 +839,7 @@ async fn stage_replacement(
     // in place is kept, it may have changed since the plan), and each state table whose column
     // types changed gets them.
     let mut converted_jobs = vec![];
+    let mut converted_table_ids = HashSet::new();
     for conversion in conversions {
         let mut tables: HashMap<TableId, risingwave_pb::catalog::PbTable> = HashMap::new();
         for (fragment_id, final_node) in &conversion.fragments {
@@ -896,6 +900,9 @@ async fn stage_replacement(
             {
                 continue;
             }
+            // A widened prefix column disables the bloom filters of the table (see
+            // `retype_table` in `alter_plan_diff`).
+            let read_prefix_len_hint = pb_table.read_prefix_len_hint as i32;
             // Only the types change: names, ids and comments stay those in place.
             let mut columns = stored_columns;
             for (column, new) in columns.iter_mut().zip(&pb_table.columns) {
@@ -908,10 +915,12 @@ async fn stage_replacement(
             table::ActiveModel {
                 table_id: Set(table_id),
                 columns: Set(columns.into()),
+                read_prefix_len_hint: Set(read_prefix_len_hint),
                 ..Default::default()
             }
             .update(txn)
             .await?;
+            converted_table_ids.insert(table_id);
         }
         converted_jobs.push(conversion.job_id.as_object_id());
     }
@@ -991,6 +1000,7 @@ async fn stage_replacement(
         updated_infos,
         dependencies,
         user_infos,
+        converted_table_ids,
     })
 }
 
@@ -1280,7 +1290,17 @@ impl CatalogController {
             updated_infos,
             dependencies,
             user_infos,
+            converted_table_ids,
         } = staged;
+        let converted_tables: Vec<PbObject> = updated_infos
+            .iter()
+            .filter(|info| {
+                matches!(info, PbObjectInfo::Table(t) if converted_table_ids.contains(&t.id))
+            })
+            .map(|info| PbObject {
+                object_info: Some(info.clone()),
+            })
+            .collect();
         inner
             .dropped_tables
             .extend(
@@ -1293,6 +1313,21 @@ impl CatalogController {
             );
         drop(inner);
 
+        if !converted_tables.is_empty() {
+            // The key schema of the converted tables changed: the filter key extractors of the
+            // compute nodes and compactors follow (their prefix hint may be disabled).
+            let group = NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects: converted_tables,
+                dependencies: vec![],
+            });
+            let notification_manager = self.env.notification_manager();
+            notification_manager
+                .notify_hummock(NotificationOperation::Update, group.clone())
+                .await;
+            notification_manager
+                .notify_compactor(NotificationOperation::Update, group)
+                .await;
+        }
         let env = self.env.clone();
         let notify = async move {
             let notification_manager = env.notification_manager();

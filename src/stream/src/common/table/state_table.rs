@@ -275,6 +275,8 @@ struct RowConversion<SD> {
     /// A column of the distribution key widens: the vnode of a row may change, so every actor
     /// reads the whole table and keeps the rows of its own vnodes.
     redistribute: bool,
+    /// Positions of the distribution key in the primary key (empty: singleton).
+    dist_key_in_pk_indices: Vec<usize>,
     table_option: TableOption,
 }
 
@@ -439,9 +441,17 @@ where
                     }
                 }
                 let row = OwnedRow::new(row);
-                let new_vnode = self.compute_vnode_by_pk((&row).project(&self.pk_indices));
-                if !own_vnodes.is_set(new_vnode.to_index()) {
-                    continue;
+                // Computed without the check of the own vnodes: the row may belong to another
+                // actor.
+                if !conversion.dist_key_in_pk_indices.is_empty() {
+                    let new_vnode = VirtualNode::compute_row(
+                        (&row).project(&self.pk_indices),
+                        &conversion.dist_key_in_pk_indices,
+                        own_vnodes.len(),
+                    );
+                    if !own_vnodes.is_set(new_vnode.to_index()) {
+                        continue;
+                    }
                 }
                 self.insert(row);
                 inserted += 1;
@@ -1143,6 +1153,7 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
                 old_pk_serde,
                 value_indices: input_value_indices.clone(),
                 redistribute,
+                dist_key_in_pk_indices,
                 table_option: TableOption::new(self.retention_seconds),
             }
         });
