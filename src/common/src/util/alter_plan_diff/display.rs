@@ -14,6 +14,7 @@
 
 //! Text rendering of an [`AlterPlanDiff`], used by `EXPLAIN ALTER`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use itertools::Itertools;
@@ -153,9 +154,28 @@ impl AlterPlanDiff {
             }
         }
         if !self.replaced_fragments.is_empty() && !self.recomputed.is_empty() {
+            // Those rebuilt below the zone, that nothing kept reads, are replaced too.
+            let rebuilt = self.fragments.iter().filter_map(|f| match &f.status {
+                FragmentStatus::Kept {
+                    old_fragment_id,
+                    chained_old_fragments,
+                    ..
+                } if self.rebuilt_below.get(&OperatorPos {
+                    fragment_id: f.new_fragment_id,
+                    path: vec![],
+                }) == Some(&false) =>
+                {
+                    Some(std::iter::once(*old_fragment_id).chain(chained_old_fragments.clone()))
+                }
+                _ => None,
+            });
+            let replaced: BTreeSet<u32> = rebuilt
+                .flatten()
+                .chain(self.replaced_fragments.iter().copied())
+                .collect();
             lines.push(format!(
                 "Fragments in place replaced: {}",
-                self.replaced_fragments.iter().join(", ")
+                replaced.iter().join(", ")
             ));
         }
 
