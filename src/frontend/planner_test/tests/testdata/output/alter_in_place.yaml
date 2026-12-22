@@ -537,6 +537,7 @@
     create materialized view d as select k from c;
     create materialized view e as select * from a;
     create materialized view f as select count(*) as n from (select distinct * from v2) s;
+    create materialized view g as select count(*) as n from (select distinct * except (k) from v2) s;
     create view v4 as select * from b;
     explain alter materialized view a as
       select k, sum(a) as sa, max(x) as mx from t group by k;
@@ -563,6 +564,7 @@
       materialized view "d": untouched: it reads only rewired materialized views
       materialized view "e": rebuilt with a new identifier: its own columns change, as it reads all the columns (SELECT *)
       materialized view "f": rewired onto the new view, keeps its identifier
+      materialized view "g": rebuilt with a new identifier: its definition gives another plan on the new columns
       view "v1": bound again on the new materialized views, its columns become (k integer, sa bigint, mx integer)
       view "v2": bound again on the new materialized views, its columns become (k integer, sa bigint, mx integer)
       view "v3": bound again on the new materialized views
@@ -619,4 +621,7 @@
       StreamScan@f1 backfills table 4
     Replacement: "a" gets a new identifier
     Downstream:
-      view "v": bound again on the new materialized views, its columns become (k integer, sa bigint, mx integer)
+      view "v": bound again on the new materialized views
+    Replacement refused:
+      Not supported: changing the output signature of a materialized view that a simple view reads
+      HINT: the view "v" reads "a" and would no longer have the same columns with the new definition: its columns would be (k integer, sa bigint, mx integer) instead of (c1 integer, c2 bigint), and it was created with a list of column names, which only fits the columns in place. Alter or drop the view first.

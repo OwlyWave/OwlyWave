@@ -50,8 +50,8 @@ use super::alter_mv_in_place::{
     gen_alter_in_place_plan, not_supported, shadow_name,
 };
 use super::alter_view_columns::{
-    CatalogOverrideGuard, CatalogOverrides, describe_columns, refreshed_view, same_columns,
-    view_columns_change,
+    CatalogOverrideGuard, CatalogOverrides, check_same_relations, describe_columns, refreshed_view,
+    same_columns, view_columns_change,
 };
 use super::create_view::plan_view_query;
 use super::util::{
@@ -237,11 +237,11 @@ pub async fn handle_alter_view_in_place(
     };
     let columns_change = !same_columns(&view.columns, &fields);
     let mut dependent_changes = vec![];
+    let reads: HashMap<ObjectId, HashSet<ObjectId>> = references
+        .iter()
+        .map(|(oid, referenced)| (*oid, referenced.iter().copied().collect()))
+        .collect();
     if columns_change {
-        let reads: HashMap<ObjectId, HashSet<ObjectId>> = references
-            .iter()
-            .map(|(oid, referenced)| (*oid, referenced.iter().copied().collect()))
-            .collect();
         let mut pending = dependent_views;
         while !pending.is_empty() {
             let pending_ids: HashSet<ObjectId> =
@@ -255,8 +255,8 @@ pub async fn handle_alter_view_in_place(
                 return Err(refuse("the views that read it read each other".to_owned()));
             }
             for dependent in ready {
-                let new =
-                    refreshed_view(&session, &dependent, &reads, &overrides).map_err(|e| {
+                let new = refreshed_view(&session, &dependent, &reads, &overrides, Some(&view))
+                    .map_err(|e| {
                         refuse(format!(
                             "the new query changes the columns of the view, from ({}) to ({}), and \
                          the view \"{}\" that reads it cannot follow: {e}",
@@ -277,6 +277,14 @@ pub async fn handle_alter_view_in_place(
                 }
             }
             pending = blocked;
+        }
+    }
+
+    // The definitions of the materialized views do not change, and are planned in this session:
+    // they must read the same relations as when they were created.
+    for (mv, _) in &materialized_views {
+        if let Statement::CreateView { query, .. } = mv.create_sql_ast()? {
+            check_same_relations(&session, mv, &query, &view, &reads).map_err(&refuse)?;
         }
     }
 

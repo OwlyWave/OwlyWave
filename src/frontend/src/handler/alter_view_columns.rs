@@ -27,7 +27,7 @@
 //! reading them all in its plan. [`compare_reader_plans`] tells whether the plan in place of such
 //! a reader still is the plan of its definition.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -37,6 +37,7 @@ use risingwave_pb::catalog::PbView;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbStreamFragmentGraph, PbStreamNode};
 use risingwave_sqlparser::ast::{Query, SelectItem, SetExpr, Statement};
+use thiserror_ext::AsReport;
 
 use crate::TableCatalog;
 use crate::binder::Binder;
@@ -128,19 +129,136 @@ pub(super) fn describe_columns(fields: &[Field]) -> String {
         .join(", ")
 }
 
+/// A simple view that the statement gives a new query, as it is while the definitions that read
+/// it are checked: its columns in place, but not its query, which the binder skips.
+fn opaque_view(view: &ViewCatalog) -> ViewCatalog {
+    ViewCatalog {
+        sql: String::new(),
+        ..view.clone()
+    }
+}
+
+/// The refusal of an alteration because the definition of `name`, that reads `altered`, is not
+/// redefined by the statement and would read `now` instead of `before` in this session.
+pub(super) fn other_relations_message(
+    name: &str,
+    altered: &str,
+    now: &BTreeSet<ObjectId>,
+    before: &BTreeSet<ObjectId>,
+) -> String {
+    format!(
+        "the definition of \"{name}\", downstream of \"{altered}\", resolves to other relations in \
+         this session than when it was created (objects {now:?} instead of {before:?}); set the \
+         search path it was created with, then retry"
+    )
+}
+
+/// Checks that the query of the materialized view `mv` reads the same relations in this session as
+/// when it was created: another search path could resolve its names to other objects. The simple
+/// view `altered`, that the statement gives a new query, and what it reads are left out: they may
+/// change. `reads` is what each object reads according to the catalog. The error is why the
+/// alteration must be refused.
+pub(super) fn check_same_relations(
+    session: &SessionImpl,
+    mv: &TableCatalog,
+    query: &Query,
+    altered: &ViewCatalog,
+    reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+) -> std::result::Result<(), String> {
+    let now = {
+        let _guard = CatalogOverrideGuard::new(
+            session,
+            &CatalogOverrides {
+                tables: HashMap::new(),
+                views: HashMap::from([(altered.id, opaque_view(altered))]),
+            },
+        );
+        let mut binder = Binder::new_for_stream(session);
+        binder.bind_query(query).map_err(|e| {
+            format!(
+                "the materialized view \"{}\" that reads the view cannot be planned again in this \
+                 session: {}",
+                mv.name,
+                e.as_report()
+            )
+        })?;
+        binder.included_relations().clone()
+    };
+    let reader = session.env().catalog_reader().read_guard();
+    let db_name = session.database();
+    let is_view = |oid: ObjectId| reader.get_view_by_id(&db_name, oid.as_raw_id()).is_ok();
+    let recorded = reads
+        .get(&mv.id.as_object_id())
+        .cloned()
+        .unwrap_or_default();
+    let of_altered = reads_through_views(altered.id.as_object_id(), reads, is_view);
+    // The dependencies of a materialized view also have functions, secrets and connections.
+    let is_relation = |oid: ObjectId| {
+        is_view(oid)
+            || reader
+                .get_any_table_by_id(TableId::from(oid.as_raw_id()))
+                .is_ok()
+    };
+    match changed_relations(&now, &recorded, &of_altered, is_relation) {
+        None => Ok(()),
+        Some((now, before)) => Err(other_relations_message(
+            &mv.name,
+            &altered.name,
+            &now,
+            &before,
+        )),
+    }
+}
+
+/// What a definition reads `now` and what it read according to `recorded`, or `None` if they are
+/// the same relations. The recorded relations also have those read through the altered view
+/// (`of_altered`), whose query is not bound: they are not missing.
+fn changed_relations(
+    now: &HashSet<ObjectId>,
+    recorded: &HashSet<ObjectId>,
+    of_altered: &HashSet<ObjectId>,
+    is_relation: impl Fn(ObjectId) -> bool,
+) -> Option<(BTreeSet<ObjectId>, BTreeSet<ObjectId>)> {
+    let before: BTreeSet<ObjectId> = recorded
+        .iter()
+        .copied()
+        .filter(|oid| now.contains(oid) || (!of_altered.contains(oid) && is_relation(*oid)))
+        .collect();
+    let now: BTreeSet<ObjectId> = now.iter().copied().filter(|oid| !is_system(*oid)).collect();
+    (now != before).then_some((now, before))
+}
+
+fn is_system(oid: ObjectId) -> bool {
+    oid.as_raw_id() >= SYS_CATALOG_START_ID as u32
+}
+
 /// The simple view `view` with the columns its query gives once the binder resolves
 /// `overrides`, or `None` if they do not change. `reads` is what each object reads. The error is
-/// why the columns cannot change, or why the query no longer binds.
+/// why the columns cannot change, or why the query no longer binds. `altered` is the simple view
+/// that the statement gives a new query, if any: its query in place does not matter.
 pub(super) fn refreshed_view(
     session: &SessionImpl,
     view: &ViewCatalog,
     reads: &HashMap<ObjectId, HashSet<ObjectId>>,
     overrides: &CatalogOverrides,
+    altered: Option<&ViewCatalog>,
 ) -> std::result::Result<Option<ViewCatalog>, String> {
     let Statement::Query(query) = view.sql_ast().map_err(|e| e.to_string())? else {
         return Err("its definition is not a query".to_owned());
     };
-    let (in_place, relations) = bind_view_query(session, &query).map_err(|e| e.to_string())?;
+    let (in_place, relations) = {
+        let _guard = CatalogOverrideGuard::new(
+            session,
+            &CatalogOverrides {
+                tables: HashMap::new(),
+                views: altered
+                    .map(|view| (view.id, opaque_view(view)))
+                    .into_iter()
+                    .collect(),
+            },
+        );
+        bind_view_query(session, &query).map_err(|e| e.to_string())?
+    };
     // The query is bound in this session: another search path could resolve its names to other
     // relations.
     let recorded = {
@@ -152,7 +270,7 @@ pub(super) fn refreshed_view(
     };
     if relations
         .iter()
-        .any(|oid| oid.as_raw_id() < SYS_CATALOG_START_ID as u32 && !recorded.contains(oid))
+        .any(|oid| !is_system(*oid) && !recorded.contains(oid))
     {
         return Err(
             "its query resolves to other relations in this session than when it was created; set \
@@ -381,6 +499,32 @@ mod tests {
         ] {
             assert!(!has_star(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn test_changed_relations() {
+        let set =
+            |ids: &[u32]| -> HashSet<ObjectId> { ids.iter().map(|id| (*id).into()).collect() };
+        // 1 is the altered view, which read 2; 3 and 4 are read by the definition; 9 is a function.
+        let changed = |now: &[u32]| {
+            changed_relations(&set(now), &set(&[1, 2, 3, 4, 9]), &set(&[2]), |oid| {
+                oid.as_raw_id() != 9
+            })
+            .map(|(now, before)| {
+                let ids = |set: BTreeSet<ObjectId>| -> Vec<u32> {
+                    set.into_iter().map(|oid| oid.as_raw_id()).collect()
+                };
+                (ids(now), ids(before))
+            })
+        };
+        assert_eq!(changed(&[1, 3, 4]), None);
+        // It also reads 2 by itself.
+        assert_eq!(changed(&[1, 2, 3, 4]), None);
+        // Another relation instead of 4, unknown or already read through the altered view.
+        assert_eq!(changed(&[1, 3, 5]), Some((vec![1, 3, 5], vec![1, 3, 4])));
+        assert_eq!(changed(&[1, 2, 3]), Some((vec![1, 2, 3], vec![1, 2, 3, 4])));
+        // System relations are not recorded.
+        assert_eq!(changed(&[1, 3, 4, SYS_CATALOG_START_ID as u32]), None);
     }
 
     #[test]

@@ -64,7 +64,7 @@ use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
 use super::alter_mv_in_place::{SHADOW_NAME_SUFFIX, find_shadow, not_supported, shadow_name};
 use super::alter_view_columns::{
     CatalogOverrideGuard, CatalogOverrides, ReaderPlanChange, compare_reader_plans,
-    describe_columns, refreshed_view, view_columns_change,
+    describe_columns, other_relations_message, refreshed_view, view_columns_change,
 };
 use super::create_index::gen_create_index_plan;
 use super::util::{
@@ -592,7 +592,9 @@ async fn classify_consumers(
         let oid = view.id.as_object_id();
         if reads_of(&oid).any(|o| *o == root || views_on_root.contains(o)) {
             views_on_root.insert(oid);
-            if let Ok(Some(new)) = refreshed_view(session, view, &descendance.reads, &overrides) {
+            if let Ok(Some(new)) =
+                refreshed_view(session, view, &descendance.reads, &overrides, None)
+            {
                 overrides.views.insert(view.id, new);
             }
         }
@@ -1061,7 +1063,7 @@ fn check_replacement(
                 .iter()
                 .find(|v| v.id.as_object_id() == *oid)
                 .expect("a simple view of the descendance");
-            let new = refreshed_view(session, view, &descendance.reads, &overrides)
+            let new = refreshed_view(session, view, &descendance.reads, &overrides, None)
                 .map_err(|e| view_columns_error(view, &overrides, &descendance.reads, &e))?;
             if let Some(new) = new {
                 overrides.views.insert(view.id, new.clone());
@@ -1108,11 +1110,11 @@ fn check_replacement(
                 let read_now = relations_among(&dependencies, &descendance.relations);
                 return Err(not_supported(
                     "rebuilding this materialized view in this session",
-                    format!(
-                        "the definition of \"{}\", downstream of \"{}\", resolves to other \
-                         relations in this session than when it was created (objects {:?} \
-                         instead of {:?}); set the search path it was created with, then retry",
-                        view.original.name, original.name, read_now, read_before
+                    other_relations_message(
+                        &view.original.name,
+                        &original.name,
+                        &read_now,
+                        &read_before,
                     ),
                 ));
             }

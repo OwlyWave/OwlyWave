@@ -19,7 +19,7 @@ use itertools::Itertools;
 use risingwave_common::acl::AclMode;
 use risingwave_common::bail_not_implemented;
 use risingwave_common::catalog::{
-    Engine, Field, debug_assert_column_ids_distinct, is_system_schema,
+    Engine, Field, Schema, debug_assert_column_ids_distinct, is_system_schema,
 };
 use risingwave_common::session_config::USER_NAME_WILD_CARD;
 use risingwave_connector::WithPropertiesExt;
@@ -33,7 +33,7 @@ use thiserror_ext::AsReport;
 
 use super::BoundShare;
 use crate::binder::relation::BoundShareInput;
-use crate::binder::{BindFor, Binder, Relation};
+use crate::binder::{BindFor, Binder, BoundQuery, BoundSetExpr, BoundValues, Relation};
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::system_catalog::SystemTableCatalog;
@@ -597,6 +597,31 @@ impl Binder {
         ))
     }
 
+    /// Binds the query of a simple view.
+    fn bind_view_definition(&mut self, view_catalog: &ViewCatalog) -> Result<BoundQuery> {
+        // The error leaves out the SQL and the parser's message, which quotes it, as they can have
+        // secrets.
+        let ast = Parser::parse_sql(&view_catalog.sql).map_err(|_| {
+            ErrorCode::BindError(format!(
+                "failed to parse the stored definition of view {}",
+                view_catalog.name
+            ))
+        })?;
+        let Statement::Query(query) = Itertools::exactly_one(ast.into_iter())
+            .expect("a view should contain only one statement")
+        else {
+            unreachable!("a view should contain a query statement");
+        };
+        self.bind_query_for_view(&query).map_err(|e| {
+            ErrorCode::BindError(format!(
+                "failed to bind view {}, sql: {}\nerror: {}",
+                view_catalog.name,
+                view_catalog.sql,
+                e.as_report()
+            ))
+        })
+    }
+
     fn resolve_view_relation(
         &mut self,
         view_catalog: &ViewCatalog,
@@ -613,6 +638,7 @@ impl Binder {
             .get(&view_catalog.id)
             .cloned();
         let view_catalog = overridden.as_ref().unwrap_or(view_catalog);
+        let opaque = overridden.is_some() && view_catalog.sql.is_empty();
         if !view_catalog.is_system_view() {
             self.check_privilege(
                 ObjectCheckItem::new(
@@ -625,27 +651,22 @@ impl Binder {
             )?;
         }
 
-        // The error leaves out the SQL and the parser's message, which quotes it, as they can have
-        // secrets.
-        let ast = Parser::parse_sql(&view_catalog.sql).map_err(|_| {
-            ErrorCode::BindError(format!(
-                "failed to parse the stored definition of view {}",
-                view_catalog.name
-            ))
-        })?;
-        let Statement::Query(query) = Itertools::exactly_one(ast.into_iter())
-            .expect("a view should contain only one statement")
-        else {
-            unreachable!("a view should contain a query statement");
+        // An override without a query stands for its columns only: what the view reads is not bound.
+        let query = if opaque {
+            BoundQuery {
+                body: BoundSetExpr::Values(Box::new(BoundValues {
+                    rows: vec![],
+                    schema: Schema::new(view_catalog.columns.clone()),
+                })),
+                order: vec![],
+                limit: None,
+                offset: None,
+                with_ties: false,
+                extra_order_exprs: vec![],
+            }
+        } else {
+            self.bind_view_definition(view_catalog)?
         };
-        let query = self.bind_query_for_view(&query).map_err(|e| {
-            ErrorCode::BindError(format!(
-                "failed to bind view {}, sql: {}\nerror: {}",
-                view_catalog.name,
-                view_catalog.sql,
-                e.as_report()
-            ))
-        })?;
 
         let columns = view_catalog.columns.clone();
 

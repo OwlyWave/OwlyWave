@@ -102,6 +102,7 @@ k integer false NULL
 mx integer false NULL
 sa bigint false NULL
 n bigint false NULL
+table description sv_v1 NULL NULL
 
 query TTTT
 show columns from sv_v2;
@@ -179,7 +180,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') <> 'sv_t';
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
 ----
 
 query II
@@ -375,6 +376,7 @@ k integer false NULL
 mx integer false NULL
 sa bigint false NULL
 n bigint false NULL
+table description sv_v2 NULL NULL
 
 statement ok
 create materialized view svf_a as select k, max(b) as mx, sum(a) as sa, count(*) as n from sv_t group by k;
@@ -423,7 +425,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') <> 'sv_t';
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
 ----
 
 query II
@@ -655,6 +657,7 @@ describe sv_v2;
 k integer false NULL
 mx integer false NULL
 sa bigint false NULL
+table description sv_v2 NULL NULL
 
 statement ok
 create materialized view svf_a as select k, max(b) as mx, sum(a) as sa from sv_t group by k;
@@ -697,7 +700,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') <> 'sv_t';
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
 ----
 
 query II
@@ -884,6 +887,7 @@ describe sv_v5;
 k integer false NULL
 mx integer false NULL
 sa numeric false NULL
+table description sv_v5 NULL NULL
 
 statement ok
 create materialized view svf_a as select k, max(b) as mx, sum(a)::numeric as sa from sv_t group by k;
@@ -920,7 +924,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') <> 'sv_t';
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
 ----
 
 query II
@@ -1098,6 +1102,7 @@ describe sv_v2;
 k integer false NULL
 mx integer false NULL
 sa numeric false NULL
+table description sv_v2 NULL NULL
 
 statement ok
 create materialized view svf_a as select k, max(b) as mx, sum(a)::numeric as sa from sv_t group by k;
@@ -1134,7 +1139,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') <> 'sv_t';
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
 ----
 
 query II
@@ -1298,6 +1303,7 @@ k integer false NULL
 mx integer false NULL
 sa numeric false NULL
 mi integer false NULL
+table description sv_v2 NULL NULL
 
 statement ok
 create materialized view svf_a as select k, max(b) as mx, sum(a)::numeric as sa, min(b) as mi from sv_t group by k;
@@ -1334,7 +1340,7 @@ select x.table_name, x.column_name, x.ordinal_position from
   full join (select * from information_schema.columns where table_name like 'svf\_%') y
   on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
     and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
-where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') <> 'sv_t';
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i');
 ----
 
 query II
@@ -1500,11 +1506,13 @@ k integer false NULL
 b integer false NULL
 a integer false NULL
 d integer false NULL
+table description sw_v3 NULL NULL
 
 query TTTT
 describe sw_v4;
 ----
 k integer false NULL
+table description sw_v4 NULL NULL
 
 query TT
 show create view sw_v2;
@@ -1532,6 +1540,7 @@ k integer false NULL
 b2 integer false NULL
 a integer false NULL
 d integer false NULL
+table description sw_v3 NULL NULL
 
 # The plan of sw_m changes as well as the columns: switched in the same commit.
 
@@ -1545,6 +1554,7 @@ k integer false NULL
 b integer false NULL
 a integer false NULL
 ab integer false NULL
+table description sw_v2 NULL NULL
 
 statement ok
 insert into sv_t select x % 23, x, x % 9 from generate_series(2200, 2399) t(x);
@@ -1602,6 +1612,7 @@ describe sw_v3;
 k integer false NULL
 a integer false NULL
 d integer false NULL
+table description sw_v3 NULL NULL
 
 query T
 select name from rw_relations where name like '%alter_in_place_shadow%';
