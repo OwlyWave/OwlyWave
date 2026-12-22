@@ -52,11 +52,10 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use risingwave_common::catalog::FragmentTypeMask;
-use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{
     AlterPlanDiff, PlanGraph, RebuiltConsumer, ShadowOptions, SwitchPlan,
-    cross_db_downstream_refusal, downstream_refusal, sinks_held_until_committed,
+    cross_db_downstream_refusal, downstream_refusal, job_vnode_count, sinks_held_until_committed,
 };
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::{JobStatus, ObjectId, StreamingParallelism, TableId};
@@ -177,9 +176,9 @@ impl DdlController {
     /// fragments adopted by a switch-over would keep the actors rendered for them.
     ///
     /// Not taken: the max parallelism, which the frontend chose already (the vnode count of the
-    /// view for a shadow), the timezone, part of the plan of the new definition, and the
-    /// backfill parallelism, which only applies while the new job backfills (as upstream, which
-    /// does not inherit it either). The resource group of a serverless backfill is temporary:
+    /// hash fragments of the view for a shadow, `job_vnode_count`), the timezone, part of the
+    /// plan of the new definition, and the backfill parallelism, which only applies while the
+    /// new job backfills (as upstream, which does not inherit it either). The resource group of a serverless backfill is temporary:
     /// the request's resource type is kept then.
     pub(super) async fn inherit_alter_in_place_settings(
         &self,
@@ -347,7 +346,7 @@ impl DdlController {
             job_table: &view,
             name: format!("{}{SHADOW_NAME_SUFFIX}", view_in_place.name),
             definition: String::new(),
-            vnode_count: view_in_place.vnode_count() as u32,
+            vnode_count: job_vnode_count(&view_info, fragment_graph.max_parallelism),
         };
         let plan =
             AlterPlanDiff::check_switch(&view_info, fragment_graph, &options).map_err(refused)?;
@@ -870,7 +869,7 @@ impl DdlController {
             job_table: &view,
             name: shadow_table.name.clone(),
             definition: shadow_table.definition.clone(),
-            vnode_count: view_in_place.vnode_count() as u32,
+            vnode_count: job_vnode_count(&view_info, fragment_graph.max_parallelism),
         };
         let plan = AlterPlanDiff::plan_switch(&view_info, &shadow_info, fragment_graph, &options)
             .map_err(refused)?;

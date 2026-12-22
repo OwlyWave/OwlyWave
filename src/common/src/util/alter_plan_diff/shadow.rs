@@ -39,6 +39,7 @@ use risingwave_pb::catalog::table::PbTableType;
 use risingwave_pb::catalog::{PbHandleConflictBehavior, PbTable};
 use risingwave_pb::data::PbDataType;
 use risingwave_pb::id::{FragmentId, StreamNodeLocalOperatorId, TableId};
+use risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo;
 use risingwave_pb::plan_common::PbField;
 use risingwave_pb::stream_plan::stream_fragment_graph::{StreamFragment, StreamFragmentEdge};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
@@ -52,8 +53,11 @@ use super::no_shuffle::OperatorIdAllocator;
 use super::propagate::zone_refusal;
 use super::{AlterPlanDiff, HighCut, LowCut, LowCutSource, NoShuffleInsertion, OperatorPos};
 use crate::catalog::{FragmentTypeFlag, FragmentTypeMask};
+use crate::hash::VnodeCountCompat;
 use crate::util::iter_util::ZipEqFast;
-use crate::util::stream_graph_visitor::{visit_internal_tables, visit_stream_node};
+use crate::util::stream_graph_visitor::{
+    visit_internal_tables, visit_stream_node, visit_stream_node_tables_inner,
+};
 
 /// Why the shadow of an alteration cannot be built.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -79,9 +83,39 @@ pub struct ShadowOptions<'a> {
     pub name: String,
     /// Definition shown for the shadow job.
     pub definition: String,
-    /// Vnode count of the job in place. The staging table must have the vnode count of the
-    /// stored copy, so the shadow graph asks for it as its maximum parallelism.
+    /// Vnode count of the hash fragments of the job in place ([`job_vnode_count`]), not that of
+    /// the table of the view (one vnode for a singleton view). The staging table must have the
+    /// vnode count of the stored copy, so the shadow graph asks for it as its maximum
+    /// parallelism.
     pub vnode_count: u32,
+}
+
+/// The vnode count of the hash-distributed state tables of the job in place `job`, which the
+/// shadow must use for its own (`ShadowOptions::vnode_count`): its staging tables are merged with
+/// stored copies of the job, and the view adopts its fragments next to those of the job.
+///
+/// It is not the vnode count of the table of the view: that table has one vnode when the
+/// fragment of the view is a singleton, while the other fragments of the job have the vnode count
+/// of the job. When no state table of the job is hash-distributed, no stored copy is, and
+/// `default` (the maximum parallelism of the new plan) is used.
+pub fn job_vnode_count(job: &TableFragmentInfo, default: u32) -> u32 {
+    let mut vnode_count = 1;
+    for fragment in &job.fragments {
+        for actor in fragment.actors.iter().take(1) {
+            let Some(node) = actor.node.as_ref() else {
+                continue;
+            };
+            let mut node = node.clone();
+            visit_stream_node_tables_inner(&mut node, false, true, |table, _| {
+                vnode_count = vnode_count.max(table.vnode_count() as u32);
+            });
+        }
+    }
+    if vnode_count > 1 {
+        vnode_count
+    } else {
+        default
+    }
 }
 
 /// What a fragment of the shadow graph is.

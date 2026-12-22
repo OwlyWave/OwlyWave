@@ -3,11 +3,15 @@
 # one staging table per high cut, and every high cut gets its own reconciliation, all switched by
 # the same two barriers and the same catalog commit.
 #
-# Two shapes:
+# Four shapes:
 #
 # - both sides of a join filtered, both filters changed: two high cuts into the same kept join;
 # - a filtered subquery read by two joins (a CTE read twice), its filter changed: two high cuts
-#   from the same recomputed producer into two kept joins.
+#   from the same recomputed producer into two kept joins;
+# - both sides of a join filtered in the fragment of the join (tables distributed by the join
+#   key): two high cuts inside one fragment, rebuilt once for both;
+# - one side filtered in the fragment of the join, the other in its scan fragment: the fragment
+#   of the join is rebuilt for the first high cut and receives the second one on an edge.
 #
 # Acceptance criterion: after each alteration, and after more writes, every view holds what
 # dropping and recreating it with the definition in force would give, multiplicities included;
@@ -474,6 +478,479 @@ drop materialized view mc_cte_down;
 
 statement ok
 drop materialized view mc_cte;
+
+######## Tables distributed by the join key, so that the filters of sections 3 and 4 are chained in
+######## the fragment of the join.
+
+statement ok
+create table mc_p1 (k int primary key, a int);
+
+statement ok
+create table mc_p2 (k int primary key, b int);
+
+statement ok
+insert into mc_p1 select x, x * 3 from generate_series(1, 400) t(x);
+
+statement ok
+insert into mc_p2 select x, x * 2 from generate_series(1, 400) t(x);
+
+# Not distributed by the join key: its filter stays in its scan fragment.
+statement ok
+create table mc_q2 (k int, b int);
+
+statement ok
+insert into mc_q2 select x % 400, x from generate_series(1, 800) t(x);
+
+######## 3. Both sides of a join filtered in the fragment of the join: two high cuts inside one
+######## fragment, rebuilt once.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view mc_pj as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 100) l
+join (select k, b from mc_p2 where b > 100) r on l.k = r.k;
+
+statement ok
+create materialized view mc_pj_down as select count(*) as n, sum(a + b) as s from mc_pj;
+
+# The view recreated with the old definition, for the rollback below.
+statement ok
+create materialized view mc_pj_old as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 100) l
+join (select k, b from mc_p2 where b > 100) r on l.k = r.k;
+
+statement ok
+create materialized view mc_pj_old_down as select count(*) as n, sum(a + b) as s from mc_pj_old;
+
+statement ok
+set alter_in_place = true;
+
+# 3a. A crash between the two barriers rolls both high cuts back.
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
+alter materialized view mc_pj as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 200) l
+join (select k, b from mc_p2 where b > 300) r on l.k = r.k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+system ok
+timeout 120 bash -c 'until psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -q -v ON_ERROR_STOP=1 -c "drop table if exists mc_ddl_probe" -c "create table mc_ddl_probe (x int)" -c "drop table mc_ddl_probe" >/dev/null 2>&1; do sleep 1; done'
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+insert into mc_p1 select x, x * 3 from generate_series(401, 450) t(x);
+
+statement ok
+delete from mc_p2 where b between 150 and 170;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_pj group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_pj_old group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_pj_down x full join mc_pj_old_down y on x.n = y.n and x.s is not distinct from y.s
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view mc_pj_old_down;
+
+statement ok
+drop materialized view mc_pj_old;
+
+# 3b. The alteration goes through; the downstream job does not restart.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_pj_down')" | LC_ALL=C sort > /tmp/rw_alter_in_place_mc_mc_pj_down_before.txt
+
+statement ok
+alter materialized view mc_pj as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 200) l
+join (select k, b from mc_p2 where b > 300) r on l.k = r.k;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_pj_down')" | LC_ALL=C sort | diff /tmp/rw_alter_in_place_mc_mc_pj_down_before.txt -
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view mc_pj_fresh as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 200) l
+join (select k, b from mc_p2 where b > 300) r on l.k = r.k;
+
+statement ok
+create materialized view mc_pj_fresh_down as select count(*) as n, sum(a + b) as s from mc_pj_fresh;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_pj group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_pj_fresh group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_pj_down x full join mc_pj_fresh_down y on x.n = y.n and x.s is not distinct from y.s
+where x.n is null or y.n is null;
+----
+0
+
+query B
+select (select count(*) from mc_pj) > 0;
+----
+t
+
+statement ok
+insert into mc_p1 select x, x * 3 from generate_series(451, 600) t(x);
+
+statement ok
+insert into mc_p2 select x % 600, x from generate_series(601, 700) t(x);
+
+statement ok
+delete from mc_p1 where a between 610 and 700;
+
+statement ok
+update mc_p1 set a = a + 1000 where k between 100 and 120;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_pj group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_pj_fresh group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_pj_down x full join mc_pj_fresh_down y on x.n = y.n and x.s is not distinct from y.s
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view mc_pj_fresh_down;
+
+statement ok
+drop materialized view mc_pj_fresh;
+
+# 3c. Both barriers committed, then a crash before the catalog commit: the recovery rolls
+# both high cuts forward. From the switched view.
+statement ok
+set alter_in_place = true;
+
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement ok
+alter materialized view mc_pj as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 50) l
+join (select k, b from mc_p2 where b > 250) r on l.k = r.k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+system ok
+timeout 120 bash -c 'until psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -q -v ON_ERROR_STOP=1 -c "drop table if exists mc_ddl_probe" -c "create table mc_ddl_probe (x int)" -c "drop table mc_ddl_probe" >/dev/null 2>&1; do sleep 1; done'
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view mc_pj_fresh as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 50) l
+join (select k, b from mc_p2 where b > 250) r on l.k = r.k;
+
+statement ok
+create materialized view mc_pj_fresh_down as select count(*) as n, sum(a + b) as s from mc_pj_fresh;
+
+statement ok
+insert into mc_p2 select x % 600, x from generate_series(701, 760) t(x);
+
+statement ok
+delete from mc_p1 where k between 300 and 310;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_pj group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_pj_fresh group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_pj_down x full join mc_pj_fresh_down y on x.n = y.n and x.s is not distinct from y.s
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view mc_pj_fresh_down;
+
+statement ok
+drop materialized view mc_pj_fresh;
+
+statement ok
+drop materialized view mc_pj_down;
+
+statement ok
+drop materialized view mc_pj;
+
+######## 4. One side filtered in the fragment of the join, the other in its scan fragment: the
+######## fragment of the join is rebuilt for one high cut and receives the other on an edge.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view mc_pe as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 100) l
+join (select k, b from mc_q2 where b > 100) r on l.k = r.k;
+
+statement ok
+create materialized view mc_pe_down as select count(*) as n, sum(a + b) as s from mc_pe;
+
+# The view recreated with the old definition, for the rollback below.
+statement ok
+create materialized view mc_pe_old as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 100) l
+join (select k, b from mc_q2 where b > 100) r on l.k = r.k;
+
+statement ok
+create materialized view mc_pe_old_down as select count(*) as n, sum(a + b) as s from mc_pe_old;
+
+statement ok
+set alter_in_place = true;
+
+# 4a. A crash between the two barriers rolls both high cuts back.
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
+alter materialized view mc_pe as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 200) l
+join (select k, b from mc_q2 where b > 300) r on l.k = r.k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+system ok
+timeout 120 bash -c 'until psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -q -v ON_ERROR_STOP=1 -c "drop table if exists mc_ddl_probe" -c "create table mc_ddl_probe (x int)" -c "drop table mc_ddl_probe" >/dev/null 2>&1; do sleep 1; done'
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+insert into mc_p1 select x, x * 3 from generate_series(401, 450) t(x);
+
+statement ok
+delete from mc_q2 where b between 150 and 170;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_pe group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_pe_old group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_pe_down x full join mc_pe_old_down y on x.n = y.n and x.s is not distinct from y.s
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view mc_pe_old_down;
+
+statement ok
+drop materialized view mc_pe_old;
+
+# 4b. The alteration goes through; the downstream job does not restart.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_pe_down')" | LC_ALL=C sort > /tmp/rw_alter_in_place_mc_mc_pe_down_before.txt
+
+statement ok
+alter materialized view mc_pe as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 200) l
+join (select k, b from mc_q2 where b > 300) r on l.k = r.k;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'mc_pe_down')" | LC_ALL=C sort | diff /tmp/rw_alter_in_place_mc_mc_pe_down_before.txt -
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view mc_pe_fresh as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 200) l
+join (select k, b from mc_q2 where b > 300) r on l.k = r.k;
+
+statement ok
+create materialized view mc_pe_fresh_down as select count(*) as n, sum(a + b) as s from mc_pe_fresh;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_pe group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_pe_fresh group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_pe_down x full join mc_pe_fresh_down y on x.n = y.n and x.s is not distinct from y.s
+where x.n is null or y.n is null;
+----
+0
+
+query B
+select (select count(*) from mc_pe) > 0;
+----
+t
+
+statement ok
+insert into mc_p1 select x, x * 3 from generate_series(451, 600) t(x);
+
+statement ok
+insert into mc_q2 select x % 600, x from generate_series(601, 700) t(x);
+
+statement ok
+delete from mc_p1 where a between 610 and 700;
+
+statement ok
+update mc_p1 set a = a + 1000 where k between 100 and 120;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_pe group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_pe_fresh group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_pe_down x full join mc_pe_fresh_down y on x.n = y.n and x.s is not distinct from y.s
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view mc_pe_fresh_down;
+
+statement ok
+drop materialized view mc_pe_fresh;
+
+# 4c. Both barriers committed, then a crash before the catalog commit: the recovery rolls
+# both high cuts forward. From the switched view.
+statement ok
+set alter_in_place = true;
+
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement ok
+alter materialized view mc_pe as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 50) l
+join (select k, b from mc_q2 where b > 250) r on l.k = r.k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+system ok
+timeout 120 bash -c 'until psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -q -v ON_ERROR_STOP=1 -c "drop table if exists mc_ddl_probe" -c "create table mc_ddl_probe (x int)" -c "drop table mc_ddl_probe" >/dev/null 2>&1; do sleep 1; done'
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view mc_pe_fresh as
+select l.k, l.a, r.b from (select k, a from mc_p1 where a > 50) l
+join (select k, b from mc_q2 where b > 250) r on l.k = r.k;
+
+statement ok
+create materialized view mc_pe_fresh_down as select count(*) as n, sum(a + b) as s from mc_pe_fresh;
+
+statement ok
+insert into mc_q2 select x % 600, x from generate_series(701, 760) t(x);
+
+statement ok
+delete from mc_p1 where k between 300 and 310;
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from mc_pe group by k, a, b) x
+  full join (select k, a, b, count(*) as n from mc_pe_fresh group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from mc_pe_down x full join mc_pe_fresh_down y on x.n = y.n and x.s is not distinct from y.s
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view mc_pe_fresh_down;
+
+statement ok
+drop materialized view mc_pe_fresh;
+
+statement ok
+drop materialized view mc_pe_down;
+
+statement ok
+drop materialized view mc_pe;
+
+statement ok
+drop table mc_p1;
+
+statement ok
+drop table mc_p2;
+
+statement ok
+drop table mc_q2;
 
 statement ok
 drop table mc_t1;

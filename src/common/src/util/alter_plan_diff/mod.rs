@@ -53,7 +53,7 @@ pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment
 pub use rewire::{RewireCut, plan_rewire, rewire_refusal, rewire_widening};
 pub use shadow::{
     LowCutRead, ShadowCut, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan,
-    ShadowRefusal, relocate, staging_table_catalog,
+    ShadowRefusal, job_vnode_count, relocate, staging_table_catalog,
 };
 pub use widening::{
     ConversionCheck, check_conversion, conversion_install_node, converted_table_catalogs,
