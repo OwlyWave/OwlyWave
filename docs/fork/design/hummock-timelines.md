@@ -51,8 +51,9 @@
 - Un espace de noms partagé avec un nettoyage de « famille » (alternative 3) est écarté.
 - **Décision (22/12/2026) : le principe d'un service de stockage partagé façon pageserver
   (alternative 4) est retenu pour une version ultérieure, 1.2 ou 1.3.** Les étapes ci-dessous
-  restent la voie la plus courte ; leur place par rapport à l'alternative 4 (étape intermédiaire ou
-  remplacée par elle) est à décider (Q11).
+  restent la voie la plus courte. La conception détaillée de ce service, qui corrige l'évaluation
+  de l'alternative 4 ci-dessous et propose une réponse à Q11, est dans
+  [un service de stockage partagé, avec timelines](shared-storage-service.md).
 - **Dans 1.1.0** : la sauvegarde dont dépend un clone ne peut plus être supprimée chez le parent
   (première forme des points de branche protégés).
 - Taille de la recommandation : changements limités aux fichiers déjà propres au fork (magasin
@@ -399,7 +400,10 @@ font plus que calculer et écrire des SST, puis valider des versions auprès du 
   Changement **le plus large** (réécriture d'une grande partie de Hummock), divergence amont **maximale**, nouveau point de défaillance unique.
 - Conclusion de l'analyse : le plus coûteux. **Décision de l'utilisateur (22/12/2026) : principe
   retenu pour OwlyWave 1.2 ou 1.3**, comme cible à long terme. Sa conception détaillée (périmètre du
-  service, protocole de lecture, cache, haute disponibilité, taille du changement) reste à faire.
+  service, protocole de lecture, cache, haute disponibilité, taille du changement) est dans
+  [shared-storage-service](shared-storage-service.md). Elle montre que l'évaluation ci-dessus vaut
+  pour un service qui détient les versions, et recommande un périmètre plus étroit, hors du chemin
+  des checkpoints, qui réutilise la chaîne d'ancêtres et les références des alternatives 1 et 2.
 
 ### Variante écartée : la copie native du stockage
 
@@ -620,7 +624,7 @@ Le plan de contrôle est le seul à voir **l'arbre entier**. Ce qui suit reste g
 | Q8 | Neon : l'enfant crée-t-il des couches image recopiant l'ancêtre (même érosion) ? Comment `detach_ancestor` traite-t-il les frères ? | Lecture du code de Neon (pageserver), pour aligner le vocabulaire et les garanties |
 | Q9 | La politique de compaction « ménageant le partage » dégrade-t-elle les lectures du descendant (plus de niveaux, plus de pierres tombales) ? | Mesure après Q1, seulement si l'érosion est rapide |
 | Q10 | Profondeur maximale raisonnable et coût d'un client de stockage par maillon | Banc |
-| Q11 | Avec l'alternative 4 retenue pour 1.2 ou 1.3, faut-il encore construire les étapes 1 et 2 (chaîne d'ancêtres, registre de références) comme étape intermédiaire, ou aller directement au service partagé ? | Décision de l'utilisateur après la conception détaillée de l'alternative 4 |
+| Q11 | Avec l'alternative 4 retenue pour 1.2 ou 1.3, faut-il encore construire les étapes 1 et 2 (chaîne d'ancêtres, registre de références) comme étape intermédiaire, ou aller directement au service partagé ? | Proposition : la chaîne d'ancêtres est la première étape du service, le registre en fichiers est remplacé par le service ([détail](shared-storage-service.md#11-livraison-par-étapes)). À confirmer par l'utilisateur |
 
 ---
 
