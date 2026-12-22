@@ -472,6 +472,33 @@ fn test_fingerprint_ignores_switch_intent() {
     assert_eq!(canonicalize(&a, false).local, canonicalize(&c, false).local);
 }
 
+/// The version of the row format of the tables read (absent from the plans of older releases)
+/// says nothing about the plan.
+#[test]
+fn test_fingerprint_ignores_row_format_version() {
+    fn scan(version: Option<u32>) -> StreamNode {
+        let mut node = Builder::default().scan(1, 2);
+        let desc = risingwave_pb::plan_common::StorageTableDesc {
+            row_format_version: version,
+            ..Default::default()
+        };
+        if let Some(NodeBody::StreamScan(s)) = node.node_body.as_mut() {
+            s.table_desc = Some(desc.clone());
+            s.arrangement_table = Some(PbTable {
+                row_format_version: version,
+                ..mv_table(2)
+            });
+        }
+        if let Some(NodeBody::BatchPlan(b)) = node.input[1].node_body.as_mut() {
+            b.table_desc = Some(desc);
+        }
+        node
+    }
+    let local = |version| canonicalize(&scan(version), true).local;
+    assert_eq!(local(None), local(Some(0)));
+    assert_eq!(local(None), local(Some(3)));
+}
+
 #[test]
 fn test_fingerprint_sees_expressions_and_tables() {
     let mut b = Builder::default();

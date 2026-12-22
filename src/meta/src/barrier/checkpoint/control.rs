@@ -1146,6 +1146,17 @@ impl DatabaseCheckpointControl {
                         true
                     }
                 });
+                // Fork: the rows converted in an epoch committed now.
+                self.database_info.alter_in_place_row_format_changes.retain(
+                    |(converted_epoch, versions)| {
+                        if *converted_epoch <= epoch {
+                            task.commit_info.new_row_format_versions.extend(versions);
+                            false
+                        } else {
+                            true
+                        }
+                    },
+                );
                 task.finished_jobs.extend(staging_commit_info.finished_jobs);
                 task.finished_cdc_table_backfill
                     .extend(staging_commit_info.finished_cdc_table_backfill);

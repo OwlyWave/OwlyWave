@@ -34,6 +34,11 @@
 //! nothing changes identifier on a rollback (an index follows its view); every view and index
 //! equals a fresh copy of the chain, multiplicities included, before and after new writes;
 //! nothing is left over; and a further alteration works.
+//!
+//! Meanwhile, a loop reads a consumer of the view: each read gives the right values or an error,
+//! never values decoded with other column types than those of the rows.
+
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
 use risingwave_simulation::cluster::{Cluster, Session};
@@ -385,6 +390,38 @@ async fn check_recovered(
     Ok(def)
 }
 
+/// Reads `mc` in a loop, in committed and uncommitted mode, while nothing writes: returns the
+/// results that differ from `expected`. `mx`, converted in place by `mx_big`, is followed by other
+/// columns, which a plan with the types of before the conversion would read at a wrong offset.
+fn read_loop(cluster: &Cluster, expected: String) -> (tokio::task::JoinHandle<()>, WrongReads) {
+    let wrong = WrongReads::default();
+    let mut session = cluster.start_session();
+    let result = wrong.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            for mode in ["default", "all"] {
+                // An error is fine: the cluster recovers, or the statement must be retried.
+                let set = session
+                    .run(format!("SET visibility_mode TO '{mode}'"))
+                    .await;
+                if set.is_ok()
+                    && let Ok(row) = session.run(READ_MC).await
+                    && row != expected
+                {
+                    wrong.lock().unwrap().push(format!("{mode}: {row}"));
+                }
+            }
+            sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+    (task, result)
+}
+
+type WrongReads = Arc<Mutex<Vec<String>>>;
+
+const READ_MC: &str =
+    "SELECT count(*), count(k), sum(k), sum(mx), count(mx1), sum(mx1), count(n), sum(n) FROM mc";
+
 /// A replacement from `BASE` to `to` interrupted at `phase`, then a further alteration that
 /// rewires every consumer (a column added or removed). With `indexes`, the views carry the
 /// indexes of `INDEXES`.
@@ -401,6 +438,8 @@ async fn replacement(
     setup(&mut session, &mut writer, indexes).await?;
     let before = ids(&mut session, indexes).await?;
 
+    let expected_read = session.run(READ_MC).await?;
+    let (reader, wrong_reads) = read_loop(&cluster, expected_read.clone());
     let answer = interrupt(
         &mut cluster,
         format!("ALTER MATERIALIZED VIEW ma AS {}", to.query()),
@@ -408,6 +447,16 @@ async fn replacement(
         crash,
     )
     .await?;
+    reader.abort();
+    let wrong_reads = std::mem::take(&mut *wrong_reads.lock().unwrap());
+    if !wrong_reads.is_empty() {
+        bail!(
+            "{phase:?} with a crash of {crash:?}: {} wrong reads of mc instead of {expected_read}: \
+             {:?}",
+            wrong_reads.len(),
+            &wrong_reads[..wrong_reads.len().min(5)]
+        );
+    }
     let mut session = cluster.start_session();
     let def = check_recovered(
         &mut session,

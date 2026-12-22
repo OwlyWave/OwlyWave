@@ -42,8 +42,8 @@ pub mod alter_in_place_settings;
 pub mod alter_output_signature;
 pub mod alter_view_in_place;
 pub mod catalog;
-pub mod eval_error_record;
 pub mod cluster;
+pub mod eval_error_record;
 pub mod fragment;
 pub mod id;
 pub mod rename;
@@ -236,7 +236,9 @@ impl From<ObjectModel<schema::Model>> for PbSchema {
 impl From<ObjectModel<table::Model>> for PbTable {
     fn from(value: ObjectModel<table::Model>) -> Self {
         let (stream_job_status, create_type) = stream_job_status_and_create_type(&value.2);
+        let row_format_version = Some(value.0.row_format_version());
         Self {
+            row_format_version,
             id: value.0.table_id,
             schema_id: value.1.schema_id.unwrap(),
             database_id: value.1.database_id.unwrap(),

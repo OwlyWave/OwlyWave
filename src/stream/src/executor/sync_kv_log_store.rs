@@ -566,6 +566,7 @@ impl<S: StateStore> SyncedKvLogStoreExecutor<S> {
                 is_replicated: false,
                 vnodes: context.serde.vnodes().clone(),
                 upload_on_flush: false,
+                converted_row_format_version: None,
             })
             .await;
 

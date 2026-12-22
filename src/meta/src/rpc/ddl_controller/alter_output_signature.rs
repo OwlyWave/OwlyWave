@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use risingwave_common::id::JobId;
+use risingwave_common::id::{JobId, TableId};
 use risingwave_common::util::alter_plan_diff::{
     check_conversion, conversion_install_node, downstream_refusal, plan_rewire, rewire_refusal,
     rewire_widening,
@@ -421,6 +421,10 @@ impl DdlController {
                         tracing::warn!("simulated hang before the catalog commit of a rewiring");
                         return std::future::pending().await;
                     }
+                    TestFailure::DelayBeforeCatalogCommit => {
+                        tracing::warn!("simulated delay before the catalog commit of a rewiring");
+                        tokio::time::sleep(TestFailure::DELAY).await;
+                    }
                     _ => {}
                 }
                 match catalog.finish_alter_in_place_replacement(view_id).await {
@@ -597,7 +601,9 @@ impl DdlController {
                     .map(|(id, f)| (id.as_raw_id(), f.nodes.clone()))
                     .collect();
                 let check = check_conversion(&old_nodes, new_nodes).map_err(|reason| {
-                    rewire_refused(format!("job {job_id} cannot be converted in place: {reason}"))
+                    rewire_refused(format!(
+                        "job {job_id} cannot be converted in place: {reason}"
+                    ))
                 })?;
                 if let Some(operation) = &check.needs_no_eval_error {
                     let state = catalog.eval_error_state(job_id).await?;
@@ -734,20 +740,30 @@ impl DdlController {
             };
             // The converted consumer: each fragment, its nodes, state tables and edges.
             let job_fragments: HashSet<FragmentId> = fragments.fragments.keys().copied().collect();
+            // The converted state tables, with the next version of their row format: committed
+            // with their converted rows, then written to the catalog (`stage_replacement`).
+            let mut row_format_versions = HashMap::new();
+            for &table_id in &check.converted_tables {
+                let table = catalog.get_table_by_id(TableId::new(table_id)).await?;
+                row_format_versions
+                    .insert(table.id, table.row_format_version.unwrap_or_default() + 1);
+            }
             let mut converted_fragments = vec![];
             let mut final_nodes = vec![];
             for (fragment_id, fragment) in &fragments.fragments {
                 let old_node = &fragment.nodes;
-                let cut = cuts
-                    .iter()
-                    .find(|c| c.consumer_fragment == *fragment_id && job_cuts.contains(fragment_id));
+                let cut = cuts.iter().find(|c| {
+                    c.consumer_fragment == *fragment_id && job_cuts.contains(fragment_id)
+                });
                 let final_node = match cut {
                     Some(cut) => cut.consumer_node.clone(),
                     None => new_nodes[&fragment_id.as_raw_id()].clone(),
                 };
                 // The install node reads the old table fragment, which the install barrier
                 // replaces with the reconcile fragment.
-                let mut install_node = conversion_install_node(&final_node, old_node);
+                let mut install_node =
+                    conversion_install_node(&final_node, old_node, &row_format_versions)
+                        .map_err(rewire_refused)?;
                 if cut.is_some() {
                     visit_stream_node_mut(&mut install_node, |body| {
                         if let PbNodeBody::Merge(m) = body
@@ -815,6 +831,7 @@ impl DdlController {
                 job_id,
                 ctx: fragments.ctx.clone(),
                 needs_no_eval_error: check.needs_no_eval_error.is_some(),
+                row_format_versions,
                 fragments: converted_fragments,
             });
             intent_conversions.push(ReplacementConversion {
@@ -822,7 +839,10 @@ impl DdlController {
                 fragments: final_nodes,
             });
         }
-        if converted_nodes.keys().any(|job| !conversions.iter().any(|c| c.job_id == *job)) {
+        if converted_nodes
+            .keys()
+            .any(|job| !conversions.iter().any(|c| c.job_id == *job))
+        {
             return Err(rewire_refused("a converted job was not planned".to_owned()));
         }
         let plan = AlterInPlaceRewirePlan {

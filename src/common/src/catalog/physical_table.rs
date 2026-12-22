@@ -63,6 +63,10 @@ pub struct TableDesc {
     ///
     /// See `version` field in `TableCatalog` for more details.
     pub versioned: bool,
+
+    /// Fork: version of the row format that the readers expect, see
+    /// `PbTable::row_format_version`. `None` if unknown: the reads do not check it.
+    pub row_format_version: Option<u32>,
 }
 
 impl TableDesc {
@@ -99,6 +103,7 @@ impl TableDesc {
             stream_key: self.stream_key.iter().map(|&x| x as u32).collect(),
             vnode_col_idx_in_pk,
             maybe_vnode_count: VnodeCount::set(self.vnode_count).to_protobuf(),
+            row_format_version: self.row_format_version,
         })
     }
 
@@ -123,6 +128,7 @@ impl TableDesc {
             watermark_columns: table.watermark_indices.iter().map(|i| *i as _).collect(),
             versioned: table.version.is_some(),
             vnode_count,
+            row_format_version: table.row_format_version,
         }
     }
 }

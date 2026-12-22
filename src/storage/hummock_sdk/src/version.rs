@@ -141,9 +141,21 @@ impl HummockVersionStateTableInfo {
             if removed_table_id.contains(table_id) {
                 continue;
             }
+            // Fork: the row format only changes with the commit that converts the rows; every
+            // other delta keeps it.
+            let (row_format_version, row_format_epoch) = match delta.row_format_version {
+                Some(version) => (version, delta.committed_epoch),
+                None => self
+                    .state_table_info
+                    .get(table_id)
+                    .map(|info| (info.row_format_version, info.row_format_epoch))
+                    .unwrap_or_default(),
+            };
             let new_info = StateTableInfo {
                 committed_epoch: delta.committed_epoch,
                 compaction_group_id: delta.compaction_group_id,
+                row_format_version,
+                row_format_epoch,
             };
             match self.state_table_info.entry(*table_id) {
                 Entry::Occupied(mut entry) => {
@@ -449,6 +461,7 @@ impl HummockVersion {
                             StateTableInfoDelta {
                                 committed_epoch: self.max_committed_epoch,
                                 compaction_group_id: *cg_id,
+                                row_format_version: None,
                             }
                         )
                         .is_none(),
@@ -1170,5 +1183,35 @@ mod tests {
 
         let delta = HummockVersionDelta::from_persisted_protobuf_owned(pb_delta);
         assert!(delta.to_protobuf().change_log_delta.is_empty());
+    }
+
+    /// Fork: the version of the row format is set by the commit of the converted rows, kept by
+    /// every other delta, and survives the serialization of the version.
+    #[test]
+    fn row_format_version_follows_the_converted_rows() {
+        let table_id = TableId::new(1);
+        let mut info = HummockVersionStateTableInfo::empty();
+        let mut commit = |committed_epoch, group: u64, row_format_version| {
+            info.apply_delta(
+                &HashMap::from([(
+                    table_id,
+                    StateTableInfoDelta {
+                        committed_epoch,
+                        compaction_group_id: group.into(),
+                        row_format_version,
+                    },
+                )]),
+                &HashSet::new(),
+            );
+            let info = HummockVersionStateTableInfo::from_protobuf(info.info());
+            let info = &info.info()[&table_id];
+            (info.row_format_version, info.row_format_epoch)
+        };
+        assert_eq!(commit(10, 2, None), (0, 0));
+        assert_eq!(commit(20, 2, Some(1)), (1, 20));
+        assert_eq!(commit(30, 2, None), (1, 20));
+        // Moved to another compaction group, without a commit.
+        assert_eq!(commit(30, 3, None), (1, 20));
+        assert_eq!(commit(40, 3, Some(2)), (2, 40));
     }
 }

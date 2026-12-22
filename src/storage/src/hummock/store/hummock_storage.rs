@@ -375,7 +375,61 @@ impl HummockStorageReadSnapshot {
         Ok(version)
     }
 
+    /// Fork (alter a view in place): refuses to read the rows of the table at `epoch` in
+    /// `version` if they were converted in place to other column types than those of the reader.
+    /// `converted` is the version of their row format when a local instance converts them, not
+    /// committed yet. The version of the format is published in the same Hummock version as the
+    /// converted rows, so the check cannot miss.
+    fn check_row_format(
+        &self,
+        version: &CommittedVersion,
+        epoch: u64,
+        converted: Option<u32>,
+    ) -> StorageResult<()> {
+        let Some(planned) = self.row_format_version else {
+            return Ok(());
+        };
+        let stored = match (
+            converted,
+            version.state_table_info.info().get(&self.table_id),
+        ) {
+            (Some(converted), _) => Some(converted),
+            // No row either.
+            (None, None) => return Ok(()),
+            (None, Some(info)) if epoch >= info.row_format_epoch => Some(info.row_format_version),
+            // Older rows of the table, in the format of that time.
+            (None, Some(_)) => None,
+        };
+        if stored != Some(planned) {
+            return Err(
+                HummockError::row_format_mismatch(self.table_id, epoch, planned, stored).into(),
+            );
+        }
+        Ok(())
+    }
+
     async fn build_read_version_tuple(
+        &self,
+        epoch: HummockReadEpoch,
+        key_range: TableKeyRange,
+    ) -> StorageResult<(TableKeyRange, ReadVersionTuple)> {
+        let (converted, tuple) = match epoch {
+            HummockReadEpoch::NoWait(epoch) => {
+                self.build_read_version_tuple_from_all(epoch, self.table_id, key_range)
+                    .await?
+            }
+            _ => (
+                None,
+                self.build_committed_read_version_tuple(epoch, key_range)
+                    .await?,
+            ),
+        };
+        let (_, (_, _, version)) = &tuple;
+        self.check_row_format(version, epoch.get_epoch(), converted)?;
+        Ok(tuple)
+    }
+
+    async fn build_committed_read_version_tuple(
         &self,
         epoch: HummockReadEpoch,
         key_range: TableKeyRange,
@@ -412,10 +466,7 @@ impl HummockStorageReadSnapshot {
                 self.build_read_version_tuple_from_committed(epoch, self.table_id, key_range)
                     .await
             }
-            HummockReadEpoch::NoWait(epoch) => {
-                self.build_read_version_tuple_from_all(epoch, self.table_id, key_range)
-                    .await
-            }
+            HummockReadEpoch::NoWait(_) => unreachable!("not a committed read"),
         }
     }
 
@@ -501,15 +552,18 @@ impl HummockStorageReadSnapshot {
         ))
     }
 
+    /// Also returns the version of the row format of the rows converted by the instance that is
+    /// read, if any (see [`Self::check_row_format`]).
     async fn build_read_version_tuple_from_all(
         &self,
         epoch: u64,
         table_id: TableId,
         key_range: TableKeyRange,
-    ) -> StorageResult<(TableKeyRange, ReadVersionTuple)> {
+    ) -> StorageResult<(Option<u32>, (TableKeyRange, ReadVersionTuple))> {
         let pinned_version = self.recent_versions.load().latest_version().clone();
         let info = pinned_version.state_table_info.info().get(&table_id);
 
+        let mut converted = None;
         // check epoch if lower mce
         let ret = if let Some(info) = info
             && epoch <= info.committed_epoch
@@ -553,6 +607,11 @@ impl HummockStorageReadSnapshot {
             // When the system has just started and no state has been created, the memory state
             // may be empty
             if read_version_vec.is_empty() {
+                // Fork: dropped, or replaced by an in-place alteration, since the read was
+                // planned. An empty result would be wrong.
+                if info.is_none() && self.recent_versions.load().is_table_dropped(table_id) {
+                    return Err(HummockError::table_dropped(table_id).into());
+                }
                 let table_committed_epoch = info.map(|info| info.committed_epoch);
                 if matched_replicated_read_version_cnt > 0 {
                     tracing::warn!(
@@ -584,16 +643,13 @@ impl HummockStorageReadSnapshot {
                         .collect_vec();
                     return Err(HummockError::other(format!("There are {} read version associated with vnode {}. read_version_vnodes={:?}", read_version_vnodes.len(), vnode.to_index(), read_version_vnodes)).into());
                 }
-                read_filter_for_version(
-                    epoch,
-                    table_id,
-                    key_range,
-                    read_version_vec.first().unwrap(),
-                )?
+                let read_version = read_version_vec.first().unwrap();
+                converted = read_version.read().converted_row_format_version(epoch);
+                read_filter_for_version(epoch, table_id, key_range, read_version)?
             }
         };
 
-        Ok(ret)
+        Ok((converted, ret))
     }
 }
 
@@ -729,6 +785,8 @@ pub struct HummockStorageReadSnapshot {
     epoch: HummockReadEpoch,
     table_id: TableId,
     table_option: TableOption,
+    /// See [`NewReadSnapshotOptions::row_format_version`].
+    row_format_version: Option<u32>,
     recent_versions: Arc<ArcSwap<RecentVersions>>,
     hummock_version_reader: HummockVersionReader,
     read_version_mapping: ReadOnlyReadVersionMapping,
@@ -919,6 +977,36 @@ impl StateStoreReadLog for HummockStorage {
         key_range: TableKeyRange,
         options: ReadLogOptions,
     ) -> StorageResult<Self::ChangeLogIter> {
+        // Fork: the log mixes the rows written before and after a conversion in place of the
+        // table (whose own epoch holds both formats). The caller waited for the end of the range
+        // to be committed in the local version.
+        if let Some(planned) = options.row_format_version
+            && let Some(info) = self
+                .recent_versions
+                .load()
+                .latest_version()
+                .state_table_info
+                .info()
+                .get(&options.table_id)
+        {
+            let (start, end) = epoch_range;
+            let stored = if start > info.row_format_epoch || info.row_format_version == 0 {
+                Some(info.row_format_version)
+            } else if end < info.row_format_epoch && planned + 1 == info.row_format_version {
+                Some(planned)
+            } else {
+                None
+            };
+            if stored != Some(planned) {
+                return Err(HummockError::row_format_mismatch(
+                    options.table_id,
+                    start,
+                    planned,
+                    stored,
+                )
+                .into());
+            }
+        }
         let iter = self
             .hummock_version_reader
             .iter_log(
@@ -1033,6 +1121,7 @@ impl StateStore for HummockStorage {
             epoch,
             table_id: options.table_id,
             table_option: options.table_option,
+            row_format_version: options.row_format_version,
             recent_versions: self.recent_versions.clone(),
             hummock_version_reader: self.hummock_version_reader.clone(),
             read_version_mapping: self.read_version_mapping.clone(),

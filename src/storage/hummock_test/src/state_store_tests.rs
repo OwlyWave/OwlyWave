@@ -1277,6 +1277,7 @@ async fn test_replicated_local_hummock_storage() {
             vector_index_delta: Default::default(),
             tables_to_commit: HashMap::from_iter([(TEST_TABLE_ID, epoch0)]),
             truncate_tables: Default::default(),
+            new_row_format_versions: Default::default(),
         })
         .await
         .unwrap();
@@ -1466,6 +1467,7 @@ async fn test_iter_log() {
             is_replicated: false,
             vnodes: Bitmap::ones(VirtualNode::COUNT_FOR_TEST).into(),
             upload_on_flush: true,
+            converted_row_format_version: None,
         })
         .await;
 
@@ -1483,6 +1485,7 @@ async fn test_iter_log() {
             is_replicated: false,
             vnodes: Bitmap::ones(VirtualNode::COUNT_FOR_TEST).into(),
             upload_on_flush: true,
+            converted_row_format_version: None,
         })
         .await;
     // flush for about 10 times per epoch
@@ -1552,7 +1555,10 @@ async fn test_iter_log() {
                         .iter_log(
                             (min_epoch, max_epoch),
                             key_range.clone(),
-                            ReadLogOptions { table_id },
+                            ReadLogOptions {
+                                table_id,
+                                row_format_version: None,
+                            },
                         )
                         .await
                         .unwrap();
@@ -1622,6 +1628,7 @@ async fn test_read_log_next_epoch() {
             is_replicated: false,
             vnodes: Bitmap::ones(VirtualNode::COUNT_FOR_TEST).into(),
             upload_on_flush: true,
+            converted_row_format_version: None,
         })
         .await;
     // flush for about 10 times per epoch

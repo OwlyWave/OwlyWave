@@ -268,6 +268,7 @@ impl HummockManager {
                         PbStateTableInfoDelta {
                             committed_epoch,
                             compaction_group_id: *raw_group_id,
+                            row_format_version: None,
                         }
                     )
                     .is_none()

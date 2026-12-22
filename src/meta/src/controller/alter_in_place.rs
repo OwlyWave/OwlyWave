@@ -627,8 +627,7 @@ impl CatalogController {
         // Fork: the evaluation error record of the view before the switch-over, merged into
         // that of its table fragment afterwards.
         let eval_error_record_before =
-            crate::controller::eval_error_record::read_eval_error_record(&txn, view_job_id)
-                .await?;
+            crate::controller::eval_error_record::read_eval_error_record(&txn, view_job_id).await?;
 
         // The backfill rate limit of the view, read before it adopts the recomputed fragments,
         // which were built with the one of the session (see `alter_in_place_settings`).

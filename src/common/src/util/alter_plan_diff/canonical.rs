@@ -107,6 +107,33 @@ fn normalize_header(node: &mut StreamNode) {
     for field in &mut node.fields {
         field.name.clear();
     }
+    clear_row_format_version(node);
+}
+
+/// Clears the version of the row format of the tables that the node reads: it follows from the
+/// conversions of the table and not from the plan (absent from the plans of older releases).
+fn clear_row_format_version(node: &mut StreamNode) {
+    let desc = match node.node_body.as_mut() {
+        Some(NodeBody::StreamScan(s)) => s.table_desc.as_mut(),
+        Some(NodeBody::BatchPlan(b)) => b.table_desc.as_mut(),
+        Some(NodeBody::TemporalJoin(j)) => j.table_desc.as_mut(),
+        Some(NodeBody::Lookup(l)) => l
+            .arrangement_table_info
+            .as_mut()
+            .and_then(|info| info.table_desc.as_mut()),
+        Some(NodeBody::DeltaIndexJoin(j)) => {
+            for info in [&mut j.left_info, &mut j.right_info].into_iter().flatten() {
+                if let Some(desc) = info.table_desc.as_mut() {
+                    desc.row_format_version = None;
+                }
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some(desc) = desc {
+        desc.row_format_version = None;
+    }
 }
 
 /// Normalizes an input embedded in the encoding of its parent.
@@ -193,6 +220,7 @@ pub(super) fn canonical_table(table: &PbTable, keep_column_names: bool) -> PbTab
     #[expect(deprecated)]
     t.incoming_sinks.clear();
     t.maybe_vnode_count = None;
+    t.row_format_version = None;
     t.job_id = None;
     // `ALTER MATERIALIZED VIEW` may change the conflict handling of a view without changing
     // its content.

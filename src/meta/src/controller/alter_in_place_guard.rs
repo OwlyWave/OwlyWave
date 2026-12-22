@@ -37,17 +37,23 @@
 //! against changed since ([`check_bound_catalog_snapshot`]): a simple view altered in place, or a
 //! relation replaced or dropped, between the planning in the frontend and the transaction that
 //! records the object. The guards above only cover the time while the alteration is in progress.
+//! So is a streaming job that reads a materialized view converted in place since: the view keeps
+//! its identifier, but its rows no longer have the column types of the plan
+//! ([`check_planned_row_format_versions`]).
 
 use std::collections::{HashMap, HashSet};
 
 use risingwave_common::catalog::SYS_CATALOG_START_ID;
+use risingwave_common::util::stream_graph_visitor::visit_stream_node;
 use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::table::TableType;
 use risingwave_meta_model::{
-    JobStatus, ObjectId, SchemaId, ViewId, index, object, object_dependency, streaming_job, table,
-    view,
+    JobStatus, ObjectId, SchemaId, TableId, ViewId, index, object, object_dependency,
+    streaming_job, table, view,
 };
 use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
+use risingwave_pb::stream_plan::PbStreamFragmentGraph;
+use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 
 use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
@@ -241,6 +247,65 @@ pub(crate) async fn check_read_objects_exist<C: ConnectionTrait>(
             subject.reader(),
             subject.retry()
         )));
+    }
+    Ok(())
+}
+
+/// The `row_format_version` with which the plan of a new job decodes the rows of each table that
+/// it scans or looks up.
+pub(crate) fn planned_row_format_versions(
+    fragment_graph: &PbStreamFragmentGraph,
+) -> HashMap<TableId, u32> {
+    let mut versions = HashMap::new();
+    for fragment in fragment_graph.fragments.values() {
+        let Some(node) = &fragment.node else { continue };
+        visit_stream_node(node, |node| {
+            let desc = match node.node_body.as_ref() {
+                Some(PbNodeBody::StreamScan(scan)) => scan.table_desc.as_ref(),
+                Some(PbNodeBody::BatchPlan(scan)) => scan.table_desc.as_ref(),
+                Some(PbNodeBody::TemporalJoin(join)) => join.table_desc.as_ref(),
+                // The lookup of an index by a delta join.
+                Some(PbNodeBody::Lookup(lookup)) => lookup
+                    .arrangement_table_info
+                    .as_ref()
+                    .and_then(|info| info.table_desc.as_ref()),
+                _ => None,
+            };
+            if let Some(desc) = desc
+                && let Some(version) = desc.row_format_version
+            {
+                versions.insert(desc.table_id, version);
+            }
+        });
+    }
+    versions
+}
+
+/// Refuses a new job planned with other column types than those of the rows of a table it reads:
+/// the table, which keeps its id, was converted in place since the statement was planned. The job
+/// would decode the rows with the wrong types and store wrong values.
+pub(crate) async fn check_planned_row_format_versions<C: ConnectionTrait>(
+    db: &C,
+    planned: &HashMap<TableId, u32>,
+    subject: BoundCatalogSubject<'_>,
+) -> MetaResult<()> {
+    if planned.is_empty() {
+        return Ok(());
+    }
+    let tables = Table::find()
+        .filter(table::Column::TableId.is_in(planned.keys().copied()))
+        .all(db)
+        .await?;
+    for table in tables {
+        if table.row_format_version() != planned[&table.table_id] {
+            return Err(refused(format!(
+                "the column types of \"{}\" that {} reads were widened in place (in-place \
+                 alteration of a materialized view) since the statement was planned: {}",
+                table.name,
+                subject.reader(),
+                subject.retry()
+            )));
+        }
     }
     Ok(())
 }

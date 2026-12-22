@@ -45,9 +45,9 @@ mod propagate;
 mod rewire;
 mod shadow;
 mod switch;
-mod widening;
 #[cfg(test)]
 mod tests;
+mod widening;
 
 pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment};
 pub use rewire::{RewireCut, plan_rewire, rewire_refusal, rewire_widening};
@@ -55,13 +55,13 @@ pub use shadow::{
     LowCutRead, ShadowCut, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan,
     ShadowRefusal, job_vnode_count, relocate, staging_table_catalog,
 };
-pub use widening::{
-    ConversionCheck, check_conversion, conversion_install_node, converted_table_catalogs,
-    plan_conversion, read_column_refusal,
-};
 pub use switch::{
     CutSwitch, RebuiltConsumer, SinkDelivery, SwitchPlan, cross_db_downstream_refusal,
     downstream_refusal, reachable_in_job, sink_delivery, sinks_held_until_committed,
+};
+pub use widening::{
+    ConversionCheck, check_conversion, conversion_install_node, converted_table_catalogs,
+    plan_conversion, read_column_refusal,
 };
 
 /// Position of an operator in a fragment graph: the fragment, then the path of input indices

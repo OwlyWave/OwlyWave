@@ -37,11 +37,11 @@ use crate::scheduler::{SchedulerError, SchedulerResult};
 #[derive(Clone)]
 pub enum ReadSnapshot {
     /// A frontend-pinned snapshot.
-    FrontendPinned {
-        snapshot: PinnedSnapshotRef,
-    },
+    FrontendPinned { snapshot: PinnedSnapshotRef },
 
-    ReadUncommitted,
+    /// Reads the latest data, not committed yet. `snapshot` is the latest committed one when the
+    /// statement is planned: only used to refuse the tables that were dropped.
+    ReadUncommitted { snapshot: PinnedSnapshotRef },
 
     /// Other arbitrary epoch, e.g. user specified.
     /// Availability and consistency of underlying data should be guaranteed accordingly.
@@ -64,9 +64,14 @@ impl ReadSnapshot {
                     },
                 )),
             },
-            ReadSnapshot::ReadUncommitted => BatchQueryEpoch {
-                epoch: Some(batch_query_epoch::Epoch::Current(Epoch::now().0)),
-            },
+            ReadSnapshot::ReadUncommitted { snapshot } => {
+                // Fork: a read of a table that no longer exists (dropped, or replaced by an
+                // in-place alteration) would give an empty result.
+                snapshot.batch_query_epoch(read_storage_tables)?;
+                BatchQueryEpoch {
+                    epoch: Some(batch_query_epoch::Epoch::Current(Epoch::now().0)),
+                }
+            }
             ReadSnapshot::Other(e) => BatchQueryEpoch {
                 epoch: Some(batch_query_epoch::Epoch::Backup(e.0)),
             },
@@ -137,7 +142,7 @@ impl ReadSnapshot {
                 .max_table_committed_epoch()
                 .map(Epoch)
                 .unwrap_or_else(Epoch::now),
-            ReadSnapshot::ReadUncommitted => Epoch::now(),
+            ReadSnapshot::ReadUncommitted { .. } => Epoch::now(),
             ReadSnapshot::Other(epoch) => *epoch,
         };
         InlineNowProcTime::new(epoch)
@@ -145,7 +150,7 @@ impl ReadSnapshot {
 
     /// Returns true if this snapshot is a barrier read.
     pub fn support_barrier_read(&self) -> bool {
-        matches!(self, ReadSnapshot::ReadUncommitted)
+        matches!(self, ReadSnapshot::ReadUncommitted { .. })
     }
 }
 
@@ -280,6 +285,7 @@ impl HummockSnapshotManager {
                     StateTableInfoDelta {
                         committed_epoch: INVALID_EPOCH,
                         compaction_group_id: 0.into(),
+                        ..Default::default()
                     },
                 )]),
                 &HashSet::new(),

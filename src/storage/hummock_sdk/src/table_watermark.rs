@@ -1301,6 +1301,7 @@ mod tests {
                 StateTableInfo {
                     committed_epoch: EPOCH1,
                     compaction_group_id: StaticCompactionGroupId::StateDefault,
+                    ..Default::default()
                 },
             )]),
             ..Default::default()

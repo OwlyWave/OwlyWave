@@ -2154,6 +2154,7 @@ mod tests {
             None,
             None,
             None,
+            &HashMap::new(),
             None,
         )
         .await?;

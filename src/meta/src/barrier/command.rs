@@ -669,8 +669,21 @@ impl AlterInPlaceRewirePlan {
             .collect()
     }
 
+    /// The state tables converted by the install barrier, with the version of their row format
+    /// once converted.
+    pub fn row_format_versions(&self) -> HashMap<TableId, u32> {
+        self.conversions
+            .iter()
+            .flat_map(|c| &c.row_format_versions)
+            .map(|(table_id, version)| (*table_id, *version))
+            .collect()
+    }
+
     /// The converted fragment `fragment_id`, if any.
-    pub fn converted_fragment(&self, fragment_id: FragmentId) -> Option<&AlterInPlaceConvertedFragment> {
+    pub fn converted_fragment(
+        &self,
+        fragment_id: FragmentId,
+    ) -> Option<&AlterInPlaceConvertedFragment> {
         self.conversions
             .iter()
             .flat_map(|c| &c.fragments)
@@ -686,6 +699,8 @@ pub struct AlterInPlaceConversion {
     pub ctx: crate::model::StreamContext,
     /// The conversion is exact only if the consumer never had an evaluation error.
     pub needs_no_eval_error: bool,
+    /// The state tables whose rows are converted, with their new `PbTable::row_format_version`.
+    pub row_format_versions: HashMap<TableId, u32>,
     /// Every fragment of the consumer.
     pub fragments: Vec<AlterInPlaceConvertedFragment>,
 }

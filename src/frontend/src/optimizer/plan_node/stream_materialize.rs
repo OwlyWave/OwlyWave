@@ -595,6 +595,7 @@ impl StreamMaterialize {
             refreshable,
             vector_index_info: None,
             cdc_table_type: None,
+            row_format_version: 0,
         })
     }
 
@@ -648,6 +649,7 @@ impl StreamMaterialize {
             refreshable,
             vector_index_info,
             cdc_table_type,
+            row_format_version: _,
         }: TableCatalog,
     ) -> TableCatalog {
         tracing::info!(
@@ -722,6 +724,7 @@ impl StreamMaterialize {
             refreshable: false,
             vector_index_info,
             cdc_table_type,
+            row_format_version: 0,
         }
     }
 

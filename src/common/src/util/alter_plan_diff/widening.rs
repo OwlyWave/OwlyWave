@@ -53,6 +53,7 @@ use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{PbStreamFragmentGraph, StreamNode};
 
 use super::canonical::canonical_table;
+use crate::catalog::TableId;
 use crate::types::DataType;
 use crate::util::stream_graph_visitor::visit_stream_node_tables_inner;
 use crate::util::value_encoding::{deserialize_datum, serialize_datum};
@@ -297,7 +298,9 @@ fn erased_node(node: &StreamNode) -> StreamNode {
         Some(NodeBody::Project(p)) => {
             p.select_list = p.select_list.iter().map(erase_expr).collect();
         }
-        Some(NodeBody::Filter(f)) => f.search_condition = f.search_condition.as_ref().map(erase_expr),
+        Some(NodeBody::Filter(f)) => {
+            f.search_condition = f.search_condition.as_ref().map(erase_expr)
+        }
         Some(NodeBody::HashAgg(a)) => {
             a.agg_calls = a.agg_calls.iter().map(erase_agg).collect();
             // Compared by `check_tables`; the map has no stable encoding order.
@@ -311,7 +314,8 @@ fn erased_node(node: &StreamNode) -> StreamNode {
             a.agg_calls = a.agg_calls.iter().map(erase_agg).collect()
         }
         Some(NodeBody::HashJoin(j)) => j.condition = j.condition.as_ref().map(erase_expr),
-        Some(NodeBody::Merge(m)) => {
+        Some(NodeBody::Merge(m)) =>
+        {
             #[expect(deprecated)]
             for field in &mut m.fields {
                 field.name.clear();
@@ -376,10 +380,12 @@ fn classify_expr(old: &ExprNode, new: &ExprNode, need: &mut Vec<Need>) -> Result
                     .zip(&n.children)
                     .any(|(a, b)| a.return_type != b.return_type);
             if changed {
-                let decimal = n
-                    .children
-                    .iter()
-                    .any(|c| matches!(c.return_type.as_ref().map(|t| t.type_name()), Some(TypeName::Decimal)));
+                let decimal = n.children.iter().any(|c| {
+                    matches!(
+                        c.return_type.as_ref().map(|t| t.type_name()),
+                        Some(TypeName::Decimal)
+                    )
+                });
                 match old.function_type() {
                     ExprType::Equal
                     | ExprType::NotEqual
@@ -434,10 +440,9 @@ fn classify_expr(old: &ExprNode, new: &ExprNode, need: &mut Vec<Need>) -> Result
             }
             Ok(())
         }
-        (Some(RexNode::Udf(_)), _) if old.return_type != new.return_type => Err(format!(
-            "it applies {} to a widened value",
-            expr_name(old)
-        )),
+        (Some(RexNode::Udf(_)), _) if old.return_type != new.return_type => {
+            Err(format!("it applies {} to a widened value", expr_name(old)))
+        }
         _ => Ok(()),
     }
 }
@@ -445,13 +450,21 @@ fn classify_expr(old: &ExprNode, new: &ExprNode, need: &mut Vec<Need>) -> Result
 fn classify_agg(old: &PbAggCall, new: &PbAggCall, need: &mut Vec<Need>) -> Result<(), String> {
     let changed = old.return_type != new.return_type
         || old.args.len() != new.args.len()
-        || old.args.iter().zip(&new.args).any(|(a, b)| a.r#type != b.r#type);
+        || old
+            .args
+            .iter()
+            .zip(&new.args)
+            .any(|(a, b)| a.r#type != b.r#type);
     if changed {
         match old.kind() {
-            AggKind::Min | AggKind::Max | AggKind::Count | AggKind::FirstValue | AggKind::LastValue => {}
-            AggKind::Sum | AggKind::Sum0 => need.push(Need::NoEvalError(
-                "the sum of a widened value".to_owned(),
-            )),
+            AggKind::Min
+            | AggKind::Max
+            | AggKind::Count
+            | AggKind::FirstValue
+            | AggKind::LastValue => {}
+            AggKind::Sum | AggKind::Sum0 => {
+                need.push(Need::NoEvalError("the sum of a widened value".to_owned()))
+            }
             kind => {
                 return Err(format!(
                     "it computes the aggregate {kind:?} of a widened value, whose result may \
@@ -537,7 +550,9 @@ fn check_tables(
         ));
     }
     for ((old_role, old_t), (new_role, new_t)) in old_tables.iter().zip(&new_tables) {
-        if old_role != new_role || old_t.id != new_t.id || old_t.columns.len() != new_t.columns.len()
+        if old_role != new_role
+            || old_t.id != new_t.id
+            || old_t.columns.len() != new_t.columns.len()
         {
             return Err(format!(
                 "its state table {} ({old_role}) has another shape in the new plan",
@@ -554,7 +569,10 @@ fn check_tables(
                 continue;
             }
             let (Some(o), Some(n)) = (o, n) else {
-                return Err(format!("its state table {} has a column without type", old_t.id));
+                return Err(format!(
+                    "its state table {} has a column without type",
+                    old_t.id
+                ));
             };
             let (o, n) = (DataType::from(&o), DataType::from(&n));
             if !is_exact_widening(&o, &n) {
@@ -656,7 +674,10 @@ pub fn check_conversion(
     }
     check.converted_tables.sort_unstable();
     check.converted_tables.dedup();
-    check.needs_no_eval_error = need.into_iter().map(|Need::NoEvalError(reason)| reason).next();
+    check.needs_no_eval_error = need
+        .into_iter()
+        .map(|Need::NoEvalError(reason)| reason)
+        .next();
     Ok(check)
 }
 
@@ -756,7 +777,10 @@ pub fn plan_conversion(
 struct NodeBuilder<'a> {
     old_nodes: &'a BTreeMap<u32, StreamNode>,
     old_edges: &'a HashMap<(u32, u32), (i32, Vec<u32>)>,
-    planned_edges: &'a HashMap<(u32, u64), &'a risingwave_pb::stream_plan::stream_fragment_graph::StreamFragmentEdge>,
+    planned_edges: &'a HashMap<
+        (u32, u64),
+        &'a risingwave_pb::stream_plan::stream_fragment_graph::StreamFragmentEdge,
+    >,
     new_job_table: &'a PbTable,
     pending: VecDeque<(u32, u32)>,
     /// Old fragment → planned fragment.
@@ -857,7 +881,9 @@ impl NodeBuilder<'_> {
                     Some(_) => {}
                     None => {
                         if !self.old_nodes.contains_key(&upstream) {
-                            return Err("an input of its plan is not one of its fragments".to_owned());
+                            return Err(
+                                "an input of its plan is not one of its fragments".to_owned()
+                            );
                         }
                         self.paired.insert(upstream, planned_upstream);
                         self.pending.push_back((upstream, planned_upstream));
@@ -893,10 +919,8 @@ impl NodeBuilder<'_> {
                 node.operator_id = old.operator_id;
                 node.identity = old.identity.clone();
                 // The state tables in place, with the column types of the new plan.
-                if let (
-                    Some(NodeBody::Materialize(m)),
-                    Some(NodeBody::Materialize(old_m)),
-                ) = (node.node_body.as_mut(), old.node_body.as_ref())
+                if let (Some(NodeBody::Materialize(m)), Some(NodeBody::Materialize(old_m))) =
+                    (node.node_body.as_mut(), old.node_body.as_ref())
                 {
                     let old_table = old_m.table.as_ref().ok_or("its table is not in its node")?;
                     m.table = Some(retype_table(old_table, self.new_job_table)?);
@@ -965,18 +989,28 @@ impl NodeBuilder<'_> {
 
 /// The node of a converted fragment for the actors that the install barrier creates: each state
 /// table whose column types differ from the same table in `old` carries the old types, so that
-/// its state table converts its rows at the first epoch.
-pub fn conversion_install_node(new: &StreamNode, old: &StreamNode) -> StreamNode {
+/// its state table converts its rows at the first epoch, and the version of the converted rows
+/// (`row_format_versions`, by table id).
+pub fn conversion_install_node(
+    new: &StreamNode,
+    old: &StreamNode,
+    row_format_versions: &HashMap<TableId, u32>,
+) -> Result<StreamNode, String> {
     let mut old_tables: HashMap<u32, PbTable> = HashMap::new();
     let mut o = old.clone();
     visit_stream_node_tables_inner(&mut o, false, true, |t, _| {
         old_tables.insert(t.id.as_raw_id(), t.clone());
     });
     let mut node = new.clone();
+    let mut missing = None;
     visit_stream_node_tables_inner(&mut node, false, true, |t, _| {
         if let Some(old_t) = old_tables.get(&t.id.as_raw_id()) {
             let old_types = column_types(old_t);
             if old_types != column_types(t) {
+                let row_format_version = row_format_versions.get(&t.id).copied();
+                if row_format_version.is_none() {
+                    missing = Some(t.id);
+                }
                 t.alter_in_place_conversion =
                     Some(risingwave_pb::catalog::PbAlterInPlaceTableConversion {
                         old_column_types: old_t
@@ -989,11 +1023,17 @@ pub fn conversion_install_node(new: &StreamNode, old: &StreamNode) -> StreamNode
                                     .unwrap_or_default()
                             })
                             .collect(),
+                        row_format_version: row_format_version.unwrap_or_default(),
                     });
             }
         }
     });
-    node
+    match missing {
+        Some(id) => Err(format!(
+            "its state table {id} is converted without a new row format version"
+        )),
+        None => Ok(node),
+    }
 }
 
 /// The state tables of the converted fragments whose catalog changes (new column types), from
@@ -1014,7 +1054,6 @@ pub fn converted_table_catalogs<'a>(
     }
     tables
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1094,11 +1133,13 @@ mod tests {
             function_type: ExprType::Unspecified as i32,
             return_type: Some(ty(t)),
             rex_node: Some(RexNode::Constant(risingwave_pb::data::PbDatum {
-                body: serialize_datum(widen_datum(
-                    Some(crate::types::ScalarImpl::Int16(7)),
-                    &DataType::from(&ty(t)),
-                )
-                .unwrap()),
+                body: serialize_datum(
+                    widen_datum(
+                        Some(crate::types::ScalarImpl::Int16(7)),
+                        &DataType::from(&ty(t)),
+                    )
+                    .unwrap(),
+                ),
             })),
         }
     }
@@ -1262,16 +1303,27 @@ mod tests {
     #[test]
     fn test_conversion_install_node_carries_old_types() {
         let (old, new) = (group_by(TypeName::Int32), group_by(TypeName::Int64));
-        let install = conversion_install_node(&new, &old);
+        let install =
+            conversion_install_node(&new, &old, &HashMap::from([(2.into(), 1), (3.into(), 4)]))
+                .unwrap();
         let mut marked = vec![];
         let mut n = install.clone();
         visit_stream_node_tables_inner(&mut n, false, true, |t, _| {
             if let Some(c) = &t.alter_in_place_conversion {
-                marked.push((t.id.as_raw_id(), c.old_column_types[0].type_name()));
+                marked.push((
+                    t.id.as_raw_id(),
+                    c.old_column_types[0].type_name(),
+                    c.row_format_version,
+                ));
             }
         });
         marked.sort();
-        assert_eq!(marked, vec![(2, TypeName::Int32), (3, TypeName::Int32)]);
+        assert_eq!(
+            marked,
+            vec![(2, TypeName::Int32, 1), (3, TypeName::Int32, 4)]
+        );
+        // A converted table without a version would leave the reads unchecked.
+        assert!(conversion_install_node(&new, &old, &HashMap::from([(2.into(), 1)])).is_err());
         let tables = converted_table_catalogs([&new], &[2]);
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].id.as_raw_id(), 2);

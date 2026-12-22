@@ -38,7 +38,7 @@ use risingwave_common::id::JobId;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node;
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::*;
-use risingwave_meta_model::table::TableType;
+use risingwave_meta_model::table::{TableType, cardinality_with_row_format_version};
 use risingwave_meta_model::{
     DatabaseId, FragmentId, JobStatus, ObjectId, SourceId, StreamNode, TableId, UserId, fragment,
     fragment_relation, index, object, object_dependency, streaming_job, subscription, table,
@@ -906,7 +906,9 @@ async fn stage_replacement(
             // A widened prefix column disables the bloom filters of the table (see
             // `retype_table` in `alter_plan_diff`).
             let read_prefix_len_hint = pb_table.read_prefix_len_hint as i32;
-            // Only the types change: names, ids and comments stay those in place.
+            // Only the types change: names, ids and comments stay those in place. The version of
+            // the row format is the one committed with the converted rows
+            // (`AlterInPlaceConversion::row_format_versions`): nothing else changes it.
             let mut columns = stored_columns;
             for (column, new) in columns.iter_mut().zip(&pb_table.columns) {
                 if let (Some(desc), Some(new_desc)) =
@@ -919,6 +921,10 @@ async fn stage_replacement(
                 table_id: Set(table_id),
                 columns: Set(columns.into()),
                 read_prefix_len_hint: Set(read_prefix_len_hint),
+                cardinality: Set(cardinality_with_row_format_version(
+                    model.cardinality.as_ref().map(|c| c.to_protobuf()),
+                    model.row_format_version() + 1,
+                )),
                 ..Default::default()
             }
             .update(txn)
@@ -1109,8 +1115,7 @@ impl CatalogController {
         let Some(intent) = load_intent(&txn, view_id).await? else {
             return Ok(None);
         };
-        let staged =
-            stage_replacement(
+        let staged = stage_replacement(
             &txn,
             &intent.replacements,
             &HashMap::new(),

@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use itertools::Itertools;
 use risingwave_common::catalog::TableId;
 use risingwave_hummock_sdk::HummockEpoch;
 
@@ -27,6 +29,10 @@ pub struct RecentVersions {
     recent_versions: Vec<PinnedVersion>, // earlier version at the front
     max_version_num: usize,
     metric: Arc<HummockStateStoreMetrics>,
+    /// Fork: the tables that a version of this node had and a later one no longer has. A read of
+    /// uncommitted data planned before the drop finds nothing: without this, it would return an
+    /// empty result instead of an error. Ids are never reused.
+    dropped_tables: Arc<HashSet<TableId>>,
 }
 
 impl RecentVersions {
@@ -42,7 +48,32 @@ impl RecentVersions {
             recent_versions: Vec::new(),
             max_version_num,
             metric,
+            dropped_tables: Default::default(),
         }
+    }
+
+    /// The dropped tables, once `new_version` is the latest one.
+    fn dropped_tables_with(&self, new_version: &PinnedVersion) -> Arc<HashSet<TableId>> {
+        let new_info = new_version.state_table_info.info();
+        let dropped = self
+            .latest_version
+            .state_table_info
+            .info()
+            .keys()
+            .filter(|table_id| !new_info.contains_key(*table_id))
+            .copied()
+            .collect_vec();
+        if dropped.is_empty() {
+            self.dropped_tables.clone()
+        } else {
+            let mut tables = (*self.dropped_tables).clone();
+            tables.extend(dropped);
+            Arc::new(tables)
+        }
+    }
+
+    pub fn is_table_dropped(&self, table_id: TableId) -> bool {
+        self.dropped_tables.contains(&table_id)
     }
 
     fn has_table_committed(&self, new_version: &PinnedVersion) -> bool {
@@ -72,6 +103,7 @@ impl RecentVersions {
     pub fn with_new_version(&self, version: PinnedVersion) -> Self {
         assert!(version.id > self.latest_version.id);
         let is_committed = self.has_table_committed(&version);
+        let dropped_tables = self.dropped_tables_with(&version);
         let recent_versions = if self.is_latest_committed {
             let prev_recent_versions = if self.recent_versions.len() >= self.max_version_num {
                 assert_eq!(self.recent_versions.len(), self.max_version_num);
@@ -92,6 +124,7 @@ impl RecentVersions {
             recent_versions,
             max_version_num: self.max_version_num,
             metric: self.metric.clone(),
+            dropped_tables,
         }
     }
 
@@ -203,6 +236,7 @@ mod tests {
                             StateTableInfo {
                                 committed_epoch,
                                 compaction_group_id: 0.into(),
+                                ..Default::default()
                             },
                         )
                     },
@@ -308,5 +342,26 @@ mod tests {
                 (TEST_TABLE_ID2, epoch2, Some(&version5)),
             ],
         );
+    }
+
+    /// Fork: a table that a version of the node had, and that a later one no longer has.
+    #[test]
+    fn test_dropped_tables() {
+        let recent_versions = RecentVersions::new(
+            gen_pin_version(1, [(TEST_TABLE_ID1, 233)]),
+            2,
+            HummockStateStoreMetrics::unused().into(),
+        );
+        // Not created yet, as far as the node knows.
+        assert!(!recent_versions.is_table_dropped(TEST_TABLE_ID2));
+        let recent_versions = recent_versions
+            .with_new_version(gen_pin_version(
+                2,
+                [(TEST_TABLE_ID1, 234), (TEST_TABLE_ID2, 234)],
+            ))
+            .with_new_version(gen_pin_version(3, [(TEST_TABLE_ID1, 235)]))
+            .with_new_version(gen_pin_version(4, [(TEST_TABLE_ID1, 236)]));
+        assert!(!recent_versions.is_table_dropped(TEST_TABLE_ID1));
+        assert!(recent_versions.is_table_dropped(TEST_TABLE_ID2));
     }
 }

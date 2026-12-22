@@ -107,6 +107,9 @@ pub(super) enum TestFailure {
     BeforeCatalogCommit,
     /// Same point, then the statement never returns: a test restarts the cluster.
     HangBeforeCatalogCommit,
+    /// Replacement of a view whose output signature changes: same point, then the alteration goes
+    /// on after [`Self::DELAY`], for a test that reads the converted views meanwhile.
+    DelayBeforeCatalogCommit,
     /// Replacement of a view whose output signature changes: the catalog is committed, then
     /// the meta service "crashes" before the replaced jobs are stopped.
     AfterCatalogCommit,
@@ -135,6 +138,7 @@ impl TestFailure {
             "between_barriers" => Self::BetweenBarriers,
             "before_catalog_commit" => Self::BeforeCatalogCommit,
             "hang_before_catalog_commit" => Self::HangBeforeCatalogCommit,
+            "delay_before_catalog_commit" => Self::DelayBeforeCatalogCommit,
             "after_catalog_commit" => Self::AfterCatalogCommit,
             "error_after_catalog_commit" => Self::ErrorAfterCatalogCommit,
             other => {

@@ -1524,6 +1524,13 @@ impl DatabaseCheckpointControl {
                             .alter_in_place_no_eval_error_gates
                             .push((barrier_info.prev_epoch(), jobs));
                     }
+                    let versions = plan.row_format_versions();
+                    if !versions.is_empty() {
+                        // The rows are converted in the epoch that the install barrier opens.
+                        self.database_info
+                            .alter_in_place_row_format_changes
+                            .push((barrier_info.curr_epoch(), versions));
+                    }
                 }
                 self.apply_alter_in_place_switch(step, partial_graph_manager)?
             }
@@ -2617,14 +2624,15 @@ impl DatabaseCheckpointControl {
                 ),
             );
         }
-        let reconcile_actors_of = |reconciles: &'_ HashMap<FragmentId, (InflightFragmentInfo, Vec<StreamActor>)>,
-                                   fragment_id: FragmentId| {
-            let (info, actors) = &reconciles[&fragment_id];
-            actors
-                .iter()
-                .map(|actor| (actor.clone(), info.actors[&actor.actor_id].worker_id))
-                .collect::<Vec<_>>()
-        };
+        let reconcile_actors_of =
+            |reconciles: &'_ HashMap<FragmentId, (InflightFragmentInfo, Vec<StreamActor>)>,
+             fragment_id: FragmentId| {
+                let (info, actors) = &reconciles[&fragment_id];
+                actors
+                    .iter()
+                    .map(|actor| (actor.clone(), info.actors[&actor.actor_id].worker_id))
+                    .collect::<Vec<_>>()
+            };
 
         // Kept consumers: the consumer reads the reconcile fragment instead of the old view.
         for cut in plan
@@ -2699,8 +2707,10 @@ impl DatabaseCheckpointControl {
         // same state tables, which convert their rows at the first epoch.
         let mut rebuilt_post_applies = vec![];
         if !plan.conversions.is_empty() {
-            let mut rebuilt: HashMap<FragmentId, (InflightFragmentInfo, Vec<StreamActor>, Vec<ActorId>)> =
-                HashMap::new();
+            let mut rebuilt: HashMap<
+                FragmentId,
+                (InflightFragmentInfo, Vec<StreamActor>, Vec<ActorId>),
+            > = HashMap::new();
             for conversion in &plan.conversions {
                 for fragment in &conversion.fragments {
                     let old = self.database_info.fragment(fragment.fragment_id);

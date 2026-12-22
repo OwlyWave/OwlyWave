@@ -70,6 +70,27 @@ pub enum HummockErrorInner {
         committed_epoch: u64,
         read_epoch: u64,
     },
+    /// Fork (alter a view in place).
+    #[error(
+        "the column types of table {table_id} were widened in place by an ALTER statement, and this statement was planned with {} column types than the data it reads at epoch {epoch} (row format {planned}, stored {}): {}",
+        if stored.is_some_and(|stored| stored > *planned) { "older" } else { "newer" },
+        stored.map_or_else(|| "older".to_owned(), |stored| stored.to_string()),
+        if stored.is_some_and(|stored| stored > *planned) {
+            "retry the statement (a prepared statement must be prepared again)"
+        } else {
+            "data older than that ALTER statement can no longer be read; retry the statement, in a new transaction, with a snapshot taken after it"
+        }
+    )]
+    RowFormatMismatch {
+        table_id: TableId,
+        epoch: u64,
+        planned: u32,
+        stored: Option<u32>,
+    },
+    #[error(
+        "table {0} was dropped, or replaced by an ALTER statement, since the statement was planned: retry the statement"
+    )]
+    TableDropped(TableId),
     #[error("Barrier read is unavailable for now. Likely the cluster is recovering")]
     ReadCurrentEpoch,
     #[error("CompactionExecutor error: {0}")]
@@ -169,6 +190,27 @@ impl HummockError {
             read_epoch,
         }
         .into()
+    }
+
+    /// Fork: the rows of the table were converted in place to other column types than those the
+    /// read was planned with. `stored` is unknown for an epoch older than the last conversion.
+    pub fn row_format_mismatch(
+        table_id: TableId,
+        epoch: u64,
+        planned: u32,
+        stored: Option<u32>,
+    ) -> HummockError {
+        HummockErrorInner::RowFormatMismatch {
+            table_id,
+            epoch,
+            planned,
+            stored,
+        }
+        .into()
+    }
+
+    pub fn table_dropped(table_id: TableId) -> HummockError {
+        HummockErrorInner::TableDropped(table_id).into()
     }
 
     pub fn read_current_epoch() -> HummockError {

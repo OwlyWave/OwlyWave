@@ -333,6 +333,7 @@ impl Cardinality {
             fork_proven_functional_dependencies: vec![],
             fork_proven_non_null_column_ids: vec![],
             fork_proven_inclusions: vec![],
+            fork_row_format_version: 0,
         }
     }
 

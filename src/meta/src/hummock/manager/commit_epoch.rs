@@ -66,6 +66,11 @@ pub struct CommitEpochInfo {
     pub tables_to_commit: HashMap<TableId, u64>,
 
     pub truncate_tables: HashSet<TableId>,
+
+    /// Fork: the tables whose rows this commit converts to widened column types, with their new
+    /// `row_format_version`. Published in the same version as the converted rows, so that a
+    /// reader never sees them without it.
+    pub new_row_format_versions: HashMap<TableId, u32>,
 }
 
 impl HummockManager {
@@ -81,6 +86,7 @@ impl HummockManager {
             vector_index_delta,
             tables_to_commit,
             truncate_tables,
+            new_row_format_versions,
         } = commit_info;
         let mut versioning_guard = self
             .versioning
@@ -92,6 +98,12 @@ impl HummockManager {
         }
 
         assert!(!tables_to_commit.is_empty());
+        if let Some(table_id) = new_row_format_versions
+            .keys()
+            .find(|table_id| !tables_to_commit.contains_key(*table_id))
+        {
+            bail!("the converted rows of table {table_id} are not in the epoch to commit");
+        }
 
         let versioning: &mut Versioning = &mut versioning_guard;
         self.commit_epoch_sanity_check(
@@ -237,6 +249,7 @@ impl HummockManager {
             change_log_delta,
             vector_index_delta,
             group_id_to_truncate_tables,
+            &new_row_format_versions,
         );
 
         if should_mark_next_time_travel_version_snapshot(&time_travel_delta) {

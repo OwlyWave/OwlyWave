@@ -83,7 +83,8 @@ use crate::barrier::Command;
 use crate::controller::ObjectModel;
 use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
 use crate::controller::alter_in_place_guard::{
-    BoundCatalogSubject, check_bound_catalog_snapshot_of, check_read_objects_exist,
+    BoundCatalogSubject, check_bound_catalog_snapshot_of, check_planned_row_format_versions,
+    check_read_objects_exist,
 };
 use crate::controller::catalog::{
     CatalogController, DropTableConnectorContext, load_object_models,
@@ -229,6 +230,18 @@ fn update_sink_node_rate_limit(node: &mut PbNodeBody, rate_limit: Option<u32>) -
     Ok(true)
 }
 
+/// Fork: the `PbTable::row_format_version` in the catalog, which a replacement of the catalog of
+/// the table must keep.
+async fn stored_row_format_version(
+    txn: &DatabaseTransaction,
+    table_id: TableId,
+) -> MetaResult<Option<u32>> {
+    Ok(Table::find_by_id(table_id)
+        .one(txn)
+        .await?
+        .map(|table| table.row_format_version()))
+}
+
 impl CatalogController {
     pub async fn get_pinned_snapshot_epochs(&self) -> MetaResult<HashMap<TableId, HashSet<u64>>> {
         // Hold the catalog read lock across both queries so a job cannot transition out of
@@ -357,6 +370,8 @@ impl CatalogController {
         replace_sink: Option<&SinkId>,
         refresh_interval_sec: Option<u64>,
         bound_catalog: Option<&PbBoundCatalogSnapshot>,
+        // Fork: see `planned_row_format_versions`.
+        planned_row_formats: &HashMap<TableId, u32>,
         // Fork: the parallelism of the job that an in-place alteration replaces by this one.
         parallelism_override: Option<StreamingParallelism>,
     ) -> MetaResult<streaming_job::Model> {
@@ -456,6 +471,7 @@ impl CatalogController {
                 None => BoundCatalogSubject::Creation,
             };
             check_bound_catalog_snapshot_of(&txn, &read, bound_catalog, subject).await?;
+            check_planned_row_format_versions(&txn, planned_row_formats, subject).await?;
             // Fork: an index planned on a materialized view replaced since (new id) targets an
             // id that no longer exists: refused with an invitation to retry, with or without a
             // snapshot (an index binds no simple view).
@@ -1481,10 +1497,18 @@ impl CatalogController {
         ctx: Option<&StreamContext>,
         specified_parallelism: Option<&NonZeroUsize>,
         expected_original_max_parallelism: Option<usize>,
+        // Fork: see `planned_row_format_versions`.
+        planned_row_formats: &HashMap<TableId, u32>,
     ) -> MetaResult<streaming_job::Model> {
         let id = streaming_job.id();
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
+        check_planned_row_format_versions(
+            &txn,
+            planned_row_formats,
+            BoundCatalogSubject::Alteration(&streaming_job.name()),
+        )
+        .await?;
 
         // 1. check version.
         streaming_job.verify_version_for_replace(&txn).await?;
@@ -2089,7 +2113,12 @@ impl CatalogController {
                     .await?;
                 }
                 // Update the table catalog with the new one. (column catalog is also updated here)
-                let mut table = table::ActiveModel::from(table);
+                // Fork: the rows in place keep their format.
+                let row_format_version = stored_row_format_version(txn, table.id).await?;
+                let mut table = table::ActiveModel::from(PbTable {
+                    row_format_version,
+                    ..table
+                });
                 if let Some(drop_table_connector_ctx) = drop_table_connector_ctx
                     && drop_table_connector_ctx.to_change_streaming_job_id == original_job_id
                 {
@@ -2106,7 +2135,12 @@ impl CatalogController {
             }
             StreamingJob::MaterializedView(table) => {
                 // Update the table catalog with the new one.
-                let table = table::ActiveModel::from(table);
+                // Fork: the rows in place keep their format.
+                let row_format_version = stored_row_format_version(txn, table.id).await?;
+                let table = table::ActiveModel::from(PbTable {
+                    row_format_version,
+                    ..table
+                });
                 Table::update(table).exec(txn).await?;
             }
             _ => unreachable!(

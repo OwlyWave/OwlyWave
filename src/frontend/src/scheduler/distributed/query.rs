@@ -713,6 +713,7 @@ pub(crate) mod tests {
             clean_watermark_indices: vec![],
             vector_index_info: None,
             cdc_table_type: None,
+            row_format_version: 0,
         };
         let batch_plan_node = LogicalScan::create(table_catalog.into(), ctx, None)
             .to_batch()

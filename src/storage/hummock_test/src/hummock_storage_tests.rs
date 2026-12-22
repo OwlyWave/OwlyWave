@@ -74,6 +74,7 @@ async fn test_batch_query_wait_epoch_ignores_unrelated_versions() {
             NewReadSnapshotOptions {
                 table_id,
                 table_option: TableOption::default(),
+                row_format_version: None,
             },
         )
         .now_or_never()
@@ -141,6 +142,7 @@ async fn test_batch_query_snapshot_older_than_recent_versions() {
             NewReadSnapshotOptions {
                 table_id,
                 table_option: TableOption::default(),
+                row_format_version: None,
             },
         )
     };
@@ -1084,6 +1086,7 @@ async fn test_state_store_multiple_flush_no_upload() {
             is_replicated: false,
             vnodes: Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST)),
             upload_on_flush: false,
+            converted_row_format_version: None,
         })
         .await;
 
@@ -2969,6 +2972,7 @@ async fn test_commit_multi_epoch() {
                         vector_index_delta: Default::default(),
                         tables_to_commit,
                         truncate_tables: Default::default(),
+                        new_row_format_versions: Default::default(),
                     })
                     .await
                     .unwrap();
@@ -3295,6 +3299,7 @@ async fn test_commit_with_large_size() {
                         vector_index_delta: Default::default(),
                         tables_to_commit,
                         truncate_tables: Default::default(),
+                        new_row_format_versions: Default::default(),
                     })
                     .await
                     .unwrap();
@@ -3430,6 +3435,7 @@ async fn test_commit_with_truncate_tables() {
                     vector_index_delta: Default::default(),
                     tables_to_commit,
                     truncate_tables,
+                    new_row_format_versions: Default::default(),
                 })
                 .await
                 .unwrap();

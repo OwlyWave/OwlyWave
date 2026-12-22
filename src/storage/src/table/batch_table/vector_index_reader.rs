@@ -130,6 +130,7 @@ impl<S: StateStore> VectorIndexReader<S> {
                     NewReadSnapshotOptions {
                         table_id: self.table_id,
                         table_option: TableOption::default(),
+                        row_format_version: None,
                     },
                 )
                 .await?,

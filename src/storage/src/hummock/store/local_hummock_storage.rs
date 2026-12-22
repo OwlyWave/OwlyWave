@@ -104,6 +104,9 @@ pub struct LocalHummockStorage {
     version_update_notifier_tx: Arc<tokio::sync::watch::Sender<PinnedVersion>>,
 
     mem_table_spill_threshold: usize,
+
+    /// See [`NewLocalOptions::converted_row_format_version`].
+    converted_row_format_version: Option<u32>,
 }
 
 impl LocalHummockFlushedSnapshotReader {
@@ -524,7 +527,13 @@ impl StateStoreWriteEpochControl for LocalHummockStorage {
             "local state store of table id {:?} is init for more than once",
             self.table_id
         );
-        self.read_version.write().init();
+        {
+            let mut read_version = self.read_version.write();
+            if let Some(version) = self.converted_row_format_version {
+                read_version.set_converted_row_format(version, epoch.curr);
+            }
+            read_version.init();
+        }
         if !self.is_replicated {
             self.event_sender
                 .send(HummockEvent::InitEpoch {
@@ -779,6 +788,7 @@ impl LocalHummockStorage {
             version_update_notifier_tx,
             mem_table_spill_threshold,
             upload_on_flush: option.upload_on_flush,
+            converted_row_format_version: option.converted_row_format_version,
         }
     }
 

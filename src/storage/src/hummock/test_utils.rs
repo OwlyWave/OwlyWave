@@ -597,6 +597,7 @@ impl<S: StateStore> StateStoreReadTestExt for S {
                     table_option: TableOption {
                         retention_seconds: read_options.retention_seconds,
                     },
+                    row_format_version: None,
                 },
             )
             .await?;
@@ -621,6 +622,7 @@ impl<S: StateStore> StateStoreReadTestExt for S {
                     table_option: TableOption {
                         retention_seconds: read_options.retention_seconds,
                     },
+                    row_format_version: None,
                 },
             )
             .await?;
@@ -641,6 +643,7 @@ impl<S: StateStore> StateStoreReadTestExt for S {
                     table_option: TableOption {
                         retention_seconds: read_options.retention_seconds,
                     },
+                    row_format_version: None,
                 },
             )
             .await?;
