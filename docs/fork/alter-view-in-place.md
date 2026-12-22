@@ -1152,7 +1152,7 @@ errors were recorded`).
 - Jobs créés avant le marqueur : reconstruits tant que le seul argument est le marqueur.
 - Entre le commit de l'époque `B` et la notification du catalogue, une lecture batch d'une MV
   convertie peut lire les nouvelles lignes avec l'ancien schéma (fenêtre courte, la notification
-  suit le commit).
+  suit le commit). Elle peut alors rendre des valeurs fausses sans erreur : **à corriger avant la 1.1.0**.
 
 ## 9. Garanties et limites
 
@@ -1702,7 +1702,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `cfda915f5d` (« Fork Validation » 51059660990, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `e8d840f0bc` (« Fork Validation » 51079206986, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -1872,6 +1872,7 @@ est poussée telle quelle.
 | 2026-12-22 | fusion d'OwlyWave 1.0.2 | `9b3885f109` | 51015194153, vert du premier coup | sans objet |
 | 2026-12-22 | fusion d'OwlyWave 1.0.2 et réglages des jobs repris, ensemble | `d86b34e14e` | 51030364523, vert du premier coup | sans objet |
 | 2026-12-22 | plusieurs coupes hautes dans un même fragment reconstruit, ombre d'une vue singleton | `cfda915f5d` | 51059660990, vert du premier coup | sans objet |
+| 2026-12-22 | lecteurs d'une colonne élargie convertis en place | `e8d840f0bc` (fusionné dans la branche sans autre changement que la doc) | 51079206986, vert ; premier essai 51042084193 rouge sur `settings.slt`, corrigé | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
