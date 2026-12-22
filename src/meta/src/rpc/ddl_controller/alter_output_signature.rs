@@ -47,7 +47,9 @@ use risingwave_pb::catalog::PbTable;
 use risingwave_pb::catalog::table::PbTableType;
 use risingwave_pb::ddl_service::{PbAlterInPlaceConvertedJob, PbBoundCatalogSnapshot};
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use risingwave_pb::stream_plan::{PbDispatchStrategy, PbDispatcherType, PbStreamNode};
+use risingwave_pb::stream_plan::{
+    PbAlterInPlaceViewColumns, PbDispatchStrategy, PbDispatcherType, PbStreamNode,
+};
 use thiserror_ext::AsReport;
 
 use super::alter_in_place::{RECOVERY_WAIT, TestFailure};
@@ -88,7 +90,8 @@ enum ShadowCleanup {
 impl DdlController {
     /// Replaces the materialized view `view` (its catalog in place), the materialized views
     /// downstream of it and their indexes by their shadows (`replacements`, the view first),
-    /// built by the frontend with the new definitions.
+    /// built by the frontend with the new definitions. The simple views of `views` get their new
+    /// columns in the same transaction.
     /// Refused, with nothing changed, when the catalog is not as planned; the shadows are then
     /// dropped here, whether the statement still waits or not.
     pub(crate) async fn alter_materialized_view_by_replacement(
@@ -98,6 +101,7 @@ impl DdlController {
         bound_catalogs: HashMap<ObjectId, PbBoundCatalogSnapshot>,
         rewired_jobs: Vec<JobId>,
         converted_jobs: Vec<PbAlterInPlaceConvertedJob>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: String,
     ) -> MetaResult<NotificationVersion> {
         let test_failure = TestFailure::parse(&test_failure)?;
@@ -122,6 +126,7 @@ impl DdlController {
                 view,
                 replacements,
                 bound_catalogs,
+                views,
                 test_failure,
             ))
             .await
@@ -132,6 +137,7 @@ impl DdlController {
                 bound_catalogs,
                 rewired_jobs,
                 converted_jobs,
+                views,
                 test_failure,
             ))
             .await
@@ -255,6 +261,7 @@ impl DdlController {
         view: PbTable,
         replacements: Vec<(ObjectId, ObjectId)>,
         bound_catalogs: HashMap<ObjectId, PbBoundCatalogSnapshot>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: TestFailure,
     ) -> Result<NotificationVersion, (MetaError, bool)> {
         if matches!(
@@ -281,6 +288,7 @@ impl DdlController {
             .commit_alter_in_place_replacement(
                 &replacements,
                 &bound_catalogs,
+                &views,
                 (test_failure == TestFailure::ErrorAfterCatalogCommit)
                     .then_some(TestFailure::NOTIFICATION_DELAY),
             )
@@ -317,6 +325,7 @@ impl DdlController {
         bound_catalogs: HashMap<ObjectId, PbBoundCatalogSnapshot>,
         rewired_jobs: Vec<JobId>,
         converted_jobs: Vec<PbAlterInPlaceConvertedJob>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: TestFailure,
     ) -> Result<NotificationVersion, (MetaError, bool)> {
         let catalog = &self.metadata_manager.catalog_controller;
@@ -332,6 +341,7 @@ impl DdlController {
                 &replacements,
                 &rewired_jobs,
                 &converted_jobs,
+                views,
                 test_failure,
             )
             .await
@@ -534,6 +544,7 @@ impl DdlController {
         replacements: &[(ObjectId, ObjectId)],
         rewired_jobs: &[JobId],
         converted_jobs: &[PbAlterInPlaceConvertedJob],
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: TestFailure,
     ) -> MetaResult<(AlterInPlaceRewirePlan, ReplacementIntent)> {
         let catalog = &self.metadata_manager.catalog_controller;
@@ -597,7 +608,9 @@ impl DdlController {
                     .map(|(id, f)| (id.as_raw_id(), f.nodes.clone()))
                     .collect();
                 let check = check_conversion(&old_nodes, new_nodes).map_err(|reason| {
-                    rewire_refused(format!("job {job_id} cannot be converted in place: {reason}"))
+                    rewire_refused(format!(
+                        "job {job_id} cannot be converted in place: {reason}"
+                    ))
                 })?;
                 if let Some(operation) = &check.needs_no_eval_error {
                     let state = catalog.eval_error_state(job_id).await?;
@@ -738,9 +751,9 @@ impl DdlController {
             let mut final_nodes = vec![];
             for (fragment_id, fragment) in &fragments.fragments {
                 let old_node = &fragment.nodes;
-                let cut = cuts
-                    .iter()
-                    .find(|c| c.consumer_fragment == *fragment_id && job_cuts.contains(fragment_id));
+                let cut = cuts.iter().find(|c| {
+                    c.consumer_fragment == *fragment_id && job_cuts.contains(fragment_id)
+                });
                 let final_node = match cut {
                     Some(cut) => cut.consumer_node.clone(),
                     None => new_nodes[&fragment_id.as_raw_id()].clone(),
@@ -822,7 +835,10 @@ impl DdlController {
                 fragments: final_nodes,
             });
         }
-        if converted_nodes.keys().any(|job| !conversions.iter().any(|c| c.job_id == *job)) {
+        if converted_nodes
+            .keys()
+            .any(|job| !conversions.iter().any(|c| c.job_id == *job))
+        {
             return Err(rewire_refused("a converted job was not planned".to_owned()));
         }
         let plan = AlterInPlaceRewirePlan {
@@ -837,6 +853,7 @@ impl DdlController {
             replacements: replacements.to_vec(),
             rewires,
             conversions: intent_conversions,
+            views,
         };
         Ok((plan, intent))
     }

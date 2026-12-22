@@ -75,13 +75,13 @@ Décisions prises le 2026-12-22 :
 | Sujet | Décision | Réalisation au 2026-12-22 |
 |---|---|---|
 | Sinks qui lisent directement une vue simple modifiée | **Pris en charge.** Opérateur à état dans le job du sink : il absorbe le différentiel. Plan sans état : relecture de la table amont pendant l'époque de bascule, seuls les écarts sont émis (section 6.4). | À faire. |
-| Droits sur les MV reconstruites | La session doit être **propriétaire** de chaque MV reconstruite avec la MV remplacée. | À faire. |
-| `SELECT *` dans une vue simple | **Accepté.** La liste des colonnes est fixée à la création de la vue, puis mise à jour quand un `ALTER` change les colonnes de la relation qu'elle lit. | À faire (refusé jusque-là). |
+| Droits sur les MV reconstruites | La session doit être **propriétaire** de chaque MV reconstruite avec la MV remplacée. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »). Même contrôle que pour un `ALTER` de cette MV : le propriétaire de son schéma et un superutilisateur passent aussi. |
+| `SELECT *` dans une vue simple | **Accepté.** La liste des colonnes est fixée à la création de la vue, puis mise à jour quand un `ALTER` change les colonnes de la relation qu'elle lit. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »), pour `ALTER MATERIALIZED VIEW` et `ALTER VIEW`, à travers les vues simples imbriquées. Refusé : vue créée avec une liste de noms de colonnes. |
 | Identifiant d'une MV qui change (question 9) | **Accepté seulement si tous les consommateurs** de l'ancien identifiant passent au nouveau dans la même opération ou transaction. Refusé sinon. | À vérifier cas par cas. |
 | Ombre après une reprise sans rapport (question 10) | **Supprimée** dans la 1.1.0. À revoir ensuite. | Comportement actuel. |
 | Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | À faire (lot 7). |
 | Verrou des DDL pendant la bascule (question 12) | **Global** dans la 1.1.0. | Comportement actuel. |
-| `search_path` | Celui de la **session** qui lance l'`ALTER`. **Refus** si une MV que l'instruction ne redéfinit pas désignerait alors d'autres relations que dans le catalogue. | Fait pour les MV en aval d'un remplacement. À faire pour `ALTER VIEW`. |
+| `search_path` | Celui de la **session** qui lance l'`ALTER`. **Refus** si une MV que l'instruction ne redéfinit pas désignerait alors d'autres relations que dans le catalogue. | Fait pour les MV en aval d'un remplacement et, depuis le 2026-12-22, pour `ALTER VIEW` (14.3.3, « Droits et `SELECT *` des lecteurs »). |
 | Plan qui s'écarte à chaque bascule (question 13) | **Nettoyage automatique après chaque bascule**, dans la 1.1.0 : les fragments reliés par un échange marqué sont fusionnés en un seul, avec les mêmes tables d'état, sans recalcul ni copie. Un échec du nettoyage laisse la MV juste, avec son échange en trop. Les fragments gardés en double ne sont pas concernés. | À faire, après les transactions et les sinks. Faisabilité établie par lecture du code seulement. |
 
 ## 2. Vocabulaire
@@ -347,8 +347,9 @@ Réalisation :
 - **Entre jobs** : la propagation s'arrête à la table de chaque MV. Une MV en aval n'est jamais
   recalculée : elle absorbe le différentiel, ou la modification est refusée. Le cas de la
   section 5.3 entre deux MV n'est donc pas encore couvert.
-- **`SELECT *`** : non figé. RisingWave garde le `*` dans la définition. En contrepartie, les
-  colonnes d'une vue simple qui a des lecteurs ne peuvent pas changer.
+- **`SELECT *`** : le `*` reste dans la définition, mais la liste des colonnes d'une vue simple
+  est fixée à sa création. Depuis le 2026-12-22, une modification qui change les colonnes de ce
+  que la vue lit la met à jour, dans la même transaction de catalogue (sections 8 et 10).
 - **`EXPLAIN ALTER`** : existe pour `ALTER MATERIALIZED VIEW` seulement, sans estimation de
   volume (section 9.5).
 
@@ -1024,8 +1025,8 @@ acteurs et leurs états, et ce qui ne lit qu'elles n'est pas touché.
 
 Ce qui diffère de la cible décrite ci-dessus :
 
-- **Rebranchement limité.** Seule une MV qui lit la MV modifiée directement (pas à travers une
-  vue simple), par un scan à backfill réparti (arrangement ou snapshot backfill, arête hash ou
+- **Rebranchement limité.** Seule une MV qui lit la MV modifiée, directement ou à travers des
+  vues simples (depuis le 2026-12-22), par un scan à backfill réparti (arrangement ou snapshot backfill, arête hash ou
   simple), est rebranchée, et seulement si les deux tables ont la même clé primaire, la même
   distribution et le même nombre de vnodes, si l'ancienne n'est pas append-only et si aucune n'a
   de colonne de watermark. Une MV qui lit une colonne supprimée ou dont le type change (sauf un
@@ -1046,11 +1047,16 @@ Ce qui diffère de la cible décrite ci-dessus :
   configuration de streaming et la limite de débit de backfill de l'ancienne. Il en va de même
   pour chaque MV en aval reconstruite et pour chaque index reconstruit. Une MV rebranchée garde
   son job, donc ses réglages.
-- **Vues simples avec `SELECT *`** sur la MV ou sur une MV en aval : refusées, puisque leurs
-  colonnes changeraient.
-- **MV en aval avec `SELECT *`** : acceptée, elle prend les nouvelles colonnes, comme si on la
-  recréait (RisingWave garde le `*` dans sa définition). Ses propres lecteurs sont vérifiés
-  comme ceux de la MV modifiée.
+- **Vues simples avec `SELECT *`** sur la MV ou sur une MV en aval : leurs colonnes sont mises à
+  jour dans la transaction du remplacement, à travers les vues imbriquées, et les MV qui les
+  lisent sont classées sur ces nouvelles colonnes. Une vue qui **nomme** ses colonnes doit garder
+  les mêmes, sinon l'opération est refusée. Une vue créée avec une liste de noms
+  (`CREATE VIEW v (a, b) AS SELECT *`) aussi : la liste ne vaut que pour les colonnes en place.
+- **MV en aval avec `SELECT *`**, directement ou à travers une vue simple : reconstruite, elle
+  prend les nouvelles colonnes, comme si on la recréait (RisingWave garde le `*` dans sa
+  définition). Ses propres lecteurs sont vérifiés comme ceux de la MV modifiée.
+- **Droits** : la session doit pouvoir modifier chaque MV reconstruite (propriétaire de la MV ou
+  de son schéma, ou superutilisateur). Rien n'est demandé pour une MV rebranchée ou intouchée.
 
 ### 8.1 Colonne élargie : lecteurs convertis en place
 
@@ -1345,9 +1351,15 @@ Réalisation (14.3.3, lot 5) :
 | 3. Un seul `ALTER` | Une ombre par MV dont le plan change, construites l'une après l'autre, puis **une seule bascule** pour toutes, par la même paire de barrières. Une MV dont le plan ne change pas ne reçoit que ses nouvelles dépendances. Une **chaîne** (une MV à basculer qui lit une autre MV à basculer) est refusée. L'essai à blanc n'est pas fait avant les ombres : un refus de la bascule arrive après leur construction. |
 | 4. Définition de `v` | Committée dans la transaction de catalogue de la bascule. Sans lecteur à basculer, elle est committée seule, sans barrière. |
 
-Le `SELECT *` n'est pas figé (section 5.2). En contrepartie, les colonnes de `v`, noms et
-types, ne peuvent pas changer tant qu'elle a des lecteurs. Sans lecteur, la nouvelle requête
-est libre.
+Les colonnes de `v` peuvent changer (depuis le 2026-12-22). Les vues simples qui la lisent avec
+`SELECT *` prennent leurs nouvelles colonnes dans le même commit ; celles qui nomment leurs
+colonnes doivent garder les mêmes. Chaque MV lectrice est replanifiée : si une colonne qu'elle
+nomme a disparu, ou si sa propre sortie change (cas d'une MV `SELECT *`), l'instruction est
+refusée, car `ALTER VIEW` ne remplace pas de MV.
+
+Les MV lectrices sont replanifiées avec le `search_path` de la session. Si la définition de l'une
+d'elles, que l'instruction ne change pas, désignait alors d'autres relations que dans le catalogue,
+l'instruction est refusée avant toute construction. Ce que lit `v` elle-même peut changer.
 
 ## 11. V2 : plusieurs modifications dans une transaction DDL
 
@@ -1716,7 +1728,7 @@ Dernière pointe validée : `e8d840f0bc` (« Fork Validation » 51079206986, sec
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery`, puis `work/alter-view-in-place-madsim` | fait le 2026-12-15 ; tests de simulation (madsim) qui tuent le meta ou un nœud de calcul faits le 2026-12-17 | Issue forcée sur un état inattendu : testée seulement par les tests unitaires. |
 | Jalon 1 | `work/alter-view-in-place-milestone-one` | atteint le 2026-12-15 : essai à blanc avant l'ombre, ombre supprimée par le meta après tout échec, fragments reconstruits sous une coupe basse adoptés | Les restes des lots 1 et 4 ci-dessus. |
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks qui lisent la vue directement : décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
-| 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) ; `EXPLAIN ALTER` dit qui est rebranché ou reconstruit le 2026-12-19 (`work/alter-view-in-place-rewire-more`) ; lecteurs d'une colonne élargie convertis en place le 2026-12-22 (`work/alter-view-in-place-widening`, section 8.1) | Rebranchement à travers une vue simple : reconstruit. Scan `NoShuffle` ou sans backfill réparti (anciens jobs seulement) : reconstruit, décision à prendre ; type changé autrement qu'un élargissement sans perte converti en place : reconstruit (14.3.3, « Lot 6 : suites du rebranchement »). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. `SELECT *` dans une vue simple. |
+| 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) ; `EXPLAIN ALTER` dit qui est rebranché ou reconstruit le 2026-12-19 (`work/alter-view-in-place-rewire-more`) ; lecteurs d'une colonne élargie convertis en place le 2026-12-22 (`work/alter-view-in-place-widening`, section 8.1) | Scan `NoShuffle` ou sans backfill réparti (anciens jobs seulement) : reconstruit, décision à prendre ; type changé autrement qu'un élargissement sans perte converti en place : reconstruit (14.3.3, « Lot 6 : suites du rebranchement »). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
 | Plusieurs coupes hautes | `work/alter-view-in-place-multi-cut`, puis `work/alter-view-in-place-cuts-singleton` | fait le 2026-12-17 ; plusieurs coupes dans un même fragment reconstruit le 2026-12-22 (14.3.3) | Deux coupes sur la même paire de fragments, deux coupes l'une sous l'autre dans un fragment reconstruit : refusées. |
@@ -1760,8 +1772,8 @@ haut est un singleton (2026-12-22).
 | Création de l'ombre (meta) : rien n'est construit | Job en aval de la MV encore en création. MV renommée depuis la planification. |
 | Pendant l'opération, pour les autres sessions (meta) | Nouveau job de streaming, vue simple ou souscription qui lit la MV modifiée, directement ou à travers l'aval. Renommage (`RENAME TO`, `SWAP WITH`) de la MV, de son ombre, d'un objet lu par la nouvelle définition, ou de la vue d'un `ALTER VIEW`. L'opération continue. |
 | Après l'opération, pour les autres sessions (meta, dans la transaction qui enregistre l'objet) | MV, sink ou vue simple planifiés avant le commit d'une modification et enregistrés après : vue liée dont la définition a changé (`ALTER VIEW`, `CREATE OR REPLACE VIEW`, renommage d'un objet qu'elle nomme), ou objet lu qui n'existe plus (MV remplacée, avec un nouvel identifiant). Rien n'est créé ; le message invite à relancer l'instruction. |
-| `ALTER VIEW` (frontend puis meta) | Lecteur qui n'est ni une MV ni une vue simple. Colonnes de la vue changées alors qu'elle a des lecteurs. Nouvelle requête qui lit la vue ou un de ses lecteurs. MV lectrice en création, ou déjà en cours de modification. Chaîne de MV à basculer. MV lectrice dont la sortie serait recalculée (pas de remplacement par cette voie). MV dans une autre base que la vue. MV créée sur la vue pendant la construction des ombres. Pendant la bascule, c'est la **création** d'un nouveau lecteur qui est refusée. |
-| Remplacement (sortie modifiée) : rien n'est construit | En aval, directement ou non : sink, table, souscription, lecteur d'une autre base, job ou index en création, ombre d'une autre modification en place. MV en aval qui ne se planifie plus sur les nouvelles MV (colonne supprimée qu'elle lit, type qu'elle n'absorbe pas), ou dont la définition désigne d'autres objets dans la session (chemin de recherche). Vue simple lectrice, de la MV ou d'une MV en aval, dont les colonnes changeraient, ou qui contient `SELECT *`. Index impossible sur la nouvelle définition. `alter_in_place_keep_shadow`. MV en rafraîchissement batch, en aval comprise. |
+| `ALTER VIEW` (frontend puis meta) | Lecteur qui n'est ni une MV ni une vue simple. Colonnes de la vue changées alors qu'une vue simple lectrice nomme les siennes et qu'elles changeraient, ou qu'une MV lectrice ne se planifie plus ou changerait de sortie. MV lectrice dont la définition désignerait d'autres relations dans la session (chemin de recherche). Nouvelle requête qui lit la vue ou un de ses lecteurs. MV lectrice en création, ou déjà en cours de modification. Chaîne de MV à basculer. MV lectrice dont la sortie serait recalculée (pas de remplacement par cette voie). MV dans une autre base que la vue. MV créée sur la vue pendant la construction des ombres. Pendant la bascule, c'est la **création** d'un nouveau lecteur qui est refusée. |
+| Remplacement (sortie modifiée) : rien n'est construit | En aval, directement ou non : sink, table, souscription, lecteur d'une autre base, job ou index en création, ombre d'une autre modification en place. MV en aval qui ne se planifie plus sur les nouvelles MV (colonne supprimée qu'elle lit, type qu'elle n'absorbe pas), ou dont la définition désigne d'autres objets dans la session (chemin de recherche). MV à reconstruire que la session n'a pas le droit de modifier. Vue simple lectrice, de la MV ou d'une MV en aval, dont les colonnes changeraient alors qu'elle les nomme, ou qui a été créée avec une liste de noms de colonnes. Index impossible sur la nouvelle définition. `alter_in_place_keep_shadow`. MV en rafraîchissement batch, en aval comprise. |
 | Rebranchement (meta, sous le verrou) : la nouvelle MV et les ombres sont construites, puis supprimées | Tout ce que le frontend a vérifié pour choisir les MV rebranchées, revérifié sur les fragments en place : scan qui n'est pas à backfill réparti ou qui a une plage de clé, arête qui n'est ni hash ni simple, colonne lue absente de la nouvelle table ou de type différent, clé primaire, distribution ou nombre de vnodes différents, MV append-only, colonnes de watermark. Aval d'une MV rebranchée (MV reconstruites comprises) : job en création, lecteur d'une autre base, opérateur qui n'absorbe pas un différentiel dans l'époque (comme pour la bascule), sink. Transaction de catalogue qui serait refusée (essai dans une transaction annulée avant d'écrire l'intention). |
 
 **Écarts entre la conception et la réalisation.** Les sections 1 à 13 décrivent la cible.
@@ -1773,7 +1785,7 @@ Voici ce qui en diffère aujourd'hui :
 | 4.2 | Compatibilité jugée selon l'usage du consommateur (colonne ajoutée ou supprimée absorbée par `output_indices`). | Dans une bascule, toute différence de signature recalcule le consommateur. Un changement de la sortie d'une MV passe par le remplacement, qui rebranche les MV lectrices compatibles (section 8). Un type changé n'est jamais absorbé : la MV qui lit la colonne est reconstruite. |
 | 5.1 | Replanification avec l'ancien plan comme gabarit. | Replanification ordinaire, avec les réglages de la session. Un plan réordonné donne un recalcul plus large. |
 | 5.2, 6.3 | Coupe basse lue dans un état interne (côté de jointure, résultat d'agrégat). | Le producteur inchangé est reconstruit dans l'ombre depuis ses scans, puis adopté. Plus de calcul, même résultat. |
-| 5.2, 10 | `SELECT *` figé à la création. | Non : RisingWave garde le `*`. Les colonnes d'une vue lue ne peuvent pas changer. |
+| 5.2, 10 | `SELECT *` figé à la création. | Le `*` reste dans le texte ; la liste des colonnes est fixée à la création et mise à jour par les modifications en place (2026-12-22). |
 | 5.2 | `EXPLAIN ALTER` donne une estimation du volume. | Pas d'estimation. Pas d'`EXPLAIN` pour `ALTER VIEW`. `EXPLAIN` ne fait pas l'essai à blanc. |
 | 6.1 | Un staging par coupe haute. Tables réutilisables copiées dans l'ombre. | Un staging par coupe haute (2026-12-17), sauf les formes refusées de 14.3.3. Les tables réutilisables sont reconstruites. |
 | 6.4 | Variante sans ombre pour les petites zones. | Non réalisée. |
@@ -2602,7 +2614,7 @@ Limites et suites du lot 5 :
   précédente était refusée par l'appariement : levé, voir « Bascules successives » ci-dessous.
 - Les MV sont replanifiées avec le `search_path` de la session courante, comme l'`ALTER
   MATERIALIZED VIEW` d'upstream : un nom non qualifié pourrait se résoudre autrement qu'à la
-  création.
+  création. Refusé depuis le 2026-12-22 (« Droits et `SELECT *` des lecteurs »).
 
 ##### Lot 6 : signature de sortie d'une MV, première tranche (2026-12-15)
 
@@ -2717,8 +2729,9 @@ Ce qui reste pour le lot 6 :
   `commit_alter_in_place_replacement` accepte déjà (liste de paires). Les sinks en aval resteront
   refusés (pas de recréation sans réémission).
 - Souscriptions : refusées (le schéma du change log change).
-- `SELECT *` dans une vue simple : refusé ; il faudrait figer la liste de colonnes dans le texte de
-  la vue, comme PostgreSQL.
+- ~~`SELECT *` dans une vue simple : refusé ; il faudrait figer la liste de colonnes dans le texte de
+  la vue, comme PostgreSQL.~~ Accepté depuis le 2026-12-22 (« Droits et `SELECT *` des
+  lecteurs »).
 - ~~Le parallélisme, le groupe de ressources, les limites de débit et la configuration propres à
   l'ancienne MV ne sont pas recopiés : la nouvelle MV prend ceux de la session, comme un recréé.~~
   Repris depuis le 2026-12-21 (« Réglages des jobs »).
@@ -3150,10 +3163,11 @@ Ce qui reste pour le lot 6 :
 - **Droits de la session.** Chaque MV en aval est planifiée avec les droits de la session qui
   fait l'`ALTER` : il lui faut `SELECT` sur ce que lit chaque MV en aval. Le propriétaire de
   chaque MV remplacée est repris, mais la session n'a pas besoin d'en être propriétaire (comme
-  un `DROP … CASCADE`). À trancher si l'on veut l'exiger.
+  un `DROP … CASCADE`). ~~À trancher si l'on veut l'exiger.~~ Exigé pour les MV reconstruites
+  depuis le 2026-12-22 (« Droits et `SELECT *` des lecteurs »).
 - ~~**Réglages** (parallélisme, groupe de ressources, limites de débit) des MV en aval non
   recopiés, comme pour la MV modifiée.~~ Repris depuis le 2026-12-21 (« Réglages des jobs »).
-  `SELECT *` dans une vue simple : refusé.
+  ~~`SELECT *` dans une vue simple : refusé.~~ Accepté depuis le 2026-12-22.
 
 ##### Plusieurs coupes hautes (2026-12-17)
 
@@ -3653,7 +3667,8 @@ Tests : [replacement_rewire.slt](../../e2e_test/streaming/alter_in_place/replace
 Ce qui reste pour le lot 6 :
 
 - **Consommateurs encore reconstruits** alors qu'ils pourraient être rebranchés : scan
-  `NoShuffle` ou sans backfill réparti (anciens jobs), lecture à travers une vue simple, type
+  `NoShuffle` ou sans backfill réparti (anciens jobs), ~~lecture à travers une vue simple~~
+  (rebranchée depuis le 2026-12-22), type
   changé que le consommateur absorberait (élargissement sans perte : fait le 2026-12-22, section
   8.1). L'option
   d'une arête `NoShuffle` remplacée par une arête hash n'a pas été retenue.
@@ -4141,6 +4156,133 @@ Branche de travail `work/alter-view-in-place-cuts-singleton`. Code :
 - **Validation.** « Fork Validation » 51040519278 sur `ff74c2f5b2` : verte (tests unitaires,
   SLT streaming et batch, tests de simulation des pannes graines 1 à 3, époque géante, mise à
   jour en place, connecteurs).
+
+##### Droits et `SELECT *` des lecteurs (2026-12-22)
+
+Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
+[alter_mv_output_signature.rs](../../src/frontend/src/handler/alter_mv_output_signature.rs),
+[alter_view_columns.rs (frontend)](../../src/frontend/src/handler/alter_view_columns.rs),
+[alter_view_in_place.rs](../../src/frontend/src/handler/alter_view_in_place.rs),
+[alter_view_columns.rs (meta)](../../src/meta/src/controller/alter_view_columns.rs),
+[alter_output_signature.rs (meta)](../../src/meta/src/controller/alter_output_signature.rs). Tests :
+[ownership.slt](../../e2e_test/streaming/alter_in_place/ownership.slt),
+[star_views.slt](../../e2e_test/streaming/alter_in_place/star_views.slt),
+[search_path.slt](../../e2e_test/streaming/alter_in_place/search_path.slt),
+[alter_in_place.yaml](../../src/frontend/planner_test/tests/testdata/input/alter_in_place.yaml).
+
+**Droits.**
+
+- La session doit pouvoir modifier chaque MV que l'opération reconstruit. Le contrôle est celui
+  des `ALTER` et `DROP` existants : propriétaire de la MV, propriétaire de son schéma, ou
+  superutilisateur. Le refus arrive avant toute construction, nomme toutes les MV concernées et
+  leur manque de droit, et `EXPLAIN ALTER` l'affiche à l'identique sous `Replacement refused:`.
+- Rien n'est demandé pour les MV **rebranchées** ou **intouchées** : leur contenu, leur définition
+  et leur identifiant ne changent pas. `ALTER VIEW` demandait déjà le droit de modifier chaque MV
+  lectrice, qu'il change en place : inchangé.
+- Même règle pour une MV **convertie en place** (section 8.1) : elle n'est pas reconstruite, aucun
+  droit sur elle n'est demandé, bien que le type de sa sortie puisse s'élargir. À confirmer si l'on
+  veut l'exiger aussi dans ce cas.
+- Chaque MV reconstruite garde son propriétaire.
+
+**Colonnes des vues `SELECT *`.**
+
+- **Calcul (frontend).** Chaque vue simple en aval est liée deux fois dans la session, sur le
+  catalogue en place puis sur les nouvelles relations, dans l'ordre topologique où MV et vues
+  s'alternent. Si ses colonnes changent et que sa liste de sélection contient un `*` (`*`, `v.*`,
+  `* EXCEPT`, `(s).*`, dans une branche d'`UNION` aussi), elle prend les nouvelles. Si elle les
+  nomme, refus. Une vue dont la requête désigne d'autres relations dans cette session (chemin de
+  recherche) est refusée.
+- **Classement des MV lectrices.** La définition de chaque lecteur est planifiée avant et après,
+  et les deux plans sont comparés. Mêmes colonnes lues et même calcul : la MV est rebranchée, même
+  à travers une vue simple. Sinon elle est reconstruite. **Correction au passage** : une MV
+  `SELECT *` qui lisait directement la MV modifiée était rebranchée sans prendre les nouvelles
+  colonnes, contrairement à ce que disait la section 8 ; `SELECT count(*) FROM (SELECT DISTINCT *
+  …)` aurait gardé un résultat faux. Quand la définition ne se planifie pas dans la session, même
+  sans la modification, la comparaison est impossible : un lecteur direct reste rebranché, un
+  lecteur à travers une vue simple est reconstruit.
+- **Colonne élargie** (section 8.1). Un lecteur qui la lit à travers une vue `SELECT *` est converti
+  en place comme un lecteur direct : son plan est fait sur les colonnes mises à jour de la vue. À
+  travers une vue qui nomme la colonne, l'opération est refusée, puisque le type de la colonne de
+  la vue changerait.
+- **Catalogue (meta).** Les vues voyagent avec le remplacement ou la bascule
+  (`AlterInPlaceViewColumns` : vue, colonnes d'avant, dépendances) et sont dans l'intention
+  persistée. Elles sont vérifiées avant l'essai à blanc et avant le commit : une vue supprimée,
+  modifiée ou créée depuis la planification fait refuser. Leurs colonnes sont écrites dans la même
+  transaction que le remplacement, puis notifiées aux frontends avec lui. Une reprise qui avance
+  les écrit aussi, sans revérifier (elle ne doit pas échouer).
+- **`ALTER VIEW`** suit la même règle pour les vues qui lisent la vue modifiée (section 10). C'est
+  plus large qu'avant : une colonne ajoutée à une vue lue, que personne ne lit, est acceptée et ne
+  change que le catalogue.
+
+**Chemin de recherche et `ALTER VIEW`.**
+
+- **Risque.** Les noms sans schéma de la définition d'une MV sont résolus de nouveau quand elle est
+  replanifiée. Avec un autre `search_path`, `t` peut désigner `sp_2.t` au lieu de `sp_1.t` : la MV
+  aurait changé de source sans que l'instruction le dise. Le contrôle existait pour les MV en aval
+  d'un remplacement ; `ALTER VIEW` ne l'avait pas.
+- **Contrôle.** Chaque MV lectrice est liée dans la session avec la vue modifiée réduite à ses
+  colonnes (une surcharge sans requête, que le binder n'ouvre pas). Ce qu'elle lit alors doit être
+  ce que le catalogue enregistre, sans compter ce qui venait de la vue. L'ancienne et la nouvelle
+  requête de la vue n'entrent donc pas en compte. Même message que pour un remplacement.
+- **Vues simples lectrices** : contrôlées quand elles sont liées de nouveau, donc quand les colonnes
+  de la vue changent. Sinon rien n'en est calculé, sauf à travers les MV, qui sont contrôlées.
+- **Limite.** Le catalogue enregistre un ensemble de relations, pas quel nom désigne laquelle : un
+  chemin de recherche qui **échange** deux relations déjà lues par la même MV n'est pas vu. Pour
+  une vue simple, une relation déjà lue par la vue modifiée ne se distingue pas non plus.
+- `EXPLAIN` n'existe que pour `ALTER MATERIALIZED VIEW` : ce refus n'y apparaît pas pour une vue.
+
+**Ce qui reste refusé.**
+
+- **Vue créée avec une liste de noms de colonnes** (`CREATE VIEW v (a, b) AS SELECT *`), si ses
+  colonnes changent. Le catalogue ne garde pas la liste : elle se déduit de noms différents de
+  ceux de la requête, et une liste identique aux noms d'origine n'est pas reconnue. Options :
+  garder le refus ; garder les noms donnés pour les colonnes d'origine et nommer les autres comme
+  la requête ; enregistrer la liste dans le catalogue pour la connaître exactement.
+- **Colonne supprimée encore lue par son nom**, dans une vue simple ou une MV : refusée avec le nom
+  de l'objet et l'erreur de liaison.
+- **`ALTER VIEW` lue par une MV `SELECT *`** (directement ou par une vue) quand les colonnes
+  changent : la sortie de la MV changerait, et `ALTER VIEW` ne remplace pas de MV.
+
+**Tests.**
+
+- Unitaires : `cargo test -p risingwave_frontend --lib alter_` (35), et dans le meta
+  `test_view_columns_of_alterations`, `test_same_view_columns` et l'aller-retour de l'intention.
+- Planificateur, `alter_in_place.yaml` : trois cas (vues `SELECT *` imbriquées avec lecteurs
+  rebranché, reconstruits et intouché ; `* EXCEPT` d'une colonne supprimée ; liste de noms).
+- `ownership.slt` : trois utilisateurs ; refus qui nomme les MV, à l'identique dans `EXPLAIN ALTER` ;
+  colonne ajoutée acceptée quand les lecteurs sont rebranchés ; propriétaire du schéma et
+  superutilisateur ; propriétaires conservés.
+- `star_views.slt` : `*`, `v.*`, `* EXCEPT`, vues imbriquées, MV `SELECT *` directe et à travers une
+  vue ; colonne ajoutée, supprimée, de type changé ; chaque objet comparé (colonnes, types, contenu)
+  à une chaîne recréée, avant et après des écritures et après une reprise ; retour en arrière entre
+  les barrières ; avancée après un crash avant le commit du catalogue ; `ALTER VIEW` avec colonnes
+  ajoutées, renommées, supprimées.
+- `search_path.slt` : deux schémas avec des tables de mêmes noms ; refus sans rien construire
+  (acteurs inchangés), acceptation avec le bon chemin, requête de la vue libre de lire ailleurs.
+- `views.slt` adapté : ajouter une colonne à une vue lue est désormais accepté.
+- Simulation des pannes : sept tests de plus (cinq de remplacement, deux d'`ALTER VIEW`), qui
+  comparent les colonnes stockées des vues à l'issue de la panne. Minimum attendu porté à 70 avec ceux des lecteurs convertis.
+- **Résultats locaux (2026-12-22, build debug, un nœud)**, sur la fusion avec les lecteurs convertis
+  en place. 206 tests du planificateur verts. `ownership.slt` 51 s, `star_views.slt` 215 s,
+  `search_path.slt` 15 s, `widening.slt` 82 s, `replacement_rewire.slt` 76 s,
+  `replacement_downstream.slt` 85 s, `views.slt` 112 s, `views_more.slt` 132 s, tous verts.
+  Simulation des pannes, graine 1 : 70 sur 70. Avant cette fusion : `switch.slt` et
+  `output_signature.slt` verts ; arrêt et redémarrage complets d'un cluster : colonnes, définitions
+  et contenu des vues inchangés (`DESCRIBE`, `information_schema`, `SHOW CREATE VIEW`).
+
+**Défauts trouvés par ces tests.**
+
+- **Dépendances non notifiées** (antérieur). Une bascule, ou une modification de la seule définition,
+  enregistrait les nouvelles dépendances de la MV sans les envoyer aux frontends, qui gardaient les
+  anciennes jusqu'à leur redémarrage. Le contrôle du chemin de recherche refusait alors à tort une
+  deuxième modification. Elles sont maintenant dans la notification.
+- **Comparaison de colonnes** (de ce travail). L'égalité de `Field` ignore les noms : une colonne
+  renommée passait pour inchangée. Noms et types sont comparés explicitement.
+
+**Hors de ce travail.** `ALTER TABLE … ADD COLUMN` sur une table lue par une vue `SELECT *` rend la
+vue illisible (« The SQL's schema is different from catalog's schema »), avec ou sans
+`alter_in_place` : comportement d'upstream, reproduit, non modifié. Une MV déjà créée sur la vue
+continue.
 
 ### 14.4 Lot 0 : ce qui est en place
 

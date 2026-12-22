@@ -147,7 +147,7 @@ pub struct Binder {
     staging_catalog_manager: StagingCatalogManager,
 
     /// Fork (alter a view in place): new definitions of simple views, bound instead of their
-    /// catalog.
+    /// catalog. One without a query stands for its columns only: what it reads is not bound.
     view_definition_overrides: HashMap<ViewId, ViewCatalog>,
 
     /// Fork (alter a view in place): the stored definition of each simple view bound, system views

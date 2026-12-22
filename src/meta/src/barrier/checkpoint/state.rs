@@ -2617,14 +2617,15 @@ impl DatabaseCheckpointControl {
                 ),
             );
         }
-        let reconcile_actors_of = |reconciles: &'_ HashMap<FragmentId, (InflightFragmentInfo, Vec<StreamActor>)>,
-                                   fragment_id: FragmentId| {
-            let (info, actors) = &reconciles[&fragment_id];
-            actors
-                .iter()
-                .map(|actor| (actor.clone(), info.actors[&actor.actor_id].worker_id))
-                .collect::<Vec<_>>()
-        };
+        let reconcile_actors_of =
+            |reconciles: &'_ HashMap<FragmentId, (InflightFragmentInfo, Vec<StreamActor>)>,
+             fragment_id: FragmentId| {
+                let (info, actors) = &reconciles[&fragment_id];
+                actors
+                    .iter()
+                    .map(|actor| (actor.clone(), info.actors[&actor.actor_id].worker_id))
+                    .collect::<Vec<_>>()
+            };
 
         // Kept consumers: the consumer reads the reconcile fragment instead of the old view.
         for cut in plan
@@ -2699,8 +2700,10 @@ impl DatabaseCheckpointControl {
         // same state tables, which convert their rows at the first epoch.
         let mut rebuilt_post_applies = vec![];
         if !plan.conversions.is_empty() {
-            let mut rebuilt: HashMap<FragmentId, (InflightFragmentInfo, Vec<StreamActor>, Vec<ActorId>)> =
-                HashMap::new();
+            let mut rebuilt: HashMap<
+                FragmentId,
+                (InflightFragmentInfo, Vec<StreamActor>, Vec<ActorId>),
+            > = HashMap::new();
             for conversion in &plan.conversions {
                 for fragment in &conversion.fragments {
                     let old = self.database_info.fragment(fragment.fragment_id);

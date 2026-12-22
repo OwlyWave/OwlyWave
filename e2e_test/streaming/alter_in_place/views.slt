@@ -291,11 +291,32 @@ drop materialized view vw_fresh_y;
 statement ok
 drop materialized view vw_fresh_x;
 
+# A column that no reader reads is added, then dropped: the readers keep their actors.
+statement ok
+alter view vw_f as select k, a, a + 1 as a1 from vw_t where a > 350;
+
+query T
+select string_agg(column_name, ', ' order by ordinal_position) from information_schema.columns where table_name = 'vw_f'
+----
+k, a, a1
+
+statement ok
+alter view vw_f as select vw_t.k, vw_t.a from vw_t where vw_t.a > 350;
+
+query T
+select string_agg(column_name, ', ' order by ordinal_position) from information_schema.columns where table_name = 'vw_f'
+----
+k, a
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vw_x', 'vw_y', 'vw_x_down', 'vw_y_down'))" | LC_ALL=C sort | diff /tmp/rw_alter_view_all_before.txt -
+
 ######## Refusals: nothing changes, no shadow is left.
 
-# The columns of a view read by other objects cannot change.
+# A column that a reader names cannot change its type or disappear.
 statement error changes the columns of the view
-alter view vw_f as select k, a, a + 1 as a1 from vw_t where a > 350;
+alter view vw_f as select k from vw_t where a > 350;
 
 statement error changes the columns of the view
 create or replace view vw_f as select k, a::bigint as a from vw_t where a > 350;

@@ -516,6 +516,7 @@ impl CatalogWriter for MockCatalogWriter {
         _replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         _rewired_jobs: Vec<JobId>,
         _converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
+        _views: Vec<risingwave_pb::stream_plan::PbAlterInPlaceViewColumns>,
         _test_failure: String,
     ) -> Result<()> {
         unreachable!()
@@ -532,6 +533,7 @@ impl CatalogWriter for MockCatalogWriter {
         _jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceJob>,
         _test_failure: String,
         _bound_catalog: Option<PbBoundCatalogSnapshot>,
+        _dependent_views: Vec<risingwave_pb::stream_plan::PbAlterInPlaceViewColumns>,
     ) -> Result<()> {
         unreachable!()
     }

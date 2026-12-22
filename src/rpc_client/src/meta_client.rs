@@ -861,6 +861,7 @@ impl MetaClient {
         jobs: Vec<PbAlterInPlaceJob>,
         test_failure: String,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        dependent_views: Vec<risingwave_pb::stream_plan::PbAlterInPlaceViewColumns>,
     ) -> Result<WaitVersion> {
         let request = AlterViewInPlaceRequest {
             view: Some(view),
@@ -871,6 +872,7 @@ impl MetaClient {
             jobs,
             test_failure,
             bound_catalog,
+            dependent_views,
         };
         let resp = self.inner.alter_view_in_place(request).await?;
         Ok(resp

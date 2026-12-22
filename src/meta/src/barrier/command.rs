@@ -670,7 +670,10 @@ impl AlterInPlaceRewirePlan {
     }
 
     /// The converted fragment `fragment_id`, if any.
-    pub fn converted_fragment(&self, fragment_id: FragmentId) -> Option<&AlterInPlaceConvertedFragment> {
+    pub fn converted_fragment(
+        &self,
+        fragment_id: FragmentId,
+    ) -> Option<&AlterInPlaceConvertedFragment> {
         self.conversions
             .iter()
             .flat_map(|c| &c.fragments)

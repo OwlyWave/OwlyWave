@@ -61,8 +61,8 @@ use risingwave_pb::meta::table_fragments::fragment::FragmentDistributionType as 
 use risingwave_pb::plan_common::{PbColumnCatalog, PbExternalTableDesc};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
-    PbDispatchOutputMapping, PbStreamFragmentGraph, PbStreamNode, PbUpstreamSinkInfo,
-    StreamFragmentGraph as StreamFragmentGraphProto,
+    PbAlterInPlaceViewColumns, PbDispatchOutputMapping, PbStreamFragmentGraph, PbStreamNode,
+    PbUpstreamSinkInfo, StreamFragmentGraph as StreamFragmentGraphProto,
 };
 use risingwave_pb::telemetry::{PbTelemetryDatabaseObject, PbTelemetryEventStage};
 use strum::Display;
@@ -233,6 +233,8 @@ pub enum DdlCommand {
         /// Fork: among `rewired_jobs`, those converted in place to widened column types, with
         /// the new node of each of their fragments.
         converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
+        /// The simple views whose columns change with the replacement.
+        views: Vec<PbAlterInPlaceViewColumns>,
     },
     /// Fork: in-place `ALTER VIEW` of a simple view, with an atomic switch-over of the
     /// materialized views that read it.
@@ -243,6 +245,8 @@ pub enum DdlCommand {
         test_failure: String,
         /// What the planning of the new query of the view bound (see `PbBoundCatalogSnapshot`).
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        /// The simple views that read the view, when its columns change.
+        dependent_views: Vec<PbAlterInPlaceViewColumns>,
     },
 }
 
@@ -622,6 +626,7 @@ impl DdlController {
                     bound_catalog,
                     rewired_jobs,
                     converted_jobs,
+                    views,
                 } => {
                     if drop_shadow {
                         let Some(&(_, shadow_id, _)) = replacements.first() else {
@@ -662,6 +667,7 @@ impl DdlController {
                             bound_catalogs,
                             rewired_jobs,
                             converted_jobs,
+                            views,
                             test_failure,
                         ))
                         .await
@@ -673,6 +679,7 @@ impl DdlController {
                     jobs,
                     test_failure,
                     bound_catalog,
+                    dependent_views,
                 } => {
                     Box::pin(ctrl.alter_view_in_place(
                         view,
@@ -680,6 +687,7 @@ impl DdlController {
                         jobs,
                         test_failure,
                         bound_catalog,
+                        dependent_views,
                     ))
                     .await
                 }

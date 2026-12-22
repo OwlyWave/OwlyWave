@@ -39,17 +39,19 @@ use std::collections::{HashMap, HashSet};
 
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{AlterPlanDiff, PlanGraph};
-use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_meta_model::{JobStatus, ObjectId};
 use risingwave_pb::catalog::{PbTable, PbView};
 use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
-use risingwave_pb::stream_plan::StreamFragmentGraph as StreamFragmentGraphProto;
+use risingwave_pb::stream_plan::{
+    PbAlterInPlaceViewColumns, StreamFragmentGraph as StreamFragmentGraphProto,
+};
 use thiserror_ext::AsReport;
 
 use super::DdlController;
 use super::alter_in_place::{PlannedSwitch, TestFailure, refused};
 use crate::barrier::{AlterInPlaceSwitchStep, Command};
 use crate::controller::alter_in_place::{commit_alter_in_place_switch, test_pause_at};
+use crate::controller::alter_view_columns::same_view_columns;
 use crate::controller::alter_view_in_place::{
     AlterInPlaceViewDependent, alter_in_place_view_update,
 };
@@ -82,6 +84,7 @@ impl DdlController {
         jobs: Vec<AlterViewInPlaceJob>,
         test_failure: String,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        dependent_views: Vec<PbAlterInPlaceViewColumns>,
     ) -> MetaResult<NotificationVersion> {
         let test_failure = TestFailure::parse(&test_failure)?;
         let catalog = &self.metadata_manager.catalog_controller;
@@ -116,14 +119,15 @@ impl DdlController {
         // would be planned with the old definition and not switched.
         let _view_guard = catalog.alter_in_place_register_view(view.id).await?;
         let dependents = catalog.alter_in_place_view_dependents(view.id).await?;
-        let mut has_dependents = false;
+        let mut dependent_view_ids = HashSet::new();
         for dependent in dependents {
             match dependent {
-                AlterInPlaceViewDependent::View(_) => has_dependents = true,
+                AlterInPlaceViewDependent::View(oid) => {
+                    dependent_view_ids.insert(oid.as_view_id());
+                }
                 AlterInPlaceViewDependent::MaterializedView(job_id, _)
                     if shadow_jobs.contains(&job_id) => {}
                 AlterInPlaceViewDependent::MaterializedView(job_id, status) => {
-                    has_dependents = true;
                     if !requested.contains_key(&job_id) {
                         return Err(refused(format!(
                             "the materialized view {job_id} reads the view and is not part of \
@@ -151,16 +155,16 @@ impl DdlController {
                 "the materialized view {job_id} does not read the view"
             )));
         }
-        // The columns of the view are those fixed when its readers were created.
-        let same_columns = view_in_place.columns.len() == view.columns.len()
-            && view_in_place
-                .columns
-                .iter()
-                .zip_eq_fast(&view.columns)
-                .all(|(old, new)| old.name == new.name && old.data_type == new.data_type);
-        if has_dependents && !same_columns {
+        // When the columns of the view change, every simple view that reads it was bound again
+        // by the frontend, as every materialized view is replanned. (Binding a view records
+        // every view it goes through: the dependents are all the readers.)
+        if !same_view_columns(&view_in_place.columns, &view.columns) {
+            catalog
+                .check_dependent_view_columns(&dependent_view_ids, &dependent_views)
+                .await?;
+        } else if !dependent_views.is_empty() {
             return Err(refused(
-                "the new query changes the columns of a view that other objects read",
+                "the columns of the view do not change, those of its readers cannot either",
             ));
         }
         // The new query of the view and the new plan of every materialized view were planned
@@ -244,7 +248,8 @@ impl DdlController {
             }
         }
 
-        let view_update = alter_in_place_view_update(view, &view_dependencies, unchanged);
+        let view_update =
+            alter_in_place_view_update(view, &view_dependencies, unchanged, dependent_views);
         if planned.is_empty() {
             tracing::info!(
                 view = %view_in_place.name,
