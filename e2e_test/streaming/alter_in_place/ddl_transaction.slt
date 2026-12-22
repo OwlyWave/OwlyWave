@@ -242,8 +242,8 @@ select count(*) from rw_materialized_views where name in ('dt_a', 'dt_b', 'dt_c'
 ----
 4
 
-statement ok
-create table dt_ids as select name, id from rw_materialized_views where name in ('dt_a', 'dt_b', 'dt_c', 'dt_w');
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('dt_a', 'dt_b', 'dt_c', 'dt_w')" | LC_ALL=C sort > /tmp/rw_dt_ids.txt
 
 statement ok
 begin;
@@ -282,10 +282,10 @@ show create view dt_v;
 ----
 public.dt_v CREATE VIEW dt_v AS SELECT k, a FROM dt_t WHERE a > 100
 
-query I
-select count(*) from dt_ids i join rw_materialized_views m on i.id = m.id and i.name = m.name;
-----
-4
+# No identifier changed.
+
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('dt_a', 'dt_b', 'dt_c', 'dt_w')" | LC_ALL=C sort | diff /tmp/rw_dt_ids.txt -
 
 query T
 select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
@@ -503,10 +503,10 @@ alter materialized view dt_b as select n % 5 as g, count(*) as c, sum(k) as s fr
 statement ok
 commit;
 
-query I
-select count(*) from dt_ids i join rw_materialized_views m on i.id = m.id and i.name = m.name;
-----
-1
+# Only dt_w keeps its identifier.
+
+system ok
+test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('dt_a', 'dt_b', 'dt_c', 'dt_w')" | LC_ALL=C sort | LC_ALL=C comm -12 /tmp/rw_dt_ids.txt - | cut -d' ' -f1)" = dt_w
 
 query T
 select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
@@ -985,9 +985,6 @@ drop materialized view dt_a;
 
 statement ok
 drop view dt_v;
-
-statement ok
-drop table dt_ids;
 
 statement ok
 drop table dt_t;

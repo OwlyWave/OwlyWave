@@ -509,6 +509,9 @@ impl DdlTransaction {
                 let (table, _, dependencies, _) =
                     gen_alter_mv_plan(args, name.clone(), Box::new(query.clone()), in_place)?;
                 drop(guard);
+                // Back and forth, to get the `_rw_timestamp` column that every table of the
+                // catalog has and that a planned one does not.
+                let table = TableCatalog::from(table.to_prost());
                 self.overrides.tables.insert(
                     in_place.id,
                     Arc::new(TableCatalog {

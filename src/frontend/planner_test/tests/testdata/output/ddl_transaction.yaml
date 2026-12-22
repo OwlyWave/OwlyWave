@@ -101,12 +101,7 @@
     alter materialized view a as select k, count(*) as n, sum(a) as s from t where a > 5 group by k;
     explain alter materialized view a as select k, count(*) as n, sum(a) as s from t group by k;
   explain_output: |
-    In-place alteration of the materialized view "a"
-    Materialized view "a":
-      In-place alteration: unchanged (nothing to recompute)
-      Fragments:
-        f0: kept as fragment 6000
-        f1: kept as fragment 6001
+    The new definitions are those in place: nothing to do
   with_config_map:
     alter_in_place: 'true'
     ddl_transaction: 'true'
