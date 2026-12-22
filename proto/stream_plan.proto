@@ -479,6 +479,34 @@ message ReconcileNode {
   // to `NUMERIC`...): the old copy is read with its own types, then each value is converted to
   // the type of the same column of the new copy before the comparison.
   bool widen_old_copy = 4;
+  // Set for the edge into a sink whose job stores no copy of the flow: both versions are computed
+  // from the rows of the upstream table instead of being read. `old_copy` and `new_copy` are
+  // unset.
+  ReconcileRecompute recompute = 1001;
+}
+
+// Fork (alter a view in place): both versions of the flow of a sink without state, computed row by
+// row from the upstream table read at the committed snapshot of the epoch before the first barrier
+// of the node.
+message ReconcileRecompute {
+  message Step {
+    oneof step {
+      FilterNode filter = 1;
+      ProjectNode project = 2;
+    }
+  }
+  // Operators from the scan to the edge, in the order of the stream.
+  message Chain {
+    // Positions, in the read columns, of the output of the scan.
+    repeated uint32 scan_output_indices = 1;
+    repeated Step steps = 2;
+  }
+  // The upstream table. Its distribution is that of the node.
+  plan_common.StorageTableDesc table_desc = 1;
+  // Ids of the columns read from the table, in read order.
+  repeated int32 column_ids = 2;
+  Chain old_chain = 3;
+  Chain new_chain = 4;
 }
 
 message ProjectNode {

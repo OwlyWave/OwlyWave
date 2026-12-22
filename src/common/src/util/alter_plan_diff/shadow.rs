@@ -38,6 +38,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use risingwave_pb::catalog::table::PbTableType;
 use risingwave_pb::catalog::{PbHandleConflictBehavior, PbTable};
 use risingwave_pb::data::PbDataType;
+use risingwave_pb::expr::PbExprNode;
+use risingwave_pb::expr::expr_node::{PbType as PbExprType, RexNode};
 use risingwave_pb::id::{FragmentId, StreamNodeLocalOperatorId, TableId};
 use risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo;
 use risingwave_pb::plan_common::PbField;
@@ -45,7 +47,7 @@ use risingwave_pb::stream_plan::stream_fragment_graph::{StreamFragment, StreamFr
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
     ArrangeNode, ArrangementInfo, DispatchOutputMapping, DispatchStrategy, DispatcherType,
-    ExchangeNode, MaterializeNode, PbStreamFragmentGraph, StreamNode, StreamScanType,
+    ExchangeNode, FilterNode, MaterializeNode, PbStreamFragmentGraph, StreamNode, StreamScanType,
 };
 
 use super::graph::{OpIdx, PlanGraph};
@@ -54,10 +56,12 @@ use super::propagate::zone_refusal;
 use super::{AlterPlanDiff, HighCut, LowCut, LowCutSource, NoShuffleInsertion, OperatorPos};
 use crate::catalog::{FragmentTypeFlag, FragmentTypeMask};
 use crate::hash::VnodeCountCompat;
+use crate::types::{DataType, ScalarImpl};
 use crate::util::iter_util::ZipEqFast;
 use crate::util::stream_graph_visitor::{
     visit_internal_tables, visit_stream_node, visit_stream_node_tables_inner,
 };
+use crate::util::value_encoding::DatumToProtoExt;
 
 /// Why the shadow of an alteration cannot be built.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -335,6 +339,16 @@ fn mask_of(flags: impl IntoIterator<Item = FragmentTypeFlag>) -> u32 {
         mask.add(flag);
     }
     mask.into()
+}
+
+fn false_literal() -> PbExprNode {
+    PbExprNode {
+        function_type: PbExprType::Unspecified as i32,
+        return_type: Some(DataType::Boolean.to_protobuf()),
+        rex_node: Some(RexNode::Constant(
+            Some(ScalarImpl::Bool(false)).to_protobuf(),
+        )),
+    }
 }
 
 /// The scans of a tree, with their upstream table and type.
@@ -646,6 +660,11 @@ impl AlterPlanDiff {
         // that distributes the stream of the high cut like the stored copy.
         for (i, cut) in pending.iter().enumerate() {
             let exchange_id = operator_ids.next();
+            let filter_id = cut
+                .high_cut
+                .recompute
+                .is_some()
+                .then(|| operator_ids.next());
             let staging_op_id = operator_ids.next();
             let producer = cut.producer;
             let singleton = cut.staging_table.distribution_key.is_empty();
@@ -673,6 +692,23 @@ impl AlterPlanDiff {
                 node_body: Some(NodeBody::Exchange(Box::new(ExchangeNode {
                     strategy: Some(strategy.clone()),
                 }))),
+            };
+            // Both versions of a recomputed high cut are computed during the switch-over: nothing
+            // is stored. The staging table stays empty: its epoch still tells a recovery whether
+            // the switch epoch is committed, and its fragment holds the intent.
+            let staging_input = match filter_id {
+                Some(filter_id) => StreamNode {
+                    operator_id: StreamNodeLocalOperatorId::new(filter_id),
+                    stream_key: exchange.stream_key.clone(),
+                    stream_kind: exchange.stream_kind,
+                    identity: "StreamFilter".to_owned(),
+                    fields: exchange.fields.clone(),
+                    input: vec![exchange],
+                    node_body: Some(NodeBody::Filter(Box::new(FilterNode {
+                        search_condition: Some(false_literal()),
+                    }))),
+                },
+                None => exchange,
             };
             let (identity, body, mask) = if i == 0 {
                 (
@@ -715,7 +751,7 @@ impl AlterPlanDiff {
             };
             let staging = StreamNode {
                 operator_id: StreamNodeLocalOperatorId::new(staging_op_id),
-                input: vec![exchange],
+                input: vec![staging_input],
                 stream_key: producer.node.stream_key.clone(),
                 stream_kind: producer.node.stream_kind,
                 identity: identity.to_owned(),

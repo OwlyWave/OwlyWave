@@ -43,7 +43,9 @@ use super::graph::CHAIN_MERGE_IDENTITY;
 use super::switch::shape;
 use super::*;
 use crate::catalog::{FragmentTypeFlag, FragmentTypeMask};
+use crate::types::{DataType, Datum, ScalarImpl};
 use crate::util::iter_util::ZipEqFast;
+use crate::util::value_encoding::DatumFromProtoExt;
 
 const MV_TABLE_ID: u32 = 42;
 const T1: u32 = 1;
@@ -3620,4 +3622,356 @@ fn test_singleton_view_shadow_takes_the_vnode_count_of_the_job() {
     }
     let deployed = simulate_deployment(&singleton_only, Some(&job_table), 100, 1000);
     assert_eq!(job_vnode_count(&deployed, 64), 64);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sinks that read an altered view directly
+// ---------------------------------------------------------------------------------------------
+
+/// Stand-in for the table of the job: a sink has none.
+fn sink_table() -> PbTable {
+    PbTable {
+        id: TableId::new(77),
+        name: "s".to_owned(),
+        ..Default::default()
+    }
+}
+
+struct SinkShape {
+    sink_type: risingwave_pb::catalog::PbSinkType,
+    ignore_delete: bool,
+    connector: &'static str,
+    log_store_type: risingwave_pb::stream_plan::SinkLogStoreType,
+}
+
+impl Default for SinkShape {
+    fn default() -> Self {
+        Self {
+            sink_type: risingwave_pb::catalog::PbSinkType::Upsert,
+            ignore_delete: false,
+            connector: "jdbc",
+            log_store_type: risingwave_pb::stream_plan::SinkLogStoreType::KvLogStore,
+        }
+    }
+}
+
+fn sink_node(b: &mut Builder, input: StreamNode, shape: SinkShape) -> StreamNode {
+    use risingwave_pb::stream_plan::{SinkDesc, SinkNode};
+
+    let ncols = input.fields.len();
+    let log_store = b.table(ncols + 3, &[0]);
+    let mut desc = SinkDesc {
+        id: 77.into(),
+        name: "s".to_owned(),
+        properties: [("connector".to_owned(), shape.connector.to_owned())]
+            .into_iter()
+            .collect(),
+        sink_type: shape.sink_type as i32,
+        downstream_pk: vec![0],
+        ..Default::default()
+    };
+    if shape.ignore_delete {
+        desc.raw_ignore_delete = true;
+    }
+    b.node(
+        NodeBody::Sink(Box::new(SinkNode {
+            sink_desc: Some(desc),
+            table: Some(log_store),
+            log_store_type: shape.log_store_type as i32,
+            ..Default::default()
+        })),
+        vec![input],
+        ncols,
+    )
+}
+
+/// The scan of `table_id`, with the description of the table.
+fn described_scan(b: &mut Builder, table_id: u32, ncols: usize) -> StreamNode {
+    use risingwave_pb::plan_common::StorageTableDesc;
+
+    let mut scan = b.scan(table_id, ncols);
+    let Some(NodeBody::StreamScan(body)) = scan.node_body.as_mut() else {
+        unreachable!()
+    };
+    let t = table(table_id, ncols, &[0]);
+    body.table_desc = Some(StorageTableDesc {
+        table_id: t.id,
+        columns: t
+            .columns
+            .into_iter()
+            .map(|c| c.column_desc.unwrap())
+            .collect(),
+        pk: t.pk,
+        dist_key_in_pk_indices: vec![0],
+        value_indices: (0..ncols as u32).collect(),
+        stream_key: vec![0],
+        maybe_vnode_count: Some(256),
+        ..Default::default()
+    });
+    scan
+}
+
+/// `SELECT c0, c1 + shift FROM t1 WHERE c0 > threshold` into a sink, in one fragment.
+fn stateless_sink(threshold: i64, shift: i64, shape: SinkShape) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    let scan = described_scan(&mut b, T1, 2);
+    let filter = b.filter_gt(scan, threshold);
+    let project = b.project(
+        filter,
+        vec![
+            input_ref(0),
+            call(ExprType::Add, vec![input_ref(1), constant(shift)]),
+        ],
+    );
+    let sink = sink_node(&mut b, project, shape);
+    b.fragment(0, sink);
+    b.build()
+}
+
+fn sink_diff(old: &PbStreamFragmentGraph, new: &PbStreamFragmentGraph) -> AlterPlanDiff {
+    diff(old, &sink_table(), new, &sink_table())
+}
+
+/// A sink without any state: both versions of its input are computed again from the upstream
+/// table, the staging fragment stores nothing, and the sink is rebuilt over its log store.
+#[test]
+fn test_switch_stateless_sink_recomputes_the_upstream_table() {
+    let old = stateless_sink(10, 1, SinkShape::default());
+    let new = stateless_sink(20, 2, SinkShape::default());
+    let plan = plan_switch_with(&old, &new, &new, sink_table()).unwrap();
+
+    let [cut] = plan.cuts.as_slice() else {
+        panic!("one high cut expected: {:?}", plan.cuts);
+    };
+    assert!(cut.recomputes_upstream_table());
+    assert_eq!(cut.stored_copy_table_id, T1);
+    let rebuilt = cut.rebuilt_consumer.as_ref().unwrap();
+    assert_eq!(shape(&rebuilt.node), vec!["Sink", "Merge"]);
+
+    let Some(NodeBody::Reconcile(reconcile)) = cut.reconcile_node.node_body.as_ref() else {
+        panic!("not a reconcile node");
+    };
+    assert!(reconcile.merge_at_first_barrier);
+    assert!(reconcile.old_copy.is_none() && reconcile.new_copy.is_none());
+    let recompute = reconcile.recompute.as_ref().unwrap();
+    assert_eq!(recompute.column_ids, vec![0, 1]);
+    assert_eq!(recompute.old_chain.as_ref().unwrap().steps.len(), 2);
+    assert_ne!(recompute.old_chain, recompute.new_chain);
+    // The live input comes straight from the producer, without the filter of the staging table.
+    assert_eq!(shape(&cut.reconcile_node), vec!["Reconcile", "Merge"]);
+
+    // The log store of the sink stays, the staging table goes.
+    assert!(plan.dropped_state_table_ids.contains(&STAGING_TABLE_ID));
+    for table in &rebuilt.state_table_ids {
+        assert!(!plan.dropped_state_table_ids.contains(table));
+    }
+}
+
+/// The staging table of a sink without state must stay empty: its fragment filters every row.
+#[test]
+fn test_shadow_of_stateless_sink_stores_nothing() {
+    let old = stateless_sink(10, 1, SinkShape::default());
+    let new = stateless_sink(20, 1, SinkShape::default());
+    let job_table = sink_table();
+    let shadow = sink_diff(&old, &new)
+        .build_shadow(new, &shadow_options(&job_table))
+        .unwrap();
+    let staging = shadow
+        .graph
+        .fragments
+        .values()
+        .filter_map(|f| f.node.as_ref())
+        .find(|n| matches!(n.node_body, Some(NodeBody::Materialize(_))))
+        .unwrap();
+    let Some(NodeBody::Filter(filter)) = staging.input[0].node_body.as_ref() else {
+        panic!("the staging table stores the stream of the sink");
+    };
+    let Some(RexNode::Constant(value)) = &filter.search_condition.as_ref().unwrap().rex_node else {
+        panic!("not a constant condition");
+    };
+    let value = Datum::from_protobuf(value, &DataType::Boolean).unwrap();
+    assert_eq!(value, Some(ScalarImpl::Bool(false)));
+}
+
+/// A sink above a join absorbs the diff with the stored side of the join.
+#[test]
+fn test_switch_stateful_sink_cuts_below_its_join() {
+    fn plan(threshold: i64) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let left = b.exchange(1, 0, DispatcherType::Hash, 2);
+        let right = b.exchange(2, 0, DispatcherType::Hash, 2);
+        let join = b.hash_join(left, right);
+        let sink = sink_node(&mut b, join, SinkShape::default());
+        b.fragment(0, sink);
+        let t1 = b.scan(T1, 2);
+        b.fragment(1, t1);
+        let t2 = b.scan(T2, 2);
+        let filter = b.filter_gt(t2, threshold);
+        b.fragment(2, filter);
+        b.build()
+    }
+    let (old, new) = (plan(10), plan(20));
+    let plan = plan_switch_with(&old, &new, &new, sink_table()).unwrap();
+    assert_eq!(plan.replaced_fragments, vec![102]);
+    let [cut] = plan.cuts.as_slice() else {
+        panic!("one high cut expected");
+    };
+    assert_eq!(cut.consumer_fragment, 100);
+    assert!(!cut.recomputes_upstream_table());
+    assert!(cut.rebuilt_consumer.is_none());
+}
+
+/// The cases where the two versions of the input of a sink cannot be computed again, each with
+/// its reason.
+#[test]
+fn test_refuse_sink_input_that_cannot_be_recomputed() {
+    /// The scan of `table_id` through `edit`, a projection of `exprs`, and the sink.
+    fn plan(
+        table_id: u32,
+        exprs: Vec<PbExprNode>,
+        edit: impl FnOnce(&mut StreamNode),
+    ) -> PbStreamFragmentGraph {
+        let mut b = Builder::default();
+        let mut scan = described_scan(&mut b, table_id, 3);
+        edit(&mut scan);
+        let project = b.project(scan, exprs);
+        let sink = sink_node(&mut b, project, SinkShape::default());
+        b.fragment(0, sink);
+        b.build()
+    }
+    fn shifted(v: i64) -> PbExprNode {
+        call(ExprType::Add, vec![input_ref(1), constant(v)])
+    }
+    fn scan_body(scan: &mut StreamNode) -> &mut StreamScanNode {
+        match scan.node_body.as_mut() {
+            Some(NodeBody::StreamScan(scan)) => scan,
+            _ => unreachable!(),
+        }
+    }
+    let refused = |old: PbStreamFragmentGraph, new: PbStreamFragmentGraph, reason: &str| {
+        let d = sink_diff(&old, &new);
+        assert!(!d.is_supported(), "expected a refusal: {reason}");
+        let refusals = format!("{:?}", d.refusals());
+        assert!(refusals.contains(reason), "{reason} not in {refusals}");
+    };
+    let keep = |_: &mut StreamNode| {};
+
+    // The reference is accepted.
+    let d = sink_diff(
+        &plan(T1, vec![input_ref(0), shifted(1)], keep),
+        &plan(T1, vec![input_ref(0), shifted(2)], keep),
+    );
+    assert!(d.is_supported(), "{:?}", d.refusals());
+
+    refused(
+        plan(T1, vec![input_ref(0), shifted(1)], keep),
+        plan(T2, vec![input_ref(0), shifted(1)], keep),
+        "instead of table",
+    );
+    // The key of the rows changes.
+    refused(
+        plan(T1, vec![input_ref(0), shifted(1)], keep),
+        plan(T1, vec![input_ref(2), shifted(1)], keep),
+        "stream key",
+    );
+    refused(
+        plan(T1, vec![input_ref(0), shifted(1)], keep),
+        plan(T1, vec![shifted(0), shifted(1)], keep),
+        "stream key",
+    );
+    let upstream_only =
+        |s: &mut StreamNode| scan_body(s).stream_scan_type = StreamScanType::UpstreamOnly as i32;
+    refused(
+        plan(T1, vec![input_ref(0), shifted(1)], upstream_only),
+        plan(T1, vec![input_ref(0), shifted(2)], upstream_only),
+        "committed snapshot",
+    );
+    let ttl =
+        |s: &mut StreamNode| scan_body(s).table_desc.as_mut().unwrap().retention_seconds = Some(60);
+    refused(
+        plan(T1, vec![input_ref(0), shifted(1)], ttl),
+        plan(T1, vec![input_ref(0), shifted(2)], ttl),
+        "forgets rows",
+    );
+}
+
+/// The reasons that depend on the sink in place only, whatever the new definition.
+#[test]
+#[expect(deprecated)]
+fn test_direct_sink_refusal() {
+    use risingwave_pb::catalog::PbSinkType;
+
+    let deployed = |graph: &PbStreamFragmentGraph| simulate_deployment(graph, None, 100, 1000);
+    let refusal = |shape: SinkShape| direct_sink_refusal(&deployed(&stateless_sink(10, 1, shape)));
+
+    assert_eq!(refusal(SinkShape::default()), None);
+    assert_eq!(
+        refusal(SinkShape {
+            sink_type: PbSinkType::Retract,
+            ..Default::default()
+        }),
+        None
+    );
+    for shape in [
+        SinkShape {
+            sink_type: PbSinkType::AppendOnly,
+            ..Default::default()
+        },
+        SinkShape {
+            sink_type: PbSinkType::ForceAppendOnly,
+            ..Default::default()
+        },
+        SinkShape {
+            ignore_delete: true,
+            ..Default::default()
+        },
+    ] {
+        let reason = refusal(shape).unwrap();
+        assert!(reason.contains("could not be corrected"), "{reason}");
+    }
+
+    // `snapshot = false`, seen in the plan even when the options are not known.
+    let mut graph = stateless_sink(10, 1, SinkShape::default());
+    for fragment in graph.fragments.values_mut() {
+        crate::util::stream_graph_visitor::visit_stream_node_mut(
+            fragment.node.as_mut().unwrap(),
+            |body| {
+                if let NodeBody::StreamScan(scan) = body {
+                    scan.stream_scan_type = StreamScanType::UpstreamOnly as i32;
+                }
+            },
+        );
+    }
+    let reason = direct_sink_refusal(&deployed(&graph)).unwrap();
+    assert!(reason.contains("snapshot = false"), "{reason}");
+
+    // A job without a sink operator.
+    let reason = direct_sink_refusal(&deployed(&join_over_filter(10))).unwrap();
+    assert!(reason.contains("no sink operator"), "{reason}");
+}
+
+/// The actors of a sink that commits through a coordinator are not replaced; those of a sink
+/// that is not decoupled neither.
+#[test]
+fn test_refuse_rebuilding_some_sinks() {
+    use risingwave_pb::stream_plan::SinkLogStoreType;
+
+    let switch = |connector: &'static str, log_store_type: SinkLogStoreType| {
+        let shape = || SinkShape {
+            connector,
+            log_store_type,
+            ..Default::default()
+        };
+        let (old, new) = (
+            stateless_sink(10, 1, shape()),
+            stateless_sink(20, 1, shape()),
+        );
+        plan_switch_with(&old, &new, &new, sink_table())
+    };
+    switch("jdbc", SinkLogStoreType::KvLogStore).unwrap();
+    switch("blackhole", SinkLogStoreType::InMemoryLogStore).unwrap();
+    let err = switch("iceberg", SinkLogStoreType::KvLogStore).unwrap_err();
+    assert!(err.0.contains("coordinator"), "{err}");
+    let err = switch("jdbc", SinkLogStoreType::InMemoryLogStore).unwrap_err();
+    assert!(err.0.contains("SET sink_decouple = true"), "{err}");
 }

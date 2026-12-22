@@ -170,6 +170,11 @@ impl AlterPlanDiff {
                     StoredCopy::ProducerState { old_table_id, role } => {
                         format!("producer state table {old_table_id} ({role})")
                     }
+                    StoredCopy::Recomputed { upstream_table_id } => format!(
+                        "the old expressions, both versions computed from a scan of the whole \
+                         upstream table {upstream_table_id} during the switch-over, while the \
+                         barriers of the database wait"
+                    ),
                 };
                 lines.push(format!(
                     "  {} input {} from {}: diff against {copy}",

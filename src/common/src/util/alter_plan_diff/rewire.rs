@@ -464,6 +464,7 @@ pub fn plan_rewire(
             new_copy: Some(reconcile_side(new_view, &upstream_ids, upstream_ids.len())?),
             merge_at_first_barrier: true,
             widen_old_copy: !widened.is_empty(),
+            recompute: None,
         }))),
         input: vec![merge],
     };

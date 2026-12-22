@@ -623,7 +623,8 @@ message AlterInPlaceReplacement {
   optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
-// Fork (alter a view in place): one materialized view of an `AlterViewInPlaceRequest`.
+// Fork (alter a view in place): one materialized view, or one sink, of an
+// `AlterViewInPlaceRequest`.
 message AlterInPlaceJob {
   // The new catalog of the materialized view, planned with the new definition of the view.
   catalog.Table table = 1;
@@ -638,6 +639,10 @@ message AlterInPlaceJob {
   // recorded with its definition in place. Checked before the switch-over. Absent from older
   // frontends: not checked.
   optional BoundCatalogSnapshot bound_catalog = 1001;
+  // The job is a sink that reads an altered view directly. `table` then only carries what is
+  // common to every job (identifier, name, schema, database, owner): a sink has no table, and its
+  // catalog does not change, except for its dependencies.
+  bool is_sink = 1002;
 }
 
 // Fork (alter a view in place): one more simple view of an `AlterViewInPlaceRequest`.

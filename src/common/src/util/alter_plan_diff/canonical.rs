@@ -67,6 +67,11 @@ pub(super) fn canonicalize(node: &StreamNode, embed_inputs: bool) -> CanonicalOp
     // Collect and clear the tables. The table of a `Materialize` node is only filled in the
     // fragments in place and in the new graph after the job table is injected.
     let mut tables = Vec::new();
+    if let Some(NodeBody::Sink(sink)) = node.node_body.as_mut() {
+        // The log store holds what is still to deliver, not a copy of the stream, and whether
+        // there is one is a setting of the sink in place, which an alteration keeps.
+        sink.table = None;
+    }
     // A temporal filter forgets the left rows below the watermark of its bound: its left table
     // is not a complete copy of its left input, although its catalog has no cleaning column.
     let temporal_filter = is_temporal_filter(&node);
@@ -165,6 +170,24 @@ fn normalize_body(node: &mut StreamNode) {
         }
         Some(NodeBody::SourceBackfill(s)) => {
             s.rate_limit = None;
+        }
+        Some(NodeBody::Sink(s)) => {
+            // Altering a view that a sink reads never changes the sink: its node in place is kept.
+            // Only what is derived from its input decides whether it can stay on the new plan
+            // (columns, keys, kind of changes). The settings may differ from what the definition
+            // gives today (session variables at its creation, `ALTER SINK`).
+            s.rate_limit = None;
+            s.log_store_type = Default::default();
+            if let Some(desc) = s.sink_desc.as_mut() {
+                desc.id = Default::default();
+                desc.name.clear();
+                desc.definition.clear();
+                desc.db_name.clear();
+                desc.sink_from_name.clear();
+                desc.properties.clear();
+                desc.secret_refs.clear();
+                desc.format_desc = None;
+            }
         }
         _ => {}
     }
