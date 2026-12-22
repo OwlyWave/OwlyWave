@@ -276,6 +276,19 @@ async fn plan_set(
     let several = set.views.len() + set.materialized_views.len() > 1;
     let refuse = |detail: String| refuse_set(set, detail);
 
+    // What each object reads, by its definition in place and, for the views planned so far, by its
+    // new definition.
+    let mut references: HashMap<ObjectId, HashSet<ObjectId>> = HashMap::new();
+    {
+        let reader = session.env().catalog_reader().read_guard();
+        for dependency in reader.iter_object_dependencies() {
+            references
+                .entry(dependency.object_id)
+                .or_default()
+                .insert(dependency.referenced_object_id);
+        }
+    }
+
     // The simple views, each one planned with the new definitions of the previous ones.
     let mut planned_views: Vec<PlannedView> = vec![];
     let mut overrides = HashMap::new();
@@ -300,6 +313,22 @@ async fn plan_set(
             created_at_epoch: None,
             created_at_cluster_version: None,
         };
+        // A cycle, through the definitions in place or the new ones: a new definition may not read
+        // an object that reads it in place either, even if this one no longer does in the end.
+        // Checked before the next view is planned: binding a cycle would never end.
+        let oid = view.id.as_object_id();
+        references.entry(oid).or_default().extend(&dependencies);
+        if reads(&references, oid, oid) {
+            return Err(refuse(if several {
+                format!(
+                    "the new query of the view \"{}\" reads the view, or an object that reads \
+                     the view",
+                    view.name
+                )
+            } else {
+                "the new query reads the view, or an object that reads the view".to_owned()
+            }));
+        }
         overrides.insert(view.id, ViewCatalog::from(&new_view));
         planned_views.push(PlannedView {
             view: new_view,
@@ -308,18 +337,8 @@ async fn plan_set(
         });
     }
 
-    let mut references: HashMap<ObjectId, HashSet<ObjectId>> = HashMap::new();
-    {
-        let reader = session.env().catalog_reader().read_guard();
-        for dependency in reader.iter_object_dependencies() {
-            references
-                .entry(dependency.object_id)
-                .or_default()
-                .insert(dependency.referenced_object_id);
-        }
-    }
-    // The materialized views to replan, with their schema, and their new query if it changes.
-    let mut materialized_views: Vec<(Arc<TableCatalog>, ObjectName, Option<Box<Query>>)> = set
+    // The materialized views to replan.
+    let mut materialized_views: Vec<ToReplan> = set
         .materialized_views
         .iter()
         .map(|m| (m.mv.clone(), m.name.clone(), Some(m.query.clone())))
@@ -337,28 +356,6 @@ async fn plan_set(
         .map_err(&refuse)?;
         if has_readers {
             check_same_columns(view, &planned.view).map_err(&refuse)?;
-        }
-    }
-    // A cycle, through the definitions in place or the new ones: a new definition may not read
-    // an object that reads it in place either, even if this one no longer does in the end.
-    for planned in &planned_views {
-        references
-            .entry(planned.view.id.as_object_id())
-            .or_default()
-            .extend(&planned.dependencies);
-    }
-    for planned in &planned_views {
-        let oid = planned.view.id.as_object_id();
-        if reads(&references, oid, oid) {
-            return Err(refuse(if several {
-                format!(
-                    "the new query of the view \"{}\" reads the view, or an object that reads \
-                     the view",
-                    planned.view.name
-                )
-            } else {
-                "the new query reads the view, or an object that reads the view".to_owned()
-            }));
         }
     }
 
@@ -795,6 +792,10 @@ fn reads(references: &HashMap<ObjectId, HashSet<ObjectId>>, from: ObjectId, to: 
     false
 }
 
+/// A materialized view to replan, its name qualified by its schema, and its new query if it
+/// changes.
+type ToReplan = (Arc<TableCatalog>, ObjectName, Option<Box<Query>>);
+
 /// Adds to `materialized_views` and `sinks` those that read `view` and are not there yet. One
 /// that reads it through other simple views depends on it directly: binding a view records every
 /// view it goes through. Returns whether something reads the view, or why it cannot be altered
@@ -803,7 +804,7 @@ fn collect_readers(
     session: &SessionImpl,
     view: &ViewCatalog,
     references: &HashMap<ObjectId, HashSet<ObjectId>>,
-    materialized_views: &mut Vec<(Arc<TableCatalog>, ObjectName, Option<Box<Query>>)>,
+    materialized_views: &mut Vec<ToReplan>,
     sinks: &mut Vec<(Arc<SinkCatalog>, ObjectName)>,
 ) -> Result<std::result::Result<bool, String>> {
     let view_oid = view.id.as_object_id();
@@ -904,4 +905,56 @@ async fn drop_shadows(
         }
     }
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_sqlparser::parser::Parser;
+
+    use super::*;
+    use crate::test_utils::LocalFrontend;
+
+    /// Two views altered so that they read each other are refused, instead of being bound
+    /// forever.
+    #[tokio::test]
+    async fn test_refuse_cycle_between_altered_views() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        for sql in [
+            "CREATE TABLE t (k INT, a INT)",
+            "CREATE VIEW v AS SELECT k, a FROM t",
+            "CREATE VIEW w AS SELECT k, a FROM v",
+        ] {
+            frontend.run_sql(sql).await.unwrap();
+        }
+        let session = frontend.session_ref();
+        let sql = "ALTER VIEW v AS SELECT k, a FROM w";
+        let statement = Parser::parse_exactly_one(sql).unwrap();
+        let handler_args = HandlerArgs::new(session.clone(), &statement, Arc::from(sql)).unwrap();
+        let alteration = |name: &str, sql: &str| {
+            let Statement::Query(query) = Parser::parse_exactly_one(sql).unwrap() else {
+                unreachable!()
+            };
+            ViewAlteration {
+                view: fetch_view_for_alter(
+                    &session,
+                    &ObjectName(vec![Ident::from_real_value(name)]),
+                )
+                .unwrap(),
+                columns: vec![],
+                query,
+            }
+        };
+        let set = AlterationSet {
+            views: vec![
+                alteration("v", "SELECT k, a FROM w"),
+                alteration("w", "SELECT k, a + 1 AS a FROM v"),
+            ],
+            materialized_views: vec![],
+        };
+        let error = alter_set_in_place(handler_args, set, StatementType::ALTER_VIEW)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("altering these views in place"), "{error}");
+    }
 }

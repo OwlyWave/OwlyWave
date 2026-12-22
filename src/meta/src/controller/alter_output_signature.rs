@@ -1109,7 +1109,8 @@ impl CatalogController {
         let Some(intent) = load_intent(&txn, view_id).await? else {
             return Ok(None);
         };
-        let staged = stage_replacement(
+        let staged =
+            stage_replacement(
             &txn,
             &intent.replacements,
             &HashMap::new(),

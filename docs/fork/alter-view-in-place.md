@@ -3991,6 +3991,70 @@ Job : « Crash tests of in-place alterations (madsim) » de
   jobs de 17 à 20 min (cache restauré, 100 % de succès, compilation en 3 min ; tests de 10 à
   13,5 min par graine).
 
+##### Chaînes de MV à basculer (2026-12-22)
+
+Branche de travail `work/alter-view-in-place-chains`. La démonstration est en 11.3 ; ce qui suit
+est la réalisation.
+
+- **Ce qui est pris en charge.** Un `ALTER VIEW` dont les MV lectrices se lisent entre elles,
+  directement ou à travers des MV non modifiées (qui absorbent la somme des différentiels sans
+  redémarrer), en losange compris ; et, par l'API, un ensemble quelconque de vues simples et de
+  MV modifiées à la fois.
+- **API pour les transactions DDL.** Au frontend,
+  `alter_set_in_place(handler_args, AlterationSet { views, materialized_views }, …)`
+  ([alter_view_in_place.rs](../../src/frontend/src/handler/alter_view_in_place.rs)) : planifie
+  chaque vue avec les nouvelles définitions des précédentes, ajoute les MV lectrices, replanifie
+  toutes les MV, fait l'essai à blanc de l'ensemble, construit les ombres et bascule. `ALTER VIEW`
+  l'appelle avec une seule vue. Au meta, `DdlController::alter_set_in_place(AlterInPlaceSet)`,
+  derrière `AlterViewInPlaceRequest` (champs `more_views`, `dry_run`).
+- **Essai à blanc de l'ensemble.** Il remplace les essais par MV : il voit l'ordre des modifications
+  et les fragments partagés. Un nouveau fragment de `mv_c` qui recevra le différentiel d'une
+  autre MV est contrôlé avec les mêmes règles qu'un fragment en aval (opérateur qui garde l'époque
+  en mémoire, filtre temporel…), dans le plan de l'ombre.
+- **Installation.** Les arêtes de toutes les bascules sont calculées en une fois
+  (`pre_apply_alter_in_place_plans`), entre acteurs finaux : un fragment reconstruit par une bascule
+  peut avoir pour amont ou pour aval un fragment reconstruit par une autre. Seul un amont que
+  l'autre bascule arrête ou adopte est refusé.
+- **Catalogue et reprise.** Une seule transaction et une seule notification pour toutes les MV et
+  vues. Chaque intention nomme les ombres de l'instruction ; la reprise les tranche ensemble
+  (section 6.5). Si leurs tables se contredisaient, elle ne ferait jamais avancer l'une et reculer
+  l'autre : elle s'arrête comme pour un état sans issue.
+- **Correction faite au passage.** Les nouvelles dépendances d'une MV basculée n'étaient pas
+  notifiées aux frontends.
+
+Refusé :
+
+- une MV de l'ensemble dont la **sortie** change (nouvelle clé de flux comprise : ajouter une
+  jointure à la vue suffit). Elle devrait être remplacée (section 8). Options :
+
+  | Option | Contenu | Pour | Contre |
+  |---|---|---|---|
+  | A. Étendre le remplacement (conseillée) | Les MV modifiées en aval d'une MV remplacée sont **reconstruites** avec leur nouvelle définition, par le chemin de remplacement existant. | Un seul mécanisme de plus à prouver ; reprise existante. | Reconstruction entière et nouveaux identifiants pour ces MV. Une seule racine aujourd'hui : à étendre à plusieurs. |
+  | B. Bascule et rebranchement dans la même paire de barrières | `mv_c` garde son identifiant : rebranchée sur la nouvelle MV et basculée à la fois. | Le moins de recalcul. | Deux sortes d'intentions à trancher ensemble, deux jeux d'arêtes à composer ; le plus risqué. |
+  | C. Garder le refus | `ALTER` successifs. | Rien à faire. | États intermédiaires visibles. |
+
+- une nouvelle définition qui lit un objet qui la lit déjà, même si l'ensemble n'a plus de cycle à la
+  fin (sens d'une dépendance inversé) : l'ordre des bascules n'existerait pas ;
+- des MV de bases différentes, un sink qui lit directement une vue modifiée, un changement de
+  colonnes d'une vue lue, et les refus habituels de chaque MV.
+
+**Tests.** [chains.slt](../../e2e_test/streaming/alter_in_place/chains.slt) : huit MV autour d'une vue
+(chaîne directe, à travers une MV non modifiée, losange, union), un sink vers une table et une
+souscription en bout de chaîne. La souscription voit **un seul** changement, de l'ancienne ligne à la
+nouvelle. Sept modifications successives, deux refus sans effet, écritures continues pendant deux
+bascules ; après chacune, contenus égaux, multiplicités comprises, à la même chaîne recréée, avant et
+après insertions, mises à jour et suppressions. Unitaires : arêtes d'une chaîne reconstruite, bascules
+compatibles, ordre de l'ensemble (cycle, inversion), décision commune et groupement par instruction.
+Simulation des pannes : dix tests `test_alter_view_in_place_chain_*` (meta ou nœud de calcul tué à cinq
+étapes). Les MV citées dans l'ensemble et plusieurs vues à la fois n'ont pas encore de syntaxe : elles
+ont été vérifiées à la main par un crochet temporaire non committé (contenus égaux, panne avant le
+commit du catalogue et entre les barrières) ; leur test permanent vient avec la couche SQL.
+
+**Résultats locaux (2026-12-22, build debug, un nœud).** 20 tests du meta (`alter_`, arêtes et
+compatibilité des bascules), 11 tests du frontend (dont le refus de deux vues qui se lisent l'une
+l'autre, qui faisait déborder la pile du frontend avant correction) ; `chains.slt` 437 s, `views.slt`
+113 s, `views_more.slt` 138 s, verts.
+
 ##### Sinks qui lisent une vue simple : analyse (2026-12-18)
 
 Branche de travail `work/alter-view-in-place-view-sinks`. Objectif : lever le refus d'un sink qui
