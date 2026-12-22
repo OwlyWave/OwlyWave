@@ -4061,7 +4061,43 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
 
 **Tests.**
 
-@@TESTS@@
+- Unitaires : `cargo test -p risingwave_frontend --lib alter_` (35), et dans le meta
+  `test_view_columns_of_alterations`, `test_same_view_columns` et l'aller-retour de l'intention.
+- Planificateur, `alter_in_place.yaml` : trois cas (vues `SELECT *` imbriquées avec lecteurs
+  rebranché, reconstruits et intouché ; `* EXCEPT` d'une colonne supprimée ; liste de noms).
+- `ownership.slt` : trois utilisateurs ; refus qui nomme les MV, à l'identique dans `EXPLAIN ALTER` ;
+  colonne ajoutée acceptée quand les lecteurs sont rebranchés ; propriétaire du schéma et
+  superutilisateur ; propriétaires conservés.
+- `star_views.slt` : `*`, `v.*`, `* EXCEPT`, vues imbriquées, MV `SELECT *` directe et à travers une
+  vue ; colonne ajoutée, supprimée, de type changé ; chaque objet comparé (colonnes, types, contenu)
+  à une chaîne recréée, avant et après des écritures et après une reprise ; retour en arrière entre
+  les barrières ; avancée après un crash avant le commit du catalogue ; `ALTER VIEW` avec colonnes
+  ajoutées, renommées, supprimées.
+- `search_path.slt` : deux schémas avec des tables de mêmes noms ; refus sans rien construire
+  (acteurs inchangés), acceptation avec le bon chemin, requête de la vue libre de lire ailleurs.
+- `views.slt` adapté : ajouter une colonne à une vue lue est désormais accepté.
+- Simulation des pannes : sept tests de plus (cinq de remplacement, deux d'`ALTER VIEW`), qui
+  comparent les colonnes stockées des vues à l'issue de la panne. Minimum attendu porté à 66.
+- **Résultats locaux (2026-12-22, build debug, un nœud).** 206 tests du planificateur verts.
+  `search_path.slt` 22 s, `star_views.slt` 201 s, `ownership.slt` 40 s, `replacement_rewire.slt`
+  78 s, `replacement_downstream.slt` 85 s, `switch.slt` 118 s, `output_signature.slt` 54 s,
+  `views.slt` 112 s, `views_more.slt` 130 s, tous verts. Simulation des pannes, graine 1 : 66 sur 66.
+  Arrêt et redémarrage complets d'un cluster : colonnes, définitions et contenu des vues inchangés
+  (`DESCRIBE`, `information_schema`, `SHOW CREATE VIEW`).
+
+**Défauts trouvés par ces tests.**
+
+- **Dépendances non notifiées** (antérieur). Une bascule, ou une modification de la seule définition,
+  enregistrait les nouvelles dépendances de la MV sans les envoyer aux frontends, qui gardaient les
+  anciennes jusqu'à leur redémarrage. Le contrôle du chemin de recherche refusait alors à tort une
+  deuxième modification. Elles sont maintenant dans la notification.
+- **Comparaison de colonnes** (de ce travail). L'égalité de `Field` ignore les noms : une colonne
+  renommée passait pour inchangée. Noms et types sont comparés explicitement.
+
+**Hors de ce travail.** `ALTER TABLE … ADD COLUMN` sur une table lue par une vue `SELECT *` rend la
+vue illisible (« The SQL's schema is different from catalog's schema »), avec ou sans
+`alter_in_place` : comportement d'upstream, reproduit, non modifié. Une MV déjà créée sur la vue
+continue.
 
 ### 14.4 Lot 0 : ce qui est en place
 
