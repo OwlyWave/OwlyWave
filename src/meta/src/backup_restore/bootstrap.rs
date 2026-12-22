@@ -162,14 +162,15 @@ pub struct BootstrapRestoreOpts {
     )]
     pub validate_integrity: bool,
 
-    /// Refuse to restore from a backup that the parent does not protect against deletion
-    /// (`risectl meta protect-meta-snapshot` on the parent).
+    /// Restore even if the parent does not protect the backup against deletion, with a warning.
+    /// By default the bootstrap refuses such a backup: protect it on the parent first (`risectl
+    /// meta protect-meta-snapshot`).
     #[clap(
-        id = "bootstrap_restore_require_protection",
-        long = "bootstrap-restore-require-protection",
-        env = "RW_BOOTSTRAP_RESTORE_REQUIRE_PROTECTION"
+        id = "bootstrap_restore_allow_unprotected",
+        long = "bootstrap-restore-allow-unprotected",
+        env = "RW_BOOTSTRAP_RESTORE_ALLOW_UNPROTECTED"
     )]
-    pub require_protection: bool,
+    pub allow_unprotected: bool,
 
     /// Exit with code 0 once the meta store is restored (or found already restored), without
     /// starting. Lets a container of the parent's version restore the backup before the
@@ -246,7 +247,7 @@ impl BootstrapRestoreOpts {
             clone_base_storage_directory: self.clone_base_storage_directory.clone(),
             clone_base_object_id_floor: self.object_id_floor,
             clone_base_scan_object_ids: false,
-            clone_base_require_protection: self.require_protection,
+            clone_base_allow_unprotected: self.allow_unprotected,
             clone_overrides: self.clone_overrides.clone(),
         })
     }
@@ -526,10 +527,10 @@ mod tests {
     use crate::MetaStoreBackend;
     use crate::backup_restore::meta_snapshot_builder::MetaSnapshotV2Builder;
     use crate::backup_restore::restore::tests::parent_metadata;
-    use crate::backup_restore::restore_impl::WritePlan;
     use crate::backup_restore::restore_impl::v2::{
         complete_restore, set_system_param, write_in_one_transaction,
     };
+    use crate::backup_restore::restore_impl::{CloneBaseGuard, WritePlan};
     use crate::controller::system_param::system_params_from_db;
 
     /// A Postgres server for the tests, as a URL without database, e.g.
@@ -657,7 +658,14 @@ mod tests {
         metadata
     }
 
+    /// The backup storage of the parent, its backup protected for the clone.
     async fn backup_store(metadata: MetadataV2) -> MetaSnapshotStorageRef {
+        let store = unprotected_backup_store(metadata).await;
+        assert!(store.protect(1, "clone-a").await.unwrap());
+        store
+    }
+
+    async fn unprotected_backup_store(metadata: MetadataV2) -> MetaSnapshotStorageRef {
         let store = unused().await;
         store
             .create(
@@ -901,20 +909,15 @@ mod tests {
         assert!(!failure.retryable);
         assert!(failure.reason.contains("not found"), "{}", failure.reason);
 
-        // A backup that the parent does not protect, with the protection required.
-        let opts = BootstrapRestoreOpts {
-            require_protection: true,
-            ..requested()
-        };
-        let failure = run_bootstrap_with(
-            &meta_store,
-            &opts,
-            &node_params(),
-            Some(backup_store(snapshot(&parent).await).await),
-        )
-        .await
-        .unwrap_err();
-        assert!(!failure.retryable);
+        // A backup that the parent does not protect.
+        let migration_users = count::<user::Entity>(&meta_store).await;
+        let unprotected = unprotected_backup_store(snapshot(&parent).await).await;
+        let failure =
+            run_bootstrap_with(&meta_store, &requested(), &node_params(), Some(unprotected))
+                .await
+                .unwrap_err();
+        assert_eq!(failure.exit_code(), EXIT_DEFINITIVE);
+        assert_eq!(count::<user::Entity>(&meta_store).await, migration_users);
         assert_eq!(failure.meta_store, MetaStoreState::Empty);
         assert!(
             failure.reason.contains("is not protected"),
@@ -997,6 +1000,101 @@ mod tests {
         );
     }
 
+    /// The protection of the backup: refused by default, restored once protected or with the
+    /// opt-out, rolled back when the protection is released or the backup deleted during the
+    /// restore.
+    async fn check_backup_protection(backend: Backend) {
+        let Some(meta_store) = fresh_meta_store(backend).await else {
+            return;
+        };
+        let parent = parent_meta_store(backend).await;
+        let store = unprotected_backup_store(snapshot(&parent).await).await;
+        let bootstrap = async |opts: BootstrapRestoreOpts| {
+            run_bootstrap_with(&meta_store, &opts, &node_params(), Some(store.clone())).await
+        };
+        let failure = bootstrap(requested()).await.unwrap_err();
+        assert_eq!(failure.exit_code(), EXIT_DEFINITIVE);
+        assert_eq!(failure.meta_store, MetaStoreState::Empty);
+        assert!(
+            failure
+                .reason
+                .contains("risectl meta protect-meta-snapshot --snapshot-id 1 --holder"),
+            "{}",
+            failure.reason
+        );
+
+        // The guard runs again in the transaction, after everything is written: a protection
+        // released, then a backup deleted since the first check roll the restore back.
+        let metadata = snapshot(&parent).await;
+        let guard = CloneBaseGuard {
+            backup_store: store.clone(),
+            snapshot_id: 1,
+            allow_unprotected: false,
+        };
+        let plan = WritePlan {
+            wipe: true,
+            storage: None,
+            clone_base: None,
+            overrides: None,
+            backup_id: 1,
+            base_guard: Some(&guard),
+        };
+        store.protect(1, "clone-a").await.unwrap();
+        guard.check().await.unwrap();
+        store.release(1, Some("clone-a")).await.unwrap();
+        let err = write_in_one_transaction(&metadata, &plan, &meta_store.conn)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is not protected"), "{err}");
+        assert!(is_empty(&meta_store).await.unwrap());
+        assert_eq!(count::<cluster::Entity>(&meta_store).await, 1);
+
+        let deleted = unprotected_backup_store(snapshot(&parent).await).await;
+        let guard = CloneBaseGuard {
+            backup_store: deleted.clone(),
+            snapshot_id: 1,
+            allow_unprotected: true,
+        };
+        guard.check().await.unwrap();
+        deleted.delete(&[1]).await.unwrap();
+        let plan = WritePlan {
+            base_guard: Some(&guard),
+            ..plan
+        };
+        let err = write_in_one_transaction(&metadata, &plan, &meta_store.conn)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(is_empty(&meta_store).await.unwrap());
+
+        // Protected on the parent: the same meta store is restored.
+        store.protect(1, "clone-a").await.unwrap();
+        assert!(matches!(
+            bootstrap(requested()).await,
+            Ok(BootstrapOutcome::Restored(_))
+        ));
+        // Once restored, a restart does not look at the backup: it may be released (detached
+        // clone).
+        store.release(1, None).await.unwrap();
+        assert!(matches!(
+            bootstrap(requested()).await,
+            Ok(BootstrapOutcome::AlreadyRestored(_))
+        ));
+
+        // The opt-out.
+        let Some(other) = fresh_meta_store(backend).await else {
+            return;
+        };
+        let opts = BootstrapRestoreOpts {
+            allow_unprotected: true,
+            ..requested()
+        };
+        assert!(matches!(
+            run_bootstrap_with(&other, &opts, &node_params(), Some(store.clone())).await,
+            Ok(BootstrapOutcome::Restored(_))
+        ));
+    }
+
     /// The two steps of the restore: one transaction, then on MySQL only the auto increment
     /// counters and the final state. A crash between the two leaves a meta store on which no
     /// meta node starts (`half_written`); the second step makes it complete.
@@ -1012,6 +1110,7 @@ mod tests {
             clone_base: None,
             overrides: None,
             backup_id: 1,
+            base_guard: None,
         };
         let status = write_in_one_transaction(&metadata, &plan, &meta_store.conn)
             .await
@@ -1101,6 +1200,7 @@ mod tests {
         check_bootstrap_restore => bootstrap_restore,
         check_failed_restore_leaves_the_meta_store_empty => failed_restore_leaves_the_meta_store_empty,
         check_bootstrap_refusals => bootstrap_refusals,
+        check_backup_protection => backup_protection,
         check_restore_steps => restore_steps,
     }
 }

@@ -6,6 +6,8 @@
 # - a parent cluster (`risingwave standalone`, meta store in database `parent`) creates a table, an
 #   MV and a sink, takes a meta backup (`BACKUP`) and stops;
 # - bootstrap of the clone's meta node (`--bootstrap-restore-*`) into database `clone`:
+#   - refused while the parent does not protect the backup (exit code 78, `empty`), after which
+#     the parent protects it;
 #   - refused on the filled meta store of the parent (exit code 78, `filled`), which is untouched;
 #   - overrides naming a missing source: the restore rolls back, exit code 78, `empty`, and the
 #     meta store keeps only the rows of its schema migrations;
@@ -255,15 +257,29 @@ run_backend() {
   backup_id=$(rw "BACKUP" | tail -1 | tr -d ' ')
   [ -n "$backup_id" ] || fail "no backup id"
   log "$BACKEND: parent backup $backup_id, m = $expected"
-  stop_pids "$parent"
 
   local boot=(--bootstrap-restore-backup-id "$backup_id"
     --bootstrap-restore-backup-storage-url "fs://$P/state_store"
     --bootstrap-restore-backup-storage-directory hummock_001/backup
     --bootstrap-restore-validate-integrity)
 
+  # The parent does not protect the backup yet: the bootstrap refuses it and writes nothing.
+  local code
+  meta_node clone "$BACKEND-boot-unprotected" "${boot[@]}" --bootstrap-restore-only
+  code=$?
+  expect_exit 78 "$BACKEND-boot-unprotected" "$code"
+  result_line "$BACKEND-boot-unprotected" | grep '"meta_store":"empty"' \
+    | grep -q "risectl meta protect-meta-snapshot --snapshot-id $backup_id --holder" \
+    || { tail -20 "$OUT/$BACKEND-boot-unprotected.log"; fail "unexpected result line of the unprotected bootstrap"; }
+  [ "$(store_sql clone "select count(*) from system_parameter")" = 0 ] \
+    || fail "the refused bootstrap wrote system parameters"
+  RW_META_ADDR=http://127.0.0.1:5690 "$BIN" risectl meta protect-meta-snapshot \
+    --snapshot-id "$backup_id" --holder meta-backends-clone > "$OUT/$BACKEND-protect.log" 2>&1 \
+    || { cat "$OUT/$BACKEND-protect.log"; fail "protect the backup"; }
+  stop_pids "$parent"
+
   # 2. The filled meta store of the parent is never restored into, and stays as it is.
-  local before code
+  local before
   before=$(store_sql parent "select count(*) from object")
   meta_node parent "$BACKEND-boot-filled" "${boot[@]}" --bootstrap-restore-only
   code=$?

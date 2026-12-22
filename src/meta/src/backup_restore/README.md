@@ -49,8 +49,8 @@ meta store for a new cluster C, without copying P's Hummock objects.
   on P: `risectl meta protect-meta-snapshot --snapshot-id <id> --holder <clone name>` (or take it
   with `risectl meta backup-meta --protect-for <clone name>`; `scripts/fork/clone_cut.py` does it
   at the cut). P then refuses to delete it (`delete-meta-snapshots`, `DELETE META SNAPSHOTS`) and
-  to change its backup storage. `--clone-base-require-protection` makes the restore refuse an
-  unprotected snapshot (otherwise it warns). See
+  to change its backup storage. The restore refuses an unprotected snapshot, before any write;
+  `--clone-base-allow-unprotected` accepts it with a warning. See
   `docs/fork/evolutions/environment-clone-backup-protection.md`.
 - A cluster that still reads from a base layer cannot be cloned (at most one base layer). Copy the
   remaining base objects into its own directory first (repatriation), then clear the three

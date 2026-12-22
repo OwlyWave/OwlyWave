@@ -18,11 +18,13 @@ Steps (each subcommand is idempotent and records its progress in the state file)
   release  release the protection of the backup (see below), once the clone has detached its
            base layer and restarted all its nodes, or has been deleted.
 
-With `--risectl`, `fence` protects the backup against deletion on behalf of the clone
+`fence` (and `cut`) protects the backup against deletion on behalf of the clone
 (`risectl meta protect-meta-snapshot`, holder `--clone-name`): the clone reads the objects the
 backup pins from production's data directory, and production refuses to delete a protected
 backup (`DELETE META SNAPSHOTS`, `risectl meta delete-meta-snapshots`). `release` lifts it. A cut
-that fails after the backup releases it. Without `--risectl` the backup is NOT protected.
+that fails after the backup releases it. It needs `--risectl`; `--allow-unprotected` takes the
+backup without protecting it: the restore of a clone then refuses it by default.
+A state file belongs to one clone: `freeze` refuses it while its backup is still protected.
 
 With `--deadline-seconds N`, the pauses and the fences carry a deadline N seconds after the
 start of `freeze` (`SINK_RATE_LIMIT = 0 UNTIL ...`, `cdc.fence.deadline`): if this script dies
@@ -299,6 +301,12 @@ def freeze(args, rw, state):
     data = state.data
     if data.get("phase") not in (None, "thawed"):
         raise RuntimeError(f"the state file is in phase {data['phase']}: run `thaw` first")
+    if data.get("protection") and not data["protection"].get("released"):
+        raise RuntimeError(
+            f"the state file records backup {data['backup_id']}, still protected for "
+            f"{data['protection']['holder']}: use another state file for another clone, or run "
+            "`release` if that clone is gone"
+        )
     sinks = [{"name": n, "id": sink_id(rw, n)} for n in args.sinks]
     sources = [{"name": n, "id": source_id(rw, n)} for n in args.sources]
     if not sources:
@@ -397,9 +405,9 @@ def fence(args, rw, state):
     wait_until("the sources to reach the cut", args.fence_timeout, 1, reached)
     log("every source is at the cut, forcing a checkpoint")
     rw.run("FLUSH")
-    # A previous attempt of `fence` protected the backup it took: no clone will use it.
-    protection = data.get("protection")
-    if protection and not protection.get("released") and args.risectl:
+    # The phase is `fencing`: a protection recorded here is the one of an attempt killed before
+    # its end, whose backup no clone can use.
+    if data.get("protection") and not data["protection"].get("released"):
         release(args, rw, state)
     data.pop("protection", None)
     backup_id = rw.run("BACKUP")
@@ -408,39 +416,45 @@ def fence(args, rw, state):
     data["backup_id"] = int(backup_id[-1].strip())
     log(f"backup {data['backup_id']} taken")
     state.save()
-    if args.risectl:
+    if args.allow_unprotected:
+        log(f"WARNING: backup {data['backup_id']} is not protected against deletion "
+            "(--allow-unprotected): deleting it on production would break the clone")
+    else:
         protect_backup(args, data)
         state.save()
-    else:
-        log(f"WARNING: backup {data['backup_id']} is not protected against deletion (no "
-            "--risectl): deleting it on production would break the clone")
 
-    # Paranoia: nothing moved during the backup.
-    done, detail = reached()
-    if not done:
-        raise RuntimeError(f"a source moved during the backup: {detail}")
-    for source in sources:
-        source["lsn_commit"] = format_lsn(committed_lsn_commit(rw, source))
-    sinks = data.get("paused_sinks", [])
-    if sinks:
-        status = sink_pause_status(rw, sinks)
-        moving = [s["name"] for s in sinks if not status.get(s["id"], {}).get("quiesced")]
-        if moving:
-            raise RuntimeError(f"sinks no longer quiesced during the backup: {moving}")
-    # A pause or a fence that expired before the backup may have let data pass the cut; an
-    # expiry is recorded in the catalog before the sink or the source resumes, so checking
-    # after the backup covers the whole cut.
-    check_not_expired(rw, data)
+    try:
+        # Paranoia: nothing moved during the backup.
+        done, detail = reached()
+        if not done:
+            raise RuntimeError(f"a source moved during the backup: {detail}")
+        for source in sources:
+            source["lsn_commit"] = format_lsn(committed_lsn_commit(rw, source))
+        sinks = data.get("paused_sinks", [])
+        if sinks:
+            status = sink_pause_status(rw, sinks)
+            moving = [s["name"] for s in sinks if not status.get(s["id"], {}).get("quiesced")]
+            if moving:
+                raise RuntimeError(f"sinks no longer quiesced during the backup: {moving}")
+        # A pause or a fence that expired before the backup may have let data pass the cut; an
+        # expiry is recorded in the catalog before the sink or the source resumes, so checking
+        # after the backup covers the whole cut.
+        check_not_expired(rw, data)
 
-    data["object_id_floor"] = None
-    if args.risectl:
-        out = subprocess.run(
-            [*args.risectl.split(), "hummock", "next-object-id"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.split()
-        data["object_id_floor"] = int(out[-1])
+        data["object_id_floor"] = None
+        if args.risectl:
+            out = run_risectl(args, "hummock", "next-object-id").split()
+            data["object_id_floor"] = int(out[-1])
+    except BaseException:
+        # No clone will use this backup: leave nothing protected behind, and nothing to restore.
+        log(f"the cut is invalid, abandoning backup {data['backup_id']}")
+        try:
+            release(args, rw, state)
+            data.pop("backup_id")
+        except RuntimeError as e:
+            log(f"could not release the protection of the backup, run `release`: {e}")
+        state.save()
+        raise
     data["phase"] = "cut"
     state.save()
 
@@ -483,12 +497,6 @@ def cut(args, rw, state):
                 upstream.run(
                     f"SELECT pg_catalog.pg_drop_replication_slot({quote_literal(args.slot_name)})"
                 )
-            # No clone will use this backup.
-            if state.data.get("protection"):
-                try:
-                    release(args, rw, state)
-                except RuntimeError as e:
-                    log(f"could not release the protection of the backup: {e}")
         raise
     thaw(args, rw, state)
 
@@ -505,6 +513,8 @@ def main():
     parser.add_argument("--slot-plugin", default="pgoutput")
     parser.add_argument("--risectl", help="command of risectl, e.g. 'risingwave risectl', "
                         "to record the object id floor and protect the backup (needs RW_META_ADDR)")
+    parser.add_argument("--allow-unprotected", action="store_true",
+                        help="fence, cut: do not protect the backup against deletion")
     parser.add_argument("--clone-name", default="",
                         help="holder of the protection of the backup: the name of the clone "
                         "(default clone-of-backup-<id>)")
@@ -521,6 +531,10 @@ def main():
     args = parser.parse_args()
     args.sinks = [s for s in args.sinks.split(",") if s]
     args.sources = [s for s in args.sources.split(",") if s]
+    # Before production is held.
+    if args.command in ("fence", "cut") and not args.risectl and not args.allow_unprotected:
+        parser.error(f"{args.command} needs --risectl to protect the backup against deletion "
+                     "(or --allow-unprotected)")
 
     rw = risingwave(args)
     state = State(args.state)

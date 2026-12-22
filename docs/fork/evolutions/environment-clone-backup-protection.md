@@ -5,7 +5,7 @@
 | Kind | operations, safety |
 | Branch | `work/clone-backup-protection` |
 | Status | candidate (OwlyWave 1.1.0) |
-| Configuration | `risectl meta protect-meta-snapshot`, `risectl meta release-meta-snapshot [--holder H \| --all-holders]`, `risectl meta backup-meta --protect-for H`, `risectl meta list-meta-snapshots`, column `protected_by` of `rw_catalog.rw_meta_snapshot`, `restore-meta --clone-base-require-protection`, meta node `--bootstrap-restore-require-protection` (`RW_BOOTSTRAP_RESTORE_REQUIRE_PROTECTION`), `scripts/fork/clone_cut.py --clone-name` and `release`, meta RPCs `ProtectMetaSnapshot` and `ReleaseMetaSnapshot` |
+| Configuration | `risectl meta protect-meta-snapshot`, `risectl meta release-meta-snapshot [--holder H \| --all-holders]`, `risectl meta backup-meta --protect-for H`, `risectl meta list-meta-snapshots`, column `protected_by` of `rw_catalog.rw_meta_snapshot`, `restore-meta --clone-base-allow-unprotected` (false), meta node `--bootstrap-restore-allow-unprotected` (`RW_BOOTSTRAP_RESTORE_ALLOW_UNPROTECTED`, false), `scripts/fork/clone_cut.py --clone-name`, `--allow-unprotected` and `release`, `scripts/fork/clone_env.py --allow-unprotected`, meta RPCs `ProtectMetaSnapshot` and `ReleaseMetaSnapshot` |
 
 ## Summary
 
@@ -24,7 +24,9 @@ the objects only the clone still read, and the clone broke later, with no error 
 Now a backup can be **protected** on behalf of a **holder** (the name of a clone). The parent
 refuses to delete a protected backup, by every path, and says which holder protects it, why, and
 how to release it. The protection is set at the cut and released by the control plane once the
-clone no longer reads the base layer.
+clone no longer reads the base layer. It is **mandatory**: a restore as a clone, by `restore-meta
+--as-clone` or by the bootstrap of the meta node, refuses a backup that its parent does not
+protect, so a control plane that forgets it gets an error instead of a fragile clone.
 
 ## Mechanism and why
 
@@ -52,10 +54,46 @@ Details of the chosen design:
 - **Explicit set**: `clone_cut.py` protects the backup it takes (`--risectl`, holder
   `--clone-name`), or `risectl meta backup-meta --protect-for H` protects the new snapshot before
   the job reports its success, or `risectl meta protect-meta-snapshot` protects an existing one.
-- **Read-only check on the clone side**: the restore reads the parent's manifest anyway; it now
-  warns when the snapshot is not protected, and refuses with `--clone-base-require-protection`
-  (`--bootstrap-restore-require-protection`). `clone_env.py restore` passes it when the cut
-  protected its backup. This needs no write on the parent.
+- **Mandatory, checked read-only on the clone side**: see the next section. This needs no write on
+  the parent.
+
+## Restore of a clone: the protection is required
+
+`restore-meta --as-clone` and the bootstrap refuse an unprotected backup before anything is
+written, in the meta store as in the clone's data directory. The error gives the command to run on
+the parent:
+
+```
+meta snapshot 3 is not protected against deletion on the parent cluster: deleting it there would
+let the parent's GC delete the objects this clone reads. Protect it on the parent, then retry:
+`risectl meta protect-meta-snapshot --snapshot-id 3 --holder <clone name>`
+```
+
+The bootstrap reports it as a definitive failure: exit code 78, `meta_store` `empty`. Once the
+backup is protected, the same command restores the same meta store.
+
+`--clone-base-allow-unprotected` (`--bootstrap-restore-allow-unprotected`) accepts an unprotected
+backup, with a warning in the log. It is meant for a base directory from which nothing deletes
+anymore, such as the directory of a stopped cluster. Every restore as a clone has a base layer, so
+every one needs the protection or this option; a plain restore (without `--as-clone`) has none and
+needs neither.
+
+A meta node restarted on a restored meta store does not look at the backup again: the protection
+can be released, and the backup deleted, after the detach.
+
+### Release or deletion during the restore
+
+The check is made twice: before any write, and again at the end of the transaction that writes
+the meta store, just before its completion marker, against the manifest read anew from the parent's backup storage. If the
+protection was released or the backup deleted in between, the restore fails and the meta store rolls back
+(exit code 78, `empty`, for the bootstrap); only the version checkpoint stays in the clone's own data
+directory, and the next restore overwrites it. A backup still present at the second check never stopped
+pinning its objects, since snapshot ids are not reused.
+
+What remains is the time between the second check and the commit of that transaction (the marker
+and the commit: a few round trips to the meta store). A release at that moment cannot be told from a release just after the
+restore: it is an explicit command that names the clone, given while the clone exists. Closing it
+would take a write of the clone in the parent's storage, which design (a) above rules out.
 
 ## Deletion paths covered
 
@@ -137,7 +175,7 @@ risectl meta backup-meta [--remarks R] [--protect-for H]   # prints the snapshot
 risectl meta protect-meta-snapshot --snapshot-id N --holder H
 risectl meta release-meta-snapshot --snapshot-id N (--holder H | --all-holders)
 risectl meta list-meta-snapshots                           # one line per snapshot, with its holders
-risectl meta restore-meta ... --as-clone --clone-base-require-protection
+risectl meta restore-meta ... --as-clone [--clone-base-allow-unprotected]
 ```
 
 ### SQL
@@ -148,11 +186,13 @@ sets or releases a protection: it is an administration action, like `restore-met
 ### Scripts
 
 - `clone_cut.py cut|fence --risectl ... [--clone-name H]` protects the backup of the cut (default
-  holder `clone-of-backup-<id>`) and records it in the state file (`protection`). Without
-  `--risectl` it warns that the backup is not protected.
+  holder `clone-of-backup-<id>`) and records it in the state file (`protection`). `--risectl` is
+  required, unless `--allow-unprotected` is given. A cut that fails after its backup releases the
+  protection and forgets the backup. `freeze` refuses a state file whose backup is still
+  protected: a state file belongs to one clone.
 - `clone_cut.py release --state cut.json --risectl ...` releases it.
-- `clone_env.py restore` adds `--clone-base-require-protection` (or prints
-  `--bootstrap-restore-require-protection`) when the cut protected its backup.
+- `clone_env.py restore` relies on the check of the restore; `--allow-unprotected` passes (or
+  prints, for the bootstrap) the opt-out.
 
 ## Tests
 
@@ -163,11 +203,13 @@ sets or releases a protection: it is an administration action, like `restore-met
   `gc::retention_tests::test_full_gc_preserves_new_backup` (a protected backup cannot be deleted
   and keeps its object through a full GC; released, it is deleted and the object reclaimed) and
   `test_backup_job_protects_its_snapshot`; `restore::tests::test_restore_as_clone_end_to_end` and
-  `bootstrap::tests::*::bootstrap_refusals` (an unprotected backup is refused with the protection
-  required, nothing written).
+  `bootstrap::tests::*::{bootstrap_refusals,backup_protection}` on SQLite, Postgres and MySQL (an
+  unprotected backup is refused by default, exit code 78, nothing written; restored once
+  protected; opt-out; a protection released or a backup deleted after the first check rolls the
+  restore back; a restart after the release).
 - `scripts/fork/clone_storage_e2e.sh`: the backup of the clone is protected on the parent;
-  `backup-meta --protect-for` protects a second backup; a restore with
-  `--clone-base-require-protection` of an unprotected backup is refused. While the clone has its
+  `backup-meta --protect-for` protects a second backup; the restore of an unprotected backup is
+  refused, nothing written, and accepted with the opt-out (dry run). While the clone has its
   base layer, the restarted parent refuses to delete the backup (risectl and SQL, the latter
   together with an unprotected backup, which stays), refuses `ALTER SYSTEM SET
   backup_storage_directory`, lists the holder; the stale protection is released with
@@ -175,16 +217,20 @@ sets or releases a protection: it is an administration action, like `restore-met
   backup to release) and the stop of the clone, the parent releases the protection and deletes
   the backup.
 - `scripts/fork/clone_env_e2e.sh`: the cut protects its backup (`--clone-name e2e-clone`),
-  production refuses `DELETE META SNAPSHOTS` on it, the clone bootstraps with
-  `--bootstrap-restore-require-protection`; at the end the clone is stopped (destroyed), the
+  production refuses `DELETE META SNAPSHOTS` on it, the clone bootstraps from it; at the end the clone is stopped (destroyed), the
   deletion is still refused (risectl), `clone_cut.py release` releases it and the deletion
   succeeds.
+- `scripts/fork/clone_meta_backends_e2e.sh` (Postgres and MySQL meta stores): the bootstrap from
+  the unprotected backup exits with 78 and leaves the meta store empty, then succeeds once the
+  parent protects the backup.
+- `postgres_native_engine_clone_cut.slt`: the cut step by step protects its backup, a state file
+  still in use is refused, `release` then `DELETE META SNAPSHOTS`.
 
 ## Limits
 
-- The protection is explicit: a backup taken by hand and restored as a clone without
-  `protect-meta-snapshot` is not protected (the restore warns, and refuses with
-  `--clone-base-require-protection`).
+- The restore checks that the backup is protected, not by whom: it does not know the name of the
+  clone. With several clones of one backup, protect it once per clone: a clone restored under the
+  protection of another one loses it when that one is released.
 - The release is explicit too: the parent cannot tell when a clone has detached or disappeared.
   A forgotten protection keeps the backup, and the objects it pins, forever; list them with
   `rw_meta_snapshot.protected_by`.

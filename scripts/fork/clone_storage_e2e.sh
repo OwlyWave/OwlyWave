@@ -24,8 +24,8 @@
 #    a backup taken after the switch can, and all its objects are in C's directory.
 # Protection of the backup of the clone on P (along the way): P refuses to delete it (risectl and
 # SQL) or to move its backup storage while C has its base layer; a stale protection is released
-# for every holder; the restore with `--clone-base-require-protection` refuses an unprotected
-# backup; after the detach and the stop of C, P releases the protection and deletes the backup.
+# for every holder; the restore refuses an unprotected backup
+# (unless `--clone-base-allow-unprotected`); after the detach and the stop of C, P releases the protection and deletes the backup.
 #
 # Usage: clone_storage_e2e.sh <risingwave binary> <output dir>
 # Needs `psql` and `python3`. Starts `risingwave single-node` on the default ports.
@@ -157,13 +157,28 @@ EOF
   --overwrite-hummock-storage-endpoint \
   --overwrite-backup-storage-url "fs://$C/store/state_store" \
   --overwrite-backup-storage-directory hummock_001/backup \
-  --as-clone --clone-base-require-protection --dry-run > "$OUT/restore-unprotected.log" 2>&1 \
-  && fail "a clone was restored from an unprotected backup with --clone-base-require-protection"
+  --as-clone > "$OUT/restore-unprotected.log" 2>&1 \
+  && fail "a clone was restored from an unprotected backup"
 grep -q "is not protected against deletion" "$OUT/restore-unprotected.log" \
   || { tail -20 "$OUT/restore-unprotected.log"; fail "unexpected error of the unprotected restore"; }
+grep -q "risectl meta protect-meta-snapshot --snapshot-id $UNPROTECTED --holder" "$OUT/restore-unprotected.log" \
+  || { tail -20 "$OUT/restore-unprotected.log"; fail "the refusal does not tell how to protect the backup"; }
+[ "$(sqlite_query "$CLONE_DB" "select count(*) from system_parameter")" = 0 ] \
+  || fail "the refused restore wrote into the meta store"
+# The opt-out (dry run only).
 "$BIN" risectl meta restore-meta \
   --meta-store-type sqlite --sql-endpoint "$CLONE_DB" \
-  --meta-snapshot-id "$SNAPSHOT" --clone-base-require-protection \
+  --meta-snapshot-id "$UNPROTECTED" \
+  --backup-storage-url "fs://$P/store/state_store" --backup-storage-directory hummock_001/backup \
+  --hummock-storage-url "fs://$C/store/state_store" --hummock-storage-directory hummock_001 \
+  --overwrite-hummock-storage-endpoint \
+  --overwrite-backup-storage-url "fs://$C/store/state_store" \
+  --overwrite-backup-storage-directory hummock_001/backup \
+  --as-clone --clone-base-allow-unprotected --dry-run > "$OUT/restore-opt-out.log" 2>&1 \
+  || { tail -20 "$OUT/restore-opt-out.log"; fail "the opt-out of the protection is refused"; }
+"$BIN" risectl meta restore-meta \
+  --meta-store-type sqlite --sql-endpoint "$CLONE_DB" \
+  --meta-snapshot-id "$SNAPSHOT" \
   --backup-storage-url "fs://$P/store/state_store" --backup-storage-directory hummock_001/backup \
   --hummock-storage-url "fs://$C/store/state_store" --hummock-storage-directory hummock_001 \
   --overwrite-hummock-storage-endpoint \
@@ -187,6 +202,8 @@ grep -q "from the clone base layer" "$OUT/clone1.log" || fail "the clone does no
 # A backup of the clone taken while it reads from the base pins base objects.
 CLONE_BACKUP=$(q "backup" | tail -n 1 | tr -d ' ')
 [ -n "$CLONE_BACKUP" ] || fail "no clone backup id"
+"$BIN" risectl meta protect-meta-snapshot --snapshot-id "$CLONE_BACKUP" --holder grandchild \
+  > "$OUT/protect-clone-backup.log" 2>&1 || { cat "$OUT/protect-clone-backup.log"; fail "protect the clone's backup"; }
 log "clone backup $CLONE_BACKUP taken while reading from the base layer"
 # Batch reads work as soon as the frontend is up; DML waits until the streaming jobs are
 # recovered. The statements are idempotent (primary key), so retry them until then.
@@ -416,6 +433,8 @@ GOT=$(q "select count(*) || ',' || sum(length(v)) from cold")
 [ "$GOT" = "$EXPECTED_COLD_FINAL" ] || fail "clone cold = $GOT after GC, expected $EXPECTED_COLD_FINAL"
 DETACHED_BACKUP=$(q "backup" | tail -n 1 | tr -d ' ')
 [ -n "$DETACHED_BACKUP" ] || fail "no backup id after detach"
+"$BIN" risectl meta protect-meta-snapshot --snapshot-id "$DETACHED_BACKUP" --holder grandchild \
+  > "$OUT/protect-detached.log" 2>&1 || { cat "$OUT/protect-detached.log"; fail "protect the detached clone's backup"; }
 stop_node
 log "clone checked without base layer: t = $EXPECTED_FINAL, backup $DETACHED_BACKUP"
 
