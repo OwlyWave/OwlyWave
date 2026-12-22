@@ -50,7 +50,7 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use pgwire::pg_response::{PgResponse, StatementType};
-use risingwave_common::catalog::{ColumnId, CreateType, ObjectId, TableId, USER_COLUMN_ID_OFFSET};
+use risingwave_common::catalog::{ColumnId, CreateType, DatabaseId, ObjectId, TableId, USER_COLUMN_ID_OFFSET};
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{
@@ -87,6 +87,10 @@ use crate::optimizer::OptimizerContext;
 use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
 use crate::stream_fragmenter::{GraphJobType, build_graph};
+
+mod set;
+
+pub(super) use set::plan_set_replacement;
 
 /// Replaces the last identifier of `name` by `last`, keeping its qualification.
 fn with_last_ident(name: &ObjectName, last: &str) -> ObjectName {
@@ -204,16 +208,29 @@ struct DescendanceIds {
 /// Walks the objects that read `root` (`readers_of`: object → its readers) through materialized
 /// views and simple views, and orders the materialized views to replace so that each comes after
 /// what it reads.
+#[cfg(test)]
 fn descendance_ids(
     root: ObjectId,
     readers_of: &HashMap<ObjectId, BTreeSet<ObjectId>>,
     kind: impl Fn(ObjectId) -> ReaderKind,
 ) -> DescendanceIds {
-    let mut kinds: HashMap<ObjectId, ReaderKind> =
-        HashMap::from([(root, ReaderKind::MaterializedView)]);
+    descendance_ids_of(
+        BTreeMap::from([(root, ReaderKind::MaterializedView)]),
+        readers_of,
+        kind,
+    )
+}
+
+/// [`descendance_ids`] of several altered objects, `roots` (materialized views and simple views).
+fn descendance_ids_of(
+    roots: BTreeMap<ObjectId, ReaderKind>,
+    readers_of: &HashMap<ObjectId, BTreeSet<ObjectId>>,
+    kind: impl Fn(ObjectId) -> ReaderKind,
+) -> DescendanceIds {
+    let mut queue: VecDeque<ObjectId> = roots.keys().copied().collect();
+    let mut kinds: HashMap<ObjectId, ReaderKind> = roots.into_iter().collect();
     let mut indexes = BTreeSet::new();
     let mut refused = BTreeSet::new();
-    let mut queue = VecDeque::from([root]);
     while let Some(object) = queue.pop_front() {
         let object_is_view = kinds.get(&object) == Some(&ReaderKind::MaterializedView);
         for &reader in readers_of.get(&object).into_iter().flatten() {
@@ -331,14 +348,38 @@ fn refused_readers_error(original: &TableCatalog, refused: &[String]) -> crate::
 /// change log would change schema), a table, a reader in another database, a job or an index
 /// being created.
 fn find_descendance(session: &SessionImpl, original: &TableCatalog) -> Result<Descendance> {
+    find_descendance_of(
+        session,
+        original.database_id,
+        BTreeMap::from([(original.id.as_object_id(), ReaderKind::MaterializedView)]),
+        &HashMap::new(),
+    )
+}
+
+/// [`find_descendance`] of several altered objects of a database, `roots` (materialized views and
+/// simple views). `new_reads` is what the new definitions read: these, and not those in place,
+/// give the order of the descendance.
+fn find_descendance_of(
+    session: &SessionImpl,
+    database_id: DatabaseId,
+    roots: BTreeMap<ObjectId, ReaderKind>,
+    new_reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+) -> Result<Descendance> {
     let reader = session.env().catalog_reader().read_guard();
     let mut readers_of: HashMap<ObjectId, BTreeSet<ObjectId>> = HashMap::new();
     let mut reads: HashMap<ObjectId, HashSet<ObjectId>> = HashMap::new();
+    for (reader, read) in new_reads {
+        for object in read {
+            readers_of.entry(*object).or_default().insert(*reader);
+        }
+    }
     for dependency in reader.iter_object_dependencies() {
-        readers_of
-            .entry(dependency.referenced_object_id)
-            .or_default()
-            .insert(dependency.object_id);
+        if !new_reads.contains_key(&dependency.object_id) {
+            readers_of
+                .entry(dependency.referenced_object_id)
+                .or_default()
+                .insert(dependency.object_id);
+        }
         reads
             .entry(dependency.object_id)
             .or_default()
@@ -351,7 +392,7 @@ fn find_descendance(session: &SessionImpl, original: &TableCatalog) -> Result<De
     let mut indexes: HashMap<ObjectId, Arc<IndexCatalog>> = HashMap::new();
     let mut relations: HashSet<ObjectId> = HashSet::new();
     for database in reader.iter_databases() {
-        let same_database = database.id() == original.database_id;
+        let same_database = database.id() == database_id;
         let place = if same_database {
             String::new()
         } else {
@@ -436,7 +477,7 @@ fn find_descendance(session: &SessionImpl, original: &TableCatalog) -> Result<De
         }
     }
 
-    let ids = descendance_ids(original.id.as_object_id(), &readers_of, |oid| {
+    let ids = descendance_ids_of(roots, &readers_of, |oid| {
         kinds
             .get(&oid)
             .cloned()
@@ -1176,12 +1217,34 @@ struct ToReplace {
     indexes: Vec<Arc<IndexCatalog>>,
 }
 
+/// A simple view that changes with a replacement.
+struct ViewChange {
+    in_place: Arc<ViewCatalog>,
+    new: ViewCatalog,
+    /// What its new query reads, by the ids in place; `None` if its query does not change.
+    new_reads: Option<HashSet<ObjectId>>,
+}
+
+impl ViewChange {
+    fn to_pb(
+        &self,
+        reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+    ) -> PbAlterInPlaceViewColumns {
+        let mut change = view_columns_change(&self.in_place, &self.new, reads);
+        if let Some(new_reads) = &self.new_reads {
+            change.new_query = Some(self.new.sql.clone());
+            change.new_dependencies = new_reads.iter().map(|oid| oid.as_raw_id()).sorted().collect();
+        }
+        change
+    }
+}
+
 /// What a replacement does, once every refusal that planning can find is checked.
 struct PlannedReplacement {
     /// The materialized views to rebuild, the altered view first, each after what it reads.
     to_replace: Vec<ToReplace>,
     /// The simple views whose columns change (`SELECT *`), in place and with their new columns.
-    refreshed_views: Vec<(Arc<ViewCatalog>, ViewCatalog)>,
+    refreshed_views: Vec<ViewChange>,
 }
 
 /// The relations among `ids`: what to compare between two plans of a definition.
@@ -1281,7 +1344,11 @@ fn check_replacement(
                 .map_err(|e| view_columns_error(view, &overrides, &descendance.reads, &e))?;
             if let Some(new) = new {
                 overrides.views.insert(view.id, new.clone());
-                refreshed_views.push((view.clone(), new));
+                refreshed_views.push(ViewChange {
+                    in_place: view.clone(),
+                    new,
+                    new_reads: None,
+                });
             }
             continue;
         }
@@ -1396,7 +1463,12 @@ pub(super) async fn explain_replacement(
     let new_columns: HashMap<ObjectId, String> = planned
         .iter()
         .flat_map(|p| &p.refreshed_views)
-        .map(|(view, new)| (view.id.as_object_id(), describe_columns(&new.columns)))
+        .map(|view| {
+            (
+                view.in_place.id.as_object_id(),
+                describe_columns(&view.new.columns),
+            )
+        })
         .collect();
     let rebuilt: HashSet<ObjectId> = classification.rebuilt.iter().copied().collect();
     let rewired: HashSet<ObjectId> = classification.rewired.iter().copied().collect();
@@ -1528,7 +1600,6 @@ pub(super) async fn handle_alter_mv_by_replacement(
         &mut built,
     )
     .await;
-    let catalog_writer = session.catalog_writer()?;
     match result {
         Ok(()) => {
             let indexes: usize = to_replace.iter().map(|v| v.indexes.len()).sum();
@@ -1565,7 +1636,7 @@ pub(super) async fn handle_alter_mv_by_replacement(
                     refreshed_views.len(),
                     refreshed_views
                         .iter()
-                        .map(|(view, _)| format!("\"{}\"", view.name))
+                        .map(|view| format!("\"{}\"", view.in_place.name))
                         .join(", ")
                 )
             };
@@ -1590,51 +1661,64 @@ pub(super) async fn handle_alter_mv_by_replacement(
                 // it created.
                 return Err(e);
             }
-            // Never decided from the local catalog, which may lag behind the meta service after
-            // a lost connection: once the replacement is committed, the shadows are the views,
-            // under the same identifiers. The meta service drops a shadow, with the shadows that
-            // depend on it, only if it is still the shadow of its view, serialized with the
-            // replacement. It drops them itself after a refusal; this covers the other failures.
-            let (root, root_shadow) = &built[0];
-            let detail = match catalog_writer
-                .drop_replacement_shadow(root.to_prost(), *root_shadow)
-                .await
-            {
-                Ok(()) => {
-                    // The shadows downstream read the new view and went with it; dropping them
-                    // again only covers a shadow that would not depend on it.
-                    for (view, shadow) in &built[1..] {
-                        if let Err(cleanup) = catalog_writer
-                            .drop_replacement_shadow(view.to_prost(), *shadow)
-                            .await
-                        {
-                            tracing::debug!(
-                                error = %cleanup,
-                                view = %view.name,
-                                "no shadow left downstream of a failed replacement"
-                            );
-                        }
-                    }
-                    format!(
-                        "The shadows were dropped; \"{}\" is unchanged.",
-                        original.name
-                    )
-                }
-                Err(cleanup) => {
-                    tracing::info!(
-                        error = %cleanup,
-                        shadow = %root_shadow,
-                        "the shadow of a failed replacement was not dropped by the frontend"
-                    );
-                    format!("{cleanup}")
-                }
-            };
+            let detail = drop_built_shadows(
+                &session,
+                &built,
+                &format!("\"{}\" is", original.name),
+            )
+            .await?;
             Err(not_supported(
                 "replacing the materialized view by its new definition",
                 format!("{e}\n{detail}"),
             ))
         }
     }
+}
+
+/// Asks the meta service to drop the shadows `built` of a failed replacement, the first one first,
+/// and says what it did. `altered` starts the sentence that says what is unchanged (`"mv" is`).
+async fn drop_built_shadows(
+    session: &Arc<SessionImpl>,
+    built: &[(Arc<TableCatalog>, ObjectId)],
+    altered: &str,
+) -> Result<String> {
+    let catalog_writer = session.catalog_writer()?;
+    // Never decided from the local catalog, which may lag behind the meta service after
+    // a lost connection: once the replacement is committed, the shadows are the views,
+    // under the same identifiers. The meta service drops a shadow, with the shadows that
+    // depend on it, only if it is still the shadow of its view, serialized with the
+    // replacement. It drops them itself after a refusal; this covers the other failures.
+    let (root, root_shadow) = &built[0];
+    Ok(match catalog_writer
+        .drop_replacement_shadow(root.to_prost(), *root_shadow)
+        .await
+    {
+        Ok(()) => {
+            // The shadows downstream read the new view and went with it; dropping them
+            // again only covers a shadow that would not depend on it.
+            for (view, shadow) in &built[1..] {
+                if let Err(cleanup) = catalog_writer
+                    .drop_replacement_shadow(view.to_prost(), *shadow)
+                    .await
+                {
+                    tracing::debug!(
+                        error = %cleanup,
+                        view = %view.name,
+                        "no shadow left downstream of a failed replacement"
+                    );
+                }
+            }
+            format!("The shadows were dropped; {altered} unchanged.")
+        }
+        Err(cleanup) => {
+            tracing::info!(
+                error = %cleanup,
+                shadow = %root_shadow,
+                "the shadow of a failed replacement was not dropped by the frontend"
+            );
+            format!("{cleanup}")
+        }
+    })
 }
 
 /// Creates the materialized view `table` with `graph`, for the replacement.
@@ -1693,7 +1777,7 @@ async fn build_and_replace(
     to_replace: &[ToReplace],
     rewired_jobs: &[JobId],
     converted_jobs: Vec<PbAlterInPlaceConvertedJob>,
-    refreshed_views: &[(Arc<ViewCatalog>, ViewCatalog)],
+    refreshed_views: &[ViewChange],
     reads: &HashMap<ObjectId, HashSet<ObjectId>>,
     built: &mut Vec<(Arc<TableCatalog>, ObjectId)>,
 ) -> Result<()> {
@@ -1704,7 +1788,7 @@ async fn build_and_replace(
         tables: HashMap::new(),
         views: refreshed_views
             .iter()
-            .map(|(view, new)| (view.id, new.clone()))
+            .map(|view| (view.in_place.id, view.new.clone()))
             .collect(),
     };
     let mut replacements = vec![];
@@ -1798,7 +1882,7 @@ async fn build_and_replace(
     let test_failure = session.config().alter_in_place_test_failure();
     let views: Vec<PbAlterInPlaceViewColumns> = refreshed_views
         .iter()
-        .map(|(view, new)| view_columns_change(view, new, reads))
+        .map(|view| view.to_pb(reads))
         .collect();
     execute_with_long_running_notification(
         catalog_writer.replace_materialized_view_in_place(

@@ -650,6 +650,12 @@ message AlterInPlaceViewColumns {
   // alteration is refused if they changed since.
   repeated plan_common.Field old_columns = 2;
   repeated uint32 dependencies = 3;
+  // With the replacement of several materialized views (DDL transaction): the view also gets this
+  // new query (`view` has the one in place), which reads these objects. A replaced object is
+  // named by its former id: the view then depends on the one that takes its place. Every simple
+  // view that reads the view is part of the alteration, even if its columns do not change.
+  optional string new_query = 1001;
+  repeated uint32 new_dependencies = 1002;
 }
 
 // Fork (alter a view in place): the catalog commit of a switch-over, persisted before its first

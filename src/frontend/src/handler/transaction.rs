@@ -56,6 +56,15 @@ pub fn handle_begin(
 
         match access_mode {
             Some(TransactionAccessMode::ReadOnly) => AccessMode::ReadOnly,
+            // Fork: a DDL transaction.
+            Some(TransactionAccessMode::ReadWrite) | None if session.config().ddl_transaction() => {
+                if session.txn_is_explicit() {
+                    builder = builder.notice("there is already a transaction in progress");
+                } else {
+                    session.begin_ddl_transaction(false);
+                }
+                return Ok(builder.into());
+            }
             Some(TransactionAccessMode::ReadWrite) | None => {
                 // Note: This is for compatibility with some external drivers (like psycopg2) that
                 // issue `BEGIN` implicitly for users. Not actually starting a transaction is okay

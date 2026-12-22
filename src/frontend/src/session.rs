@@ -112,6 +112,7 @@ use crate::error::{
     ErrorCode, Result, RwError, bail_catalog_error, bail_permission_denied, bail_protocol_error,
 };
 use crate::handler::describe::infer_describe;
+use crate::handler::ddl_transaction::DdlTransaction;
 use crate::handler::extended_handle::{
     Portal, PrepareStatement, handle_bind, handle_execute, handle_parse,
 };
@@ -801,6 +802,9 @@ pub struct SessionImpl {
     /// catalog of the view with the same id, while an in-place `ALTER MATERIALIZED VIEW` whose
     /// output signature changes checks the simple views that read the view.
     table_overrides: Arc<Mutex<HashMap<TableId, Arc<TableCatalog>>>>,
+
+    /// Fork: the open DDL transaction (see `handler::ddl_transaction`).
+    ddl_transaction: Arc<Mutex<Option<DdlTransaction>>>,
 }
 
 /// If TEMPORARY or TEMP is specified, the source is created as a temporary source.
@@ -914,6 +918,7 @@ impl SessionImpl {
             staging_catalog_manager: Default::default(),
             view_definition_overrides: Default::default(),
             table_overrides: Default::default(),
+            ddl_transaction: Default::default(),
         }
     }
 
@@ -949,6 +954,7 @@ impl SessionImpl {
             staging_catalog_manager: Default::default(),
             view_definition_overrides: Default::default(),
             table_overrides: Default::default(),
+            ddl_transaction: Default::default(),
         }
     }
 
@@ -1407,6 +1413,10 @@ impl SessionImpl {
     pub fn set_cancel_query_flag(&self, shutdown_tx: ShutdownSender) {
         let mut flag = self.current_query_cancel_flag.lock();
         *flag = Some(shutdown_tx);
+    }
+
+    pub(crate) fn ddl_transaction(&self) -> &Mutex<Option<DdlTransaction>> {
+        &self.ddl_transaction
     }
 
     pub fn cancel_current_query(&self) {
@@ -1931,6 +1941,14 @@ impl Session for SessionImpl {
     }
 
     fn transaction_status(&self) -> TransactionStatus {
+        // Fork: a DDL transaction has a failed state.
+        if let Some(txn) = self.ddl_transaction.lock().as_ref() {
+            return if txn.is_failed() {
+                TransactionStatus::InFailedTransaction
+            } else {
+                TransactionStatus::InTransaction
+            };
+        }
         match &*self.txn.lock() {
             transaction::State::Initial | transaction::State::Implicit(_) => {
                 TransactionStatus::Idle
@@ -1938,6 +1956,18 @@ impl Session for SessionImpl {
             transaction::State::Explicit(_) => TransactionStatus::InTransaction,
             // TODO: failed transaction
         }
+    }
+
+    fn fail_transaction(&self) {
+        self.fail_ddl_transaction();
+    }
+
+    fn begin_implicit_block(&self, stmts: &[Statement]) -> bool {
+        self.begin_implicit_ddl_block(stmts)
+    }
+
+    fn rollback_implicit_block(&self) {
+        self.rollback_implicit_ddl_block();
     }
 
     /// Init and return an `ExecContextGuard` which could be used as a guard to represent the execution flow.

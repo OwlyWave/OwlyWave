@@ -195,6 +195,13 @@ impl BoundCatalogSubject<'_> {
         }
     }
 
+    fn refused(&self, reason: String) -> MetaError {
+        match self {
+            Self::Creation => refused(reason),
+            Self::Alteration(_) => MetaError::concurrent_ddl(reason),
+        }
+    }
+
     fn retry(&self) -> &'static str {
         match self {
             Self::Creation => {
@@ -235,7 +242,7 @@ pub(crate) async fn check_read_objects_exist<C: ConnectionTrait>(
         .into_iter()
         .collect();
     if let Some(missing) = user_objects.iter().find(|oid| !existing.contains(*oid)) {
-        return Err(refused(format!(
+        return Err(subject.refused(format!(
             "the object {missing} that {} reads was dropped or replaced (in-place alteration of \
              a materialized view) since the statement was planned: {}",
             subject.reader(),
@@ -312,14 +319,14 @@ pub(crate) async fn check_bound_catalog_snapshot_of<C: ConnectionTrait>(
         match snapshot.view_definitions.get(&view_id.as_raw_id()) {
             Some(bound) if *bound == definition => {}
             Some(_) => {
-                return Err(refused(format!(
+                return Err(subject.refused(format!(
                     "the view \"{name}\" that {reader} reads was altered (ALTER VIEW, CREATE OR \
                      REPLACE VIEW, or the rename of an object it names) since the statement was \
                      planned with its former definition: {retry}"
                 )));
             }
             None => {
-                return Err(refused(format!(
+                return Err(subject.refused(format!(
                     "the planning of {reader} did not record the definition of the view \
                      \"{name}\" that it reads: {retry}"
                 )));
@@ -331,7 +338,7 @@ pub(crate) async fn check_bound_catalog_snapshot_of<C: ConnectionTrait>(
         .keys()
         .find(|id| !seen.contains(*id))
     {
-        return Err(refused(format!(
+        return Err(subject.refused(format!(
             "the view {dropped} that {reader} reads was dropped since the statement was planned: \
              {retry}"
         )));

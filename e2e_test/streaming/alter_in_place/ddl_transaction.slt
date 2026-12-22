@@ -1,0 +1,1002 @@
+# DDL transactions (`ddl_transaction`, section 11 of docs/fork/alter-view-in-place.md): the
+# alterations between BEGIN and COMMIT are planned on the pending catalog of the session, then
+# applied in one in-place alteration, or not at all.
+#
+# After each COMMIT, every materialized view must hold what the same chain freshly created on the
+# definitions in force holds, multiplicities included, before and after new writes.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table dt_t (k int, a int);
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(1, 500) t(x);
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(1, 60) t(x);
+
+statement ok
+create view dt_v as select k, a from dt_t where a > 10;
+
+statement ok
+create materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t group by k;
+
+statement ok
+create materialized view dt_b as select n % 5 as g, count(*) as c, sum(s) as s from dt_a group by n % 5;
+
+statement ok
+create materialized view dt_c as select g, c, s from dt_b where c > 0;
+
+statement ok
+create materialized view dt_w as select k, count(*) as n from dt_v group by k;
+
+# ######## Without the variable, BEGIN keeps its behavior: the statements run one by one.
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+begin;
+
+query B
+select count(*) > 0 from dt_c;
+----
+t
+
+statement ok
+commit;
+
+# ######## ROLLBACK, and what a transaction accepts.
+
+statement ok
+set ddl_transaction = on;
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 40 group by k;
+
+statement ok
+alter materialized view dt_c as select g, c, s from dt_b where c > 1;
+
+statement ok
+set application_name = 'dt';
+
+statement ok
+show application_name;
+
+statement ok
+rollback;
+
+query TT
+show create materialized view dt_a;
+----
+public.dt_a CREATE MATERIALIZED VIEW dt_a AS SELECT k, count(*) AS n, sum(a) AS s FROM dt_t GROUP BY k
+
+# A SELECT is refused, and fails the transaction.
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 40 group by k;
+
+statement error SELECT is not supported in a DDL transaction
+select count(*) from dt_a;
+
+statement error current transaction is aborted
+create or replace view dt_v as select k, a from dt_t where a > 100;
+
+statement error current transaction is aborted
+select 1;
+
+# COMMIT of a failed transaction rolls it back.
+
+statement ok
+commit;
+
+query TT
+show create materialized view dt_a;
+----
+public.dt_a CREATE MATERIALIZED VIEW dt_a AS SELECT k, count(*) AS n, sum(a) AS s FROM dt_t GROUP BY k
+
+statement ok
+begin;
+
+statement error is not supported in a DDL transaction
+create table dt_no (k int);
+
+statement ok
+rollback;
+
+statement ok
+begin;
+
+statement error not found
+alter materialized view dt_a as select k, nothing as n, a as s from dt_t;
+
+statement ok
+abort;
+
+statement ok
+begin;
+
+statement error only replaces a view that exists
+create or replace view dt_new as select 1 as x;
+
+statement ok
+rollback;
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 40 group by k;
+
+statement error search_path cannot change
+set search_path to public;
+
+statement ok
+rollback;
+
+# A definition that reads an object that reads it.
+
+statement ok
+begin;
+
+statement error reads itself
+alter materialized view dt_a as select g as k, c as n, s from dt_c;
+
+statement ok
+rollback;
+
+# The settings that the in-place alteration needs.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+begin;
+
+statement error SET alter_in_place = true
+alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 40 group by k;
+
+statement ok
+rollback;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+set background_ddl = true;
+
+statement ok
+begin;
+
+statement error not supported with background_ddl
+alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 40 group by k;
+
+statement ok
+rollback;
+
+statement ok
+set background_ddl = false;
+
+# The variables set in a transaction that is rolled back are restored.
+
+statement ok
+set application_name = 'before';
+
+statement ok
+begin;
+
+statement ok
+set application_name = 'inside';
+
+statement ok
+rollback;
+
+query T
+show application_name;
+----
+before
+
+# An empty transaction, and definitions that end up unchanged.
+
+statement ok
+begin;
+
+statement ok
+end;
+
+query I
+select count(*) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name = 'dt_no');
+----
+0
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 40 group by k;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t group by k;
+
+statement ok
+commit;
+
+query TT
+show create materialized view dt_a;
+----
+public.dt_a CREATE MATERIALIZED VIEW dt_a AS SELECT k, count(*) AS n, sum(a) AS s FROM dt_t GROUP BY k
+
+# ######## The example of section 11.3: dt_a and dt_c altered, dt_b between them is not. With a view
+# ######## and its reader. The last definition of dt_c wins.
+
+query I
+select count(*) from rw_materialized_views where name in ('dt_a', 'dt_b', 'dt_c', 'dt_w');
+----
+4
+
+statement ok
+create table dt_ids as select name, id from rw_materialized_views where name in ('dt_a', 'dt_b', 'dt_c', 'dt_w');
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_c as select g, c, s from dt_b where c > 100;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 40 group by k;
+
+statement ok
+create or replace view dt_v as select k, a from dt_t where a > 100;
+
+statement ok
+alter materialized view dt_c as select g, c, s from dt_b where c > 1;
+
+# Nothing is applied before COMMIT.
+
+connection other
+
+query TT
+show create view dt_v;
+----
+public.dt_v CREATE VIEW dt_v AS SELECT k, a FROM dt_t WHERE a > 10
+
+connection default
+
+statement ok
+explain alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 41 group by k;
+
+statement ok
+commit;
+
+query TT
+show create view dt_v;
+----
+public.dt_v CREATE VIEW dt_v AS SELECT k, a FROM dt_t WHERE a > 100
+
+query I
+select count(*) from dt_ids i join rw_materialized_views m on i.id = m.id and i.name = m.name;
+----
+4
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create view fr_v as select k, a from dt_t where a > 100;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as s from dt_t where a > 40 group by k;
+
+statement ok
+create materialized view fr_b as select n % 5 as g, count(*) as c, sum(s) as s from fr_a group by n % 5;
+
+statement ok
+create materialized view fr_c as select g, c, s from fr_b where c > 1;
+
+statement ok
+create materialized view fr_w as select k, count(*) as n from fr_v group by k;
+
+query I
+select count(*) from (select k, n, s, sum(sgn) as d from (select k, n, s, 1 as sgn from dt_a union all select k, n, s, -1 from fr_a) z group by k, n, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(1000, 1080) t(x);
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(1000, 1020) t(x);
+
+statement ok
+update dt_t set a = a + 3 where a % 11 = 1;
+
+statement ok
+delete from dt_t where a % 13 = 1;
+
+query I
+select count(*) from (select k, n, s, sum(sgn) as d from (select k, n, s, 1 as sgn from dt_a union all select k, n, s, -1 from fr_a) z group by k, n, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_w;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+# ######## Several alterations in one simple query are one transaction: the second one fails, the
+# ######## first one is not applied.
+
+statement error not found
+alter view dt_v as select k, a from dt_t where a > 7; alter materialized view dt_a as select k, nothing as n, a as s from dt_t;
+
+query TT
+show create view dt_v;
+----
+public.dt_v CREATE VIEW dt_v AS SELECT k, a FROM dt_t WHERE a > 100
+
+statement ok
+alter view dt_v as select k, a from dt_t where a > 60; alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 60 group by k;
+
+statement ok
+create view fr_v as select k, a from dt_t where a > 60;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as s from dt_t where a > 60 group by k;
+
+statement ok
+create materialized view fr_b as select n % 5 as g, count(*) as c, sum(s) as s from fr_a group by n % 5;
+
+statement ok
+create materialized view fr_c as select g, c, s from fr_b where c > 1;
+
+statement ok
+create materialized view fr_w as select k, count(*) as n from fr_v group by k;
+
+query I
+select count(*) from (select k, n, s, sum(sgn) as d from (select k, n, s, 1 as sgn from dt_a union all select k, n, s, -1 from fr_a) z group by k, n, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(2000, 2080) t(x);
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(2000, 2020) t(x);
+
+statement ok
+update dt_t set a = a + 3 where a % 11 = 2;
+
+statement ok
+delete from dt_t where a % 13 = 2;
+
+query I
+select count(*) from (select k, n, s, sum(sgn) as d from (select k, n, s, 1 as sgn from dt_a union all select k, n, s, -1 from fr_a) z group by k, n, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_w;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+# ######## A column removed from dt_a, and its reader fixed later in the transaction. dt_a, dt_b and
+# ######## dt_c get new identifiers together; the view and dt_w keep theirs in the first case.
+
+statement ok
+create index dt_i on dt_c (g);
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n from dt_t where a > 60 group by k;
+
+# Alone, it is refused: dt_b reads the column. All the readers that cannot follow are listed.
+
+statement error (?s)"dt_b", which reads an altered object and is not altered itself, cannot be planned again
+commit;
+
+query TT
+show create materialized view dt_a;
+----
+public.dt_a CREATE MATERIALIZED VIEW dt_a AS SELECT k, count(*) AS n, sum(a) AS s FROM dt_t WHERE a > 60 GROUP BY k
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n from dt_t where a > 60 group by k;
+
+statement ok
+alter materialized view dt_b as select n % 5 as g, count(*) as c, sum(k) as s from dt_a group by n % 5;
+
+statement ok
+commit;
+
+query I
+select count(*) from dt_ids i join rw_materialized_views m on i.id = m.id and i.name = m.name;
+----
+1
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create view fr_v as select k, a from dt_t where a > 60;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n from dt_t where a > 60 group by k;
+
+statement ok
+create materialized view fr_b as select n % 5 as g, count(*) as c, sum(k) as s from fr_a group by n % 5;
+
+statement ok
+create materialized view fr_c as select g, c, s from fr_b where c > 1;
+
+statement ok
+create materialized view fr_w as select k, count(*) as n from fr_v group by k;
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_a union all select k, n, -1 from fr_a) z group by k, n) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(3000, 3080) t(x);
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(3000, 3020) t(x);
+
+statement ok
+update dt_t set a = a + 3 where a % 11 = 3;
+
+statement ok
+delete from dt_t where a % 13 = 3;
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_a union all select k, n, -1 from fr_a) z group by k, n) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_w;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+# The reader first, on a column that the producer only gets later: the statement does not bind.
+
+statement ok
+begin;
+
+statement error not found
+alter materialized view dt_b as select n % 5 as g, count(*) as c, sum(s) as s from dt_a group by n % 5;
+
+statement ok
+rollback;
+
+# The reader fixed first, then the column removed; with a view of the chain altered to read dt_a.
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n, max(a) as m, sum(a) as s from dt_t where a > 60 group by k;
+
+statement ok
+alter materialized view dt_b as select n % 5 as g, count(*) as c, sum(s) as s from dt_a group by n % 5;
+
+statement ok
+commit;
+
+statement ok
+create view fr_v as select k, a from dt_t where a > 60;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, max(a) as m, sum(a) as s from dt_t where a > 60 group by k;
+
+statement ok
+create materialized view fr_b as select n % 5 as g, count(*) as c, sum(s) as s from fr_a group by n % 5;
+
+statement ok
+create materialized view fr_c as select g, c, s from fr_b where c > 1;
+
+statement ok
+create materialized view fr_w as select k, count(*) as n from fr_v group by k;
+
+query I
+select count(*) from (select k, n, m, s, sum(sgn) as d from (select k, n, m, s, 1 as sgn from dt_a union all select k, n, m, s, -1 from fr_a) z group by k, n, m, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(4000, 4080) t(x);
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(4000, 4020) t(x);
+
+statement ok
+update dt_t set a = a + 3 where a % 11 = 4;
+
+statement ok
+delete from dt_t where a % 13 = 4;
+
+query I
+select count(*) from (select k, n, m, s, sum(sgn) as d from (select k, n, m, s, 1 as sgn from dt_a union all select k, n, m, s, -1 from fr_a) z group by k, n, m, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_w;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_b as select n % 5 as g, count(*) as c, sum(k) as s from dt_a group by n % 5;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n from dt_t where a > 60 group by k;
+
+statement ok
+create or replace view dt_v as select k, n as a from dt_a where n > 3;
+
+statement ok
+commit;
+
+query TT
+show create view dt_v;
+----
+public.dt_v CREATE VIEW dt_v AS SELECT k, n AS a FROM dt_a WHERE n > 3
+
+statement ok
+create view fr_v as select k, n as a from dt_a where n > 3;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n from dt_t where a > 60 group by k;
+
+statement ok
+create materialized view fr_b as select n % 5 as g, count(*) as c, sum(k) as s from fr_a group by n % 5;
+
+statement ok
+create materialized view fr_c as select g, c, s from fr_b where c > 1;
+
+statement ok
+create materialized view fr_w as select k, count(*) as n from fr_v group by k;
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_a union all select k, n, -1 from fr_a) z group by k, n) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(5000, 5080) t(x);
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(5000, 5020) t(x);
+
+statement ok
+update dt_t set a = a + 3 where a % 11 = 5;
+
+statement ok
+delete from dt_t where a % 13 = 5;
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_a union all select k, n, -1 from fr_a) z group by k, n) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_w;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# The view depends on the new dt_a.
+
+statement error .*
+drop materialized view dt_a;
+
+# A sink cannot move to a new identifier.
+
+statement ok
+create sink dt_sink from dt_c with (connector = 'blackhole');
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n, max(a) as m, sum(a) as s from dt_t where a > 60 group by k;
+
+statement error (?s)sink "dt_sink" reads
+commit;
+
+statement ok
+drop sink dt_sink;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# ######## Two sessions: the object altered by the first one was altered by the second one.
+
+statement ok
+begin;
+
+statement ok
+alter view dt_v as select k, a from dt_t where a > 1;
+
+connection other
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+alter view dt_v as select k, a from dt_t where a > 60;
+
+connection default
+
+statement error (?s)could not serialize access due to concurrent DDL.*"dt_v" changed
+commit;
+
+query TT
+show create view dt_v;
+----
+public.dt_v CREATE VIEW dt_v AS SELECT k, a FROM dt_t WHERE a > 60
+
+# Two transactions on different objects both commit.
+
+statement ok
+begin;
+
+statement ok
+alter materialized view dt_a as select k, count(*) as n from dt_t where a > 70 group by k;
+
+connection other
+
+statement ok
+set ddl_transaction = on;
+
+statement ok
+begin;
+
+statement ok
+alter view dt_v as select k, a from dt_t where a > 80;
+
+statement ok
+commit;
+
+connection default
+
+statement ok
+commit;
+
+statement ok
+create view fr_v as select k, a from dt_t where a > 80;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n from dt_t where a > 70 group by k;
+
+statement ok
+create materialized view fr_b as select n % 5 as g, count(*) as c, sum(k) as s from fr_a group by n % 5;
+
+statement ok
+create materialized view fr_c as select g, c, s from fr_b where c > 1;
+
+statement ok
+create materialized view fr_w as select k, count(*) as n from fr_v group by k;
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_a union all select k, n, -1 from fr_a) z group by k, n) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(6000, 6080) t(x);
+
+statement ok
+insert into dt_t select x % 25, x from generate_series(6000, 6020) t(x);
+
+statement ok
+update dt_t set a = a + 3 where a % 11 = 6;
+
+statement ok
+delete from dt_t where a % 13 = 6;
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_a union all select k, n, -1 from fr_a) z group by k, n) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_b union all select g, c, s, -1 from fr_b) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from dt_c union all select g, c, s, -1 from fr_c) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, sum(sgn) as d from (select k, n, 1 as sgn from dt_w union all select k, n, -1 from fr_w) z group by k, n) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_w;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+statement ok
+drop index dt_i;
+
+statement ok
+drop materialized view dt_w;
+
+statement ok
+drop materialized view dt_c;
+
+statement ok
+drop materialized view dt_b;
+
+statement ok
+drop materialized view dt_a;
+
+statement ok
+drop view dt_v;
+
+statement ok
+drop table dt_ids;
+
+statement ok
+drop table dt_t;
+
+statement ok
+set ddl_transaction = off;
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO false;

@@ -132,7 +132,7 @@ pub(super) fn describe_columns(fields: &[Field]) -> String {
 
 /// A simple view that the statement gives a new query, as it is while the definitions that read
 /// it are checked: its columns in place, but not its query, which the binder skips.
-fn opaque_view(view: &ViewCatalog) -> ViewCatalog {
+pub(super) fn opaque_view(view: &ViewCatalog) -> ViewCatalog {
     ViewCatalog {
         sql: String::new(),
         ..view.clone()
@@ -348,6 +348,8 @@ pub(super) fn view_columns_change(
             created_at_cluster_version: None,
         }),
         old_columns: old.columns.iter().map(|f| f.to_prost()).collect(),
+        new_query: None,
+        new_dependencies: vec![],
         dependencies: reads
             .get(&old.id.as_object_id())
             .into_iter()
