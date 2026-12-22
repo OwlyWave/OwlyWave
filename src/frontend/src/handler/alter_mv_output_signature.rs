@@ -16,15 +16,17 @@
 //! `docs/fork/alter-view-in-place.md`): the columns, their types, the primary key or the
 //! distribution of the table of the view change, so its stored rows cannot receive a diff.
 //!
-//! The view keeps its name and gets a new identifier. A materialized view that reads it directly
-//! and only reads columns that keep their identifier and type is rewired onto the new view by
+//! The view keeps its name and gets a new identifier. A materialized view that reads it, directly
+//! or through simple views, only reads columns that keep their identifier and type, and whose
+//! definition gives the same plan on the new columns is rewired onto the new view by
 //! the meta service, with a projected diff, and keeps its identifier (`classify_descendance`);
 //! what reads only rewired views is not touched. Every other materialized view downstream is
 //! rebuilt as a whole and gets a new identifier:
 //!
 //! 1. every refusal is checked before anything is built: the objects that read the view,
-//!    directly or not, must be materialized views of the same database (rebuilt), simple views,
-//!    whose query must still bind to the same columns, or indexes, whose definition must still
+//!    directly or not, must be materialized views of the same database (rebuilt: the session user
+//!    must own them), simple views, whose query must still bind to the same columns, or have a
+//!    `SELECT *` (their columns are refreshed, see `alter_view_columns`), or indexes, whose definition must still
 //!    plan on their new view. Sinks, subscriptions, tables and readers in other databases are
 //!    refused. Each downstream definition is planned with the binder resolving every replaced
 //!    view to its new catalog (`table_overrides`), and must still plan and read the same
@@ -35,7 +37,7 @@
 //!    first, planned on the new views; then a shadow of each index;
 //! 3. one meta call replaces all these objects by their shadows in one catalog transaction:
 //!    names, privileges, owner and comments move to the shadows, the simple views read the new
-//!    views, and the replaced jobs are dropped. With rewired views, the call first runs the two
+//!    views and get their new columns, and the replaced jobs are dropped. With rewired views, the call first runs the two
 //!    barriers of the rewiring, then commits the same transaction from a persisted intent.
 //!
 //! The result is what dropping and creating the view, its downstream views and their indexes
@@ -62,11 +64,14 @@ use risingwave_pb::ddl_service::{
 };
 use risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use risingwave_pb::stream_plan::{PbStreamFragmentGraph, PbStreamNode};
+use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbStreamFragmentGraph, PbStreamNode};
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
-use risingwave_sqlparser::parser::Parser;
 
 use super::alter_mv_in_place::{SHADOW_NAME_SUFFIX, find_shadow, not_supported, shadow_name};
+use super::alter_view_columns::{
+    CatalogOverrideGuard, CatalogOverrides, ReaderPlanChange, compare_reader_plans,
+    describe_columns, other_relations_message, refreshed_view, view_columns_change,
+};
 use super::create_index::gen_create_index_plan;
 use super::util::{
     LongRunningNotificationAction, delay_alteration_after_planning_for_test,
@@ -82,22 +87,6 @@ use crate::optimizer::OptimizerContext;
 use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
 use crate::stream_fragmenter::{GraphJobType, build_graph};
-
-/// Removes the table overrides of the session when dropped.
-struct TableOverrideGuard<'a>(&'a SessionImpl);
-
-impl<'a> TableOverrideGuard<'a> {
-    fn new(session: &'a SessionImpl, overrides: HashMap<TableId, Arc<TableCatalog>>) -> Self {
-        session.set_table_overrides(overrides);
-        Self(session)
-    }
-}
-
-impl Drop for TableOverrideGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set_table_overrides(HashMap::new());
-    }
-}
 
 /// Replaces the last identifier of `name` by `last`, keeping its qualification.
 fn with_last_ident(name: &ObjectName, last: &str) -> ObjectName {
@@ -187,7 +176,7 @@ pub(super) fn align_column_ids(
 enum ReaderKind {
     /// A created materialized view of the same database: rebuilt and replaced with the view.
     MaterializedView,
-    /// A simple view of the same database: kept, its query must still bind to its columns.
+    /// A simple view of the same database: kept, its columns refreshed if it has a `SELECT *`.
     SimpleView,
     /// An index: rebuilt on the new materialized view.
     Index,
@@ -204,6 +193,8 @@ struct DescendanceIds {
     views: Vec<ObjectId>,
     /// The simple views that read a replaced materialized view, directly or not.
     simple_views: Vec<ObjectId>,
+    /// `views` and `simple_views` together, each after what it reads.
+    order: Vec<ObjectId>,
     /// The indexes of the replaced materialized views.
     indexes: Vec<ObjectId>,
     /// The readers that make the replacement refuse, sorted.
@@ -264,6 +255,7 @@ fn descendance_ids(
         .collect();
     let mut ids = DescendanceIds::default();
     while let Some(object) = ready.pop_first() {
+        ids.order.push(object);
         match kinds[&object] {
             ReaderKind::MaterializedView => ids.views.push(object),
             _ => ids.simple_views.push(object),
@@ -288,6 +280,8 @@ struct Descendance {
     views: Vec<Arc<TableCatalog>>,
     /// The simple views that read one of them, directly or not.
     simple_views: Vec<Arc<ViewCatalog>>,
+    /// The ids of `views` and `simple_views` together, each after what it reads.
+    order: Vec<ObjectId>,
     /// The indexes of each materialized view to replace.
     indexes: HashMap<TableId, Vec<Arc<IndexCatalog>>>,
     /// What each simple view and materialized view reads, from the catalog.
@@ -297,6 +291,22 @@ struct Descendance {
     relations: HashSet<ObjectId>,
     /// The readers that make the replacement refuse (see [`refused_readers_error`]), sorted.
     refused: Vec<String>,
+}
+
+impl Descendance {
+    /// The relations that `object` reads according to the catalog.
+    fn recorded_relations(&self, object: ObjectId) -> BTreeSet<ObjectId> {
+        self.reads
+            .get(&object)
+            .map(|read| relations_among(read, &self.relations))
+            .unwrap_or_default()
+    }
+
+    /// Whether a plan of the definition of `object` that reads `planned` reads the same relations
+    /// as when `object` was created.
+    fn same_relations(&self, object: ObjectId, planned: &HashSet<ObjectId>) -> bool {
+        relations_among(planned, &self.relations) == self.recorded_relations(object)
+    }
 }
 
 /// The refusal of a replacement because of the readers `refused` of `original`.
@@ -453,6 +463,7 @@ fn find_descendance(session: &SessionImpl, original: &TableCatalog) -> Result<De
             .iter()
             .map(|oid| views[oid].clone())
             .collect(),
+        order: ids.order,
         indexes: by_table,
         reads,
         relations,
@@ -467,17 +478,17 @@ struct Classification {
     /// The materialized views replaced by a new one, the altered view first, each after what it
     /// reads.
     rebuilt: Vec<ObjectId>,
-    /// The materialized views that read the altered view and are rewired onto the new view,
+    /// The materialized views that read the altered view, directly or through simple views, and are rewired onto the new view,
     /// keeping their identifier, actors and state.
     rewired: Vec<ObjectId>,
     /// The simple views that read a replaced materialized view, directly or not: their query
-    /// must still bind on the new views.
+    /// is bound again on the new views.
     simple_views: Vec<ObjectId>,
 }
 
 /// Sorts the descendance of the altered view (`views[0]`, the materialized views in topological
 /// order, then the simple views; `reads`: object → what it reads): a materialized view that
-/// reads the altered view directly, and no other replaced view nor a simple view on one, is
+/// reads the altered view, directly or through simple views, and no other replaced view, is
 /// rewired if `rewirable` says so; one that reads a replaced view otherwise is rebuilt; the
 /// others (readers of a rewired view only) are left untouched. A rebuilt view downstream of a
 /// rewired one receives its diff as any reader does.
@@ -491,6 +502,7 @@ fn classify_descendance(
         return Classification::default();
     };
     let reads_of = |oid: &ObjectId| reads.get(oid).into_iter().flatten();
+    let simple: HashSet<ObjectId> = simple_views.iter().copied().collect();
     // Replaced views and simple views that read one: grows until stable.
     let mut affected = HashSet::from([root]);
     loop {
@@ -505,9 +517,13 @@ fn classify_descendance(
             if affected.contains(view) {
                 continue;
             }
-            let reads_other = reads_of(view).any(|o| *o != root && affected.contains(o));
+            let reads_other =
+                reads_of(view).any(|o| *o != root && affected.contains(o) && !simple.contains(o));
+            // The binder records the tables read through a simple view. A reader of a simple
+            // view without them is not expected: it is rebuilt.
             let reads_root = reads_of(view).any(|o| *o == root);
-            if reads_other || (reads_root && !rewirable(*view)) {
+            let reads_view = reads_of(view).any(|o| affected.contains(o) && simple.contains(o));
+            if reads_other || (reads_root && !rewirable(*view)) || (reads_view && !reads_root) {
                 affected.insert(*view);
                 changed = true;
             }
@@ -582,15 +598,15 @@ impl ConvertedConsumer {
     }
 }
 
-/// Why the reader `consumer` of `original`, whose fragments in place are `info`, cannot be
-/// converted in place onto `new_table`, or its conversion: its definition planned on the new
+/// Why the reader `consumer` of a replaced view, whose fragments in place are `info`, cannot be
+/// converted in place onto the new view (that of `overrides`, with the simple views that read
+/// it), or its conversion: its definition planned on the new
 /// view must be its plan in place with widened types, exact without condition or only if it
 /// never had an evaluation error (its record says), and if its own output widens nothing may
 /// read it.
 fn plan_consumer_conversion(
     session: &Arc<SessionImpl>,
-    original: &TableCatalog,
-    new_table: &TableCatalog,
+    overrides: &CatalogOverrides,
     consumer: &Arc<TableCatalog>,
     info: &TableFragmentInfo,
     widened: Vec<String>,
@@ -598,8 +614,7 @@ fn plan_consumer_conversion(
 ) -> std::result::Result<ConvertedConsumer, String> {
     let (name, query) = definition_of(consumer).map_err(|e| e.to_string())?;
     let schema_name = schema_name_of(session, consumer).map_err(|e| e.to_string())?;
-    let overrides = HashMap::from([(original.id, as_view(original, new_table))]);
-    let guard = TableOverrideGuard::new(session, overrides);
+    let guard = CatalogOverrideGuard::new(session, overrides);
     let planned = plan_view_shadow(session, consumer, &schema_name, &name, &query);
     drop(guard);
     let (table, graph, ..) =
@@ -638,7 +653,12 @@ fn plan_consumer_conversion(
         let reader = descendance
             .views
             .iter()
-            .map(|v| (v.id.as_object_id(), format!("materialized view \"{}\"", v.name)))
+            .map(|v| {
+                (
+                    v.id.as_object_id(),
+                    format!("materialized view \"{}\"", v.name),
+                )
+            })
             .chain(
                 descendance
                     .simple_views
@@ -674,7 +694,8 @@ fn plan_consumer_conversion(
 
 /// [`classify_descendance`] of the descendance of `original`, replaced by `new_table`: a reader
 /// of `original` is rewirable when each of its fragments can be rewired onto the new table
-/// (`rewire_refusal`), or converted in place when the columns it reads widen losslessly
+/// (`rewire_refusal`) and its definition gives the same plan on the new columns
+/// (`compare_reader_plans`), or converted in place when the columns it reads widen losslessly
 /// ([`plan_consumer_conversion`]), and when each fragment of it and of the materialized views
 /// downstream of it can absorb the diff in one epoch (`downstream_refusal`), as the meta service
 /// checks again on the fragments in place. Also returns why each reader of `original` that is
@@ -725,6 +746,25 @@ async fn classify_consumers(
     let (old_pb, new_pb) = (original.to_prost(), new_table.to_prost());
     let mut refusals: HashMap<ObjectId, String> = HashMap::new();
     let mut converted: HashMap<ObjectId, ConvertedConsumer> = HashMap::new();
+    // The altered view and the simple views on it, as a reader of nothing else that is replaced
+    // binds them. A simple view that cannot be bound again keeps its catalog: its readers no
+    // longer plan and are rebuilt, which `check_replacement` refuses.
+    let mut overrides = CatalogOverrides::default();
+    overrides
+        .tables
+        .insert(original.id, as_view(original, new_table));
+    let mut views_on_root = HashSet::new();
+    for view in &descendance.simple_views {
+        let oid = view.id.as_object_id();
+        if reads_of(&oid).any(|o| *o == root || views_on_root.contains(o)) {
+            views_on_root.insert(oid);
+            if let Ok(Some(new)) =
+                refreshed_view(session, view, &descendance.reads, &overrides, None)
+            {
+                overrides.views.insert(view.id, new);
+            }
+        }
+    }
     for &consumer in &views[1..] {
         if !reads_of(&consumer).any(|o| *o == root) {
             continue;
@@ -757,8 +797,7 @@ async fn classify_consumers(
                     let conversion = match (table, fragments.get(&consumer.as_job_id())) {
                         (Some(table), Some(info)) => plan_consumer_conversion(
                             session,
-                            original,
-                            new_table,
+                            &overrides,
                             &table,
                             info,
                             widened.clone(),
@@ -814,6 +853,50 @@ async fn classify_consumers(
                         })
                 });
         }
+        // The conversion of a reader already compared its plan on the new view with that in place.
+        if refusal.is_none() && !converted.contains_key(&consumer) {
+            let view = descendance
+                .views
+                .iter()
+                .find(|v| v.id.as_object_id() == consumer)
+                .expect("a materialized view of the descendance");
+            let (name, query) = definition_of(view)?;
+            let schema_name = schema_name_of(session, view)?;
+            let change = compare_reader_plans(
+                session,
+                original.id,
+                &overrides,
+                || {
+                    plan_view_shadow(session, view, &schema_name, &name, &query)
+                        .map(|(table, graph, dependencies, ..)| (table, graph, dependencies))
+                },
+                |relations| descendance.same_relations(consumer, relations),
+            );
+            refusal = match change {
+                ReaderPlanChange::Same => None,
+                ReaderPlanChange::Changed(reason) => Some(reason),
+                // Through a simple view, whose columns may have changed, only the comparison
+                // tells that the plan in place still holds.
+                ReaderPlanChange::NotComparable(reason)
+                    if reads_of(&consumer).any(|o| views_on_root.contains(o)) =>
+                {
+                    Some(format!(
+                        "it reads \"{}\" through a simple view and cannot be planned in this \
+                         session: {reason}",
+                        original.name
+                    ))
+                }
+                ReaderPlanChange::NotComparable(reason) => {
+                    tracing::info!(
+                        mv = %original.name,
+                        %consumer,
+                        reason,
+                        "a consumer rewired without comparing the plans of its definition"
+                    );
+                    None
+                }
+            };
+        }
         if let Some(refusal) = refusal {
             converted.remove(&consumer);
             refusals.insert(consumer, refusal);
@@ -846,60 +929,66 @@ fn as_view(original: &TableCatalog, new_table: &TableCatalog) -> Arc<TableCatalo
     })
 }
 
-/// Checks that each simple view in `views` binds to the same columns when the binder resolves
-/// the replaced materialized views to `overrides`. `names` gives the names of the replaced
-/// views, for the message.
-fn check_views(
-    session: &SessionImpl,
-    database_id: risingwave_common::catalog::DatabaseId,
-    overrides: &HashMap<TableId, Arc<TableCatalog>>,
-    views: &[Arc<ViewCatalog>],
+/// The refusal of a replacement because the simple view `view` cannot keep its query (`reason`).
+/// `overrides` gives the names of the replaced views, for the message.
+fn view_columns_error(
+    view: &ViewCatalog,
+    overrides: &CatalogOverrides,
     reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+    reason: &str,
+) -> crate::error::RwError {
+    let read: Vec<&str> = reads
+        .get(&view.id.as_object_id())
+        .into_iter()
+        .flatten()
+        .filter_map(|oid| overrides.tables.get(&oid.as_table_id()))
+        .map(|t| t.name.as_str())
+        .sorted()
+        .collect();
+    not_supported(
+        "changing the output signature of a materialized view that a simple view reads",
+        format!(
+            "the view \"{}\" reads \"{}\" and would no longer have the same columns with the new \
+             definition: {reason}. Alter or drop the view first.",
+            view.name,
+            read.join("\", \"")
+        ),
+    )
+}
+
+/// Refuses the replacement of `original` unless the session user could alter each of the other
+/// materialized views it rebuilds: their owner, the owner of their schema or a superuser, as for
+/// `ALTER MATERIALIZED VIEW` on them. The views that are rewired or not touched keep their
+/// definition, their identifier and their state: they are not concerned.
+fn check_ownership_of_rebuilt(
+    session: &SessionImpl,
+    original: &TableCatalog,
+    descendance: &Descendance,
+    classification: &Classification,
 ) -> Result<()> {
-    if views.is_empty() {
-        return Ok(());
-    }
-    let _guard = TableOverrideGuard::new(session, overrides.clone());
-    for view in views {
-        let schema_name = {
-            let reader = session.env().catalog_reader().read_guard();
-            reader.get_schema_by_id(database_id, view.schema_id)?.name()
-        };
-        let sql = format!(
-            "SELECT * FROM {}.{}",
-            Ident::from_real_value(&schema_name),
-            Ident::from_real_value(&view.name)
-        );
-        let stmt = Parser::parse_sql(&sql)
-            .map_err(|e| ErrorCode::InternalError(e.to_string()))?
-            .into_iter()
-            .exactly_one()
-            .map_err(|_| ErrorCode::InternalError("one statement expected".to_owned()))?;
-        let Statement::Query(query) = stmt else {
-            return Err(ErrorCode::InternalError("query expected".to_owned()).into());
-        };
-        let mut binder = Binder::new_for_batch(session);
-        if let Err(e) = binder.bind_query(&query) {
-            let read: Vec<&str> = reads
-                .get(&view.id.as_object_id())
-                .into_iter()
-                .flatten()
-                .filter_map(|oid| overrides.get(&oid.as_table_id()))
-                .map(|t| t.name.as_str())
-                .sorted()
-                .collect();
-            return Err(not_supported(
-                "changing the output signature of a materialized view that a simple view reads",
-                format!(
-                    "the view \"{}\" reads \"{}\" and would no longer have the same columns with \
-                     the new definition: {e}. Alter or drop the view first.",
-                    view.name,
-                    read.join("\", \"")
-                ),
-            ));
+    let mut not_owned = vec![];
+    for view in &descendance.views {
+        if view.id != original.id
+            && classification.rebuilt.contains(&view.id.as_object_id())
+            && session
+                .check_privilege_for_drop_alter(&schema_name_of(session, view)?, &**view)
+                .is_err()
+        {
+            not_owned.push(format!("\"{}\"", view.name));
         }
     }
-    Ok(())
+    if not_owned.is_empty() {
+        return Ok(());
+    }
+    Err(ErrorCode::PermissionDenied(format!(
+        "altering \"{}\" rebuilds materialized views downstream of it that the user \"{}\" does \
+         not own: {}. Only the owner of a materialized view, the owner of its schema or a \
+         superuser can rebuild it.",
+        original.name,
+        session.user_name(),
+        not_owned.join(", ")
+    ))
+    .into())
 }
 
 /// The definition of an index, with its table and its own name replaced.
@@ -1092,6 +1181,14 @@ struct ToReplace {
     indexes: Vec<Arc<IndexCatalog>>,
 }
 
+/// What a replacement does, once every refusal that planning can find is checked.
+struct PlannedReplacement {
+    /// The materialized views to rebuild, the altered view first, each after what it reads.
+    to_replace: Vec<ToReplace>,
+    /// The simple views whose columns change (`SELECT *`), in place and with their new columns.
+    refreshed_views: Vec<(Arc<ViewCatalog>, ViewCatalog)>,
+}
+
 /// The relations among `ids`: what to compare between two plans of a definition.
 fn relations_among(ids: &HashSet<ObjectId>, relations: &HashSet<ObjectId>) -> BTreeSet<ObjectId> {
     ids.iter()
@@ -1130,10 +1227,9 @@ async fn classify_replacement(
 }
 
 /// Every refusal of the replacement of `original` that planning can find, before anything is
-/// built: each rebuilt materialized view must still plan on the new views and read the same
-/// relations, each affected simple view must still bind to its columns, and each index of a
-/// rebuilt view must still plan. Returns the materialized views to rebuild, in order, and the
-/// simple views to bind again.
+/// built: the session user must own each rebuilt materialized view, which must still plan on the
+/// new views and read the same relations, each affected simple view must still bind, to the same
+/// columns unless it has a `SELECT *`, and each index of a rebuilt view must still plan.
 fn check_replacement(
     session: &Arc<SessionImpl>,
     original: &Arc<TableCatalog>,
@@ -1141,15 +1237,10 @@ fn check_replacement(
     new_query: &Query,
     descendance: &Descendance,
     classification: &Classification,
-) -> Result<(Vec<ToReplace>, Vec<Arc<ViewCatalog>>)> {
+) -> Result<PlannedReplacement> {
+    check_ownership_of_rebuilt(session, original, descendance, classification)?;
     let rebuilt: HashSet<ObjectId> = classification.rebuilt.iter().copied().collect();
     let affected_views: HashSet<ObjectId> = classification.simple_views.iter().copied().collect();
-    let simple_views: Vec<Arc<ViewCatalog>> = descendance
-        .simple_views
-        .iter()
-        .filter(|v| affected_views.contains(&v.id.as_object_id()))
-        .cloned()
-        .collect();
     let mut to_replace = vec![];
     for (position, view) in descendance
         .views
@@ -1180,10 +1271,33 @@ fn check_replacement(
     }
 
     // Each new definition planned on the new catalogs of what it reads, under their identity:
-    // the altered view first, then each downstream view after what it reads.
-    let mut overrides: HashMap<TableId, Arc<TableCatalog>> = HashMap::new();
-    for (position, view) in to_replace.iter().enumerate() {
-        let guard = TableOverrideGuard::new(session, overrides.clone());
+    // the altered view first, then each downstream view after what it reads, simple views
+    // included.
+    let mut overrides = CatalogOverrides::default();
+    let mut refreshed_views = vec![];
+    for oid in &descendance.order {
+        if affected_views.contains(oid) {
+            let view = descendance
+                .simple_views
+                .iter()
+                .find(|v| v.id.as_object_id() == *oid)
+                .expect("a simple view of the descendance");
+            let new = refreshed_view(session, view, &descendance.reads, &overrides, None)
+                .map_err(|e| view_columns_error(view, &overrides, &descendance.reads, &e))?;
+            if let Some(new) = new {
+                overrides.views.insert(view.id, new.clone());
+                refreshed_views.push((view.clone(), new));
+            }
+            continue;
+        }
+        let Some((position, view)) = to_replace
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.original.id.as_object_id() == *oid)
+        else {
+            continue;
+        };
+        let guard = CatalogOverrideGuard::new(session, &overrides);
         let planned = plan_view_shadow(
             session,
             &view.original,
@@ -1210,43 +1324,32 @@ fn check_replacement(
         if position > 0 {
             // The definition is planned in this session: it must read the same relations as when
             // it was created (another search path could resolve its names to other objects).
-            let read_before = relations_among(
-                descendance
-                    .reads
-                    .get(&view.original.id.as_object_id())
-                    .unwrap_or(&HashSet::new()),
-                &descendance.relations,
-            );
-            let read_now = relations_among(&dependencies, &descendance.relations);
-            if read_before != read_now {
+            if !descendance.same_relations(*oid, &dependencies) {
+                let read_before = descendance.recorded_relations(*oid);
+                let read_now = relations_among(&dependencies, &descendance.relations);
                 return Err(not_supported(
                     "rebuilding this materialized view in this session",
-                    format!(
-                        "the definition of \"{}\", downstream of \"{}\", resolves to other \
-                         relations in this session than when it was created (objects {:?} \
-                         instead of {:?}); set the search path it was created with, then retry",
-                        view.original.name, original.name, read_now, read_before
+                    other_relations_message(
+                        &view.original.name,
+                        &original.name,
+                        &read_now,
+                        &read_before,
                     ),
                 ));
             }
         }
-        overrides.insert(view.original.id, as_view(&view.original, &table));
+        overrides
+            .tables
+            .insert(view.original.id, as_view(&view.original, &table));
     }
-    check_views(
-        session,
-        original.database_id,
-        &overrides,
-        &simple_views,
-        &descendance.reads,
-    )?;
-    let guard = TableOverrideGuard::new(session, overrides.clone());
+    let guard = CatalogOverrideGuard::new(session, &overrides);
     for view in &to_replace {
         for index in &view.indexes {
             if let Err(e) = plan_index_shadow(
                 session,
                 &view.schema_name,
                 index,
-                overrides[&view.original.id].clone(),
+                overrides.tables[&view.original.id].clone(),
                 &shadow_name(&view.original.name),
             ) {
                 return Err(not_supported(
@@ -1261,7 +1364,10 @@ fn check_replacement(
         }
     }
     drop(guard);
-    Ok((to_replace, simple_views))
+    Ok(PlannedReplacement {
+        to_replace,
+        refreshed_views,
+    })
 }
 
 /// The lines of `EXPLAIN ALTER MATERIALIZED VIEW` for a replacement: what happens to each object
@@ -1280,6 +1386,23 @@ pub(super) async fn explain_replacement(
         "Replacement: \"{}\" gets a new identifier",
         original.name
     )];
+    let planned = if descendance.refused.is_empty() {
+        check_replacement(
+            session,
+            original,
+            name,
+            new_query,
+            &descendance,
+            &classification,
+        )
+    } else {
+        Err(refused_readers_error(original, &descendance.refused))
+    };
+    let new_columns: HashMap<ObjectId, String> = planned
+        .iter()
+        .flat_map(|p| &p.refreshed_views)
+        .map(|(view, new)| (view.id.as_object_id(), describe_columns(&new.columns)))
+        .collect();
     let rebuilt: HashSet<ObjectId> = classification.rebuilt.iter().copied().collect();
     let rewired: HashSet<ObjectId> = classification.rewired.iter().copied().collect();
     let mut downstream = vec![];
@@ -1303,10 +1426,13 @@ pub(super) async fn explain_replacement(
     }
     let affected: HashSet<ObjectId> = classification.simple_views.iter().copied().collect();
     for view in &descendance.simple_views {
-        let fate = if affected.contains(&view.id.as_object_id()) {
-            "bound again on the new materialized views"
+        let oid = view.id.as_object_id();
+        let fate = if let Some(columns) = new_columns.get(&oid) {
+            format!("bound again on the new materialized views, its columns become ({columns})")
+        } else if affected.contains(&oid) {
+            "bound again on the new materialized views".to_owned()
         } else {
-            "untouched: it reads only rewired materialized views"
+            "untouched: it reads only rewired materialized views".to_owned()
         };
         downstream.push(format!("  view \"{}\": {fate}", view.name));
     }
@@ -1330,20 +1456,7 @@ pub(super) async fn explain_replacement(
         lines.push("Downstream:".to_owned());
         lines.extend(downstream);
     }
-    let refusal = if !descendance.refused.is_empty() {
-        Some(refused_readers_error(original, &descendance.refused))
-    } else {
-        check_replacement(
-            session,
-            original,
-            name,
-            new_query,
-            &descendance,
-            &classification,
-        )
-        .err()
-    };
-    if let Some(e) = refusal {
+    if let Err(e) = planned {
         lines.push("Replacement refused:".to_owned());
         lines.extend(e.to_string().lines().map(|l| format!("  {l}")));
     }
@@ -1376,7 +1489,10 @@ pub(super) async fn handle_alter_mv_by_replacement(
     if !descendance.refused.is_empty() {
         return Err(refused_readers_error(&original, &descendance.refused));
     }
-    let (to_replace, simple_views) = check_replacement(
+    let PlannedReplacement {
+        to_replace,
+        refreshed_views,
+    } = check_replacement(
         &session,
         &original,
         &name,
@@ -1388,7 +1504,8 @@ pub(super) async fn handle_alter_mv_by_replacement(
         mv = %original.name,
         downstream = to_replace.len() - 1,
         indexes = to_replace.iter().map(|v| v.indexes.len()).sum::<usize>(),
-        views = simple_views.len(),
+        views = classification.simple_views.len(),
+        refreshed_views = refreshed_views.len(),
         rewired = ?classification.rewired,
         "replacing a materialized view whose output signature changes:\n{plan_text}"
     );
@@ -1411,6 +1528,8 @@ pub(super) async fn handle_alter_mv_by_replacement(
         &to_replace,
         &rewired_jobs,
         converted_jobs,
+        &refreshed_views,
+        &descendance.reads,
         &mut built,
     )
     .await;
@@ -1443,17 +1562,30 @@ pub(super) async fn handle_alter_mv_by_replacement(
                     converted.len()
                 ));
             }
+            let refreshed = if refreshed_views.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; the columns of {} view(s) with SELECT * were refreshed: {}",
+                    refreshed_views.len(),
+                    refreshed_views
+                        .iter()
+                        .map(|(view, _)| format!("\"{}\"", view.name))
+                        .join(", ")
+                )
+            };
             Ok(PgResponse::builder(StatementType::ALTER_MATERIALIZED_VIEW)
                 .notice(format!(
                     "the output signature of \"{}\" changed: it was replaced by a new \
-                     materialized view with the same name and a new identifier{}{}",
+                     materialized view with the same name and a new identifier{}{}{}",
                     original.name,
                     if rebuilt.is_empty() {
                         String::new()
                     } else {
                         format!(", and {} rebuilt", rebuilt.join(" and "))
                     },
-                    rewired
+                    rewired,
+                    refreshed
                 ))
                 .into())
         }
@@ -1559,20 +1691,30 @@ async fn create_shadow_view(
 
 /// Builds the new materialized views in order, each planned on the new views it reads, then the
 /// shadow of each index on them, then asks the meta service to replace every object by its
-/// shadow in one catalog transaction. `built` receives each new view as soon as it exists.
+/// shadow in one catalog transaction, with the new columns of `refreshed_views`. `reads` is what
+/// each object reads. `built` receives each new view as soon as it exists.
 async fn build_and_replace(
     session: &Arc<SessionImpl>,
     to_replace: &[ToReplace],
     rewired_jobs: &[JobId],
     converted_jobs: Vec<PbAlterInPlaceConvertedJob>,
+    refreshed_views: &[(Arc<ViewCatalog>, ViewCatalog)],
+    reads: &HashMap<ObjectId, HashSet<ObjectId>>,
     built: &mut Vec<(Arc<TableCatalog>, ObjectId)>,
 ) -> Result<()> {
     let catalog_writer = session.catalog_writer()?;
-    // The binder resolves each replaced view to its new view.
-    let mut shadows: HashMap<TableId, Arc<TableCatalog>> = HashMap::new();
+    // The binder resolves each replaced view to its new view, and each simple view with a
+    // `SELECT *` to its new columns.
+    let mut overrides = CatalogOverrides {
+        tables: HashMap::new(),
+        views: refreshed_views
+            .iter()
+            .map(|(view, new)| (view.id, new.clone()))
+            .collect(),
+    };
     let mut replacements = vec![];
     for view in to_replace {
-        let guard = TableOverrideGuard::new(session, shadows.clone());
+        let guard = CatalogOverrideGuard::new(session, &overrides);
         let planned = plan_view_shadow(
             session,
             &view.original,
@@ -1601,11 +1743,11 @@ async fn build_and_replace(
             shadow.id.as_object_id(),
             Some(bound_catalog),
         ));
-        shadows.insert(view.original.id, shadow);
+        overrides.tables.insert(view.original.id, shadow);
     }
 
     for view in to_replace {
-        let shadow_table = &shadows[&view.original.id];
+        let shadow_table = &overrides.tables[&view.original.id];
         for index in &view.indexes {
             let (graph, index_table, pb_index) = plan_index_shadow(
                 session,
@@ -1659,12 +1801,17 @@ async fn build_and_replace(
 
     let original = &to_replace[0].original;
     let test_failure = session.config().alter_in_place_test_failure();
+    let views: Vec<PbAlterInPlaceViewColumns> = refreshed_views
+        .iter()
+        .map(|(view, new)| view_columns_change(view, new, reads))
+        .collect();
     execute_with_long_running_notification(
         catalog_writer.replace_materialized_view_in_place(
             original.to_prost(),
             replacements,
             rewired_jobs.to_vec(),
             converted_jobs,
+            views,
             test_failure,
         ),
         session,
@@ -1891,8 +2038,9 @@ mod tests {
 
     #[test]
     fn test_classify_through_simple_views() {
-        // 2 reads the view through the simple view 100 and directly: rebuilt. 3 reads the simple
-        // view 101 on the rewired 4: untouched, and 101 is not checked again.
+        // 2 reads the view through the simple view 100 (the binder records both): rewired as a
+        // direct reader. 3 reads the simple view 101 on the rewired 4: untouched, and 101 is not
+        // checked again.
         let edges = [(1, 100), (100, 2), (1, 2), (1, 4), (4, 101), (101, 3)];
         let found = classify_descendance(
             &ids(&[1, 2, 4, 3]),
@@ -1900,9 +2048,20 @@ mod tests {
             &reads(&edges),
             |_| true,
         );
-        assert_eq!(found.rebuilt, ids(&[1, 2]));
-        assert_eq!(found.rewired, ids(&[4]));
+        assert_eq!(found.rebuilt, ids(&[1]));
+        assert_eq!(found.rewired, ids(&[2, 4]));
         assert_eq!(found.simple_views, ids(&[100]));
+        // 5 reads the simple view 102 on the rebuilt 4 and the altered view: rebuilt.
+        let edges = [(1, 4), (4, 102), (102, 5), (4, 5), (1, 5)];
+        let found = classify_descendance(&ids(&[1, 4, 5]), &ids(&[102]), &reads(&edges), |oid| {
+            oid != ObjectId::new(4)
+        });
+        assert_eq!(found.rebuilt, ids(&[1, 4, 5]));
+        assert_eq!(found.simple_views, ids(&[102]));
+        // Without the dependency on the altered view, which is not expected: rebuilt.
+        let edges = [(1, 100), (100, 2)];
+        let found = classify_descendance(&ids(&[1, 2]), &ids(&[100]), &reads(&edges), |_| true);
+        assert_eq!(found.rebuilt, ids(&[1, 2]));
     }
 
     #[test]

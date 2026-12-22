@@ -938,6 +938,7 @@ impl DdlService for DdlServiceImpl {
                 bound_catalog: alter_in_place.bound_catalog,
                 rewired_jobs: alter_in_place.rewired_jobs,
                 converted_jobs: alter_in_place.converted_jobs,
+                views: alter_in_place.views,
             },
             replace_job => {
                 DdlCommand::ReplaceStreamJob(Self::extract_replace_table_info(ReplaceJobPlan {
@@ -986,6 +987,7 @@ impl DdlService for DdlServiceImpl {
                 jobs,
                 test_failure: req.test_failure,
                 bound_catalog: req.bound_catalog,
+                dependent_views: req.dependent_views,
             })
             .await?;
         Ok(Response::new(AlterViewInPlaceResponse {

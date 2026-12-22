@@ -38,7 +38,7 @@ use risingwave_pb::ddl_service::{
     create_connection_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::PbTableParallelism;
-use risingwave_pb::stream_plan::StreamFragmentGraph;
+use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, StreamFragmentGraph};
 use risingwave_rpc_client::MetaClient;
 use tokio::sync::watch::Receiver;
 
@@ -159,14 +159,15 @@ pub trait CatalogWriter: Send + Sync {
     /// pair of `replacements` is (object in place, shadow, what the planning of a shadow
     /// materialized view bound), the view first. `rewired_jobs` read the view and are rewired
     /// onto the new view instead of being replaced; `converted_jobs`, among them, are converted
-    /// in place to widened column types. Refused with nothing changed when the catalog is not
-    /// as planned.
+    /// in place to widened column types. `views` are the simple views whose columns change with
+    /// the replacement. Refused with nothing changed when the catalog is not as planned.
     async fn replace_materialized_view_in_place(
         &self,
         table: PbTable,
         replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         rewired_jobs: Vec<JobId>,
         converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: String,
     ) -> Result<()>;
 
@@ -180,7 +181,8 @@ pub trait CatalogWriter: Send + Sync {
     /// Fork: gives the simple view `view` its new query and columns, and switches every
     /// materialized view that reads it to its new plan (`jobs`) in one atomic switch-over.
     /// Refused with nothing changed when that cannot be done safely. `bound_catalog` is what the
-    /// planning of the new query bound, checked by the meta service.
+    /// planning of the new query bound, checked by the meta service. `dependent_views` are the
+    /// simple views that read the view, with their new columns, when its columns change.
     async fn alter_view_in_place(
         &self,
         view: PbView,
@@ -188,6 +190,7 @@ pub trait CatalogWriter: Send + Sync {
         jobs: Vec<PbAlterInPlaceJob>,
         test_failure: String,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        dependent_views: Vec<PbAlterInPlaceViewColumns>,
     ) -> Result<()>;
 
     async fn create_table(
@@ -538,6 +541,7 @@ impl CatalogWriter for CatalogWriterImpl {
                         bound_catalog,
                         rewired_jobs: vec![],
                         converted_jobs: vec![],
+                        views: vec![],
                     }),
                 }),
             )
@@ -552,6 +556,7 @@ impl CatalogWriter for CatalogWriterImpl {
         replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         rewired_jobs: Vec<JobId>,
         converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: String,
     ) -> Result<()> {
         let version = self
@@ -574,6 +579,7 @@ impl CatalogWriter for CatalogWriterImpl {
                             .collect(),
                         rewired_jobs,
                         converted_jobs,
+                        views,
                         ..Default::default()
                     }),
                 }),
@@ -627,10 +633,18 @@ impl CatalogWriter for CatalogWriterImpl {
         jobs: Vec<PbAlterInPlaceJob>,
         test_failure: String,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        dependent_views: Vec<PbAlterInPlaceViewColumns>,
     ) -> Result<()> {
         let version = self
             .meta_client
-            .alter_view_in_place(view, view_dependencies, jobs, test_failure, bound_catalog)
+            .alter_view_in_place(
+                view,
+                view_dependencies,
+                jobs,
+                test_failure,
+                bound_catalog,
+                dependent_views,
+            )
             .await?;
         self.wait_version(version).await
     }

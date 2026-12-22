@@ -17,8 +17,12 @@
 //!
 //! A simple view has no fragment and no state: it is inlined into the materialized views that
 //! read it. Changing it replans each of them with the new query of the view (the binder reads
-//! the new definition instead of the catalog, [`SessionImpl::set_view_definition_overrides`]),
+//! the new definition instead of the catalog, [`CatalogOverrides`]),
 //! and alters each of them in place:
+//!
+//! The columns of the view may change: the simple views that read it with a `SELECT *` get their
+//! new columns in the same commit ([`super::alter_view_columns`]); a materialized view whose own
+//! columns would change makes the statement refused.
 //!
 //! 1. every materialized view is planned and its impact plan computed first: if any of them
 //!    would be refused, the whole statement is refused before anything is built;
@@ -37,7 +41,6 @@ use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::TableId;
 use risingwave_common::id::ObjectId;
 use risingwave_common::util::alter_plan_diff::{ShadowOptions, ShadowPlan};
-use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::catalog::{PbCreateType, PbView};
 use risingwave_pb::ddl_service::{PbAlterInPlaceJob, streaming_job_resource_type};
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
@@ -45,6 +48,10 @@ use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
 use super::alter_mv_in_place::{
     AlterInPlacePlan, SHADOW_NAME_SUFFIX, check_no_alter_in_place_in_progress, find_shadow,
     gen_alter_in_place_plan, not_supported, shadow_name,
+};
+use super::alter_view_columns::{
+    CatalogOverrideGuard, CatalogOverrides, check_same_relations, describe_columns, refreshed_view,
+    same_columns, view_columns_change,
 };
 use super::create_view::plan_view_query;
 use super::util::{
@@ -61,25 +68,6 @@ use crate::catalog::view_catalog::ViewCatalog;
 use crate::error::{ErrorCode, Result};
 use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
-
-/// Removes the view definition overrides of the session when dropped.
-struct ViewOverrideGuard<'a>(&'a SessionImpl);
-
-impl<'a> ViewOverrideGuard<'a> {
-    fn new(
-        session: &'a SessionImpl,
-        overrides: HashMap<crate::catalog::ViewId, ViewCatalog>,
-    ) -> Self {
-        session.set_view_definition_overrides(overrides);
-        Self(session)
-    }
-}
-
-impl Drop for ViewOverrideGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set_view_definition_overrides(HashMap::new());
-    }
-}
 
 /// The simple view `name`, checked for alteration by the current user.
 fn fetch_view_for_alter(session: &SessionImpl, name: &ObjectName) -> Result<Arc<ViewCatalog>> {
@@ -174,7 +162,7 @@ pub async fn handle_alter_view_in_place(
     // views depends on it directly: binding a view records every view it goes through.
     let view_oid = view.id.as_object_id();
     let mut materialized_views: Vec<(Arc<TableCatalog>, String)> = vec![];
-    let mut has_dependent_views = false;
+    let mut dependent_views: Vec<Arc<ViewCatalog>> = vec![];
     let mut others = vec![];
     let (readers_of_view, references) = {
         let reader = session.env().catalog_reader().read_guard();
@@ -200,8 +188,8 @@ pub async fn handle_alter_view_in_place(
                 } else {
                     others.push(format!("{:?} \"{}\"", table.table_type(), table.name));
                 }
-            } else if reader.get_view_by_id(&db_name, oid.as_raw_id()).is_ok() {
-                has_dependent_views = true;
+            } else if let Ok(dependent) = reader.get_view_by_id(&db_name, oid.as_raw_id()) {
+                dependent_views.push(dependent.clone());
             } else {
                 others.push(format!("object {oid}"));
             }
@@ -240,36 +228,71 @@ pub async fn handle_alter_view_in_place(
             "the new query reads the view, or an object that reads the view".to_owned(),
         ));
     }
-    let has_readers = has_dependent_views || !materialized_views.is_empty();
-    let same_columns = view.columns.len() == fields.len()
-        && view
-            .columns
-            .iter()
-            .zip_eq_fast(&fields)
-            .all(|(old, new)| old.name == new.name && old.data_type == new.data_type);
-    if has_readers && !same_columns {
-        return Err(refuse(format!(
-            "the new query changes the columns of the view (names and types must stay the same \
-             while other objects read it): {:?} instead of {:?}",
-            fields
-                .iter()
-                .map(|f| format!("{} {}", f.name, f.data_type))
-                .collect::<Vec<_>>(),
-            view.columns
-                .iter()
-                .map(|f| format!("{} {}", f.name, f.data_type))
-                .collect::<Vec<_>>(),
-        )));
+    // When the columns of the view change, the simple views that read it are bound again: those
+    // with a `SELECT *` over it get new columns, the others must keep theirs. Every reader of the
+    // view depends on it directly, so each simple view is bound after those it reads.
+    let mut overrides = CatalogOverrides {
+        tables: HashMap::new(),
+        views: HashMap::from([(view.id, ViewCatalog::from(&new_view))]),
+    };
+    let columns_change = !same_columns(&view.columns, &fields);
+    let mut dependent_changes = vec![];
+    let reads: HashMap<ObjectId, HashSet<ObjectId>> = references
+        .iter()
+        .map(|(oid, referenced)| (*oid, referenced.iter().copied().collect()))
+        .collect();
+    if columns_change {
+        let mut pending = dependent_views;
+        while !pending.is_empty() {
+            let pending_ids: HashSet<ObjectId> =
+                pending.iter().map(|v| v.id.as_object_id()).collect();
+            let (ready, blocked): (Vec<_>, Vec<_>) = pending.into_iter().partition(|v| {
+                reads
+                    .get(&v.id.as_object_id())
+                    .is_none_or(|read| read.is_disjoint(&pending_ids))
+            });
+            if ready.is_empty() {
+                return Err(refuse("the views that read it read each other".to_owned()));
+            }
+            for dependent in ready {
+                let new = refreshed_view(&session, &dependent, &reads, &overrides, Some(&view))
+                    .map_err(|e| {
+                        refuse(format!(
+                            "the new query changes the columns of the view, from ({}) to ({}), and \
+                         the view \"{}\" that reads it cannot follow: {e}",
+                            describe_columns(&view.columns),
+                            describe_columns(&fields),
+                            dependent.name
+                        ))
+                    })?;
+                // Sent even if its columns do not change: the meta service checks that no view
+                // that reads the altered view is missing.
+                dependent_changes.push(view_columns_change(
+                    &dependent,
+                    new.as_ref().unwrap_or(&dependent),
+                    &reads,
+                ));
+                if let Some(new) = new {
+                    overrides.views.insert(dependent.id, new);
+                }
+            }
+            pending = blocked;
+        }
+    }
+
+    // The definitions of the materialized views do not change, and are planned in this session:
+    // they must read the same relations as when they were created.
+    for (mv, _) in &materialized_views {
+        if let Statement::CreateView { query, .. } = mv.create_sql_ast()? {
+            check_same_relations(&session, mv, &query, &view, &reads).map_err(&refuse)?;
+        }
     }
 
     // Replan every materialized view with the new definition of the view, against its
     // fragments in place. Nothing is built before all of them are accepted.
     let mut dependents: Vec<DependentPlan> = vec![];
     {
-        let _overrides = ViewOverrideGuard::new(
-            session.as_ref(),
-            HashMap::from([(view.id, ViewCatalog::from(&new_view))]),
-        );
+        let _overrides = CatalogOverrideGuard::new(session.as_ref(), &overrides);
         for (mv, schema_name) in &materialized_views {
             if mv.name.ends_with(SHADOW_NAME_SUFFIX) {
                 return Err(refuse(format!(
@@ -296,8 +319,19 @@ pub async fn handle_alter_view_in_place(
                 Ident::from_real_value(schema_name),
                 Ident::from_real_value(&mv.name),
             ]);
-            let plan =
-                gen_alter_in_place_plan(handler_args.clone(), mv_name, query.clone()).await?;
+            let plan = gen_alter_in_place_plan(handler_args.clone(), mv_name, query.clone())
+                .await
+                .map_err(|e| {
+                    if columns_change {
+                        refuse(format!(
+                            "the new query changes the columns of the view, and the materialized \
+                             view \"{}\" that reads it cannot be planned again: {e}",
+                            mv.name
+                        ))
+                    } else {
+                        e
+                    }
+                })?;
             dependents.push(DependentPlan { plan, query });
         }
     }
@@ -550,6 +584,7 @@ pub async fn handle_alter_view_in_place(
             jobs,
             test_failure,
             Some(view_bound_catalog),
+            dependent_changes,
         ),
         &session,
         "ALTER VIEW (in place, switch-over)",

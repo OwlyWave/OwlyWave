@@ -26,7 +26,9 @@
 //!   rebuilt), killed before and after the catalog commit;
 //! - with an index on the replaced view, on a rewired consumer and on a rebuilt one: the indexes
 //!   of the replaced and rebuilt views are rebuilt as shadows of their own, which the startup of
-//!   the meta service abandons together with the shadows of their views.
+//!   the meta service abandons together with the shadows of their views;
+//! - with nested `SELECT *` simple views on the replaced view, whose stored columns follow it, and a
+//!   consumer that reads it through them.
 //!
 //! After the recovery: the replacement is rolled back or forward as the phase requires and the
 //! statement agrees; the replaced view has its old identifier and definition, or a new identifier
@@ -275,12 +277,7 @@ async fn ids(session: &mut Session, indexes: bool) -> Result<Vec<String>> {
 
 /// The definition of `ma` in force, among `candidates`, from its columns and their types.
 async fn current_def(session: &mut Session, candidates: &[Def]) -> Result<Def> {
-    let signature = session
-        .run(
-            "SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) \
-             FROM information_schema.columns WHERE table_name = 'ma'",
-        )
-        .await?;
+    let signature = stored_columns(session, "ma").await?;
     candidates
         .iter()
         .copied()
@@ -493,6 +490,110 @@ async fn replacement(
     check_contents(&mut session, next, &mut writer, indexes).await
 }
 
+/// The columns of `relation` with their types, as `information_schema.columns` gives them.
+async fn stored_columns(session: &mut Session, relation: &str) -> Result<String> {
+    session
+        .run(format!(
+            "SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) \
+             FROM information_schema.columns WHERE table_name = '{relation}'"
+        ))
+        .await
+}
+
+/// The `SELECT *` views on `ma` have the columns of `def`, and the view `me` that reads them
+/// holds what its query gives.
+async fn check_star_views(session: &mut Session, def: Def) -> Result<()> {
+    for view in ["sv1", "sv2"] {
+        let columns = stored_columns(session, view).await?;
+        if columns != def.signature() {
+            bail!("the columns of {view} are ({columns}) with {def:?}");
+        }
+        // The binder compares them with those of the query.
+        if diff_rows(session, view, "ma", &def.columns()).await? != 0 {
+            bail!("{view} differs from ma with {def:?}");
+        }
+    }
+    session
+        .run(format!(
+            "CREATE MATERIALIZED VIEW f_me AS SELECT k, n FROM ({}) s",
+            def.query()
+        ))
+        .await?;
+    let diff = diff_rows(session, "me", "f_me", &["k", "n"]).await?;
+    session.run("DROP MATERIALIZED VIEW f_me").await?;
+    if diff != 0 {
+        bail!("me differs from a fresh view of {def:?} on {diff} rows");
+    }
+    Ok(())
+}
+
+/// A replacement from `BASE` to `to` interrupted at `phase`, with nested `SELECT *` views on `ma`
+/// and a view `me` that reads `n` through them (rewired by `mi`, rebuilt by `n_int`): the stored
+/// columns of the views follow the outcome, and a further alteration changes them again.
+async fn star_views(to: Def, phase: Phase, crash: Crash, expected: Option<Outcome>) -> Result<()> {
+    let mut cluster = Cluster::start(cluster_config()).await?;
+    let mut session = cluster.start_session();
+    let mut writer = Writer { next: 1 };
+    setup(&mut session, &mut writer, false).await?;
+    for sql in [
+        "CREATE VIEW sv1 AS SELECT * FROM ma",
+        "CREATE VIEW sv2 AS SELECT v.* FROM sv1 v",
+        "CREATE MATERIALIZED VIEW me AS SELECT k, n FROM sv2",
+    ] {
+        session.run(sql).await?;
+    }
+    check_star_views(&mut session, BASE).await?;
+    let before = ids(&mut session, false).await?;
+
+    let answer = interrupt(
+        &mut cluster,
+        format!("ALTER MATERIALIZED VIEW ma AS {}", to.query()),
+        phase,
+        crash,
+    )
+    .await?;
+    let mut session = cluster.start_session();
+    let def = check_recovered(
+        &mut session,
+        BASE,
+        to,
+        &before,
+        &answer,
+        expected,
+        &mut writer,
+        false,
+    )
+    .await
+    .map_err(|e| anyhow!("{phase:?} with a crash of {crash:?}: {e}"))?;
+    check_star_views(&mut session, def).await?;
+
+    let next = Def { mi: !def.mi, ..def };
+    // The frontend may still be catching up with the catalog of the recovery.
+    sleep(std::time::Duration::from_secs(2)).await;
+    session
+        .run(format!("ALTER MATERIALIZED VIEW ma AS {}", next.query()))
+        .await?;
+    check_no_leftovers(&mut session).await?;
+    check_star_views(&mut session, next).await?;
+    writer.write(&mut session, 200).await?;
+    check_star_views(&mut session, next).await
+}
+
+/// The views follow a replacement that rewires every consumer.
+async fn star_rewire(phase: Phase, crash: Crash) -> Result<()> {
+    let to = Def { mi: true, ..BASE };
+    star_views(to, phase, crash, expected(phase, crash)).await
+}
+
+/// The views follow a plain replacement.
+async fn star_plain(phase: Phase, crash: Crash) -> Result<()> {
+    let to = Def {
+        n_int: true,
+        ..BASE
+    };
+    star_views(to, phase, crash, expected_plain(phase, crash)).await
+}
+
 /// Every consumer rewired.
 async fn rewire(phase: Phase, crash: Crash) -> Result<()> {
     let to = Def { mi: true, ..BASE };
@@ -578,4 +679,9 @@ crash_tests! {
     test_alter_in_place_rewire_indexes_meta_crash_before_catalog_commit: mixed_indexes(BeforeCatalogCommit, Meta);
     test_alter_in_place_plain_replacement_indexes_meta_crash_before_catalog_commit: plain_indexes(BeforeCatalogCommit, Meta);
     test_alter_in_place_plain_replacement_indexes_meta_crash_after_catalog_commit: plain_indexes(AfterCatalogCommit, Meta);
+    test_alter_in_place_star_views_rewire_meta_crash_between_barriers: star_rewire(BetweenBarriers, Meta);
+    test_alter_in_place_star_views_rewire_meta_crash_before_catalog_commit: star_rewire(BeforeCatalogCommit, Meta);
+    test_alter_in_place_star_views_rewire_compute_crash_before_catalog_commit: star_rewire(BeforeCatalogCommit, Compute);
+    test_alter_in_place_star_views_plain_meta_crash_before_catalog_commit: star_plain(BeforeCatalogCommit, Meta);
+    test_alter_in_place_star_views_plain_meta_crash_after_catalog_commit: star_plain(AfterCatalogCommit, Meta);
 }
