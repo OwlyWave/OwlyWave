@@ -181,6 +181,10 @@ message CreateMaterializedViewRequest {
   optional uint64 refresh_interval_sec = 7;
   // Fork: see `BoundCatalogSnapshot`.
   optional BoundCatalogSnapshot bound_catalog = 1001;
+  // Fork (alter a view in place): the job that this new job replaces. The new job takes its
+  // parallelism, adaptive parallelism strategy, max parallelism, resource group and streaming
+  // config override instead of those of the request.
+  optional uint32 settings_of_job_id = 1002;
 }
 
 message CreateMaterializedViewResponse {
@@ -485,6 +489,8 @@ message CreateIndexRequest {
   stream_plan.StreamFragmentGraph fragment_graph = 3;
   bool if_not_exists = 4;
   StreamingJobResourceType resource_type = 5;
+  // Fork: see `CreateMaterializedViewRequest.settings_of_job_id`.
+  optional uint32 settings_of_job_id = 1002;
 }
 
 message CreateIndexResponse {

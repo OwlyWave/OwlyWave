@@ -74,6 +74,9 @@ use crate::controller::alter_in_place::{
 use crate::controller::alter_in_place_guard::{
     BoundCatalogSubject, check_bound_catalog_snapshot_of,
 };
+use crate::controller::alter_in_place_settings::{
+    job_backfill_rate_limit_in_txn, set_job_backfill_rate_limit_in_txn,
+};
 use crate::controller::catalog::{CatalogController, CatalogControllerInner, load_object_models};
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, get_belong_objects_by_ids,
@@ -932,6 +935,16 @@ async fn stage_replacement(
             .filter(object_dependency::Column::UsedBy.eq(job))
             .exec(txn)
             .await?;
+    }
+
+    // Each new job takes the backfill rate limit of the job it replaces, read before the
+    // deletion below (see `alter_in_place_settings`).
+    for pair in &pairs {
+        if let Some(rate_limit) =
+            job_backfill_rate_limit_in_txn(txn, pair.old.oid.as_job_id()).await?
+        {
+            set_job_backfill_rate_limit_in_txn(txn, pair.new.oid.as_job_id(), rate_limit).await?;
+        }
     }
 
     // The replaced objects go last: the self foreign key cascades to their internal

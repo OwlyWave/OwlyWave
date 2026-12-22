@@ -1027,9 +1027,11 @@ Ce qui diffère de la cible décrite ci-dessus :
   aussi.
 - **`ALTER MATERIALIZED VIEW` seulement.** Par `ALTER VIEW`, une MV lectrice dont la sortie
   serait recalculée est refusée.
-- **Réglages non recopiés.** Le parallélisme, le groupe de ressources et les limites de débit
-  propres à l'ancienne MV ne passent pas à la nouvelle, qui prend ceux de la session. Il en va de
-  même pour chaque MV en aval reconstruite.
+- **Réglages repris** (depuis le 2026-12-21, section 14.3.3, « Réglages des jobs »). La nouvelle
+  MV prend le parallélisme, la stratégie de parallélisme adaptatif, le groupe de ressources, la
+  configuration de streaming et la limite de débit de backfill de l'ancienne. Il en va de même
+  pour chaque MV en aval reconstruite et pour chaque index reconstruit. Une MV rebranchée garde
+  son job, donc ses réglages.
 - **Vues simples avec `SELECT *`** sur la MV ou sur une MV en aval : refusées, puisque leurs
   colonnes changeraient.
 - **MV en aval avec `SELECT *`** : acceptée, elle prend les nouvelles colonnes, comme si on la
@@ -1302,7 +1304,7 @@ chargée.
 | **Une modification à la fois par MV** | Tant qu'une ombre existe, toute autre modification de la MV est refusée. |
 | **Ombres à supprimer à la main** | Celle que garde `alter_in_place_keep_shadow`, celle dont d'autres objets dépendent après un retour en arrière, et celle d'un frontend coupé entre la fin du rattrapage et l'appel de bascule. Le message d'erreur de la modification suivante les nomme. |
 | **Plan qui s'écarte du plan d'origine** | Chaque bascule qui reconstruit un consommateur ajoute un échange hash et un fragment. Un fragment gardé en double reste en double. Une MV modifiée en place n'a donc plus exactement le plan d'une MV recréée. Conséquences : l'`ALTER MATERIALIZED VIEW … AS` d'upstream (variable désactivée) la refuse (« different number of fragments »), et une modification suivante peut recalculer plus large ou être refusée. Recréer la MV remet le plan d'origine. |
-| **Réglages de session** | La MV est replanifiée avec les réglages et le `search_path` de la session qui lance l'`ALTER`, pas ceux de sa création. Un réglage différent peut élargir la zone. |
+| **Réglages de session** | La MV est replanifiée avec les réglages et le `search_path` de la session qui lance l'`ALTER`, pas ceux de sa création. Un réglage différent peut élargir la zone. Les réglages du job, eux, sont ceux de l'objet remplacé (parallélisme, groupe de ressources, configuration de streaming, limite de débit de backfill). Seule la reconstruction suit la limite de débit de backfill et le parallélisme de backfill de la session (section 14.3.3, « Réglages des jobs »). |
 
 ## 10. Vues simples
 
@@ -1686,7 +1688,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `6aeabb020b` (« Fork Validation » 50367618052, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `9b3885f109` (« Fork Validation » 51015194153, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -1764,6 +1766,7 @@ Voici ce qui en diffère aujourd'hui :
 | 7.3 | Latence de barrière signalée comme attendue. | Un avis générique au client après quelques secondes. Rien dans les alertes. |
 | 8 | Consommateurs compatibles rebranchés avec un différentiel projeté. | Fait pour les MV qui lisent directement la MV par un scan à backfill réparti, avec la même clé primaire et la même distribution des deux côtés. Le reste de la descendance de MV est reconstruit et remplacé avec la MV ; vues simples reliées, index des MV reconstruites reconstruits. Sinks, souscriptions et lecteurs d'une autre base refusés. |
 | 9.2 | Consommateur qui nettoie son état : la zone est étendue. | Refus. |
+| 1, 8 | L'objet modifié garde ses réglages (rien n'est dit de plus). | Réglages du job repris de l'objet remplacé par tous les jobs que construit une modification (2026-12-21) : parallélisme, stratégie adaptative, groupe de ressources, configuration de streaming, limite de débit de backfill. Non repris : parallélisme d'un fragment fixé par `ALTER FRAGMENT`, limites de débit différentes d'un fragment à l'autre, parallélisme maximal d'une MV remplacée (celui de la session). Détail en 14.3.3, « Réglages des jobs ». |
 | 9.2 | Fonctions non déterministes : avertissement. | L'avertissement n'apparaît que dans `EXPLAIN ALTER`, pas à l'exécution de l'`ALTER`. |
 | 9.4 | `DROP` et `ALTER` refusés sur tous les objets touchés. Nouveaux consommateurs refusés ou mis en attente. | Nouveaux consommateurs et renommages refusés ; les autres `ALTER` de l'aval passent (section 9.4). Pas de mise en attente. |
 | 10 | Sinks et index qui lisent la vue replanifiés avec elle. | Sinks refusés, décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). Aucun index ne peut lire une vue simple. |
@@ -1848,6 +1851,9 @@ est poussée telle quelle.
 | 2026-12-18 | époque de bascule géante sous mémoire contrainte (nouvelle étape), correctif de l'interblocage du tampon partagé Hummock, annulation déterministe | `ecf444b40f` | 50333562826, vert du premier coup ; nouvelle étape « Giant switch epoch under constrained memory » verte | sans objet |
 | 2026-12-18 | tests de simulation des pannes pour `ALTER VIEW`, les coupes multiples et les remplacements, ombres dépendantes abandonnées ensemble ; sinks lisant une vue : analyse, index retirés des refus | `ab23106a5b` | 50360692343, vert du premier coup | sans objet |
 | 2026-12-18 | tests de simulation des pannes avec index, job « Crash tests of in-place alterations (madsim) » (une machine par graine, 1 à 3) | `6aeabb020b` (fusionné dans la branche sans autre changement que la doc) | 50367618052, vert ; 59 tests sur chacune des trois graines | sans objet |
+| 2026-12-21 | `EXPLAIN ALTER` : lecteurs rebranchés ou reconstruits | `0a23f1c5eb` (pointe de travail fusionnée avec `fork/ci-validation`) | 50805728813, vert du premier coup | sans objet |
+| 2026-12-22 | réglages des jobs repris (parallélisme, groupe de ressources, configuration, limite de débit du backfill) | `8cbcfb0af1` (pointe de travail fusionnée avec `fork/ci-validation`) | 51002800244, vert du premier coup | sans objet |
+| 2026-12-22 | fusion d'OwlyWave 1.0.2 | `9b3885f109` | 51015194153, vert du premier coup | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
@@ -2693,8 +2699,9 @@ Ce qui reste pour le lot 6 :
 - Souscriptions : refusées (le schéma du change log change).
 - `SELECT *` dans une vue simple : refusé ; il faudrait figer la liste de colonnes dans le texte de
   la vue, comme PostgreSQL.
-- Le parallélisme, le groupe de ressources, les limites de débit et la configuration propres à
-  l'ancienne MV ne sont pas recopiés : la nouvelle MV prend ceux de la session, comme un recréé.
+- ~~Le parallélisme, le groupe de ressources, les limites de débit et la configuration propres à
+  l'ancienne MV ne sont pas recopiés : la nouvelle MV prend ceux de la session, comme un recréé.~~
+  Repris depuis le 2026-12-21 (« Réglages des jobs »).
 - Les OID changent : un outil qui les retient verrait un nouvel objet (section 8).
 
 ##### Bascules successives (2026-12-16)
@@ -3124,8 +3131,9 @@ Ce qui reste pour le lot 6 :
   fait l'`ALTER` : il lui faut `SELECT` sur ce que lit chaque MV en aval. Le propriétaire de
   chaque MV remplacée est repris, mais la session n'a pas besoin d'en être propriétaire (comme
   un `DROP … CASCADE`). À trancher si l'on veut l'exiger.
-- **Réglages** (parallélisme, groupe de ressources, limites de débit) des MV en aval non
-  recopiés, comme pour la MV modifiée. `SELECT *` dans une vue simple : refusé.
+- ~~**Réglages** (parallélisme, groupe de ressources, limites de débit) des MV en aval non
+  recopiés, comme pour la MV modifiée.~~ Repris depuis le 2026-12-21 (« Réglages des jobs »).
+  `SELECT *` dans une vue simple : refusé.
 
 ##### Plusieurs coupes hautes (2026-12-17)
 
@@ -3949,6 +3957,66 @@ Options pour la forme B :
   le différentiel de la MV, « Sinks en aval d'une bascule »). La règle de livraison après commit
   et la reprise (une seule tentative, retour en arrière ou avancée) s'appliqueraient telles
   quelles au sink lecteur : sa livraison de l'époque de bascule est retenue jusqu'au commit.
+
+##### Réglages des jobs (2026-12-21)
+
+Branche de travail `work/alter-view-in-place-copy-settings`. Code :
+[alter_in_place_settings.rs](../../src/meta/src/controller/alter_in_place_settings.rs),
+[alter_in_place.rs (ddl)](../../src/meta/src/rpc/ddl_controller/alter_in_place.rs)
+(`inherit_alter_in_place_settings`),
+[alter_in_place.rs (contrôleur)](../../src/meta/src/controller/alter_in_place.rs),
+[alter_output_signature.rs (contrôleur)](../../src/meta/src/controller/alter_output_signature.rs).
+Tests : [settings.slt](../../e2e_test/streaming/alter_in_place/settings.slt).
+
+- **Avant.** Les jobs construits par une modification (ombre d'une MV dont la vue adopte les
+  fragments, ombres d'un `ALTER VIEW`, MV de remplacement, MV en aval reconstruites, ombres des
+  index) prenaient les réglages de la session. Après la bascule, les fragments adoptés gardaient
+  les acteurs rendus pour l'ombre (par exemple un acteur quand la vue en avait deux), dans le
+  groupe de ressources de la base ; un objet remplacé perdait parallélisme, groupe de ressources,
+  configuration et limite de débit.
+- **Réglages par job sur cette version**, et ce qu'en fait la modification :
+
+| Réglage | Où | Repris | Pourquoi |
+|---|---|---|---|
+| Parallélisme (fixe, adaptatif, `bounded`, `ratio`) | `streaming_job.parallelism`, `adaptive_parallelism_strategy` | Oui, à la création | Comme le remplacement d'upstream (`create_job_catalog_for_replace`). Le parallélisme adaptatif ne s'exprime pas dans le graphe envoyé par le frontend : le meta l'écrit directement dans le catalogue du nouveau job. |
+| Groupe de ressources | `streaming_job.specific_resource_group` | Oui, à la création | L'ombre se construit sur les nœuds où la vue tourne. Sauf backfill serverless, dont le groupe est temporaire. |
+| Configuration de streaming (`ALTER … SET CONFIG`) | `streaming_job.config_override` | Oui, à la création | Comme upstream. |
+| Limite de débit de backfill (`ALTER … SET BACKFILL_RATE_LIMIT`) | nœuds `StreamScan`, `SourceBackfill`, `StreamCdcScan` | Oui, au commit du catalogue | Le nouveau job se construit avec la limite de la session (`backfill_rate_limit`), comme un `CREATE` : la session qui modifie choisit la vitesse de reconstruction, et une limite 0 laissée sur l'objet bloquerait la modification. Au commit, la valeur de l'objet remplacé est écrite sur tous les nœuds de backfill du nouveau job (de la vue pour une bascule). Le backfill est fini : la valeur n'agit plus, comme sur l'objet d'origine. Écrite dans le catalogue seulement : les acteurs en cours gardent la valeur de la session jusqu'à la prochaine reprise, sans effet puisqu'ils ne refont pas de backfill. |
+| Limite de débit par fragment (`ALTER FRAGMENT … SET RATE_LIMIT`) | nœuds d'un fragment | Non | Les fragments du nouveau job ne correspondent pas un à un aux anciens. Quand les nœuds de backfill de l'objet portent des valeurs différentes, rien n'est repris (journal du meta). |
+| Parallélisme d'un fragment (`ALTER FRAGMENT … SET PARALLELISM`) | `fragment.parallelism` | Non | Même raison. Les fragments gardés par une bascule gardent le leur. |
+| Parallélisme de backfill (`SET BACKFILL_PARALLELISM`) | `streaming_job.backfill_parallelism` | Non | Ne vaut que pendant le backfill ; upstream ne le reprend pas non plus. La reconstruction suit `streaming_parallelism_for_backfill` de la session. |
+| Parallélisme maximal (nombre de vnodes) | `streaming_job.max_parallelism` | Inchangé | Non modifiable. Une ombre prend déjà le nombre de vnodes de la vue ; une MV de remplacement prend celui de la session (le rebranchement exige le même nombre de vnodes, le défaut est le même). |
+| Fuseau horaire | `streaming_job.timezone` | Non | Il fait partie du plan de la nouvelle définition, planifiée dans la session. |
+| Limites de débit de source, de DML, de sink | nœuds de source, de table, de sink | Sans objet | La limite d'une source est lue dans son catalogue à la planification ; tables et sinks en aval sont refusés. |
+| Jointure non alignée (`SET STREAMING_ENABLE_UNALIGNED_JOIN`) | nœuds `SyncLogStore` | Non | Commande de debug seulement (refusée en build release). |
+| Ordre de backfill, backfill serverless, rafraîchissement batch | `streaming_job` | Sans objet | Choisis à la création ; une MV en rafraîchissement batch est refusée. |
+
+- **Comment.** Le frontend envoie, avec la création de chaque job construit par une modification,
+  l'identifiant du job qu'il remplace (`settings_of_job_id`, nouveau champ des requêtes
+  `CreateMaterializedView` et `CreateIndex`). Le meta lit ce job et applique ses réglages avant
+  de créer le catalogue du nouveau job. La limite de débit de backfill est reprise dans la
+  transaction du commit : `finish_alter_in_place_switch` pour une bascule (lue sur les fragments
+  de la vue avant l'adoption, puis écrite sur tous ses nœuds de backfill), `stage_replacement`
+  pour un remplacement (lue sur chaque objet remplacé avant sa suppression). Une reprise qui
+  avance la bascule ou le remplacement passe par les mêmes fonctions. Rien ne change quand
+  `alter_in_place` est désactivée : le champ n'est envoyé que par les modifications en place.
+- **Lecteurs rebranchés.** Ils gardent leur job : parallélisme, groupe, configuration et limite
+  de débit inchangés (vérifié par le test).
+- **Limite connue.** Un `ALTER` des réglages de l'objet remplacé pendant la construction d'une MV
+  de remplacement n'est pas repris (les réglages sont lus à la création). Pour une bascule, la
+  vue garde son job : ses réglages au moment du commit restent.
+- **Test.** [settings.slt](../../e2e_test/streaming/alter_in_place/settings.slt) : réglages tous
+  différents des défauts sur une MV basculée avec son lecteur gardé, une MV qui lit une vue
+  simple modifiée, une MV remplacée avec un lecteur rebranché, un lecteur reconstruit et un
+  index ; modifications lancées depuis une session à `streaming_parallelism = 1` et
+  `backfill_rate_limit = 100000`. La base du test est passée, en différé, dans un groupe de
+  ressources sans nœud : un job construit sans groupe propre ne pourrait pas être placé (« no
+  workers to assign »). Après les modifications, `rw_streaming_jobs` (parallélisme, groupe),
+  `rw_streaming_job_config`, `rw_rate_limit` (chaque fragment de scan porte la limite de son
+  job, ou aucune) et `rw_fragments` (même nombre d'acteurs dans tous les fragments hash, 2 ou 3
+  pour un parallélisme fixe) donnent exactement les valeurs d'avant. Le groupe de ressources est
+  fixé à la création (`WITH (resource_group = 'default')`) : `ALTER … SET RESOURCE_GROUP` ne
+  peut pas nommer le groupe par défaut, et écrit le même champ du job.
 
 ### 14.4 Lot 0 : ce qui est en place
 

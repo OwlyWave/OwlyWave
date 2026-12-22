@@ -2154,6 +2154,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await?;
         let crate::manager::StreamingJob::Table(Some(source), _, _) = job else {

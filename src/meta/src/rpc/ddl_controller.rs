@@ -177,6 +177,9 @@ pub enum DdlCommand {
         since_timestamp_epoch: Option<u64>,
         /// Fork: what the frontend bound the job against (see `PbBoundCatalogSnapshot`).
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        /// Fork: the job that this job replaces (an in-place alteration), whose settings it
+        /// takes (see [`DdlController::inherit_alter_in_place_settings`]).
+        settings_of_job_id: Option<JobId>,
     },
     DropStreamingJob {
         job_id: StreamingJobId,
@@ -532,6 +535,7 @@ impl DdlController {
                     replace_sink,
                     since_timestamp_epoch,
                     bound_catalog,
+                    settings_of_job_id,
                 } => {
                     ctrl.create_streaming_job(
                         stream_job,
@@ -543,6 +547,7 @@ impl DdlController {
                         replace_sink,
                         since_timestamp_epoch,
                         bound_catalog,
+                        settings_of_job_id,
                     )
                     .await
                 }
@@ -1249,6 +1254,7 @@ impl DdlController {
 
     /// For [`CreateType::Foreground`], the function will only return after backfilling finishes
     /// ([`crate::manager::MetadataManager::wait_streaming_job_finished`]).
+    #[expect(clippy::too_many_arguments)]
     #[await_tree::instrument(boxed, "create_streaming_job({streaming_job})")]
     pub async fn create_streaming_job(
         &self,
@@ -1261,6 +1267,7 @@ impl DdlController {
         replace_sink: Option<SinkId>,
         since_timestamp_epoch: Option<u64>,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
+        settings_of_job_id: Option<JobId>,
     ) -> MetaResult<NotificationVersion> {
         let replace_sink_info = if let Some(old_sink_id) = replace_sink {
             let StreamingJob::Sink(sink, _) = &streaming_job else {
@@ -1278,6 +1285,20 @@ impl DdlController {
                 self.validate_table_for_sink(target_table).await?;
             }
             None
+        };
+        // Fork: a job built by an in-place alteration takes the settings of the job it replaces.
+        let mut fragment_graph = fragment_graph;
+        let mut resource_type = resource_type;
+        let parallelism_override = match settings_of_job_id {
+            Some(job_id) => Some(
+                self.inherit_alter_in_place_settings(
+                    job_id,
+                    &mut fragment_graph,
+                    &mut resource_type,
+                )
+                .await?,
+            ),
+            None => None,
         };
         self.validate_serverless_backfill_enabled(&resource_type)?;
         let ctx = StreamContext::from_protobuf(fragment_graph.get_ctx().unwrap());
@@ -1333,6 +1354,7 @@ impl DdlController {
                 replace_sink_info.as_ref(),
                 refresh_interval_sec,
                 bound_catalog.as_ref(),
+                parallelism_override,
             )
             .await
         {

@@ -460,6 +460,9 @@ pub async fn handle_alter_view_in_place(
                     // another session). The view itself is recorded with its definition in
                     // place, which it keeps until the switch-over commits.
                     Some(plan.bound_catalog.clone()),
+                    // It runs with the settings of the materialized view, whose fragments it
+                    // becomes.
+                    Some(plan.original.id.as_job_id()),
                 ),
                 &session,
                 "ALTER VIEW (in place, shadow)",

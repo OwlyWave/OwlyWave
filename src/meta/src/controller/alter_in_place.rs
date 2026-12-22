@@ -56,6 +56,9 @@ use sea_orm::{
 use thiserror_ext::AsReport;
 
 use crate::controller::ObjectModel;
+use crate::controller::alter_in_place_settings::{
+    job_backfill_rate_limit_in_txn, set_job_backfill_rate_limit_in_txn,
+};
 use crate::controller::alter_view_in_place::apply_view_update_in_txn;
 use crate::controller::catalog::CatalogController;
 use crate::controller::fragment::FragmentTypeMaskExt;
@@ -627,6 +630,10 @@ impl CatalogController {
             crate::controller::eval_error_record::read_eval_error_record(&txn, view_job_id)
                 .await?;
 
+        // The backfill rate limit of the view, read before it adopts the recomputed fragments,
+        // which were built with the one of the session (see `alter_in_place_settings`).
+        let backfill_rate_limit = job_backfill_rate_limit_in_txn(&txn, view_job_id).await?;
+
         // 1. The view adopts the recomputed fragments and their state tables.
         Fragment::update_many()
             .col_expr(fragment::Column::JobId, SimpleExpr::from(view_job_id))
@@ -765,6 +772,12 @@ impl CatalogController {
             );
         }
         insert_fragment_relations(&txn, &relations).await?;
+
+        // The fragments adopted by the view, and a rebuilt consumer, take its backfill rate
+        // limit.
+        if let Some(rate_limit) = backfill_rate_limit {
+            set_job_backfill_rate_limit_in_txn(&txn, view_job_id, rate_limit).await?;
+        }
 
         // 4. The new definition and dependencies of the view.
         update_definition_in_txn(&txn, view_job_id, definition, dependencies, shadow_oid).await?;

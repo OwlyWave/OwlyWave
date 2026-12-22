@@ -484,6 +484,7 @@ impl CatalogWriter for MockCatalogWriter {
         _if_not_exists: bool,
         _refresh_interval_sec: Option<u64>,
         _bound_catalog: Option<PbBoundCatalogSnapshot>,
+        _settings_of_job_id: Option<JobId>,
     ) -> Result<()> {
         table.id = self.gen_id();
         table.stream_job_status = PbStreamJobStatus::Created as _;
@@ -583,6 +584,7 @@ impl CatalogWriter for MockCatalogWriter {
             if_not_exists,
             None,
             None,
+            None,
         )
         .await?;
         Ok(())
@@ -658,6 +660,7 @@ impl CatalogWriter for MockCatalogWriter {
         _graph: StreamFragmentGraph,
         _resource_type: streaming_job_resource_type::ResourceType,
         _if_not_exists: bool,
+        _settings_of_job_id: Option<JobId>,
     ) -> Result<()> {
         index_table.id = self.gen_id();
         index_table.stream_job_status = PbStreamJobStatus::Created as _;
