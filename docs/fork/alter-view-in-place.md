@@ -3781,6 +3781,9 @@ Tests : [widening.slt](../../e2e_test/streaming/alter_in_place/widening.slt).
   reconstruite) ; puis `EXPLAIN ALTER` vers `DOUBLE PRECISION` (raison des flottants).
   [replacement_rewire.slt](../../e2e_test/streaming/alter_in_place/replacement_rewire.slt) :
   `rr_c`, qui ne fait que transmettre `mx`, est maintenant converti au lieu d'être reconstruit.
+  [settings.slt](../../e2e_test/streaming/alter_in_place/settings.slt) : `sa` devient `VARCHAR`
+  au lieu de `NUMERIC`, pour que `st_rb`, qui ne fait que le transmettre, reste un lecteur
+  reconstruit dont on vérifie les réglages.
   Simulation des pannes
   ([alter_in_place_replacement.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place_replacement.rs)) :
   `mc` lit `mx + 1` et est converti grâce au marqueur quand `mx` devient `BIGINT` ; panne du meta
@@ -3790,7 +3793,7 @@ Tests : [widening.slt](../../e2e_test/streaming/alter_in_place/widening.slt).
   et `widening` (common), 30 `alter_` (frontend), 15 `alter_` et `eval_error` (meta),
   `test_state_table_converts_widened_rows`, `reconcile` et `eval_error` (stream). Planificateur :
   `alter_in_place` vert, trois cas nouveaux. `widening.slt` 85 s, `replacement_rewire.slt` 77 s,
-  `replacement_downstream.slt` 159 s, `views.slt` 132 s, tous verts. Simulation des pannes
+  `replacement_downstream.slt` 159 s, `views.slt` 132 s, `settings.slt` 33 s, tous verts. Simulation des pannes
   (`recovery::alter_`, graine 1) : 63 tests verts, dont les 8 de la conversion.
 
 ##### Tests de simulation des pannes : `ALTER VIEW`, coupes multiples et remplacements (2026-12-18)
