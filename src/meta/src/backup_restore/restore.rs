@@ -17,10 +17,10 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use futures::TryStreamExt;
+use risingwave_backup::MetaSnapshotId;
 use risingwave_backup::error::{BackupError, BackupResult};
 use risingwave_backup::meta_snapshot::Metadata;
 use risingwave_backup::storage::{MetaSnapshotStorage, MetaSnapshotStorageRef};
-use risingwave_backup::{MetaSnapshotId, MetaSnapshotMetadata};
 use risingwave_common::config::{MetaBackend, ObjectStoreConfig};
 use risingwave_common::system_param::CLONE_BASE_STATE_STORE_KEY;
 use risingwave_common::system_param::restore_status::RestoreStatus;
@@ -36,7 +36,9 @@ use thiserror_ext::AsReport;
 
 use crate::backup_restore::clone_overrides::{CloneOverrides, override_report_line};
 use crate::backup_restore::restore_impl::v2::{LoaderV2, WriterModelV2ToMetaStoreV2};
-use crate::backup_restore::restore_impl::{Loader, StorageOverwrite, WritePlan, Writer};
+use crate::backup_restore::restore_impl::{
+    CloneBaseGuard, Loader, StorageOverwrite, WritePlan, Writer,
+};
 use crate::backup_restore::utils::{get_backup_store, get_meta_store};
 use crate::controller::SqlMetaStore;
 use crate::hummock::compress_payload;
@@ -131,11 +133,12 @@ pub struct RestoreOpts {
     /// Costs a full listing of the parent's data directory.
     #[clap(long, default_value_t = false)]
     pub clone_base_scan_object_ids: bool,
-    /// Refuse to restore as a clone from a snapshot that the parent does not protect against
-    /// deletion (`risectl meta protect-meta-snapshot`, or `backup-meta --protect-for`). Without
-    /// it, an unprotected snapshot only logs a warning.
+    /// Restore as a clone even if the parent does not protect the snapshot against deletion, with
+    /// a warning. By default such a restore is refused before anything is written: protect the
+    /// snapshot on the parent first (`risectl meta protect-meta-snapshot`, or `backup-meta
+    /// --protect-for`). Only for a base directory that nothing deletes from anymore.
     #[clap(long, default_value_t = false)]
-    pub clone_base_require_protection: bool,
+    pub clone_base_allow_unprotected: bool,
     /// JSON file of connector overrides applied to the restored catalog before the first start:
     /// new properties of sources (and of the CDC tables created from them) and sinks, sink rate
     /// limits. A clone uses it so that it never connects to the upstream systems of the cluster
@@ -203,6 +206,7 @@ fn plan_clone_base_location<S: Metadata>(
             || opts.clone_base_storage_directory.is_some()
             || opts.clone_base_object_id_floor.is_some()
             || opts.clone_base_scan_object_ids
+            || opts.clone_base_allow_unprotected
         {
             return Err(BackupError::Other(anyhow!(
                 "clone_base_* options require as_clone"
@@ -339,8 +343,13 @@ pub(crate) async fn restore_impl(
         }
         Some(s) => s,
     };
-    if opts.as_clone {
-        check_clone_base_protection(snapshot, opts.clone_base_require_protection)?;
+    let base_guard = opts.as_clone.then(|| CloneBaseGuard {
+        backup_store: backup_store.clone(),
+        snapshot_id: target_id,
+        allow_unprotected: opts.clone_base_allow_unprotected,
+    });
+    if let Some(guard) = &base_guard {
+        guard.check().await?;
     }
 
     // A clone reads its objects from the base layer, which `dispatch` validates.
@@ -365,39 +374,9 @@ pub(crate) async fn restore_impl(
         LoaderV2::new(backup_store),
         WriterModelV2ToMetaStoreV2::new(meta_store),
         wipe,
+        base_guard.as_ref(),
     )
     .await
-}
-
-/// A clone reads the objects pinned by the snapshot from the parent's data directory: the parent
-/// must not delete the snapshot while the clone has its base layer. The parent refuses to delete
-/// a protected snapshot; this checks, read-only, that the snapshot is protected.
-fn check_clone_base_protection(
-    snapshot: &MetaSnapshotMetadata,
-    require_protection: bool,
-) -> BackupResult<()> {
-    if snapshot.protections.is_empty() {
-        let message = format!(
-            "meta snapshot {} is not protected against deletion on the parent cluster: deleting \
-             it there would let the parent's GC delete the objects this clone reads. Protect it \
-             on the parent (`risectl meta protect-meta-snapshot --snapshot-id {} --holder \
-             <clone name>`)",
-            snapshot.id, snapshot.id
-        );
-        if require_protection {
-            return Err(BackupError::Other(anyhow::anyhow!(message)));
-        }
-        tracing::warn!("{message}");
-        println!("warning: {message}");
-    } else {
-        let holders = snapshot.protections.iter().map(|p| p.holder.as_str());
-        tracing::info!(
-            snapshot_id = snapshot.id,
-            holders = %holders.collect::<Vec<_>>().join(", "),
-            "the clone base snapshot is protected on the parent"
-        );
-    }
-    Ok(())
 }
 
 /// Checks that the snapshot was taken by a cluster whose meta store schema is the one of this
@@ -431,6 +410,7 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
     loader: L,
     writer: W,
     wipe: bool,
+    base_guard: Option<&CloneBaseGuard>,
 ) -> BackupResult<Option<RestoreStatus>> {
     // Validate parameters.
     if opts.overwrite_hummock_storage_endpoint
@@ -553,6 +533,7 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
         clone_base: clone_base.as_ref(),
         overrides: clone_overrides.as_ref(),
         backup_id: target_id,
+        base_guard,
     };
     let status = writer.write(target_snapshot, &plan).await?;
     for o in &status.overrides {
@@ -810,7 +791,7 @@ pub(crate) mod tests {
             metadata,
         })));
         let writer = MockWriter::default();
-        dispatch(1, &parse_opts(args), loader, writer.clone(), false).await?;
+        dispatch(1, &parse_opts(args), loader, writer.clone(), false, None).await?;
         Ok(writer)
     }
 
@@ -858,9 +839,16 @@ pub(crate) mod tests {
             metadata: parent_metadata(42, "hummock+memory"),
         })));
         assert!(
-            dispatch(1, &parse_opts(CLONE_ARGS), loader, writer.clone(), false)
-                .await
-                .is_err()
+            dispatch(
+                1,
+                &parse_opts(CLONE_ARGS),
+                loader,
+                writer.clone(),
+                false,
+                None
+            )
+            .await
+            .is_err()
         );
         assert!(!*writer.written.lock().unwrap());
     }
@@ -987,19 +975,20 @@ pub(crate) mod tests {
         let mut args = CLONE_ARGS.to_vec();
         args.extend(["--clone-base-object-id-floor", "777"]);
         let backup_store = Arc::new(backup_store);
-        // The parent does not protect the snapshot: refused when the protection is required,
-        // before anything is written.
-        let mut strict = args.clone();
-        strict.push("--clone-base-require-protection");
+        // The parent does not protect the snapshot: refused before anything is written.
         let err = restore_impl(
-            parse_opts(&strict),
+            parse_opts(&args),
             Some(meta_store.clone()),
             Some(backup_store.clone()),
             false,
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("is not protected"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("risectl meta protect-meta-snapshot --snapshot-id 1 --holder"),
+            "{err}"
+        );
         assert!(
             system_parameter::Entity::find()
                 .all(db)
@@ -1010,7 +999,7 @@ pub(crate) mod tests {
         // Protected by the parent: accepted.
         backup_store.protect(1, "clone-a").await.unwrap();
         let status = restore_impl(
-            parse_opts(&strict),
+            parse_opts(&args),
             Some(meta_store.clone()),
             Some(backup_store),
             false,

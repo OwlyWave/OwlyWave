@@ -319,8 +319,6 @@ python3 "$HERE/clone_env.py" restore --state "$OUT/clone.json" --cut-state "$OUT
   > "$OUT/restore.log" 2>&1 || { cat "$OUT/restore.log"; fail "restore"; }
 grep -q "overrides written for the bootstrap of the meta node" "$OUT/restore.log" \
   || { cat "$OUT/restore.log"; fail "no overrides file for the bootstrap"; }
-grep -q -- "--bootstrap-restore-require-protection" "$OUT/restore.log" \
-  || { cat "$OUT/restore.log"; fail "the clone tool does not require the protection of the backup"; }
 FLOOR=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["object_id_floor"])' "$OUT/cut.json")
 boot_opts() {
   # <overrides file>: the restore parameters of the bootstrap of a meta node
@@ -328,7 +326,7 @@ boot_opts() {
     --bootstrap-restore-backup-storage-url fs://$P/state_store \
     --bootstrap-restore-backup-storage-directory hummock_001/backup \
     --bootstrap-restore-object-id-floor $FLOOR --bootstrap-restore-clone-overrides $1 \
-    --bootstrap-restore-validate-integrity --bootstrap-restore-require-protection"
+    --bootstrap-restore-validate-integrity"
 }
 meta_node() {
   # <store dir> <log name> [options...]: runs a meta node alone, returns its exit code

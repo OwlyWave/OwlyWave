@@ -175,7 +175,7 @@ select count(*) from fence_deadline_rw;
 4
 
 system ok
-python3 scripts/fork/clone_cut.py fence --state /tmp/rw_fence_deadline_state.json --lsn 0/1 > /tmp/rw_fence_deadline_fence.log 2>&1; grep -c "the deadline of the cut .* passed" /tmp/rw_fence_deadline_fence.log || cat /tmp/rw_fence_deadline_fence.log
+python3 scripts/fork/clone_cut.py fence --state /tmp/rw_fence_deadline_state.json --risectl e2e_test/commands/risectl --lsn 0/1 > /tmp/rw_fence_deadline_fence.log 2>&1; grep -c "the deadline of the cut .* passed" /tmp/rw_fence_deadline_fence.log || cat /tmp/rw_fence_deadline_fence.log
 ----
 1
 

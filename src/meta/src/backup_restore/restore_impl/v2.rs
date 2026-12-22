@@ -163,6 +163,9 @@ pub(crate) async fn write_in_one_transaction(
         if let Some(overrides) = plan.overrides {
             status.overrides = apply_clone_overrides(&txn, overrides).await?;
         }
+        if let Some(guard) = plan.base_guard {
+            guard.check().await?;
+        }
         // The completion marker, last.
         set_system_param(&txn, RESTORE_STATUS_KEY, status.to_param_value()).await
     }

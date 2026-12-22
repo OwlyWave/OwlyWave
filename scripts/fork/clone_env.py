@@ -530,14 +530,10 @@ def restore(args, state, cut):
         "--clone-base-object-id-floor",
         str(cut["object_id_floor"]),
     ]
-    # The cut protected its backup on production (`clone_cut.py --risectl`): make the restore
-    # check it, so that a clone never depends on a backup production may delete.
-    protected = bool(cut.get("protection")) and not cut["protection"].get("released")
-    if protected:
-        command.append("--clone-base-require-protection")
-    else:
-        log(f"WARNING: the backup {cut['backup_id']} of the cut is not protected on production: "
-            "protect it there (`risectl meta protect-meta-snapshot`) before the clone starts")
+    # The restore refuses a backup that production does not protect against deletion
+    # (`clone_cut.py` protects it); it reads the protection from the backup storage itself.
+    if args.allow_unprotected:
+        command.append("--clone-base-allow-unprotected")
     redacted = {
         "sources": {n: redact_props(p) for n, p in overrides["sources"].items()},
         "sinks": {
@@ -560,13 +556,13 @@ def restore(args, state, cut):
             "backup_id": cut["backup_id"],
             "object_id_floor": cut["object_id_floor"],
             "overrides_file": args.overrides_file,
-            "require_protection": protected,
+            "allow_unprotected": args.allow_unprotected,
         }
         log("overrides written for the bootstrap of the meta node: "
             f"--bootstrap-restore-backup-id {bootstrap['backup_id']} "
             f"--bootstrap-restore-object-id-floor {bootstrap['object_id_floor']} "
             f"--bootstrap-restore-clone-overrides {args.overrides_file} "
-            + ("--bootstrap-restore-require-protection " if protected else "")
+            + ("--bootstrap-restore-allow-unprotected " if args.allow_unprotected else "")
             + "(the file holds passwords: delete it after the bootstrap)")
         data["restore"] = {"bootstrap": bootstrap}
         data["phase"] = "restored"
@@ -738,6 +734,9 @@ def main():
                         "--backup-storage-directory, --hummock-storage-url, "
                         "--hummock-storage-directory, --overwrite-hummock-storage-endpoint, "
                         "--overwrite-backup-storage-url, --overwrite-backup-storage-directory, ...")
+    parser.add_argument("--allow-unprotected", action="store_true",
+                        help="restore: accept a backup that production does not protect against "
+                        "deletion (deleting it would break the clone)")
     parser.add_argument("--start-command", help="all: shell command that starts the clone nodes")
     parser.add_argument("--start-log", default="clone-nodes.log")
     parser.add_argument("--rw-host", default="localhost", help="the clone frontend")

@@ -158,7 +158,7 @@ PGDATABASE=${PGDATABASE:-postgres} psql -tAc "SELECT lsn FROM pg_create_logical_
 
 # 3. Fence the source at L, wait until its committed offset is L, checkpoint and back up.
 system ok
-xargs -I{} python3 scripts/fork/clone_cut.py fence --state /tmp/rw_clone_cut_state.json --lsn {} < /tmp/rw_clone_cut_lsn > /dev/null
+xargs -I{} python3 scripts/fork/clone_cut.py fence --state /tmp/rw_clone_cut_state.json --risectl e2e_test/commands/risectl --clone-name slt-clone --lsn {} < /tmp/rw_clone_cut_lsn > /dev/null
 
 system ok
 python3 -c "import json; d = json.load(open('/tmp/rw_clone_cut_state.json')); print(d['phase'], d['cut_lsn'] == open('/tmp/rw_clone_cut_lsn').read().strip(), all(s['lsn_commit'] == d['cut_lsn'] for s in d['sources']), d['backup_id'] > 0)"
@@ -167,9 +167,9 @@ cut True True True
 
 
 system ok
-python3 -c "import json; print(json.load(open('/tmp/rw_clone_cut_state.json'))['backup_id'])" | xargs -I{} env PGPASSWORD= psql -X -h "${RISEDEV_RW_FRONTEND_LISTEN_ADDRESS}" -p "${RISEDEV_RW_FRONTEND_PORT}" -U root -d dev -tAc "SELECT count(*) FROM rw_catalog.rw_meta_snapshot WHERE meta_snapshot_id = {}"
+python3 -c "import json; print(json.load(open('/tmp/rw_clone_cut_state.json'))['backup_id'])" | xargs -I{} env PGPASSWORD= psql -X -h "${RISEDEV_RW_FRONTEND_LISTEN_ADDRESS}" -p "${RISEDEV_RW_FRONTEND_PORT}" -U root -d dev -tAc "SELECT array_to_string(protected_by, ',') FROM rw_catalog.rw_meta_snapshot WHERE meta_snapshot_id = {}"
 ----
-1
+slt-clone
 
 
 # The writer finishes while the source is fenced.
@@ -200,6 +200,20 @@ t
 # 4. Lift the fence and resume the sink: every row arrives, the sink writes its pending output.
 system ok
 python3 scripts/fork/clone_cut.py thaw --state /tmp/rw_clone_cut_state.json > /dev/null
+
+# A state file belongs to one clone: it is refused for another cut while its backup is protected.
+system ok
+python3 scripts/fork/clone_cut.py freeze --state /tmp/rw_clone_cut_state.json --sources clone_cut_src > /tmp/rw_clone_cut_reuse.log 2>&1; grep -c "still protected for slt-clone" /tmp/rw_clone_cut_reuse.log || cat /tmp/rw_clone_cut_reuse.log
+----
+1
+
+
+# No clone uses the backup: release its protection, then it can be deleted.
+system ok
+python3 scripts/fork/clone_cut.py release --state /tmp/rw_clone_cut_state.json --risectl e2e_test/commands/risectl > /dev/null
+
+system ok
+python3 -c "import json; print(json.load(open('/tmp/rw_clone_cut_state.json'))['backup_id'])" | xargs -I{} env PGPASSWORD= psql -X -v ON_ERROR_STOP=1 -h "${RISEDEV_RW_FRONTEND_LISTEN_ADDRESS}" -p "${RISEDEV_RW_FRONTEND_PORT}" -U root -d dev -c "DELETE META SNAPSHOTS {}" > /dev/null
 
 query T retry 60 backoff 1s
 select count(*) = 5000 and max(id) = 5000 and sum(v) = 5000 from clone_cut_rw;

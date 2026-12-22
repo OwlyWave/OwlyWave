@@ -100,7 +100,7 @@ variable `RW_BOOTSTRAP_RESTORE_<NAME>`:
 | `--bootstrap-restore-object-id-floor` | none | the parent's object id sequence at the cut |
 | `--bootstrap-restore-clone-overrides` | none | connector overrides file (JSON, may hold passwords) |
 | `--bootstrap-restore-validate-integrity` | false | check the referenced objects in the base layer |
-| `--bootstrap-restore-require-protection` | false | refuse a backup that the parent does not protect against deletion ([backup protection](environment-clone-backup-protection.md)) |
+| `--bootstrap-restore-allow-unprotected` | false | accept a backup that the parent does not protect against deletion, refused by default ([backup protection](environment-clone-backup-protection.md)) |
 | `--bootstrap-restore-only` | false | exit 0 once restored (or already restored), without starting |
 
 The restore is always a clone restore (`--as-clone`, storage rewritten). The defaults of the
@@ -147,7 +147,7 @@ On a failure or a refusal, the process exits (in `standalone`, the whole process
 |---|---|---|
 | 0 | `--bootstrap-restore-only`: restored, or already restored | start the cluster |
 | 75 | retryable: the restore failed on the backup storage, the object store or the meta store, and left the meta store empty | retry as is |
-| 78 | definitive: invalid parameters or overrides, unknown backup, backup of another version, backup not protected on the parent with `--bootstrap-restore-require-protection`, restore in progress or filled meta store | fix the parameters, or empty the meta store (`meta_store` is `half_written` or `filled`) |
+| 78 | definitive: invalid parameters or overrides, unknown backup, backup of another version, backup not protected on the parent, restore in progress or filled meta store | fix the parameters, or empty the meta store (`meta_store` is `half_written` or `filled`) |
 
 Any other code (a panic, for example an object store URL that cannot be parsed) is to be treated
 as definitive.
