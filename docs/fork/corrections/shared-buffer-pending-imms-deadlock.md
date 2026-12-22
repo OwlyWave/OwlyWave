@@ -5,6 +5,7 @@
   compute node of 1 GiB, the switch epoch stopped making progress after one minute and the test
   stalled for 90 minutes until its inactivity limit (run 50240236906). With the fix, the same job
   passes (run 50303456596): 42 waits for memory, all served, peak resident memory 1354 MiB.
+- **Fixed in**: OwlyWave 1.0.2.
 - **Affected versions**: upstream `v3.1.2` and upstream `main` (December 2026). The batching of
   imms in the local instances that causes it came with upstream #22342 and #24555.
 
@@ -50,7 +51,7 @@ lock of the read version and sends them as a new event, `PendingImmToUploader`, 
 so that they reach the uploader after the imms that the instance sent before and before the ones
 it sends later (the instance also sends under that lock). An instance destroyed in between drops
 them, as with `ImmToUploader`. Nothing changes while the shared buffer has room. Branch
-`work/alter-view-in-place-giant-epoch`.
+`fork/fix-shared-buffer-pending-imms`.
 
 ## Tests
 
@@ -59,7 +60,8 @@ them, as with `ImmToUploader`. Nothing changes while the shared buffer has room.
   limiter, a third writer waits for memory; after `BufferMayFlush` the pending imms are spilled
   and, once uploaded, the writer gets its memory (it waits forever without the fix).
 - `e2e_test/alter_in_place_giant_epoch/giant_epoch.slt`, job "Giant switch epoch under
-  constrained memory" of the fork validation workflow.
+  constrained memory" of the fork validation workflow (with the in-place `ALTER` of
+  `fork/alter-view-in-place`).
 
 ## Upstream status
 
