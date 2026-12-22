@@ -612,14 +612,15 @@ impl Binder {
         else {
             unreachable!("a view should contain a query statement");
         };
-        self.bind_query_for_view(&query).map_err(|e| {
+        let query = self.bind_query_for_view(&query).map_err(|e| {
             ErrorCode::BindError(format!(
                 "failed to bind view {}, sql: {}\nerror: {}",
                 view_catalog.name,
                 view_catalog.sql,
                 e.as_report()
             ))
-        })
+        })?;
+        Ok(query)
     }
 
     fn resolve_view_relation(
