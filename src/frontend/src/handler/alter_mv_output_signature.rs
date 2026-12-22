@@ -653,12 +653,7 @@ fn plan_consumer_conversion(
         let reader = descendance
             .views
             .iter()
-            .map(|v| {
-                (
-                    v.id.as_object_id(),
-                    format!("materialized view \"{}\"", v.name),
-                )
-            })
+            .map(|v| (v.id.as_object_id(), format!("materialized view \"{}\"", v.name)))
             .chain(
                 descendance
                     .simple_views

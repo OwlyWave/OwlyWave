@@ -3510,6 +3510,7 @@ mod alter_in_place_tests {
     }
 
     /// The edges of an install step, as `(upstream, downstream)`, and the replaced upstreams.
+    #[expect(clippy::type_complexity)]
     fn install_edges(plans: &[AlterInPlaceSwitchPlan]) -> (Vec<(u32, u32)>, Vec<(u32, u32, u32)>) {
         let AlterInPlaceInstallEdges {
             edges,

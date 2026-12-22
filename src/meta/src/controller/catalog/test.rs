@@ -1360,7 +1360,7 @@ mod tests {
         use crate::controller::alter_view_columns::{
             check_view_columns_as_planned, store_view_columns,
         };
-        use crate::controller::alter_view_in_place::alter_in_place_view_update;
+        use crate::controller::alter_view_in_place::alter_in_place_view_updates;
 
         let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
         let columns = |names: &[&str]| {
@@ -1453,8 +1453,9 @@ mod tests {
         let mut new_v = in_place(v).await?;
         new_v.sql = "SELECT k, a FROM t".to_owned();
         new_v.columns = columns(&["k", "a"]);
-        let update = alter_in_place_view_update(new_v, &HashSet::new(), vec![], changes.clone());
-        mgr.alter_in_place_update_view(&update).await?;
+        let updates =
+            alter_in_place_view_updates(vec![(new_v, HashSet::new())], vec![], changes.clone());
+        mgr.alter_in_place_update_views(&updates).await?;
         for (id, sql) in [
             (v, "SELECT k, a FROM t"),
             (w, "SELECT * FROM v"),

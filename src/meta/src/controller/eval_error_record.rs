@@ -158,8 +158,7 @@ impl CatalogController {
         let jobs: HashSet<JobId> = jobs.into_iter().collect();
         let mut marked = vec![];
         for job_id in jobs {
-            let Some((fragment_id, mut node)) = table_fragment_node(&inner.db, job_id).await?
-            else {
+            let Some((fragment_id, mut node)) = table_fragment_node(&inner.db, job_id).await? else {
                 continue;
             };
             let Some(PbNodeBody::Materialize(m)) = node.node_body.as_mut() else {
