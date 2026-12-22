@@ -55,8 +55,8 @@
   remplacée par elle) est à décider (Q11).
 - **Dans 1.1.0** : la sauvegarde dont dépend un clone ne peut plus être supprimée chez le parent
   (première forme des points de branche protégés).
-- Effort estimé de la recommandation : **3 à 4 semaines** pour l'étape 1 (chaîne + points de
-  branche), **3 à 4 semaines** de plus pour le registre de références, hors mesures.
+- Taille de la recommandation : changements limités aux fichiers déjà propres au fork (magasin
+  superposé, restauration, filtre du GC) ; chaque étape se livre et se recette seule.
 
 ---
 
@@ -288,8 +288,8 @@ identifiants de l'environnement ; des identifiants par URL demandent un travail 
 lectures des objets concernés échouent, le descendant part en récupération en boucle ;
 `validate_integrity` au démarrage le détecte. Chaîne trop longue → nombre de répertoires à garder.
 
-**Effort** : 3 à 4 semaines (chaîne dans le magasin superposé et la restauration : 1,5 ; points de
-branche, protection et vue SQL : 1,5 ; tests de bout en bout clone de clone : 1).
+**Taille** : la chaîne dans le magasin superposé et la restauration ; les points de branche, leur
+protection et une vue SQL ; des tests de bout en bout de clone de clone.
 **Divergence amont** : faible ; les fichiers touchés sont déjà des fichiers du fork (`overlay.rs`,
 `restore.rs`, `clone_base.rs`) plus quelques lignes du filtre de GC.
 
@@ -358,8 +358,8 @@ descendants.
 interprété comme « aucun descendant ») ; `refs` corrompu (somme de contrôle) → repli sur le point
 de branche.
 
-**Effort** : 3 à 4 semaines au-dessus de l'alternative 1 (publication et lecture : 1,5 ;
-archivage et barrière : 1 ; tests de pannes : 1). **Divergence amont** : faible (même filtre de
+**Taille** : au-dessus de l'alternative 1, la publication et la lecture des références,
+l'archivage et sa barrière, des tests de pannes. **Divergence amont** : faible (même filtre de
 GC).
 
 Remplit en plus 2 et 5.
@@ -380,7 +380,7 @@ répertoire, fait l'union des ensembles publiés et supprime le reste au-delà d
 | Sécurité | **faible** : tout cluster a le droit d'écrire dans le répertoire commun ; une erreur d'allocation d'id écrase l'objet d'un autre. Atténuable par des écritures conditionnelles (`If-None-Match`), à vérifier par backend |
 | Compaction | inchangée, même divergence qu'ailleurs |
 | Défaillances | un GC de famille bogué supprime les données de **toutes** les timelines ; un cluster qui publie un ensemble incomplet perd des données |
-| Effort | 8 à 12 semaines ; désactiver la suppression dans tous les chemins du GC des clusters, nouvel allocateur, nouveau service |
+| Taille | grande ; désactiver la suppression dans tous les chemins du GC des clusters, nouvel allocateur, nouveau service |
 | Divergence amont | **élevée** : le GC complet, le GC mineur et la suppression des versions sont modifiés |
 
 Remplit 1, 2, 5, 6, 7 ; affaiblit 3 et 4 ; 8 demande une migration avec copie (un clone actuel n'a
@@ -396,10 +396,10 @@ font plus que calculer et écrire des SST, puis valider des versions auprès du 
   l'ancêtre compacté une seule fois pour tous les descendants qui ne l'ont pas modifié… en théorie).
 - Coût : le gestionnaire Hummock vit dans le nœud méta de chaque cluster, mêlé aux barrières, au
   catalogue et aux groupes de compaction ; l'en sortir revient à réécrire la moitié de Hummock.
-  Effort **> 6 mois**, divergence amont **maximale**, nouveau point de défaillance unique.
+  Changement **le plus large** (réécriture d'une grande partie de Hummock), divergence amont **maximale**, nouveau point de défaillance unique.
 - Conclusion de l'analyse : le plus coûteux. **Décision de l'utilisateur (22/12/2026) : principe
   retenu pour OwlyWave 1.2 ou 1.3**, comme cible à long terme. Sa conception détaillée (périmètre du
-  service, protocole de lecture, cache, haute disponibilité, effort) reste à faire.
+  service, protocole de lecture, cache, haute disponibilité, taille du changement) reste à faire.
 
 ### Variante écartée : la copie native du stockage
 
@@ -440,7 +440,7 @@ d'incident), ce qui est le cas d'usage principal.
 | Un descendant ne peut pas abîmer l'ancêtre | code | code (+ identifiants) | code (+ identifiants) | ❌ écriture commune | service |
 | Point de défaillance commun | — | — | registre (repli sûr) | GC de famille | service |
 | Clones actuels conservés sans copie | — | ✅ | ✅ | ❌ | ❌ |
-| Effort | 0 | 3–4 sem. | 6–8 sem. au total | 8–12 sem. | > 6 mois |
+| Taille du changement | aucune | petite | moyenne (cumulée) | grande | la plus grande |
 | Divergence amont | faible | faible | faible | élevée | maximale |
 
 ---
@@ -566,13 +566,13 @@ flowchart LR
     S0 --> S1 --> S2 --> S3 --> S4
 ```
 
-| Étape | Contenu | Livrable seul ? | Effort |
-|---|---|---|---|
-| 0 | Mesures de la section 10 (érosion du partage, taille des inventaires) | oui | 1 sem. |
-| 1 | `timeline_id` ; sauvegarde de coupure étiquetée « point de branche » ; `delete-meta-snapshots` refuse de la supprimer sans libération explicite ; vue `rw_catalog.rw_hummock_branch_points` | oui : ferme L4 tout de suite | 1–1,5 sem. |
-| 2 | Chaîne d'ancêtres (routage, restauration sans refus, profondeur maximale) ; détachement d'un maillon ; détachement sans redémarrage | oui : ferme L1, L6 | 2–2,5 sem. |
-| 3 | Registre, publication des `refs`, filtre de GC, manifeste de branche léger à la place de la sauvegarde | oui : ferme L3, rend L2 facultatif | 2–2,5 sem. |
-| 4 | Archivage d'un ancêtre arrêté (balayage hors ligne + barrière) ; politique de compaction ménageant le partage si les mesures le justifient ; identifiants en lecture seule par maillon | partiellement | 2–3 sem. |
+| Étape | Contenu | Livrable seul ? |
+|---|---|---|
+| 0 | Mesures de la section 10 (érosion du partage, taille des inventaires) | oui |
+| 1 | `timeline_id` ; sauvegarde de coupure étiquetée « point de branche » ; `delete-meta-snapshots` refuse de la supprimer sans libération explicite ; vue `rw_catalog.rw_hummock_branch_points` | oui : ferme L4 tout de suite |
+| 2 | Chaîne d'ancêtres (routage, restauration sans refus, profondeur maximale) ; détachement d'un maillon ; détachement sans redémarrage | oui : ferme L1, L6 |
+| 3 | Registre, publication des `refs`, filtre de GC, manifeste de branche léger à la place de la sauvegarde | oui : ferme L3, rend L2 facultatif |
+| 4 | Archivage d'un ancêtre arrêté (balayage hors ligne + barrière) ; politique de compaction ménageant le partage si les mesures le justifient ; identifiants en lecture seule par maillon | partiellement |
 
 ---
 
