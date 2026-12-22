@@ -460,7 +460,7 @@
     Replacement: "a" gets a new identifier
     Downstream:
       materialized view "b": rewired onto the new view, keeps its identifier
-      materialized view "c": rebuilt with a new identifier: it reads the column "mx", dropped or with another type in the new definition
+      materialized view "c": rebuilt with a new identifier: it reads "mx" integer to bigint, and cannot be converted in place: its own output columns would widen, and the view "v" reads it
       materialized view "d": untouched: it reads only rewired materialized views
       view "v": bound again on the new materialized views
       index "ci" on "c": rebuilt on the new materialized view
@@ -525,3 +525,89 @@
     Downstream:
       materialized view "b": rewired onto the new view, keeps its identifier
       materialized view "c": rewired onto the new view, keeps its identifier
+- name: the output of the view changes, readers of a widened column converted in place or rebuilt
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select mx, count(*) as c from a group by mx;
+    create materialized view c as select k, mx + 1 as m1 from a;
+    create materialized view d as select k, mx from a;
+    create materialized view e as select k, mx from d;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::bigint as mx from t group by k;
+  explain_output: |
+    In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
+    Refused because:
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
+    Fragments:
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
+    Recomputed zone:
+      StreamScan@f1: unchanged, rebuilt for HashAgg@f0/0/0 (output not stored)
+      HashAgg@f0/0/0: unchanged, rebuilt for Project@f0/0 (output not stored)
+      Project@f0/0: operator changed
+      Materialize@f0: operator changed
+    Low cuts:
+      StreamScan@f1 backfills table 4
+    Replacement: "a" gets a new identifier
+    Downstream:
+      materialized view "b": rewired onto the new view and converted in place, keeps its identifier and state: it reads "mx" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
+      materialized view "c": rebuilt with a new identifier: it reads "mx" integer to bigint, and cannot be converted in place: the addition of a widened value is exact in the narrow type only if no value went out of range or lost precision, and it was created before evaluation errors were recorded
+      materialized view "d": rebuilt with a new identifier: it reads "mx" integer to bigint, and cannot be converted in place: its own output columns would widen, and the materialized view "e" reads it
+      materialized view "e": rebuilt with a new identifier: it reads a rebuilt materialized view
+- name: the output of the view changes, a widened column becomes NUMERIC
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, mx from a where mx > 3;
+    create materialized view c as select k, mx / 7 as q from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::numeric as mx from t group by k;
+  explain_output: |
+    In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
+    Refused because:
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
+    Fragments:
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
+    Recomputed zone:
+      StreamScan@f1: unchanged, rebuilt for HashAgg@f0/0/0 (output not stored)
+      HashAgg@f0/0/0: unchanged, rebuilt for Project@f0/0 (output not stored)
+      Project@f0/0: operator changed
+      Materialize@f0: operator changed
+    Low cuts:
+      StreamScan@f1 backfills table 4
+    Replacement: "a" gets a new identifier
+    Downstream:
+      materialized view "b": rewired onto the new view and converted in place, keeps its identifier and state: it reads "mx" integer to numeric (static proof, every operation on them is exact in the wider type), its own output columns widen too
+      materialized view "c": rebuilt with a new identifier: it reads "mx" integer to numeric, and cannot be converted in place: it applies the division to a value that becomes NUMERIC, whose result differs from that of an integer type
+- name: the output of the view changes, a floating-point column is always recomputed
+  sql: |
+    create table t (k int, a int, x real);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, mx from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::double precision as mx from t group by k;
+  explain_output: |
+    In-place alteration: refused
+    Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new materialized view with the same name and a new identifier
+    Refused because:
+      Materialize@f0: the output of the job changes (operator changed): the job cannot keep its identifier
+    Fragments:
+      f0: recomputed, replaces fragment 5000
+      f1: recomputed, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
+    Recomputed zone:
+      StreamScan@f1: unchanged, rebuilt for HashAgg@f0/0/0 (output not stored)
+      HashAgg@f0/0/0: unchanged, rebuilt for Project@f0/0 (output not stored)
+      Project@f0/0: operator changed
+      Materialize@f0: operator changed
+    Low cuts:
+      StreamScan@f1 backfills table 4
+    Replacement: "a" gets a new identifier
+    Downstream:
+      materialized view "b": rebuilt with a new identifier: it reads the column "mx", which changes from real to double precision: floating-point types are always recomputed

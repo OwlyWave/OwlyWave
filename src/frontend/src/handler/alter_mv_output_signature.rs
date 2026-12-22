@@ -1697,18 +1697,21 @@ mod tests {
 
     #[test]
     fn test_align_column_ids() {
-        // Original: k(1), sa(2), dropped(5), and the system column `_rw_timestamp`.
+        // Original: k(1), sa(2), mx(3), dropped(5), and the system column `_rw_timestamp`.
         let mut original = table(&[
             ("k", 1, DataType::Int32),
             ("sa", 2, DataType::Int64),
+            ("mx", 3, DataType::Int32),
             ("dropped", 5, DataType::Int64),
         ]);
         original.columns.push(ColumnCatalog::rw_timestamp_column());
-        // New: sa changes type, n is new, k is kept; planned with ids 1, 2, 3.
+        // New: sa changes to a non-numeric type, mx widens, n is new, k is kept; planned with
+        // ids 1 to 4.
         let mut new = table(&[
             ("k", 1, DataType::Int32),
             ("n", 2, DataType::Int64),
-            ("sa", 3, DataType::Decimal),
+            ("sa", 3, DataType::Varchar),
+            ("mx", 4, DataType::Decimal),
         ]);
         new.columns.push(ColumnCatalog::rw_timestamp_column());
         let mut graph = PbStreamFragmentGraph::default();
@@ -1727,8 +1730,9 @@ mod tests {
         );
         let ids = align_column_ids(&original, &mut new, &mut graph);
         let ids: Vec<i32> = ids.iter().map(|id| id.get_id()).collect();
-        // k keeps 1; n and sa (new type) get ids above every id of the original.
-        assert_eq!(ids, vec![1, 6, 7, -1]);
+        // k keeps 1, and mx keeps 3 (a numeric type to another: the readers see the type change);
+        // n and sa (non-numeric new type) get ids above every id of the original.
+        assert_eq!(ids, vec![1, 6, 7, 3, -1]);
         let PbNodeBody::Materialize(materialize) = graph
             .fragments
             .values()
@@ -1752,7 +1756,7 @@ mod tests {
             .map(|c| c.column_desc.as_ref().unwrap().column_id)
             .filter(|id| *id >= USER_COLUMN_ID_OFFSET)
             .collect();
-        assert_eq!(in_graph, vec![1, 6, 7]);
+        assert_eq!(in_graph, vec![1, 6, 7, 3]);
     }
 
     fn graph(edges: &[(u32, u32)]) -> HashMap<ObjectId, BTreeSet<ObjectId>> {
