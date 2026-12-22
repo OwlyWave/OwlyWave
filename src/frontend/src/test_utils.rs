@@ -527,11 +527,7 @@ impl CatalogWriter for MockCatalogWriter {
 
     async fn alter_view_in_place(
         &self,
-        _view: PbView,
-        _view_dependencies: HashSet<ObjectId>,
-        _jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceJob>,
-        _test_failure: String,
-        _bound_catalog: Option<PbBoundCatalogSnapshot>,
+        _request: risingwave_pb::ddl_service::AlterViewInPlaceRequest,
     ) -> Result<()> {
         unreachable!()
     }

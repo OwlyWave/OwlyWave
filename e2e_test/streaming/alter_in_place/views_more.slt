@@ -223,7 +223,7 @@ statement ok
 drop view vm_v;
 
 ######## A chain of materialized views that both read the view (`vm_chain` reads the view and
-######## `vm_h1`): refused before anything is built, nothing changes.
+######## `vm_h1`): both are switched by the same barriers (more cases in `chains.slt`).
 
 statement ok
 create view vm_hv as select k, a from vm_t where a > 100;
@@ -234,24 +234,24 @@ create materialized view vm_h1 as select k, count(*) as n, sum(a) as sa from vm_
 statement ok
 create materialized view vm_chain as select v.k, v.a, m.n from vm_hv v join vm_h1 m on v.k = m.k;
 
-statement error a chain of materialized views to switch is not supported yet
+statement ok
 alter view vm_hv as select k, a from vm_t where a > 400;
 
 query TT
 show create view vm_hv;
 ----
-public.vm_hv CREATE VIEW vm_hv AS SELECT k, a FROM vm_t WHERE a > 100
+public.vm_hv CREATE VIEW vm_hv AS SELECT k, a FROM vm_t WHERE a > 400
 
 query T
 select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
 ----
 
 statement ok
-create materialized view vm_f1 as select k, count(*) as n, sum(a) as sa from vm_t where a > 100 group by k;
+create materialized view vm_f1 as select k, count(*) as n, sum(a) as sa from vm_t where a > 400 group by k;
 
 statement ok
 create materialized view vm_f_chain as
-select v.k, v.a, m.n from (select k, a from vm_t where a > 100) v join vm_f1 m on v.k = m.k;
+select v.k, v.a, m.n from (select k, a from vm_t where a > 400) v join vm_f1 m on v.k = m.k;
 
 statement ok
 insert into vm_t select x % 30, x from generate_series(1001, 1050) t(x);
