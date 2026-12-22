@@ -61,8 +61,8 @@ use risingwave_pb::meta::table_fragments::fragment::FragmentDistributionType as 
 use risingwave_pb::plan_common::{PbColumnCatalog, PbExternalTableDesc};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
-    PbDispatchOutputMapping, PbStreamFragmentGraph, PbStreamNode, PbUpstreamSinkInfo,
-    StreamFragmentGraph as StreamFragmentGraphProto,
+    PbAlterInPlaceViewColumns, PbDispatchOutputMapping, PbStreamFragmentGraph, PbStreamNode,
+    PbUpstreamSinkInfo, StreamFragmentGraph as StreamFragmentGraphProto,
 };
 use risingwave_pb::telemetry::{PbTelemetryDatabaseObject, PbTelemetryEventStage};
 use strum::Display;
@@ -233,6 +233,8 @@ pub enum DdlCommand {
         /// Fork: among `rewired_jobs`, those converted in place to widened column types, with
         /// the new node of each of their fragments.
         converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
+        /// The simple views whose columns change with the replacement.
+        views: Vec<PbAlterInPlaceViewColumns>,
     },
     /// Fork: in-place alteration of a set of simple views and materialized views, with one atomic
     /// switch-over of the materialized views whose plan changes.
@@ -623,6 +625,7 @@ impl DdlController {
                     bound_catalog,
                     rewired_jobs,
                     converted_jobs,
+                    views,
                 } => {
                     if drop_shadow {
                         let Some(&(_, shadow_id, _)) = replacements.first() else {
@@ -663,6 +666,7 @@ impl DdlController {
                             bound_catalogs,
                             rewired_jobs,
                             converted_jobs,
+                            views,
                             test_failure,
                         ))
                         .await

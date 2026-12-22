@@ -1689,6 +1689,7 @@ impl CatalogController {
                 ObjectModel(table, obj.unwrap(), job).into(),
             )),
         };
+        let dependencies = list_object_dependencies_by_object_id(&txn, view_oid).await?;
         txn.commit().await?;
         drop(inner);
         let version = self
@@ -1696,7 +1697,7 @@ impl CatalogController {
                 NotificationOperation::Update,
                 NotificationInfo::ObjectGroup(PbObjectGroup {
                     objects: vec![object],
-                    dependencies: vec![],
+                    dependencies,
                 }),
             )
             .await;

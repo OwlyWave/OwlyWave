@@ -35,7 +35,7 @@ use risingwave_pb::meta::subscribe_response::{
     Info as NotificationInfo, Operation as NotificationOperation,
 };
 use risingwave_pb::meta::{PbObject, PbObjectDependency, PbObjectGroup};
-use risingwave_pb::stream_plan::PbAlterInPlaceViewUpdate;
+use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbAlterInPlaceViewUpdate};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, RelationTrait,
@@ -43,6 +43,7 @@ use sea_orm::{
 };
 
 use crate::controller::ObjectModel;
+use crate::controller::alter_view_columns::store_view_columns;
 use crate::controller::catalog::CatalogController;
 use crate::controller::utils::list_object_dependencies_by_object_id;
 use crate::manager::NotificationVersion;
@@ -108,8 +109,9 @@ pub(super) struct ViewUpdateNotification {
 }
 
 /// Applies the catalog changes of an `ALTER VIEW` in `txn`: the new query, columns and
-/// dependencies of the simple view, if any, and the new definition and dependencies of the
-/// materialized views whose plan does not change. `excluded` (shadow jobs about to be dropped) is never recorded as a
+/// dependencies of the simple view, if any, the new columns of the simple views that read the
+/// altered ones, and the new definition and dependencies of the materialized views whose plan
+/// does not change. `excluded` (shadow jobs about to be dropped) is never recorded as a
 /// dependency.
 pub(super) async fn apply_view_update_in_txn(
     txn: &DatabaseTransaction,
@@ -117,6 +119,7 @@ pub(super) async fn apply_view_update_in_txn(
     excluded: &HashSet<ObjectId>,
 ) -> MetaResult<ViewUpdateNotification> {
     let mut notification = ViewUpdateNotification::default();
+    let mut changed_views = vec![];
     if let Some(new_view) = &update.view {
         let view_id: ViewId = new_view.id;
         let view_oid = view_id.as_object_id();
@@ -143,6 +146,10 @@ pub(super) async fn apply_view_update_in_txn(
         notification
             .dependencies
             .extend(list_object_dependencies_by_object_id(txn, view_oid).await?);
+        changed_views.push(view_id);
+    }
+    changed_views.extend(store_view_columns(txn, &update.dependent_views).await?);
+    for view_id in changed_views {
         let (view, obj) = View::find_by_id(view_id)
             .find_also_related(Object)
             .one(txn)
@@ -203,10 +210,12 @@ pub struct AlterInPlaceUnchangedJob {
 }
 
 /// The catalog changes, besides those of the switch-overs, of an alteration of `views` (with the
-/// objects their new query reads), as carried by a switch-over intent.
+/// objects their new query reads), as carried by a switch-over intent. `dependent_views` are the
+/// new columns of the simple views that read them.
 pub fn alter_in_place_view_updates(
     views: Vec<(PbView, HashSet<ObjectId>)>,
     unchanged_jobs: Vec<AlterInPlaceUnchangedJob>,
+    dependent_views: Vec<PbAlterInPlaceViewColumns>,
 ) -> Vec<PbAlterInPlaceViewUpdate> {
     let sorted = |ids: &HashSet<ObjectId>| {
         let mut ids: Vec<u32> = ids.iter().map(|id| id.as_raw_id()).collect();
@@ -219,8 +228,15 @@ pub fn alter_in_place_view_updates(
             view: Some(view),
             view_dependencies: sorted(&dependencies),
             unchanged_jobs: vec![],
+            dependent_views: vec![],
         })
         .collect();
+    if !dependent_views.is_empty() {
+        if updates.is_empty() {
+            updates.push(PbAlterInPlaceViewUpdate::default());
+        }
+        updates[0].dependent_views = dependent_views;
+    }
     if !unchanged_jobs.is_empty() {
         if updates.is_empty() {
             updates.push(PbAlterInPlaceViewUpdate::default());
@@ -260,9 +276,9 @@ impl CatalogController {
         })
     }
 
-    /// Refuses the creation of a streaming job that reads (`dependencies`) a simple view being
+    /// Refuses the creation of a streaming job or of a simple view that reads (`dependencies`) a simple view being
     /// altered in place. Called with `inner` locked for writing, in the transaction that records
-    /// the job.
+    /// the object.
     pub(crate) fn check_no_view_altered_in_place(
         &self,
         dependencies: &HashSet<ObjectId>,
@@ -273,7 +289,7 @@ impl CatalogController {
             .find(|view_id| dependencies.contains(&view_id.as_object_id()))
         {
             return Err(MetaError::permission_denied(format!(
-                "the view {view_id} that the new job reads is being altered in place (ALTER VIEW \
+                "the view {view_id} that the new object reads is being altered in place (ALTER VIEW \
                  with alter_in_place): retry once the alteration is finished"
             )));
         }

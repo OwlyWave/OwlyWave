@@ -1,0 +1,1773 @@
+# Simple views with a SELECT * over a materialized view whose columns change (`alter_in_place`,
+# docs/fork/alter-view-in-place.md, sections 8 and 10). The columns of such a view are fixed at its
+# creation, then refreshed when an alteration changes the columns of the relation it reads: in the
+# same catalog transaction, through nested views. The materialized views that read the view are
+# planned again on its new columns: rewired (same plan), rebuilt, or not touched. Every object must
+# equal one freshly created on a fresh chain (columns, types, contents), before and after new writes
+# and after a recovery. A view that names a dropped column, or whose columns cannot follow, makes the
+# alteration refused.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table sv_t (k int, a int, b int);
+
+statement ok
+insert into sv_t select x % 20, x, x % 7 from generate_series(1, 400) t(x);
+
+statement ok
+create materialized view sv_a as select k, sum(a) as sa, count(*) as n from sv_t group by k;
+
+statement ok
+create view sv_v1 as select * from sv_a;
+
+statement ok
+create view sv_v2 as select v.* from sv_v1 v;
+
+statement ok
+create view sv_v3 as select * except (n) from sv_v1;
+
+statement ok
+create view sv_v4 as select k, sa from sv_v1;
+
+statement ok
+create materialized view sv_m1 as select * from sv_v2;
+
+statement ok
+create materialized view sv_m2 as select k, sa from sv_v1 where k % 2 = 0;
+
+statement ok
+create materialized view sv_m3 as select count(*) as c, sum(sa) as s from sv_m2;
+
+statement ok
+create materialized view sv_m4 as select count(*) as c from (select distinct * except (k) from sv_v3) d;
+
+statement ok
+create materialized view sv_m5 as select * from sv_v4;
+
+statement ok
+create materialized view sv_m6 as select * from sv_a;
+
+statement ok
+create view sv_v5 as select * from sv_m1;
+
+statement ok
+create materialized view sv_m7 as select k, sa from sv_v5 where k < 10;
+
+statement ok
+create materialized view sv_m9 as select k, sa + 1 as s1 from sv_v2;
+
+statement ok
+create index sv_i on sv_m1(sa);
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'sv\_%' order by 1" > /tmp/rw_sv_ids_0.txt
+
+######## Not in place: the variable is off, nothing changes.
+
+statement error incompatible altering on the target materialized view
+alter materialized view sv_a as select k, max(b) as mx, sum(a) as sa, count(*) as n from sv_t group by k;
+
+statement ok
+set alter_in_place = true;
+
+######## A column added in the middle. The SELECT * views get it, through the nested view and through
+######## the rebuilt sv_m1. sv_m2 and sv_m5 read other columns: rewired through the views, they keep their
+######## identifier, and sv_m3 is not touched. sv_m4 counts distinct values of all the columns but k: same output,
+######## other plan, rebuilt.
+
+statement ok
+alter materialized view sv_a as select k, max(b) as mx, sum(a) as sa, count(*) as n from sv_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'sv\_%' order by 1" > /tmp/rw_sv_ids_1.txt
+
+skipif madsim
+system ok
+for v in a m1 m4 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_0.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" || exit 1; done; for v in m2 m3 m5 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_0.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" || exit 1; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query TT
+show create view sv_v1;
+----
+public.sv_v1 CREATE VIEW sv_v1 AS SELECT * FROM sv_a
+
+query TTTT
+describe sv_v1;
+----
+k integer false NULL
+mx integer false NULL
+sa bigint false NULL
+n bigint false NULL
+table description sv_v1 NULL NULL
+
+query TTTT
+show columns from sv_v2;
+----
+k integer false NULL
+mx integer false NULL
+sa bigint false NULL
+n bigint false NULL
+
+query TT
+select column_name, data_type from information_schema.columns where table_name = 'sv_v3' order by ordinal_position;
+----
+k integer
+mx integer
+sa bigint
+
+query TT
+select c.name, c.data_type from rw_columns c join rw_views v on c.relation_id = v.id where v.name = 'sv_v5' order by c.position;
+----
+k integer
+mx integer
+sa bigint
+n bigint
+
+query TT
+select column_name, data_type from information_schema.columns where table_name = 'sv_v4' order by ordinal_position;
+----
+k integer
+sa bigint
+
+statement ok
+create materialized view svf_a as select k, max(b) as mx, sum(a) as sa, count(*) as n from sv_t group by k;
+
+statement ok
+create view svf_v1 as select * from svf_a;
+
+statement ok
+create view svf_v2 as select v.* from svf_v1 v;
+
+statement ok
+create view svf_v3 as select * except (n) from svf_v1;
+
+statement ok
+create view svf_v4 as select k, sa from svf_v1;
+
+statement ok
+create materialized view svf_m1 as select * from svf_v2;
+
+statement ok
+create materialized view svf_m2 as select k, sa from svf_v1 where k % 2 = 0;
+
+statement ok
+create materialized view svf_m3 as select count(*) as c, sum(sa) as s from svf_m2;
+
+statement ok
+create materialized view svf_m4 as select count(*) as c from (select distinct * except (k) from svf_v3) d;
+
+statement ok
+create materialized view svf_m5 as select * from svf_v4;
+
+statement ok
+create materialized view svf_m6 as select * from svf_a;
+
+statement ok
+create view svf_v5 as select * from svf_m1;
+
+statement ok
+create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
+
+# Same columns, types and positions as the fresh chain.
+
+query TTI
+select x.table_name, x.column_name, x.ordinal_position from
+  (select * from information_schema.columns where table_name like 'sv\_%') x
+  full join (select * from information_schema.columns where table_name like 'svf\_%') y
+  on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
+    and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
+----
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v3) = (select count(*) from svf_v3), count(*) from ((select * from sv_v3 except select * from svf_v3) union all (select * from svf_v3 except select * from sv_v3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v4) = (select count(*) from svf_v4), count(*) from ((select * from sv_v4 except select * from svf_v4) union all (select * from svf_v4 except select * from sv_v4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m4) = (select count(*) from svf_m4), count(*) from ((select * from sv_m4 except select * from svf_m4) union all (select * from svf_m4 except select * from sv_m4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m5) = (select count(*) from svf_m5), count(*) from ((select * from sv_m5 except select * from svf_m5) union all (select * from svf_m5 except select * from sv_m5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+insert into sv_t select x % 23, x, x % 9 from generate_series(1000, 1199) t(x);
+
+statement ok
+delete from sv_t where a % 12 = 0;
+
+statement ok
+update sv_t set a = a + 1, b = b + 1 where a % 14 = 0;
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v3) = (select count(*) from svf_v3), count(*) from ((select * from sv_v3 except select * from svf_v3) union all (select * from svf_v3 except select * from sv_v3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v4) = (select count(*) from svf_v4), count(*) from ((select * from sv_v4 except select * from svf_v4) union all (select * from svf_v4 except select * from sv_v4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m4) = (select count(*) from svf_m4), count(*) from ((select * from sv_m4 except select * from svf_m4) union all (select * from svf_m4 except select * from sv_m4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m5) = (select count(*) from svf_m5), count(*) from ((select * from sv_m5 except select * from svf_m5) union all (select * from svf_m5 except select * from sv_m5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
+
+statement ok
+drop materialized view svf_m7;
+
+statement ok
+drop view svf_v5;
+
+statement ok
+drop materialized view svf_m6;
+
+statement ok
+drop materialized view svf_m5;
+
+statement ok
+drop materialized view svf_m4;
+
+statement ok
+drop materialized view svf_m3;
+
+statement ok
+drop materialized view svf_m2;
+
+statement ok
+drop materialized view svf_m1;
+
+statement ok
+drop view svf_v4;
+
+statement ok
+drop view svf_v3;
+
+statement ok
+drop view svf_v2;
+
+statement ok
+drop view svf_v1;
+
+statement ok
+drop materialized view svf_a;
+
+# Again after a recovery.
+
+statement ok
+recover;
+
+statement ok
+flush;
+
+query TTTT
+describe sv_v2;
+----
+k integer false NULL
+mx integer false NULL
+sa bigint false NULL
+n bigint false NULL
+table description sv_v2 NULL NULL
+
+statement ok
+create materialized view svf_a as select k, max(b) as mx, sum(a) as sa, count(*) as n from sv_t group by k;
+
+statement ok
+create view svf_v1 as select * from svf_a;
+
+statement ok
+create view svf_v2 as select v.* from svf_v1 v;
+
+statement ok
+create view svf_v3 as select * except (n) from svf_v1;
+
+statement ok
+create view svf_v4 as select k, sa from svf_v1;
+
+statement ok
+create materialized view svf_m1 as select * from svf_v2;
+
+statement ok
+create materialized view svf_m2 as select k, sa from svf_v1 where k % 2 = 0;
+
+statement ok
+create materialized view svf_m3 as select count(*) as c, sum(sa) as s from svf_m2;
+
+statement ok
+create materialized view svf_m4 as select count(*) as c from (select distinct * except (k) from svf_v3) d;
+
+statement ok
+create materialized view svf_m5 as select * from svf_v4;
+
+statement ok
+create materialized view svf_m6 as select * from svf_a;
+
+statement ok
+create view svf_v5 as select * from svf_m1;
+
+statement ok
+create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
+
+# Same columns, types and positions as the fresh chain.
+
+query TTI
+select x.table_name, x.column_name, x.ordinal_position from
+  (select * from information_schema.columns where table_name like 'sv\_%') x
+  full join (select * from information_schema.columns where table_name like 'svf\_%') y
+  on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
+    and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
+----
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v3) = (select count(*) from svf_v3), count(*) from ((select * from sv_v3 except select * from svf_v3) union all (select * from svf_v3 except select * from sv_v3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v4) = (select count(*) from svf_v4), count(*) from ((select * from sv_v4 except select * from svf_v4) union all (select * from svf_v4 except select * from sv_v4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m4) = (select count(*) from svf_m4), count(*) from ((select * from sv_m4 except select * from svf_m4) union all (select * from svf_m4 except select * from sv_m4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m5) = (select count(*) from svf_m5), count(*) from ((select * from sv_m5 except select * from svf_m5) union all (select * from svf_m5 except select * from sv_m5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+insert into sv_t select x % 23, x, x % 9 from generate_series(1200, 1399) t(x);
+
+statement ok
+delete from sv_t where a % 13 = 0;
+
+statement ok
+update sv_t set a = a + 1, b = b + 1 where a % 15 = 0;
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v3) = (select count(*) from svf_v3), count(*) from ((select * from sv_v3 except select * from svf_v3) union all (select * from svf_v3 except select * from sv_v3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v4) = (select count(*) from svf_v4), count(*) from ((select * from sv_v4 except select * from svf_v4) union all (select * from svf_v4 except select * from sv_v4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m4) = (select count(*) from svf_m4), count(*) from ((select * from sv_m4 except select * from svf_m4) union all (select * from svf_m4 except select * from sv_m4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m5) = (select count(*) from svf_m5), count(*) from ((select * from sv_m5 except select * from svf_m5) union all (select * from svf_m5 except select * from sv_m5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
+
+statement ok
+drop materialized view svf_m7;
+
+statement ok
+drop view svf_v5;
+
+statement ok
+drop materialized view svf_m6;
+
+statement ok
+drop materialized view svf_m5;
+
+statement ok
+drop materialized view svf_m4;
+
+statement ok
+drop materialized view svf_m3;
+
+statement ok
+drop materialized view svf_m2;
+
+statement ok
+drop materialized view svf_m1;
+
+statement ok
+drop view svf_v4;
+
+statement ok
+drop view svf_v3;
+
+statement ok
+drop view svf_v2;
+
+statement ok
+drop view svf_v1;
+
+statement ok
+drop materialized view svf_a;
+
+######## The column n dropped. sv_v3 names it (EXCEPT): refused, nothing changes. Without sv_v3: accepted.
+
+statement error (?s)the view "sv_v3" reads "sv_a" and would no longer have the same columns with the new definition
+alter materialized view sv_a as select k, max(b) as mx, sum(a) as sa from sv_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'sv\_%' order by 1" > /tmp/rw_sv_ids_2.txt
+
+skipif madsim
+system ok
+for v in ; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" || exit 1; done; for v in a m1 m2 m3 m4 m5 m6 m7 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_1.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" || exit 1; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+statement ok
+drop materialized view sv_m4;
+
+statement ok
+drop view sv_v3;
+
+# A materialized view that names the column through a view.
+
+statement ok
+create materialized view sv_m8 as select k, n from sv_v2;
+
+statement error (?s)the materialized view "sv_m8" reads "sv_a", directly or not, and cannot be planned again
+alter materialized view sv_a as select k, max(b) as mx, sum(a) as sa from sv_t group by k;
+
+statement ok
+drop materialized view sv_m8;
+
+statement ok
+alter materialized view sv_a as select k, max(b) as mx, sum(a) as sa from sv_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'sv\_%' order by 1" > /tmp/rw_sv_ids_3.txt
+
+skipif madsim
+system ok
+for v in a m1 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_3.txt)" || exit 1; done; for v in m2 m3 m5 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_2.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_3.txt)" || exit 1; done
+
+query TTTT
+describe sv_v2;
+----
+k integer false NULL
+mx integer false NULL
+sa bigint false NULL
+table description sv_v2 NULL NULL
+
+statement ok
+create materialized view svf_a as select k, max(b) as mx, sum(a) as sa from sv_t group by k;
+
+statement ok
+create view svf_v1 as select * from svf_a;
+
+statement ok
+create view svf_v2 as select v.* from svf_v1 v;
+
+statement ok
+create view svf_v4 as select k, sa from svf_v1;
+
+statement ok
+create materialized view svf_m1 as select * from svf_v2;
+
+statement ok
+create materialized view svf_m2 as select k, sa from svf_v1 where k % 2 = 0;
+
+statement ok
+create materialized view svf_m3 as select count(*) as c, sum(sa) as s from svf_m2;
+
+statement ok
+create materialized view svf_m5 as select * from svf_v4;
+
+statement ok
+create materialized view svf_m6 as select * from svf_a;
+
+statement ok
+create view svf_v5 as select * from svf_m1;
+
+statement ok
+create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
+
+# Same columns, types and positions as the fresh chain.
+
+query TTI
+select x.table_name, x.column_name, x.ordinal_position from
+  (select * from information_schema.columns where table_name like 'sv\_%') x
+  full join (select * from information_schema.columns where table_name like 'svf\_%') y
+  on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
+    and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
+----
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v4) = (select count(*) from svf_v4), count(*) from ((select * from sv_v4 except select * from svf_v4) union all (select * from svf_v4 except select * from sv_v4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m5) = (select count(*) from svf_m5), count(*) from ((select * from sv_m5 except select * from svf_m5) union all (select * from svf_m5 except select * from sv_m5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+insert into sv_t select x % 23, x, x % 9 from generate_series(1400, 1599) t(x);
+
+statement ok
+delete from sv_t where a % 14 = 0;
+
+statement ok
+update sv_t set a = a + 1, b = b + 1 where a % 16 = 0;
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v4) = (select count(*) from svf_v4), count(*) from ((select * from sv_v4 except select * from svf_v4) union all (select * from svf_v4 except select * from sv_v4)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m5) = (select count(*) from svf_m5), count(*) from ((select * from sv_m5 except select * from svf_m5) union all (select * from svf_m5 except select * from sv_m5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
+
+statement ok
+drop materialized view svf_m7;
+
+statement ok
+drop view svf_v5;
+
+statement ok
+drop materialized view svf_m6;
+
+statement ok
+drop materialized view svf_m5;
+
+statement ok
+drop materialized view svf_m3;
+
+statement ok
+drop materialized view svf_m2;
+
+statement ok
+drop materialized view svf_m1;
+
+statement ok
+drop view svf_v4;
+
+statement ok
+drop view svf_v2;
+
+statement ok
+drop view svf_v1;
+
+statement ok
+drop materialized view svf_a;
+
+######## The type of sa changed. sv_v4 names its columns: refused. Without it: the SELECT * views follow.
+######## sv_m6 and sv_m9, which nothing reads, are converted in place, sv_m9 through the SELECT * views.
+
+statement error (?s)the view "sv_v4" reads "sv_a" and would no longer have the same columns.*its columns would be \(k integer, sa numeric\) instead of \(k integer, sa bigint\)
+alter materialized view sv_a as select k, max(b) as mx, sum(a)::numeric as sa from sv_t group by k;
+
+statement ok
+drop materialized view sv_m5;
+
+statement ok
+drop view sv_v4;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'sv\_%' order by 1" > /tmp/rw_sv_ids_4.txt
+
+statement ok
+alter materialized view sv_a as select k, max(b) as mx, sum(a)::numeric as sa from sv_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'sv\_%' order by 1" > /tmp/rw_sv_ids_5.txt
+
+skipif madsim
+system ok
+for v in a m1 m2 m3 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_4.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" || exit 1; done; for v in m6 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_4.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" || exit 1; done
+
+query TTTT
+describe sv_v5;
+----
+k integer false NULL
+mx integer false NULL
+sa numeric false NULL
+table description sv_v5 NULL NULL
+
+statement ok
+create materialized view svf_a as select k, max(b) as mx, sum(a)::numeric as sa from sv_t group by k;
+
+statement ok
+create view svf_v1 as select * from svf_a;
+
+statement ok
+create view svf_v2 as select v.* from svf_v1 v;
+
+statement ok
+create materialized view svf_m1 as select * from svf_v2;
+
+statement ok
+create materialized view svf_m2 as select k, sa from svf_v1 where k % 2 = 0;
+
+statement ok
+create materialized view svf_m3 as select count(*) as c, sum(sa) as s from svf_m2;
+
+statement ok
+create materialized view svf_m6 as select * from svf_a;
+
+statement ok
+create view svf_v5 as select * from svf_m1;
+
+statement ok
+create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
+
+# Same columns, types and positions as the fresh chain.
+
+query TTI
+select x.table_name, x.column_name, x.ordinal_position from
+  (select * from information_schema.columns where table_name like 'sv\_%') x
+  full join (select * from information_schema.columns where table_name like 'svf\_%') y
+  on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
+    and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
+----
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+insert into sv_t select x % 23, x, x % 9 from generate_series(1600, 1799) t(x);
+
+statement ok
+delete from sv_t where a % 15 = 0;
+
+statement ok
+update sv_t set a = a + 1, b = b + 1 where a % 17 = 0;
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
+
+statement ok
+drop materialized view svf_m7;
+
+statement ok
+drop view svf_v5;
+
+statement ok
+drop materialized view svf_m6;
+
+statement ok
+drop materialized view svf_m3;
+
+statement ok
+drop materialized view svf_m2;
+
+statement ok
+drop materialized view svf_m1;
+
+statement ok
+drop view svf_v2;
+
+statement ok
+drop view svf_v1;
+
+statement ok
+drop materialized view svf_a;
+
+######## A view created with a list of column names: SELECT * would give one more column than names.
+
+statement ok
+create view sv_e (c1, c2, c3) as select * from sv_a;
+
+statement error (?s)the view "sv_e" reads "sv_a".*it was created with a list of column names
+alter materialized view sv_a as select k, max(b) as mx, sum(a)::numeric as sa, min(b) as mi from sv_t group by k;
+
+statement ok
+drop view sv_e;
+
+# A list of names over a query that names its columns is not concerned.
+
+statement ok
+create view sv_e (c1, c2) as select k, sa from sv_v1;
+
+######## A failure between the two barriers of the rewiring: rolled back, the views keep their columns.
+
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement error (?s)rolled back by the recovery
+alter materialized view sv_a as select k, max(b) as mx, sum(a)::numeric as sa, min(b) as mi from sv_t group by k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+skipif madsim
+system ok
+for i in $(seq 1 60); do psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "create table sv_probe (x int)" > /dev/null 2>&1 && psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "drop table sv_probe" > /dev/null && exit 0; sleep 1; done; exit 1
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'sv\_%' order by 1" > /tmp/rw_sv_ids_6.txt
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+skipif madsim
+system ok
+for v in ; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" || exit 1; done; for v in a m1 m2 m3 m6 m7 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_5.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" || exit 1; done
+
+query TTTT
+describe sv_v2;
+----
+k integer false NULL
+mx integer false NULL
+sa numeric false NULL
+table description sv_v2 NULL NULL
+
+statement ok
+create materialized view svf_a as select k, max(b) as mx, sum(a)::numeric as sa from sv_t group by k;
+
+statement ok
+create view svf_v1 as select * from svf_a;
+
+statement ok
+create view svf_v2 as select v.* from svf_v1 v;
+
+statement ok
+create materialized view svf_m1 as select * from svf_v2;
+
+statement ok
+create materialized view svf_m2 as select k, sa from svf_v1 where k % 2 = 0;
+
+statement ok
+create materialized view svf_m3 as select count(*) as c, sum(sa) as s from svf_m2;
+
+statement ok
+create materialized view svf_m6 as select * from svf_a;
+
+statement ok
+create view svf_v5 as select * from svf_m1;
+
+statement ok
+create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
+
+# Same columns, types and positions as the fresh chain.
+
+query TTI
+select x.table_name, x.column_name, x.ordinal_position from
+  (select * from information_schema.columns where table_name like 'sv\_%') x
+  full join (select * from information_schema.columns where table_name like 'svf\_%') y
+  on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
+    and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
+----
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+insert into sv_t select x % 23, x, x % 9 from generate_series(1800, 1999) t(x);
+
+statement ok
+delete from sv_t where a % 16 = 0;
+
+statement ok
+update sv_t set a = a + 1, b = b + 1 where a % 18 = 0;
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
+
+statement ok
+drop materialized view svf_m7;
+
+statement ok
+drop view svf_v5;
+
+statement ok
+drop materialized view svf_m6;
+
+statement ok
+drop materialized view svf_m3;
+
+statement ok
+drop materialized view svf_m2;
+
+statement ok
+drop materialized view svf_m1;
+
+statement ok
+drop view svf_v2;
+
+statement ok
+drop view svf_v1;
+
+statement ok
+drop materialized view svf_a;
+
+######## A crash once both barriers are committed, before the catalog commit: the recovery rolls the
+######## replacement forward from its intent, the columns of the views with it.
+
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement ok
+alter materialized view sv_a as select k, max(b) as mx, sum(a)::numeric as sa, min(b) as mi from sv_t group by k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+skipif madsim
+system ok
+for i in $(seq 1 60); do psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "create table sv_probe (x int)" > /dev/null 2>&1 && psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "drop table sv_probe" > /dev/null && exit 0; sleep 1; done; exit 1
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name like 'sv\_%' order by 1" > /tmp/rw_sv_ids_7.txt
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+skipif madsim
+system ok
+for v in a m1 m6 m7; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" != "$(grep "^sv_$v " /tmp/rw_sv_ids_7.txt)" || exit 1; done; for v in m2 m3 m9; do test "$(grep "^sv_$v " /tmp/rw_sv_ids_6.txt)" = "$(grep "^sv_$v " /tmp/rw_sv_ids_7.txt)" || exit 1; done
+
+query TTTT
+describe sv_v2;
+----
+k integer false NULL
+mx integer false NULL
+sa numeric false NULL
+mi integer false NULL
+table description sv_v2 NULL NULL
+
+statement ok
+create materialized view svf_a as select k, max(b) as mx, sum(a)::numeric as sa, min(b) as mi from sv_t group by k;
+
+statement ok
+create view svf_v1 as select * from svf_a;
+
+statement ok
+create view svf_v2 as select v.* from svf_v1 v;
+
+statement ok
+create materialized view svf_m1 as select * from svf_v2;
+
+statement ok
+create materialized view svf_m2 as select k, sa from svf_v1 where k % 2 = 0;
+
+statement ok
+create materialized view svf_m3 as select count(*) as c, sum(sa) as s from svf_m2;
+
+statement ok
+create materialized view svf_m6 as select * from svf_a;
+
+statement ok
+create view svf_v5 as select * from svf_m1;
+
+statement ok
+create materialized view svf_m7 as select k, sa from svf_v5 where k < 10;
+
+statement ok
+create materialized view svf_m9 as select k, sa + 1 as s1 from svf_v2;
+
+# Same columns, types and positions as the fresh chain.
+
+query TTI
+select x.table_name, x.column_name, x.ordinal_position from
+  (select * from information_schema.columns where table_name like 'sv\_%') x
+  full join (select * from information_schema.columns where table_name like 'svf\_%') y
+  on replace(x.table_name, 'sv_', 'svf_') = y.table_name and x.column_name = y.column_name
+    and x.ordinal_position = y.ordinal_position and x.data_type = y.data_type
+where (x.table_name is null or y.table_name is null) and coalesce(x.table_name, '') not in ('sv_t', 'sv_i', 'sv_e');
+----
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+insert into sv_t select x % 23, x, x % 9 from generate_series(2000, 2199) t(x);
+
+statement ok
+delete from sv_t where a % 17 = 0;
+
+statement ok
+update sv_t set a = a + 1, b = b + 1 where a % 19 = 0;
+
+query II
+select (select count(*) from sv_a) = (select count(*) from svf_a), count(*) from ((select * from sv_a except select * from svf_a) union all (select * from svf_a except select * from sv_a)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v1) = (select count(*) from svf_v1), count(*) from ((select * from sv_v1 except select * from svf_v1) union all (select * from svf_v1 except select * from sv_v1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v2) = (select count(*) from svf_v2), count(*) from ((select * from sv_v2 except select * from svf_v2) union all (select * from svf_v2 except select * from sv_v2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m1) = (select count(*) from svf_m1), count(*) from ((select * from sv_m1 except select * from svf_m1) union all (select * from svf_m1 except select * from sv_m1)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m2) = (select count(*) from svf_m2), count(*) from ((select * from sv_m2 except select * from svf_m2) union all (select * from svf_m2 except select * from sv_m2)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m3) = (select count(*) from svf_m3), count(*) from ((select * from sv_m3 except select * from svf_m3) union all (select * from svf_m3 except select * from sv_m3)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m6) = (select count(*) from svf_m6), count(*) from ((select * from sv_m6 except select * from svf_m6) union all (select * from svf_m6 except select * from sv_m6)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_v5) = (select count(*) from svf_v5), count(*) from ((select * from sv_v5 except select * from svf_v5) union all (select * from svf_v5 except select * from sv_v5)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m7) = (select count(*) from svf_m7), count(*) from ((select * from sv_m7 except select * from svf_m7) union all (select * from svf_m7 except select * from sv_m7)) d;
+----
+t 0
+
+query II
+select (select count(*) from sv_m9) = (select count(*) from svf_m9), count(*) from ((select * from sv_m9 except select * from svf_m9) union all (select * from svf_m9 except select * from sv_m9)) d;
+----
+t 0
+
+statement ok
+drop materialized view svf_m9;
+
+statement ok
+drop materialized view svf_m7;
+
+statement ok
+drop view svf_v5;
+
+statement ok
+drop materialized view svf_m6;
+
+statement ok
+drop materialized view svf_m3;
+
+statement ok
+drop materialized view svf_m2;
+
+statement ok
+drop materialized view svf_m1;
+
+statement ok
+drop view svf_v2;
+
+statement ok
+drop view svf_v1;
+
+statement ok
+drop materialized view svf_a;
+
+query TT
+select column_name, data_type from information_schema.columns where table_name = 'sv_e' order by ordinal_position;
+----
+c1 integer
+c2 numeric
+
+statement ok
+drop view sv_e;
+
+######## ALTER VIEW of a view that SELECT * views read: they get its new columns with it. A materialized
+######## view that names other columns keeps its plan; one whose own columns would change is refused.
+
+statement ok
+create view sw_v as select k, a from sv_t;
+
+statement ok
+create view sw_v2 as select * from sw_v;
+
+statement ok
+create view sw_v3 as select x.*, x.a * 2 as d from sw_v2 x;
+
+statement ok
+create view sw_v4 as select k from sw_v2;
+
+statement ok
+create materialized view sw_m as select k, sum(a) as sa from sw_v3 group by k;
+
+statement ok
+alter view sw_v as select k, b, a from sv_t;
+
+query TTTT
+describe sw_v3;
+----
+k integer false NULL
+b integer false NULL
+a integer false NULL
+d integer false NULL
+table description sw_v3 NULL NULL
+
+query TTTT
+describe sw_v4;
+----
+k integer false NULL
+table description sw_v4 NULL NULL
+
+query TT
+show create view sw_v2;
+----
+public.sw_v2 CREATE VIEW sw_v2 AS SELECT * FROM sw_v
+
+# A column renamed, with the same type. The names of the columns are visible: sw_m3 would change.
+
+statement ok
+create materialized view sw_m3 as select * from sw_v2;
+
+statement error (?s)materialized view "sw_m3" cannot be altered in place
+alter view sw_v as select k, b as b2, a from sv_t;
+
+statement ok
+drop materialized view sw_m3;
+
+statement ok
+alter view sw_v as select k, b as b2, a from sv_t;
+
+query TTTT
+describe sw_v3;
+----
+k integer false NULL
+b2 integer false NULL
+a integer false NULL
+d integer false NULL
+table description sw_v3 NULL NULL
+
+# The plan of sw_m changes as well as the columns: switched in the same commit.
+
+statement ok
+alter view sw_v as select k, b, a, a + b as ab from sv_t where a > 50;
+
+query TTTT
+describe sw_v2;
+----
+k integer false NULL
+b integer false NULL
+a integer false NULL
+ab integer false NULL
+table description sw_v2 NULL NULL
+
+statement ok
+insert into sv_t select x % 23, x, x % 9 from generate_series(2200, 2399) t(x);
+
+statement ok
+delete from sv_t where a % 18 = 0;
+
+statement ok
+update sv_t set a = a + 1, b = b + 1 where a % 20 = 0;
+
+query I
+select count(*) from ((select * from sw_m except select k, sum(a) from sv_t where a > 50 group by k) union all (select k, sum(a) from sv_t where a > 50 group by k except select * from sw_m)) d;
+----
+0
+
+query I
+select count(*) from ((select * from sw_v3 except select k, b, a, a + b, a * 2 from sv_t where a > 50) union all (select k, b, a, a + b, a * 2 from sv_t where a > 50 except select * from sw_v3)) d;
+----
+0
+
+# A dropped column that a view, or a materialized view, still names.
+
+statement error (?s)the view "sw_v3" that reads it cannot follow
+alter view sw_v as select k, b from sv_t;
+
+statement error (?s)the view "sw_v4" that reads it cannot follow
+alter view sw_v as select b, a from sv_t;
+
+statement ok
+create materialized view sw_m2 as select k, b from sw_v;
+
+statement error (?s)the materialized view "sw_m2" that reads it cannot be planned again
+alter view sw_v as select k, a from sv_t;
+
+statement ok
+drop materialized view sw_m2;
+
+# A materialized view with a SELECT * over the view would get another column.
+
+statement ok
+create materialized view sw_m3 as select * from sw_v2;
+
+statement error (?s)materialized view "sw_m3" cannot be altered in place
+alter view sw_v as select k, b, a from sv_t where a > 50;
+
+statement ok
+drop materialized view sw_m3;
+
+statement ok
+alter view sw_v as select k, a from sv_t;
+
+query TTTT
+describe sw_v3;
+----
+k integer false NULL
+a integer false NULL
+d integer false NULL
+table description sw_v3 NULL NULL
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+drop materialized view sw_m;
+
+statement ok
+drop view sw_v4;
+
+statement ok
+drop view sw_v3;
+
+statement ok
+drop view sw_v2;
+
+statement ok
+drop view sw_v;
+
+statement ok
+drop index sv_i;
+
+statement ok
+drop materialized view sv_m9;
+
+statement ok
+drop materialized view sv_m7;
+
+statement ok
+drop view sv_v5;
+
+statement ok
+drop materialized view sv_m6;
+
+statement ok
+drop materialized view sv_m3;
+
+statement ok
+drop materialized view sv_m2;
+
+statement ok
+drop materialized view sv_m1;
+
+statement ok
+drop view sv_v2;
+
+statement ok
+drop view sv_v1;
+
+statement ok
+drop materialized view sv_a;
+
+statement ok
+drop table sv_t;

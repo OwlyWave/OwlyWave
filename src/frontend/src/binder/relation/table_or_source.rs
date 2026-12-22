@@ -19,7 +19,7 @@ use itertools::Itertools;
 use risingwave_common::acl::AclMode;
 use risingwave_common::bail_not_implemented;
 use risingwave_common::catalog::{
-    Engine, Field, debug_assert_column_ids_distinct, is_system_schema,
+    Engine, Field, Schema, debug_assert_column_ids_distinct, is_system_schema,
 };
 use risingwave_common::session_config::USER_NAME_WILD_CARD;
 use risingwave_connector::WithPropertiesExt;
@@ -33,7 +33,7 @@ use thiserror_ext::AsReport;
 
 use super::BoundShare;
 use crate::binder::relation::BoundShareInput;
-use crate::binder::{BindFor, Binder, Relation};
+use crate::binder::{BindFor, Binder, BoundQuery, BoundSetExpr, BoundValues, Relation};
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::system_catalog::SystemTableCatalog;
@@ -597,34 +597,8 @@ impl Binder {
         ))
     }
 
-    fn resolve_view_relation(
-        &mut self,
-        view_catalog: &ViewCatalog,
-    ) -> Result<(Relation, Vec<(bool, Field)>)> {
-        // Fork: the definition in the catalog, sent with the creation of the new object. An
-        // overridden view records its catalog definition too: the meta service compares with it.
-        if !view_catalog.is_system_view() {
-            self.bound_view_definitions
-                .insert(view_catalog.id, view_catalog.sql.clone());
-        }
-        // Fork: an in-place `ALTER VIEW` binds the new definition of the view.
-        let overridden = self
-            .view_definition_overrides
-            .get(&view_catalog.id)
-            .cloned();
-        let view_catalog = overridden.as_ref().unwrap_or(view_catalog);
-        if !view_catalog.is_system_view() {
-            self.check_privilege(
-                ObjectCheckItem::new(
-                    view_catalog.owner,
-                    AclMode::Select,
-                    view_catalog.name.clone(),
-                    view_catalog.id,
-                ),
-                view_catalog.database_id,
-            )?;
-        }
-
+    /// Binds the query of a simple view.
+    fn bind_view_definition(&mut self, view_catalog: &ViewCatalog) -> Result<BoundQuery> {
         // The error leaves out the SQL and the parser's message, which quotes it, as they can have
         // secrets.
         let ast = Parser::parse_sql(&view_catalog.sql).map_err(|_| {
@@ -646,6 +620,54 @@ impl Binder {
                 e.as_report()
             ))
         })?;
+        Ok(query)
+    }
+
+    fn resolve_view_relation(
+        &mut self,
+        view_catalog: &ViewCatalog,
+    ) -> Result<(Relation, Vec<(bool, Field)>)> {
+        // Fork: the definition in the catalog, sent with the creation of the new object. An
+        // overridden view records its catalog definition too: the meta service compares with it.
+        if !view_catalog.is_system_view() {
+            self.bound_view_definitions
+                .insert(view_catalog.id, view_catalog.sql.clone());
+        }
+        // Fork: an in-place `ALTER VIEW` binds the new definition of the view.
+        let overridden = self
+            .view_definition_overrides
+            .get(&view_catalog.id)
+            .cloned();
+        let view_catalog = overridden.as_ref().unwrap_or(view_catalog);
+        let opaque = overridden.is_some() && view_catalog.sql.is_empty();
+        if !view_catalog.is_system_view() {
+            self.check_privilege(
+                ObjectCheckItem::new(
+                    view_catalog.owner,
+                    AclMode::Select,
+                    view_catalog.name.clone(),
+                    view_catalog.id,
+                ),
+                view_catalog.database_id,
+            )?;
+        }
+
+        // An override without a query stands for its columns only: what the view reads is not bound.
+        let query = if opaque {
+            BoundQuery {
+                body: BoundSetExpr::Values(Box::new(BoundValues {
+                    rows: vec![],
+                    schema: Schema::new(view_catalog.columns.clone()),
+                })),
+                order: vec![],
+                limit: None,
+                offset: None,
+                with_ties: false,
+                extra_order_exprs: vec![],
+            }
+        } else {
+            self.bind_view_definition(view_catalog)?
+        };
 
         let columns = view_catalog.columns.clone();
 
