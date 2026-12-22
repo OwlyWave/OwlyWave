@@ -224,10 +224,18 @@ WRITER=$!
 wait_for "the first events in production" 120 equals t prod_rw "select count(*) > 200 from events_rw"
 RW_META_ADDR=http://127.0.0.1:5690 python3 "$HERE/clone_cut.py" cut --state "$OUT/cut.json" \
   --sinks read_sink --sources pg_src --create-slot-dsn "$PROD_DSN" --slot-name clone_feed \
-  --deadline-seconds "$CUT_DEADLINE_SECONDS" \
+  --deadline-seconds "$CUT_DEADLINE_SECONDS" --clone-name e2e-clone \
   --risectl "$BIN risectl" > "$OUT/cut.log" 2>&1 || { cat "$OUT/cut.log"; fail "cut"; }
 CUT_LSN=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["cut_lsn"])' "$OUT/cut.json")
-log "cut at $CUT_LSN"
+CUT_BACKUP=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["backup_id"])' "$OUT/cut.json")
+log "cut at $CUT_LSN, backup $CUT_BACKUP"
+# The cut protected its backup for the clone: production refuses to delete it.
+[ "$(prod_rw "select array_to_string(protected_by, ',') from rw_catalog.rw_meta_snapshot where meta_snapshot_id = $CUT_BACKUP")" = e2e-clone ] \
+  || fail "the backup of the cut is not protected for the clone"
+prod_rw "delete meta snapshots $CUT_BACKUP" > "$OUT/delete-cut-backup.log" 2>&1 \
+  && fail "production deleted the protected backup of the cut"
+grep -q "protected by: e2e-clone" "$OUT/delete-cut-backup.log" \
+  || { cat "$OUT/delete-cut-backup.log"; fail "unexpected error of the refused deletion"; }
 # Production is thawed: no rate limit left on its sinks.
 [ "$(prod_rw "select count(*) from rw_rate_limit where node_name = 'SINK'")" = 0 ] \
   || fail "production sinks still rate limited after the cut"
@@ -311,6 +319,8 @@ python3 "$HERE/clone_env.py" restore --state "$OUT/clone.json" --cut-state "$OUT
   > "$OUT/restore.log" 2>&1 || { cat "$OUT/restore.log"; fail "restore"; }
 grep -q "overrides written for the bootstrap of the meta node" "$OUT/restore.log" \
   || { cat "$OUT/restore.log"; fail "no overrides file for the bootstrap"; }
+grep -q -- "--bootstrap-restore-require-protection" "$OUT/restore.log" \
+  || { cat "$OUT/restore.log"; fail "the clone tool does not require the protection of the backup"; }
 FLOOR=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["object_id_floor"])' "$OUT/cut.json")
 boot_opts() {
   # <overrides file>: the restore parameters of the bootstrap of a meta node
@@ -318,7 +328,7 @@ boot_opts() {
     --bootstrap-restore-backup-storage-url fs://$P/state_store \
     --bootstrap-restore-backup-storage-directory hummock_001/backup \
     --bootstrap-restore-object-id-floor $FLOOR --bootstrap-restore-clone-overrides $1 \
-    --bootstrap-restore-validate-integrity"
+    --bootstrap-restore-validate-integrity --bootstrap-restore-require-protection"
 }
 meta_node() {
   # <store dir> <log name> [options...]: runs a meta node alone, returns its exit code
@@ -478,4 +488,21 @@ fi
 
 grep -l "$BRANCH_SECRET" "$OUT"/clone.json "$OUT"/branch.log "$OUT"/restore.log "$OUT"/finish.log \
   "$OUT"/events.log && fail "the password of the branch is printed or stored by the clone tool"
+
+# 10. The clone is deleted: production still refuses to delete the backup until the protection
+# is released, then deletes it.
+[ -n "$CLONE_NODE" ] && stop_cluster "$CLONE_NODE"
+CLONE_NODE=
+RW_META_ADDR=http://127.0.0.1:5690 "$BIN" risectl meta delete-meta-snapshots --snapshot-ids "$CUT_BACKUP" > "$OUT/delete-cut-backup2.log" 2>&1 \
+  && fail "production deleted the protected backup of the cut (risectl)"
+grep -q "protected by: e2e-clone" "$OUT/delete-cut-backup2.log" \
+  || { cat "$OUT/delete-cut-backup2.log"; fail "unexpected error of the refused deletion (risectl)"; }
+RW_META_ADDR=http://127.0.0.1:5690 python3 "$HERE/clone_cut.py" release --state "$OUT/cut.json" \
+  --risectl "$BIN risectl" > "$OUT/release.log" 2>&1 || { cat "$OUT/release.log"; fail "release"; }
+[ "$(prod_rw "select coalesce(array_to_string(protected_by, ','), '') = '' from rw_catalog.rw_meta_snapshot where meta_snapshot_id = $CUT_BACKUP")" = t ] \
+  || fail "the backup of the cut is still protected after the release"
+prod_rw "delete meta snapshots $CUT_BACKUP" > "$OUT/delete-cut-backup3.log" 2>&1 \
+  || { cat "$OUT/delete-cut-backup3.log"; fail "delete the released backup of the cut"; }
+[ "$(prod_rw "select count(*) from rw_catalog.rw_meta_snapshot where meta_snapshot_id = $CUT_BACKUP")" = 0 ] \
+  || fail "the released backup of the cut was not deleted"
 log "PASSED: cut=$CUT_LSN backup=$BACKUP_ID branch_at_cut=$BRANCH_EVENTS rows=$ROWS sequential=$SEQUENTIAL"

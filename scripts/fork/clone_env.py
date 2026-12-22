@@ -530,6 +530,14 @@ def restore(args, state, cut):
         "--clone-base-object-id-floor",
         str(cut["object_id_floor"]),
     ]
+    # The cut protected its backup on production (`clone_cut.py --risectl`): make the restore
+    # check it, so that a clone never depends on a backup production may delete.
+    protected = bool(cut.get("protection")) and not cut["protection"].get("released")
+    if protected:
+        command.append("--clone-base-require-protection")
+    else:
+        log(f"WARNING: the backup {cut['backup_id']} of the cut is not protected on production: "
+            "protect it there (`risectl meta protect-meta-snapshot`) before the clone starts")
     redacted = {
         "sources": {n: redact_props(p) for n, p in overrides["sources"].items()},
         "sinks": {
@@ -552,12 +560,14 @@ def restore(args, state, cut):
             "backup_id": cut["backup_id"],
             "object_id_floor": cut["object_id_floor"],
             "overrides_file": args.overrides_file,
+            "require_protection": protected,
         }
         log("overrides written for the bootstrap of the meta node: "
             f"--bootstrap-restore-backup-id {bootstrap['backup_id']} "
             f"--bootstrap-restore-object-id-floor {bootstrap['object_id_floor']} "
             f"--bootstrap-restore-clone-overrides {args.overrides_file} "
-            "(the file holds passwords: delete it after the bootstrap)")
+            + ("--bootstrap-restore-require-protection " if protected else "")
+            + "(the file holds passwords: delete it after the bootstrap)")
         data["restore"] = {"bootstrap": bootstrap}
         data["phase"] = "restored"
         state.save()

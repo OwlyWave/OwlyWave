@@ -15,6 +15,14 @@ Steps (each subcommand is idempotent and records its progress in the state file)
            source is exactly `L`, force a checkpoint and take a meta backup.
   thaw     lift the fences and restore the previous rate limits of the sinks.
   cut      all of the above, creating the slot itself; on failure, thaw and drop the slot.
+  release  release the protection of the backup (see below), once the clone has detached its
+           base layer and restarted all its nodes, or has been deleted.
+
+With `--risectl`, `fence` protects the backup against deletion on behalf of the clone
+(`risectl meta protect-meta-snapshot`, holder `--clone-name`): the clone reads the objects the
+backup pins from production's data directory, and production refuses to delete a protected
+backup (`DELETE META SNAPSHOTS`, `risectl meta delete-meta-snapshots`). `release` lifts it. A cut
+that fails after the backup releases it. Without `--risectl` the backup is NOT protected.
 
 With `--deadline-seconds N`, the pauses and the fences carry a deadline N seconds after the
 start of `freeze` (`SINK_RATE_LIMIT = 0 UNTIL ...`, `cdc.fence.deadline`): if this script dies
@@ -25,7 +33,8 @@ backup (`rw_sink_pause_status.rate_limit_expired`, `rw_cdc_fence_status.expired_
 The final state (printed as JSON, and kept in the state file) holds what the clone needs: the
 cut LSN, the backup id, the object id floor, the paused sinks and the offsets of the sources.
 
-Only needs `psql` (and `risingwave risectl` for the object id floor).
+Only needs `psql` (and `risingwave risectl` for the object id floor and the protection of the
+backup).
 """
 
 import argparse
@@ -124,6 +133,40 @@ class State:
         if key not in self.data:
             raise RuntimeError(f"`{key}` missing from the state file {self.path}: run `freeze` first")
         return self.data[key]
+
+
+def run_risectl(args, *command):
+    result = subprocess.run(
+        [*args.risectl.split(), *command], capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"risectl {' '.join(command)} failed: {(result.stderr or result.stdout).strip()[-2000:]}"
+        )
+    return result.stdout
+
+
+def protect_backup(args, data):
+    holder = args.clone_name or f"clone-of-backup-{data['backup_id']}"
+    run_risectl(args, "meta", "protect-meta-snapshot", "--snapshot-id", str(data["backup_id"]),
+                "--holder", holder)
+    data["protection"] = {"holder": holder, "released": False}
+    log(f"backup {data['backup_id']} protected against deletion for {holder}")
+
+
+def release(args, rw, state):
+    data = state.data
+    protection = data.get("protection")
+    if not protection:
+        log("the backup of this cut is not protected: nothing to release")
+        return
+    if not args.risectl:
+        raise RuntimeError("release needs --risectl")
+    out = run_risectl(args, "meta", "release-meta-snapshot", "--snapshot-id",
+                      str(data["backup_id"]), "--holder", protection["holder"])
+    log(out.strip())
+    protection["released"] = True
+    state.save()
 
 
 def wait_until(what, timeout, interval, check):
@@ -354,11 +397,23 @@ def fence(args, rw, state):
     wait_until("the sources to reach the cut", args.fence_timeout, 1, reached)
     log("every source is at the cut, forcing a checkpoint")
     rw.run("FLUSH")
+    # A previous attempt of `fence` protected the backup it took: no clone will use it.
+    protection = data.get("protection")
+    if protection and not protection.get("released") and args.risectl:
+        release(args, rw, state)
+    data.pop("protection", None)
     backup_id = rw.run("BACKUP")
     if not backup_id:
         raise RuntimeError("BACKUP returned no snapshot id")
     data["backup_id"] = int(backup_id[-1].strip())
     log(f"backup {data['backup_id']} taken")
+    state.save()
+    if args.risectl:
+        protect_backup(args, data)
+        state.save()
+    else:
+        log(f"WARNING: backup {data['backup_id']} is not protected against deletion (no "
+            "--risectl): deleting it on production would break the clone")
 
     # Paranoia: nothing moved during the backup.
     done, detail = reached()
@@ -428,13 +483,19 @@ def cut(args, rw, state):
                 upstream.run(
                     f"SELECT pg_catalog.pg_drop_replication_slot({quote_literal(args.slot_name)})"
                 )
+            # No clone will use this backup.
+            if state.data.get("protection"):
+                try:
+                    release(args, rw, state)
+                except RuntimeError as e:
+                    log(f"could not release the protection of the backup: {e}")
         raise
     thaw(args, rw, state)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("command", choices=["freeze", "fence", "thaw", "cut"])
+    parser.add_argument("command", choices=["freeze", "fence", "thaw", "cut", "release"])
     parser.add_argument("--state", required=True, help="state file (JSON), kept between the steps")
     parser.add_argument("--sinks", default="", help="comma separated sinks to pause")
     parser.add_argument("--sources", default="", help="comma separated Postgres CDC sources")
@@ -443,7 +504,10 @@ def main():
     parser.add_argument("--slot-name", default="clone_feed")
     parser.add_argument("--slot-plugin", default="pgoutput")
     parser.add_argument("--risectl", help="command of risectl, e.g. 'risingwave risectl', "
-                        "to record the object id floor (needs RW_META_ADDR)")
+                        "to record the object id floor and protect the backup (needs RW_META_ADDR)")
+    parser.add_argument("--clone-name", default="",
+                        help="holder of the protection of the backup: the name of the clone "
+                        "(default clone-of-backup-<id>)")
     parser.add_argument("--sink-timeout", type=int, default=120)
     parser.add_argument("--fence-timeout", type=int, default=300)
     parser.add_argument("--deadline-seconds", type=int, default=0,
@@ -469,6 +533,8 @@ def main():
             fence(args, rw, state)
         elif args.command == "thaw":
             thaw(args, rw, state)
+        elif args.command == "release":
+            release(args, rw, state)
         else:
             if not args.create_slot_dsn:
                 parser.error("cut needs --create-slot-dsn")

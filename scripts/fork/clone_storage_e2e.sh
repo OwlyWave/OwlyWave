@@ -22,6 +22,10 @@
 #    compacts and collects garbage.
 # 8. At most one base layer: a backup C took while it had a base cannot be restored as a clone;
 #    a backup taken after the switch can, and all its objects are in C's directory.
+# Protection of the backup of the clone on P (along the way): P refuses to delete it (risectl and
+# SQL) or to move its backup storage while C has its base layer; a stale protection is released
+# for every holder; the restore with `--clone-base-require-protection` refuses an unprotected
+# backup; after the detach and the stop of C, P releases the protection and deletes the backup.
 #
 # Usage: clone_storage_e2e.sh <risingwave binary> <output dir>
 # Needs `psql` and `python3`. Starts `risingwave single-node` on the default ports.
@@ -106,6 +110,20 @@ EXPECTED_BACKUP=$(q "select c || ',' || s from m")
 SNAPSHOT=$(q "backup" | tail -n 1 | tr -d ' ')
 [ -n "$SNAPSHOT" ] || fail "no backup id"
 log "backup $SNAPSHOT taken, m = $EXPECTED_BACKUP"
+# The backup of the clone is protected against deletion on the parent (here after the backup;
+# `backup-meta --protect-for` does both at once, see the stale backup below).
+"$BIN" risectl meta protect-meta-snapshot --snapshot-id "$SNAPSHOT" --holder storage-e2e-clone \
+  > "$OUT/protect.log" 2>&1 || { cat "$OUT/protect.log"; fail "protect the backup"; }
+[ "$(q "select array_to_string(protected_by, ',') from rw_catalog.rw_meta_snapshot where meta_snapshot_id = $SNAPSHOT")" = storage-e2e-clone ] \
+  || fail "the backup is not protected"
+# A backup protected for a clone that will never release it (stale protection), and an
+# unprotected backup.
+STALE=$("$BIN" risectl meta backup-meta --protect-for stale-clone 2> "$OUT/backup-stale.log" | tail -n 1)
+[ -n "$STALE" ] || { cat "$OUT/backup-stale.log"; fail "no stale backup id"; }
+[ "$(q "select array_to_string(protected_by, ',') from rw_catalog.rw_meta_snapshot where meta_snapshot_id = $STALE")" = stale-clone ] \
+  || fail "backup-meta --protect-for did not protect the backup"
+UNPROTECTED=$(q "backup" | tail -n 1 | tr -d ' ')
+log "backups: $SNAPSHOT protected for the clone, $STALE protected for a stale clone, $UNPROTECTED unprotected"
 # The parent keeps writing after the backup.
 "${PSQL[@]}" <<EOF || fail "parent writes after the backup"
 insert into t select g, g % 13 from generate_series($ROWS + 1, 2 * $ROWS) g;
@@ -133,7 +151,19 @@ con.commit()
 EOF
 "$BIN" risectl meta restore-meta \
   --meta-store-type sqlite --sql-endpoint "$CLONE_DB" \
-  --meta-snapshot-id "$SNAPSHOT" \
+  --meta-snapshot-id "$UNPROTECTED" \
+  --backup-storage-url "fs://$P/store/state_store" --backup-storage-directory hummock_001/backup \
+  --hummock-storage-url "fs://$C/store/state_store" --hummock-storage-directory hummock_001 \
+  --overwrite-hummock-storage-endpoint \
+  --overwrite-backup-storage-url "fs://$C/store/state_store" \
+  --overwrite-backup-storage-directory hummock_001/backup \
+  --as-clone --clone-base-require-protection --dry-run > "$OUT/restore-unprotected.log" 2>&1 \
+  && fail "a clone was restored from an unprotected backup with --clone-base-require-protection"
+grep -q "is not protected against deletion" "$OUT/restore-unprotected.log" \
+  || { tail -20 "$OUT/restore-unprotected.log"; fail "unexpected error of the unprotected restore"; }
+"$BIN" risectl meta restore-meta \
+  --meta-store-type sqlite --sql-endpoint "$CLONE_DB" \
+  --meta-snapshot-id "$SNAPSHOT" --clone-base-require-protection \
   --backup-storage-url "fs://$P/store/state_store" --backup-storage-directory hummock_001/backup \
   --hummock-storage-url "fs://$C/store/state_store" --hummock-storage-directory hummock_001 \
   --overwrite-hummock-storage-endpoint \
@@ -202,6 +232,40 @@ log "clone own objects: $OWN_COUNT, lowest id ${MIN_OWN:-none}"
 start_node "$P/store" parent2 || fail "parent did not restart"
 GOT=$(q "select c || ',' || s from m")
 [ "$GOT" = "$EXPECTED_PARENT" ] || fail "parent m = $GOT after the clone ran, expected $EXPECTED_PARENT"
+# The clone still has its base layer: the parent refuses to delete its backup, by every path,
+# and to move its backup storage away from it.
+"$BIN" risectl meta delete-meta-snapshots --snapshot-ids "$SNAPSHOT" > "$OUT/delete-refused.log" 2>&1 \
+  && fail "the parent deleted the backup of the clone (risectl)"
+grep -q "meta snapshot $SNAPSHOT is protected by: storage-e2e-clone" "$OUT/delete-refused.log" \
+  || { cat "$OUT/delete-refused.log"; fail "unexpected error of the refused deletion (risectl)"; }
+grep -q "release-meta-snapshot --snapshot-id $SNAPSHOT --holder storage-e2e-clone" "$OUT/delete-refused.log" \
+  || { cat "$OUT/delete-refused.log"; fail "the refusal does not tell how to release the protection"; }
+q "delete meta snapshots $UNPROTECTED, $SNAPSHOT" > "$OUT/delete-refused-sql.log" 2>&1 \
+  && fail "the parent deleted the backup of the clone (SQL)"
+grep -q "protected by: storage-e2e-clone" "$OUT/delete-refused-sql.log" \
+  || { cat "$OUT/delete-refused-sql.log"; fail "unexpected error of the refused deletion (SQL)"; }
+# Refused as a whole: the unprotected backup of the same statement is still there.
+[ "$(q "select count(*) from rw_catalog.rw_meta_snapshot where meta_snapshot_id in ($SNAPSHOT, $UNPROTECTED)")" = 2 ] \
+  || fail "a refused deletion deleted a backup"
+q "alter system set backup_storage_directory to 'hummock_001/backup2'" > "$OUT/alter-backup-dir.log" 2>&1 \
+  && fail "the parent moved its backup storage away from protected backups"
+grep -q "protected" "$OUT/alter-backup-dir.log" \
+  || { cat "$OUT/alter-backup-dir.log"; fail "unexpected error of the refused backup storage change"; }
+"$BIN" risectl meta list-meta-snapshots > "$OUT/list-snapshots.log" 2>&1 \
+  || { cat "$OUT/list-snapshots.log"; fail "list meta snapshots"; }
+grep -q "snapshot $SNAPSHOT .*protected_by \[storage-e2e-clone" "$OUT/list-snapshots.log" \
+  || { cat "$OUT/list-snapshots.log"; fail "list-meta-snapshots does not show the protection"; }
+# A stale protection (its clone is gone) is released for every holder, then the backup goes.
+q "delete meta snapshots $STALE" > "$OUT/delete-stale-refused.log" 2>&1 \
+  && fail "the parent deleted the stale protected backup"
+"$BIN" risectl meta release-meta-snapshot --snapshot-id "$STALE" --all-holders > "$OUT/release-stale.log" 2>&1 \
+  || { cat "$OUT/release-stale.log"; fail "release the stale protection"; }
+grep -q "released stale-clone" "$OUT/release-stale.log" || { cat "$OUT/release-stale.log"; fail "stale protection not released"; }
+q "delete meta snapshots $STALE, $UNPROTECTED" > "$OUT/delete-stale.log" 2>&1 \
+  || { cat "$OUT/delete-stale.log"; fail "delete the released stale backup"; }
+[ "$(q "select string_agg(meta_snapshot_id::varchar, ',') from rw_catalog.rw_meta_snapshot")" = "$SNAPSHOT" ] \
+  || fail "unexpected backups left on the parent: $(q "select string_agg(meta_snapshot_id::varchar, ',') from rw_catalog.rw_meta_snapshot")"
+log "protection checked on the parent: deletion of backup $SNAPSHOT refused, stale protection of $STALE released"
 stop_node
 # Reference state of the parent's directory for the repatriation (the parent wrote when it ran).
 fingerprint "$P/store/state_store" "$OUT/parent-before-repatriation.txt"
@@ -298,6 +362,21 @@ log "detached: $OWN_BASE_COPIES copied base objects in the clone directory"
 fingerprint "$P/store/state_store" "$OUT/parent-after-repatriation.txt"
 diff "$OUT/parent-before-repatriation.txt" "$OUT/parent-after-repatriation.txt" > "$OUT/parent-diff2.txt" \
   || fail "the parent's directory changed during repatriation: see parent-diff2.txt"
+grep -q "release-meta-snapshot --snapshot-id $SNAPSHOT" "$OUT/detach.log" \
+  || { cat "$OUT/detach.log"; fail "detach does not tell which parent backup to release"; }
+
+# The clone detached its base and every node of it stopped: the parent releases the protection
+# and can delete the backup.
+start_node "$P/store" parent3 || fail "parent did not restart after the detach"
+"$BIN" risectl meta release-meta-snapshot --snapshot-id "$SNAPSHOT" --holder storage-e2e-clone \
+  > "$OUT/release.log" 2>&1 || { cat "$OUT/release.log"; fail "release the protection"; }
+grep -q "meta snapshot $SNAPSHOT is not protected" "$OUT/release.log" \
+  || { cat "$OUT/release.log"; fail "the backup is still protected after the release"; }
+"$BIN" risectl meta delete-meta-snapshots --snapshot-ids "$SNAPSHOT" > "$OUT/delete.log" 2>&1 \
+  || { cat "$OUT/delete.log"; fail "delete the released backup"; }
+[ "$(q "select count(*) from rw_catalog.rw_meta_snapshot")" = 0 ] || fail "the released backup was not deleted"
+stop_node
+log "protection released and backup $SNAPSHOT deleted on the parent"
 
 # 7. Without the parent's directory.
 rm -rf "$P"
