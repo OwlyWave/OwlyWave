@@ -136,6 +136,10 @@ message BarrierCompleteResponse {
     uint32 source_id = 2;
   }
   repeated CdcSourceOffsetUpdated cdc_source_offset_updated = 17;
+  // Fork (alter a view in place): the fragments with an actor that turned a value into NULL
+  // because an expression failed in the epochs that this barrier closes (see
+  // `stream_plan.EvalErrorRecord`). Recorded by the meta service before the epoch is committed.
+  repeated uint32 eval_error_fragment_ids = 1001;
   message IcebergPkIndexSinkMetadata {
     uint32 reporter_actor_id = 1;
     uint32 sink_id = 2;

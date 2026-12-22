@@ -624,6 +624,12 @@ impl CatalogController {
             .all(&txn)
             .await?;
 
+        // Fork: the evaluation error record of the view before the switch-over, merged into
+        // that of its table fragment afterwards.
+        let eval_error_record_before =
+            crate::controller::eval_error_record::read_eval_error_record(&txn, view_job_id)
+                .await?;
+
         // The backfill rate limit of the view, read before it adopts the recomputed fragments,
         // which were built with the one of the session (see `alter_in_place_settings`).
         let backfill_rate_limit = job_backfill_rate_limit_in_txn(&txn, view_job_id).await?;
@@ -775,6 +781,12 @@ impl CatalogController {
 
         // 4. The new definition and dependencies of the view.
         update_definition_in_txn(&txn, view_job_id, definition, dependencies, shadow_oid).await?;
+        crate::controller::eval_error_record::merge_eval_error_record(
+            &txn,
+            view_job_id,
+            eval_error_record_before,
+        )
+        .await?;
 
         // 5. The simple view of an `ALTER VIEW`, if this switch-over carries it.
         let view_update = match &view_update {

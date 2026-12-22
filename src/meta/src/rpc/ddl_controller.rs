@@ -230,6 +230,9 @@ pub enum DdlCommand {
         /// The jobs that read the replaced view and are rewired onto its new definition
         /// instead of being rebuilt.
         rewired_jobs: Vec<JobId>,
+        /// Fork: among `rewired_jobs`, those converted in place to widened column types, with
+        /// the new node of each of their fragments.
+        converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
     },
     /// Fork: in-place `ALTER VIEW` of a simple view, with an atomic switch-over of the
     /// materialized views that read it.
@@ -618,6 +621,7 @@ impl DdlController {
                     drop_shadow,
                     bound_catalog,
                     rewired_jobs,
+                    converted_jobs,
                 } => {
                     if drop_shadow {
                         let Some(&(_, shadow_id, _)) = replacements.first() else {
@@ -657,6 +661,7 @@ impl DdlController {
                             replacements,
                             bound_catalogs,
                             rewired_jobs,
+                            converted_jobs,
                             test_failure,
                         ))
                         .await

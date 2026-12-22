@@ -50,8 +50,9 @@ use risingwave_pb::meta::subscribe_response::{
     Info as NotificationInfo, Operation as NotificationOperation,
 };
 use risingwave_pb::meta::{ObjectDependency as PbObjectDependency, PbObject, PbObjectGroup};
+use risingwave_pb::stream_plan::alter_in_place_replacement_intent::conversion::Fragment as PbIntentConversionFragment;
 use risingwave_pb::stream_plan::alter_in_place_replacement_intent::{
-    Pair as PbIntentPair, Rewire as PbIntentRewire,
+    Conversion as PbIntentConversion, Pair as PbIntentPair, Rewire as PbIntentRewire,
 };
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_pb::stream_plan::{
@@ -143,6 +144,15 @@ pub struct ReplacementRewire {
     pub strategy: PbDispatchStrategy,
 }
 
+/// A consumer converted in place to widened column types, catalog side
+/// (`AlterInPlaceReplacementIntent.Conversion`): the final node of each of its fragments, from
+/// which the catalogs of its converted state tables are taken.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplacementConversion {
+    pub job_id: JobId,
+    pub fragments: Vec<(FragmentId, PbStreamNode)>,
+}
+
 /// The catalog commit of a replacement whose compatible consumers are rewired onto the new view,
 /// persisted as an intent on the table fragment of the altered view before the first barrier of
 /// the rewiring ([`CatalogController::begin_alter_in_place_replacement`]).
@@ -151,6 +161,7 @@ pub struct ReplacementIntent {
     /// Each object replaced by its shadow, the altered view first.
     pub replacements: Vec<(ObjectId, ObjectId)>,
     pub rewires: Vec<ReplacementRewire>,
+    pub conversions: Vec<ReplacementConversion>,
 }
 
 impl ReplacementIntent {
@@ -186,6 +197,21 @@ impl ReplacementIntent {
                     strategy: Some(r.strategy.clone()),
                 })
                 .collect(),
+            conversions: self
+                .conversions
+                .iter()
+                .map(|c| PbIntentConversion {
+                    job_id: c.job_id.as_raw_id(),
+                    fragments: c
+                        .fragments
+                        .iter()
+                        .map(|(fragment_id, node)| PbIntentConversionFragment {
+                            fragment_id: fragment_id.as_raw_id(),
+                            node: prost::Message::encode_to_vec(node),
+                        })
+                        .collect(),
+                })
+                .collect(),
         }
     }
 
@@ -215,6 +241,24 @@ impl ReplacementIntent {
                 })?,
             });
         }
+        let mut conversions = Vec::with_capacity(pb.conversions.len());
+        for c in &pb.conversions {
+            let mut fragments = Vec::with_capacity(c.fragments.len());
+            for f in &c.fragments {
+                fragments.push((
+                    FragmentId::from(f.fragment_id),
+                    <PbStreamNode as prost::Message>::decode(f.node.as_slice()).map_err(|e| {
+                        MetaError::from(anyhow::anyhow!(
+                            "cannot decode the node of a converted consumer: {e}"
+                        ))
+                    })?,
+                ));
+            }
+            conversions.push(ReplacementConversion {
+                job_id: JobId::from(c.job_id),
+                fragments,
+            });
+        }
         Ok(Self {
             replacements: pb
                 .replacements
@@ -227,6 +271,7 @@ impl ReplacementIntent {
                 })
                 .collect(),
             rewires,
+            conversions,
         })
     }
 }
@@ -462,6 +507,9 @@ struct StagedReplacement {
     updated_infos: Vec<PbObjectInfo>,
     dependencies: Vec<PbObjectDependency>,
     user_infos: Vec<PbUserInfo>,
+    /// The state tables of the converted consumers whose catalog changed (widened column
+    /// types): the compute nodes and compactors take their new key schema.
+    converted_table_ids: HashSet<TableId>,
 }
 
 /// The catalog changes of a replacement, in `txn`: each object of `replacements` (old, new) is
@@ -475,6 +523,7 @@ async fn stage_replacement(
     replacements: &[(ObjectId, ObjectId)],
     bound_catalogs: &HashMap<ObjectId, PbBoundCatalogSnapshot>,
     rewires: &[ReplacementRewire],
+    conversions: &[ReplacementConversion],
 ) -> MetaResult<StagedReplacement> {
     let mut pairs = Vec::with_capacity(replacements.len());
     for &(old_id, new_id) in replacements {
@@ -760,9 +809,17 @@ async fn stage_replacement(
                 rewire.consumer_fragment, rewire.consumer_job_id
             )));
         }
+        // The evaluation error record in place is kept: it may have changed since the plan.
+        let mut consumer_node = rewire.consumer_node.clone();
+        let stored = node.to_protobuf();
+        if let (Some(PbNodeBody::Materialize(stored)), Some(PbNodeBody::Materialize(m))) =
+            (stored.node_body.as_ref(), consumer_node.node_body.as_mut())
+        {
+            m.eval_error_record = stored.eval_error_record.clone();
+        }
         Fragment::update(fragment::ActiveModel {
             fragment_id: Set(rewire.consumer_fragment),
-            stream_node: Set(StreamNode::from(&rewire.consumer_node)),
+            stream_node: Set(StreamNode::from(&consumer_node)),
             ..Default::default()
         })
         .exec(txn)
@@ -781,6 +838,95 @@ async fn stage_replacement(
             )));
     }
     insert_fragment_relations(txn, &rewire_relations).await?;
+    // Each converted consumer: every fragment gets its final node (the evaluation error record
+    // in place is kept, it may have changed since the plan), and each state table whose column
+    // types changed gets them.
+    let mut converted_jobs = vec![];
+    let mut converted_table_ids = HashSet::new();
+    for conversion in conversions {
+        let mut tables: HashMap<TableId, risingwave_pb::catalog::PbTable> = HashMap::new();
+        for (fragment_id, final_node) in &conversion.fragments {
+            let (job_id, node): (JobId, StreamNode) = Fragment::find_by_id(*fragment_id)
+                .select_only()
+                .columns([fragment::Column::JobId, fragment::Column::StreamNode])
+                .into_tuple()
+                .one(txn)
+                .await?
+                .ok_or_else(|| {
+                    refused(format!(
+                        "fragment {fragment_id} of a converted consumer not found"
+                    ))
+                })?;
+            if job_id != conversion.job_id {
+                return Err(refused(format!(
+                    "fragment {fragment_id} is not a fragment of job {}",
+                    conversion.job_id
+                )));
+            }
+            let mut final_node = final_node.clone();
+            let stored = node.to_protobuf();
+            if let (Some(PbNodeBody::Materialize(stored)), Some(PbNodeBody::Materialize(m))) =
+                (stored.node_body.as_ref(), final_node.node_body.as_mut())
+            {
+                m.eval_error_record = stored.eval_error_record.clone();
+            }
+            let mut n = final_node.clone();
+            risingwave_common::util::stream_graph_visitor::visit_stream_node_tables_inner(
+                &mut n,
+                false,
+                true,
+                |t, _| {
+                    tables.insert(t.id, t.clone());
+                },
+            );
+            Fragment::update(fragment::ActiveModel {
+                fragment_id: Set(*fragment_id),
+                stream_node: Set(StreamNode::from(&final_node)),
+                ..Default::default()
+            })
+            .exec(txn)
+            .await?;
+        }
+        for (table_id, pb_table) in tables {
+            let Some(model) = Table::find_by_id(table_id).one(txn).await? else {
+                continue;
+            };
+            let column_types = |columns: &[risingwave_pb::plan_common::PbColumnCatalog]| {
+                columns
+                    .iter()
+                    .map(|c| c.column_desc.as_ref().and_then(|d| d.column_type.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let stored_columns = model.columns.to_protobuf();
+            if stored_columns.len() != pb_table.columns.len()
+                || column_types(&stored_columns) == column_types(&pb_table.columns)
+            {
+                continue;
+            }
+            // A widened prefix column disables the bloom filters of the table (see
+            // `retype_table` in `alter_plan_diff`).
+            let read_prefix_len_hint = pb_table.read_prefix_len_hint as i32;
+            // Only the types change: names, ids and comments stay those in place.
+            let mut columns = stored_columns;
+            for (column, new) in columns.iter_mut().zip(&pb_table.columns) {
+                if let (Some(desc), Some(new_desc)) =
+                    (column.column_desc.as_mut(), new.column_desc.as_ref())
+                {
+                    desc.column_type = new_desc.column_type.clone();
+                }
+            }
+            table::ActiveModel {
+                table_id: Set(table_id),
+                columns: Set(columns.into()),
+                read_prefix_len_hint: Set(read_prefix_len_hint),
+                ..Default::default()
+            }
+            .update(txn)
+            .await?;
+            converted_table_ids.insert(table_id);
+        }
+        converted_jobs.push(conversion.job_id.as_object_id());
+    }
     let new_view_oid = pairs[0].new.oid;
     for &job in &rewired_jobs {
         object_dependency::Entity::update_many()
@@ -820,6 +966,17 @@ async fn stage_replacement(
         .all(txn)
         .await?;
     updated_objects.extend(get_belong_objects_by_ids(txn, news.iter().copied()).await?);
+    // The converted consumers and their internal tables, whose column types changed.
+    if !converted_jobs.is_empty() {
+        updated_objects.extend(
+            Object::find()
+                .filter(object::Column::Oid.is_in(converted_jobs.iter().copied()))
+                .all(txn)
+                .await?,
+        );
+        updated_objects
+            .extend(get_belong_objects_by_ids(txn, converted_jobs.iter().copied()).await?);
+    }
     updated_objects.extend(
         Object::find()
             .filter(object::Column::Oid.is_in(view_ids.iter().copied()))
@@ -856,6 +1013,7 @@ async fn stage_replacement(
         updated_infos,
         dependencies,
         user_infos,
+        converted_table_ids,
     })
 }
 
@@ -877,7 +1035,7 @@ impl CatalogController {
     ) -> MetaResult<(ReplacementRelease, NotificationVersion)> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        let staged = stage_replacement(&txn, replacements, bound_catalogs, &[]).await?;
+        let staged = stage_replacement(&txn, replacements, bound_catalogs, &[], &[]).await?;
         txn.commit().await?;
         Ok(self
             .notify_replacement(inner, staged, notification_delay)
@@ -901,6 +1059,7 @@ impl CatalogController {
             &intent.replacements,
             bound_catalogs,
             &intent.rewires,
+            &intent.conversions,
         )
         .await?;
         dry_run.rollback().await?;
@@ -951,7 +1110,14 @@ impl CatalogController {
             return Ok(None);
         };
         let staged =
-            stage_replacement(&txn, &intent.replacements, &HashMap::new(), &intent.rewires).await?;
+            stage_replacement(
+            &txn,
+            &intent.replacements,
+            &HashMap::new(),
+            &intent.rewires,
+            &intent.conversions,
+        )
+        .await?;
         txn.commit().await?;
         Ok(Some(self.notify_replacement(inner, staged, None).await))
     }
@@ -1137,7 +1303,17 @@ impl CatalogController {
             updated_infos,
             dependencies,
             user_infos,
+            converted_table_ids,
         } = staged;
+        let converted_tables: Vec<PbObject> = updated_infos
+            .iter()
+            .filter(|info| {
+                matches!(info, PbObjectInfo::Table(t) if converted_table_ids.contains(&t.id))
+            })
+            .map(|info| PbObject {
+                object_info: Some(info.clone()),
+            })
+            .collect();
         inner
             .dropped_tables
             .extend(
@@ -1150,6 +1326,21 @@ impl CatalogController {
             );
         drop(inner);
 
+        if !converted_tables.is_empty() {
+            // The key schema of the converted tables changed: the filter key extractors of the
+            // compute nodes and compactors follow (their prefix hint may be disabled).
+            let group = NotificationInfo::ObjectGroup(PbObjectGroup {
+                objects: converted_tables,
+                dependencies: vec![],
+            });
+            let notification_manager = self.env.notification_manager();
+            notification_manager
+                .notify_hummock(NotificationOperation::Update, group.clone())
+                .await;
+            notification_manager
+                .notify_compactor(NotificationOperation::Update, group)
+                .await;
+        }
         let env = self.env.clone();
         let notify = async move {
             let notification_manager = env.notification_manager();

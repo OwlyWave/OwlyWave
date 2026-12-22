@@ -1135,6 +1135,17 @@ impl DatabaseCheckpointControl {
                     self.collect_backfill_pinned_upstream_log_epoch(),
                 );
                 self.completing_barrier = Some(info.barrier_info.epoch());
+                // Fork: the conversions whose install barrier closes an epoch committed now.
+                let gates = &mut self.database_info.alter_in_place_no_eval_error_gates;
+                gates.retain(|(gate_epoch, jobs)| {
+                    if *gate_epoch <= epoch {
+                        task.alter_in_place_no_eval_error_jobs
+                            .extend(jobs.iter().copied());
+                        false
+                    } else {
+                        true
+                    }
+                });
                 task.finished_jobs.extend(staging_commit_info.finished_jobs);
                 task.finished_cdc_table_backfill
                     .extend(staging_commit_info.finished_cdc_table_backfill);

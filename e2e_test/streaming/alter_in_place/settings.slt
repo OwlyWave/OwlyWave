@@ -47,8 +47,9 @@ create view st_v as select k, a from st_t1 where a > 100;
 statement ok
 create materialized view st_m with (resource_group = 'default') as select k, count(*) as n, sum(a) as sa from st_v group by k;
 
-# Replacement: a column is added to st_r and the type of sa changes; st_rw reads unchanged
-# columns only and is rewired, st_rb reads sa and is rebuilt, the index st_r_idx is rebuilt.
+# Replacement: a column is added to st_r and the type of sa changes (to VARCHAR: a lossless
+# numeric widening would convert st_rb in place); st_rw reads unchanged columns only and is
+# rewired, st_rb reads sa and is rebuilt, the index st_r_idx is rebuilt.
 statement ok
 create materialized view st_r with (resource_group = 'default') as select k, sum(a) as sa, count(*) as n from st_t1 group by k;
 
@@ -225,7 +226,7 @@ alter view st_v as select k, a from st_t1 where a > 200;
 
 skipif madsim
 system ok
-psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_settings -U root -tAc "explain alter materialized view st_r as select k, sum(a)::decimal as sa, count(*) as n, max(a) as mx from st_t1 group by k" | sed -n '/^Replacement/,$p' | grep -E 'st_rw|st_rb|st_r_idx' | sed 's/:.*//' | LC_ALL=C sort
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_settings -U root -tAc "explain alter materialized view st_r as select k, sum(a)::varchar as sa, count(*) as n, max(a) as mx from st_t1 group by k" | sed -n '/^Replacement/,$p' | grep -E 'st_rw|st_rb|st_r_idx' | sed 's/:.*//' | LC_ALL=C sort
 ----
   index "st_r_idx" on "st_r"
   materialized view "st_rb"
@@ -234,13 +235,13 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_settings -U root -tAc "explain alter m
 
 skipif madsim
 system ok
-psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_settings -U root -tAc "explain alter materialized view st_r as select k, sum(a)::decimal as sa, count(*) as n, max(a) as mx from st_t1 group by k" | sed -n '/^Replacement/,$p' | grep -cE '"st_rw": rewired|"st_rb": rebuilt|"st_r_idx" on "st_r": rebuilt'
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_settings -U root -tAc "explain alter materialized view st_r as select k, sum(a)::varchar as sa, count(*) as n, max(a) as mx from st_t1 group by k" | sed -n '/^Replacement/,$p' | grep -cE '"st_rw": rewired|"st_rb": rebuilt|"st_r_idx" on "st_r": rebuilt'
 ----
 3
 
 
 statement ok
-alter materialized view st_r as select k, sum(a)::decimal as sa, count(*) as n, max(a) as mx from st_t1 group by k;
+alter materialized view st_r as select k, sum(a)::varchar as sa, count(*) as n, max(a) as mx from st_t1 group by k;
 
 statement ok
 set streaming_parallelism = default;
@@ -323,7 +324,7 @@ alter database aip_settings reset resource_group deferred;
 
 # The results are right, against views created afresh.
 statement ok
-create materialized view st_fresh_r as select k, sum(a)::decimal as sa, count(*) as n, max(a) as mx from st_t1 group by k;
+create materialized view st_fresh_r as select k, sum(a)::varchar as sa, count(*) as n, max(a) as mx from st_t1 group by k;
 
 query I
 select count(*) from (select k, sa, n from st_fresh_r except select k, sa, n from st_rb);

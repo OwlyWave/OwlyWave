@@ -43,7 +43,7 @@
 //! any failure before it, drops the shadows (they all depend on the new view) and leaves
 //! everything unchanged.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -51,10 +51,16 @@ use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::{ColumnId, CreateType, ObjectId, TableId, USER_COLUMN_ID_OFFSET};
 use risingwave_common::hash::VnodeCount;
 use risingwave_common::id::JobId;
-use risingwave_common::util::alter_plan_diff::{downstream_refusal, rewire_refusal};
+use risingwave_common::util::alter_plan_diff::{
+    ConversionCheck, downstream_refusal, plan_conversion, rewire_refusal, rewire_widening,
+};
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_pb::catalog::PbCreateType;
-use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, streaming_job_resource_type};
+use risingwave_pb::ddl_service::alter_in_place_converted_job::Fragment as PbAlterInPlaceConvertedJobFragment;
+use risingwave_pb::ddl_service::{
+    PbAlterInPlaceConvertedJob, PbBoundCatalogSnapshot, streaming_job_resource_type,
+};
+use risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_pb::stream_plan::{PbStreamFragmentGraph, PbStreamNode};
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
@@ -103,10 +109,23 @@ fn with_last_ident(name: &ObjectName, last: &str) -> ObjectName {
     name
 }
 
+/// Whether a column of the view in place, of type `old`, keeps its id in the new view where it
+/// has type `new`: same type, or a change between numeric types, so that a consumer reading it
+/// can be converted in place when the change is a lossless widening of exact types, and is
+/// told why it is rebuilt otherwise (see `read_column_refusal`).
+fn keeps_column_id(
+    old: &risingwave_common::types::DataType,
+    new: &risingwave_common::types::DataType,
+) -> bool {
+    use risingwave_common::util::widening::{is_exact_numeric, is_float};
+    let numeric = |t: &risingwave_common::types::DataType| is_exact_numeric(t) || is_float(t);
+    old == new || (numeric(old) && numeric(new))
+}
+
 /// Gives the user columns of `table` the ids of the columns of `original` with the same name and
-/// type, and new ids above every id of `original` to the others, in the table and in the
-/// `Materialize` node of `graph` (open point 1 of the design document). Returns the new ids,
-/// for tests.
+/// type (or a numeric type changed, see [`keeps_column_id`]), and new ids above every id of
+/// `original` to the others, in the table and in the `Materialize` node of `graph` (open point 1
+/// of the design document). Returns the new ids, for tests.
 pub(super) fn align_column_ids(
     original: &TableCatalog,
     table: &mut TableCatalog,
@@ -132,7 +151,7 @@ pub(super) fn align_column_ids(
             continue;
         }
         let id = match existing.get(column.name()) {
-            Some((id, data_type)) if *data_type == column.data_type() => *id,
+            Some((id, data_type)) if keeps_column_id(data_type, column.data_type()) => *id,
             _ => {
                 let id = ColumnId::new(next);
                 next += 1;
@@ -516,18 +535,160 @@ fn classify_descendance(
     }
 }
 
+/// A reader of the altered view converted in place: it reads columns whose type widens
+/// losslessly, and its plan on the new view is its plan in place with widened types.
+#[derive(Debug, Clone)]
+struct ConvertedConsumer {
+    /// The widened columns it reads (`"x" integer to bigint`).
+    widened: Vec<String>,
+    /// The new root node of each of its fragments (global fragment ids).
+    nodes: BTreeMap<u32, PbStreamNode>,
+    check: ConversionCheck,
+}
+
+impl ConvertedConsumer {
+    fn to_pb(&self, job_id: JobId) -> PbAlterInPlaceConvertedJob {
+        PbAlterInPlaceConvertedJob {
+            job_id: job_id.as_raw_id(),
+            fragments: self
+                .nodes
+                .iter()
+                .map(|(fragment_id, node)| PbAlterInPlaceConvertedJobFragment {
+                    fragment_id: *fragment_id,
+                    node: Some(node.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    /// What `EXPLAIN ALTER` says of it.
+    fn explain(&self) -> String {
+        let proof = match &self.check.needs_no_eval_error {
+            None => "static proof, every operation on them is exact in the wider type".to_owned(),
+            Some(operation) => format!(
+                "{operation} is exact only if no value went out of range or lost precision, and \
+                 no evaluation error was ever recorded for it"
+            ),
+        };
+        let output = if self.check.output_changes {
+            ", its own output columns widen too"
+        } else {
+            ""
+        };
+        format!(
+            "converted in place, keeps its identifier and state: it reads {} ({proof}){output}",
+            self.widened.join(", ")
+        )
+    }
+}
+
+/// Why the reader `consumer` of `original`, whose fragments in place are `info`, cannot be
+/// converted in place onto `new_table`, or its conversion: its definition planned on the new
+/// view must be its plan in place with widened types, exact without condition or only if it
+/// never had an evaluation error (its record says), and if its own output widens nothing may
+/// read it.
+fn plan_consumer_conversion(
+    session: &Arc<SessionImpl>,
+    original: &TableCatalog,
+    new_table: &TableCatalog,
+    consumer: &Arc<TableCatalog>,
+    info: &TableFragmentInfo,
+    widened: Vec<String>,
+    descendance: &Descendance,
+) -> std::result::Result<ConvertedConsumer, String> {
+    let (name, query) = definition_of(consumer).map_err(|e| e.to_string())?;
+    let schema_name = schema_name_of(session, consumer).map_err(|e| e.to_string())?;
+    let overrides = HashMap::from([(original.id, as_view(original, new_table))]);
+    let guard = TableOverrideGuard::new(session, overrides);
+    let planned = plan_view_shadow(session, consumer, &schema_name, &name, &query);
+    drop(guard);
+    let (table, graph, ..) =
+        planned.map_err(|e| format!("its definition does not plan on the new view: {e}"))?;
+    let (nodes, check) = plan_conversion(info, &graph, &table.to_prost())?;
+    if let Some(operation) = &check.needs_no_eval_error {
+        let record = info
+            .fragments
+            .iter()
+            .filter_map(|f| f.actors.first().and_then(|a| a.node.as_ref()))
+            .find_map(|n| match &n.node_body {
+                Some(PbNodeBody::Materialize(m)) => Some(m.eval_error_record.clone()),
+                _ => None,
+            })
+            .flatten();
+        match record {
+            None => {
+                return Err(format!(
+                    "{operation} is exact in the narrow type only if no value went out of range \
+                     or lost precision, and it was created before evaluation errors were \
+                     recorded"
+                ));
+            }
+            Some(record) if record.error_observed => {
+                return Err(format!(
+                    "{operation} is exact in the narrow type only if no value went out of range \
+                     or lost precision, and an evaluation error was recorded for it (numeric \
+                     out of range or precision loss)"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if check.output_changes {
+        let consumer_oid = consumer.id.as_object_id();
+        let reader = descendance
+            .views
+            .iter()
+            .map(|v| (v.id.as_object_id(), format!("materialized view \"{}\"", v.name)))
+            .chain(
+                descendance
+                    .simple_views
+                    .iter()
+                    .map(|v| (v.id.as_object_id(), format!("view \"{}\"", v.name))),
+            )
+            .find(|(oid, _)| {
+                descendance
+                    .reads
+                    .get(oid)
+                    .is_some_and(|reads| reads.contains(&consumer_oid))
+            })
+            .map(|(_, name)| name)
+            .or_else(|| {
+                descendance
+                    .indexes
+                    .get(&consumer.id)
+                    .and_then(|indexes| indexes.first())
+                    .map(|index| format!("index \"{}\"", index.name))
+            });
+        if let Some(reader) = reader {
+            return Err(format!(
+                "its own output columns would widen, and the {reader} reads it"
+            ));
+        }
+    }
+    Ok(ConvertedConsumer {
+        widened,
+        nodes,
+        check,
+    })
+}
+
 /// [`classify_descendance`] of the descendance of `original`, replaced by `new_table`: a reader
 /// of `original` is rewirable when each of its fragments can be rewired onto the new table
-/// (`rewire_refusal`), and when each fragment of it and of the materialized views downstream of
-/// it can absorb the diff in one epoch (`downstream_refusal`), as the meta service checks
-/// again on the fragments in place. Also returns why each reader of `original` that is not
-/// rewired is rebuilt.
+/// (`rewire_refusal`), or converted in place when the columns it reads widen losslessly
+/// ([`plan_consumer_conversion`]), and when each fragment of it and of the materialized views
+/// downstream of it can absorb the diff in one epoch (`downstream_refusal`), as the meta service
+/// checks again on the fragments in place. Also returns why each reader of `original` that is
+/// not rewired is rebuilt, and the conversion of each converted reader.
 async fn classify_consumers(
-    session: &SessionImpl,
+    session: &Arc<SessionImpl>,
     original: &TableCatalog,
     new_table: &TableCatalog,
     descendance: &Descendance,
-) -> Result<(Classification, HashMap<ObjectId, String>)> {
+) -> Result<(
+    Classification,
+    HashMap<ObjectId, String>,
+    HashMap<ObjectId, ConvertedConsumer>,
+)> {
     let views: Vec<ObjectId> = descendance
         .views
         .iter()
@@ -563,6 +724,7 @@ async fn classify_consumers(
     let reads_of = |oid: &ObjectId| descendance.reads.get(oid).into_iter().flatten();
     let (old_pb, new_pb) = (original.to_prost(), new_table.to_prost());
     let mut refusals: HashMap<ObjectId, String> = HashMap::new();
+    let mut converted: HashMap<ObjectId, ConvertedConsumer> = HashMap::new();
     for &consumer in &views[1..] {
         if !reads_of(&consumer).any(|o| *o == root) {
             continue;
@@ -576,6 +738,51 @@ async fn classify_consumers(
                 .iter()
                 .find_map(|n| rewire_refusal(&old_pb, &new_pb, n))
         });
+        if refusal.is_some() && !nodes.is_empty() {
+            // Not rewirable as it is: converted in place if the columns it reads only widen.
+            match nodes
+                .iter()
+                .map(|n| rewire_widening(&old_pb, &new_pb, n))
+                .collect::<std::result::Result<Vec<_>, _>>()
+            {
+                Ok(widened) if widened.iter().any(|w| !w.is_empty()) => {
+                    // A column read by several fragments (a self-join) is named once.
+                    let widened: Vec<String> =
+                        widened.into_iter().flatten().sorted().dedup().collect();
+                    let table = descendance
+                        .views
+                        .iter()
+                        .find(|t| t.id.as_object_id() == consumer)
+                        .cloned();
+                    let conversion = match (table, fragments.get(&consumer.as_job_id())) {
+                        (Some(table), Some(info)) => plan_consumer_conversion(
+                            session,
+                            original,
+                            new_table,
+                            &table,
+                            info,
+                            widened.clone(),
+                            descendance,
+                        ),
+                        _ => Err("its catalog or fragments were not found".to_owned()),
+                    };
+                    match conversion {
+                        Ok(conversion) => {
+                            converted.insert(consumer, conversion);
+                            refusal = None;
+                        }
+                        Err(reason) => {
+                            refusal = Some(format!(
+                                "it reads {}, and cannot be converted in place: {reason}",
+                                widened.join(", ")
+                            ));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(reason) => refusal = Some(reason),
+            }
+        }
         if refusal.is_none() {
             // The consumer and every materialized view downstream of it receive the diff.
             let mut downstream = HashSet::from([consumer]);
@@ -608,6 +815,7 @@ async fn classify_consumers(
                 });
         }
         if let Some(refusal) = refusal {
+            converted.remove(&consumer);
             refusals.insert(consumer, refusal);
         }
     }
@@ -622,7 +830,9 @@ async fn classify_consumers(
     let classification = classify_descendance(&views, &simple_views, &descendance.reads, |oid| {
         !refusals.contains_key(&oid)
     });
-    Ok((classification, refusals))
+    // A converted consumer is a rewired one.
+    converted.retain(|oid, _| classification.rewired.contains(oid));
+    Ok((classification, refusals, converted))
 }
 
 /// The catalog that the binder resolves for `original` while checking the new definitions: its
@@ -899,7 +1109,12 @@ async fn classify_replacement(
     original: &TableCatalog,
     name: &ObjectName,
     new_query: &Query,
-) -> Result<(Descendance, Classification, HashMap<ObjectId, String>)> {
+) -> Result<(
+    Descendance,
+    Classification,
+    HashMap<ObjectId, String>,
+    HashMap<ObjectId, ConvertedConsumer>,
+)> {
     let descendance = find_descendance(session, original)?;
     // The new view planned first: which consumers can be rewired onto it, which are rebuilt.
     let (root_table, ..) = plan_view_shadow(
@@ -909,9 +1124,9 @@ async fn classify_replacement(
         name,
         new_query,
     )?;
-    let (classification, reasons) =
+    let (classification, reasons, converted) =
         classify_consumers(session, original, &root_table, &descendance).await?;
-    Ok((descendance, classification, reasons))
+    Ok((descendance, classification, reasons, converted))
 }
 
 /// Every refusal of the replacement of `original` that planning can find, before anything is
@@ -1059,7 +1274,7 @@ pub(super) async fn explain_replacement(
     name: &ObjectName,
     new_query: &Query,
 ) -> Result<Vec<String>> {
-    let (descendance, classification, reasons) =
+    let (descendance, classification, reasons, converted) =
         classify_replacement(session, original, name, new_query).await?;
     let mut lines = vec![format!(
         "Replacement: \"{}\" gets a new identifier",
@@ -1070,7 +1285,9 @@ pub(super) async fn explain_replacement(
     let mut downstream = vec![];
     for view in &descendance.views[1..] {
         let oid = view.id.as_object_id();
-        let fate = if rewired.contains(&oid) {
+        let fate = if let Some(conversion) = converted.get(&oid) {
+            format!("rewired onto the new view and {}", conversion.explain())
+        } else if rewired.contains(&oid) {
             "rewired onto the new view, keeps its identifier".to_owned()
         } else if rebuilt.contains(&oid) {
             match reasons.get(&oid) {
@@ -1154,7 +1371,7 @@ pub(super) async fn handle_alter_mv_by_replacement(
         ));
     }
 
-    let (descendance, classification, _) =
+    let (descendance, classification, _, converted) =
         classify_replacement(&session, &original, &name, &new_query).await?;
     if !descendance.refused.is_empty() {
         return Err(refused_readers_error(&original, &descendance.refused));
@@ -1185,7 +1402,18 @@ pub(super) async fn handle_alter_mv_by_replacement(
         .iter()
         .map(|o| o.as_job_id())
         .collect();
-    let result = build_and_replace(&session, &to_replace, &rewired_jobs, &mut built).await;
+    let converted_jobs: Vec<PbAlterInPlaceConvertedJob> = converted
+        .iter()
+        .map(|(oid, conversion)| conversion.to_pb(oid.as_job_id()))
+        .collect();
+    let result = build_and_replace(
+        &session,
+        &to_replace,
+        &rewired_jobs,
+        converted_jobs,
+        &mut built,
+    )
+    .await;
     let catalog_writer = session.catalog_writer()?;
     match result {
         Ok(()) => {
@@ -1200,15 +1428,21 @@ pub(super) async fn handle_alter_mv_by_replacement(
             if indexes > 0 {
                 rebuilt.push(format!("{indexes} index(es)"));
             }
-            let rewired = if rewired_jobs.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "; {} materialized view(s) downstream read only unchanged columns and were \
-                     rewired onto it, keeping their identifier",
-                    rewired_jobs.len()
-                )
-            };
+            let kept = rewired_jobs.len() - converted.len();
+            let mut rewired = String::new();
+            if kept > 0 {
+                rewired.push_str(&format!(
+                    "; {kept} materialized view(s) downstream read only unchanged columns and \
+                     were rewired onto it, keeping their identifier"
+                ));
+            }
+            if !converted.is_empty() {
+                rewired.push_str(&format!(
+                    "; {} materialized view(s) downstream read widened columns and were \
+                     rewired onto it and converted in place, keeping their identifier and state",
+                    converted.len()
+                ));
+            }
             Ok(PgResponse::builder(StatementType::ALTER_MATERIALIZED_VIEW)
                 .notice(format!(
                     "the output signature of \"{}\" changed: it was replaced by a new \
@@ -1330,6 +1564,7 @@ async fn build_and_replace(
     session: &Arc<SessionImpl>,
     to_replace: &[ToReplace],
     rewired_jobs: &[JobId],
+    converted_jobs: Vec<PbAlterInPlaceConvertedJob>,
     built: &mut Vec<(Arc<TableCatalog>, ObjectId)>,
 ) -> Result<()> {
     let catalog_writer = session.catalog_writer()?;
@@ -1429,6 +1664,7 @@ async fn build_and_replace(
             original.to_prost(),
             replacements,
             rewired_jobs.to_vec(),
+            converted_jobs,
             test_failure,
         ),
         session,
@@ -1465,18 +1701,21 @@ mod tests {
 
     #[test]
     fn test_align_column_ids() {
-        // Original: k(1), sa(2), dropped(5), and the system column `_rw_timestamp`.
+        // Original: k(1), sa(2), mx(3), dropped(5), and the system column `_rw_timestamp`.
         let mut original = table(&[
             ("k", 1, DataType::Int32),
             ("sa", 2, DataType::Int64),
+            ("mx", 3, DataType::Int32),
             ("dropped", 5, DataType::Int64),
         ]);
         original.columns.push(ColumnCatalog::rw_timestamp_column());
-        // New: sa changes type, n is new, k is kept; planned with ids 1, 2, 3.
+        // New: sa changes to a non-numeric type, mx widens, n is new, k is kept; planned with
+        // ids 1 to 4.
         let mut new = table(&[
             ("k", 1, DataType::Int32),
             ("n", 2, DataType::Int64),
-            ("sa", 3, DataType::Decimal),
+            ("sa", 3, DataType::Varchar),
+            ("mx", 4, DataType::Decimal),
         ]);
         new.columns.push(ColumnCatalog::rw_timestamp_column());
         let mut graph = PbStreamFragmentGraph::default();
@@ -1495,8 +1734,9 @@ mod tests {
         );
         let ids = align_column_ids(&original, &mut new, &mut graph);
         let ids: Vec<i32> = ids.iter().map(|id| id.get_id()).collect();
-        // k keeps 1; n and sa (new type) get ids above every id of the original.
-        assert_eq!(ids, vec![1, 6, 7, -1]);
+        // k keeps 1, and mx keeps 3 (a numeric type to another: the readers see the type change);
+        // n and sa (non-numeric new type) get ids above every id of the original.
+        assert_eq!(ids, vec![1, 6, 7, 3, -1]);
         let PbNodeBody::Materialize(materialize) = graph
             .fragments
             .values()
@@ -1520,7 +1760,7 @@ mod tests {
             .map(|c| c.column_desc.as_ref().unwrap().column_id)
             .filter(|id| *id >= USER_COLUMN_ID_OFFSET)
             .collect();
-        assert_eq!(in_graph, vec![1, 6, 7]);
+        assert_eq!(in_graph, vec![1, 6, 7, 3]);
     }
 
     fn graph(edges: &[(u32, u32)]) -> HashMap<ObjectId, BTreeSet<ObjectId>> {

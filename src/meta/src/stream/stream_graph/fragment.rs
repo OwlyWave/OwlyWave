@@ -153,6 +153,11 @@ impl BuildingFragment {
                 if cfg!(not(debug_assertions)) {
                     table.definition = job.name();
                 }
+                // Fork (alter a view in place): evaluation errors are recorded from the creation
+                // of the job on (see `EvalErrorRecord`).
+                if matches!(job, StreamingJob::MaterializedView(_)) {
+                    materialize_node.eval_error_record = Some(Default::default());
+                }
 
                 has_job = true;
             }

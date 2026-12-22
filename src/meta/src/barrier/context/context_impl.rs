@@ -432,6 +432,27 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         Ok(())
     }
 
+    async fn record_eval_errors(
+        &self,
+        eval_error_fragment_ids: Vec<u32>,
+        no_eval_error_jobs: Vec<JobId>,
+    ) -> MetaResult<()> {
+        let catalog = &self.metadata_manager.catalog_controller;
+        catalog.record_eval_errors(&eval_error_fragment_ids).await?;
+        for job_id in no_eval_error_jobs {
+            let state = catalog.eval_error_state(job_id).await?;
+            if state != crate::controller::eval_error_record::EvalErrorState::Clean {
+                return Err(anyhow::anyhow!(
+                    "materialized view {job_id} was converted in place on the condition that no \
+                     evaluation error was ever recorded, and one was recorded before the \
+                     conversion took effect ({state:?}): the alteration is undone by the recovery"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     async fn load_batch_refresh_trigger_context(
         &self,
         job_id: JobId,

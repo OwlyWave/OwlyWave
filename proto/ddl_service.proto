@@ -589,6 +589,25 @@ message AlterMaterializedViewInPlace {
   // again by the switch-over (or the definition update) under the lock that serializes the
   // in-place alterations, before anything changes. Absent from older frontends: not checked.
   optional BoundCatalogSnapshot bound_catalog = 1001;
+  // With `rewired_jobs`: the rewired materialized views whose read columns widen losslessly
+  // (`INT` to `BIGINT`, to `NUMERIC`...). Each keeps its identifier and state tables, whose rows
+  // are converted to the new types; its fragments get the new nodes, planned by the frontend on
+  // the new view and checked again by the meta service against the fragments in place.
+  repeated AlterInPlaceConvertedJob converted_jobs = 1002;
+}
+
+// Fork (alter a view in place): a rewired materialized view whose state is converted to widened
+// column types (see `AlterMaterializedViewInPlace.converted_jobs`).
+message AlterInPlaceConvertedJob {
+  uint32 job_id = 1;
+  message Fragment {
+    uint32 fragment_id = 1;
+    // The new root node of the fragment, typed with the new types, with the global ids of the
+    // fragments in place (state tables, upstream fragments). The scan of the replaced view still
+    // names it: the rewiring makes it read the new view.
+    stream_plan.StreamNode node = 2;
+  }
+  repeated Fragment fragments = 2;
 }
 
 // Fork (alter a view in place): an object replaced by its shadow when the output signature of a

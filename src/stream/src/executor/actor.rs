@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::anyhow;
@@ -78,6 +78,11 @@ pub struct ActorContext {
     pub time_zone: Tz,
 
     pub stream_env: StreamEnvironment,
+
+    /// Fork (alter a view in place): an expression evaluated non-strictly failed since the last
+    /// barrier collected by the actor, which reports it with the barrier (see
+    /// `stream_plan.EvalErrorRecord`). Set only on the error path.
+    eval_error_since_barrier: AtomicBool,
 }
 
 pub type ActorContextRef = Arc<ActorContext>;
@@ -108,6 +113,7 @@ impl ActorContext {
             config: Arc::new(config),
             time_zone: UTC,
             stream_env: StreamEnvironment::for_test(),
+            eval_error_since_barrier: AtomicBool::new(false),
         })
     }
 
@@ -156,10 +162,20 @@ impl ActorContext {
             config,
             time_zone,
             stream_env,
+            eval_error_since_barrier: AtomicBool::new(false),
         })
     }
 
+    /// Fork (alter a view in place): whether an expression failed since the last call, which
+    /// clears the flag.
+    pub fn take_eval_error(&self) -> bool {
+        // A relaxed load first: the flag is almost never set.
+        self.eval_error_since_barrier.load(Ordering::Relaxed)
+            && self.eval_error_since_barrier.swap(false, Ordering::Relaxed)
+    }
+
     pub fn on_compute_error(&self, err: ExprError, identity: &str) {
+        self.eval_error_since_barrier.store(true, Ordering::Relaxed);
         static LOG_SUPPRESSOR: LazyLock<LogSuppressor> = LazyLock::new(LogSuppressor::default);
         if let Ok(suppressed_count) = LOG_SUPPRESSOR.check() {
             tracing::error!(target: "stream_expr_error", identity, error = %err.as_report(), suppressed_count, "failed to evaluate expression");
@@ -320,6 +336,16 @@ where
 
             current_epoch.set(barrier.epoch.curr as i64);
 
+            // Fork (alter a view in place): an evaluation error of the epoch is reported before
+            // the barrier that closes it, so that the meta service records it before committing.
+            if self.actor_context.take_eval_error() {
+                self.barrier_manager.report_eval_error(
+                    barrier.epoch,
+                    id,
+                    self.actor_context.fragment_id,
+                );
+            }
+
             // Collect barriers to local barrier manager
             self.barrier_manager.collect(id, &barrier);
 
@@ -331,6 +357,13 @@ where
         spawn_blocking_drop_stream(stream).await;
 
         let result = result.map(|stop_barrier| {
+            if self.actor_context.take_eval_error() {
+                self.barrier_manager.report_eval_error(
+                    stop_barrier.epoch,
+                    id,
+                    self.actor_context.fragment_id,
+                );
+            }
             // Collect the stop barrier after the stream has been dropped to ensure that all resources
             self.barrier_manager.collect(id, &stop_barrier);
         });
@@ -351,4 +384,23 @@ pub async fn spawn_blocking_drop_stream<T: Send + 'static>(stream: T) {
     let _ = tokio::task::spawn_blocking(move || drop(stream))
         .instrument_await("drop_stream")
         .await;
+}
+
+#[cfg(test)]
+mod eval_error_tests {
+    use risingwave_expr::ExprError;
+
+    use super::ActorContext;
+
+    /// Fork (alter a view in place): an evaluation error turned into `NULL` is reported once,
+    /// with the next barrier.
+    #[test]
+    fn test_eval_error_reported_once_per_barrier() {
+        let ctx = ActorContext::for_test(1);
+        assert!(!ctx.take_eval_error());
+        ctx.on_compute_error(ExprError::NumericOutOfRange, "ProjectExecutor 1");
+        ctx.on_compute_error(ExprError::DivisionByZero, "ProjectExecutor 1");
+        assert!(ctx.take_eval_error());
+        assert!(!ctx.take_eval_error());
+    }
 }

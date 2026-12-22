@@ -158,6 +158,16 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         refresh_finished_table_job_ids: Vec<JobId>,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
+    /// Fork: persists the evaluation errors reported by `eval_error_fragment_ids` in the records
+    /// of their materialized views, then fails if one of `no_eval_error_jobs` (materialized
+    /// views converted in place on the condition that they never had one) has no clean record.
+    /// Called before the commit of the epoch that the reports close.
+    fn record_eval_errors(
+        &self,
+        eval_error_fragment_ids: Vec<u32>,
+        no_eval_error_jobs: Vec<JobId>,
+    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
+
     /// Load the trigger context for a batch refresh job: fragment metadata, job model,
     /// upstream log epochs, and target upstream epoch — all bundled in one struct.
     fn load_batch_refresh_trigger_context(

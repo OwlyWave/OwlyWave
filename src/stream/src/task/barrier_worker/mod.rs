@@ -108,6 +108,8 @@ pub struct BarrierCompleteResult {
     pub truncate_tables: Vec<TableId>,
     /// The table IDs that have finished refresh.
     pub refresh_finished_tables: Vec<TableId>,
+    /// Fork (alter a view in place): the fragments that reported an evaluation error.
+    pub eval_error_fragments: Vec<FragmentId>,
 }
 
 /// Lives in [`crate::task::barrier_worker::LocalBarrierWorker`],
@@ -848,6 +850,7 @@ mod await_epoch_completed_future {
         iceberg_pk_index_sink_metadata: Vec<PbIcebergPkIndexSinkMetadata>,
         truncate_tables: Vec<TableId>,
         refresh_finished_tables: Vec<TableId>,
+        eval_error_fragments: Vec<risingwave_common::id::FragmentId>,
     ) -> AwaitEpochCompletedFuture {
         let prev_epoch = barrier.epoch.prev;
         let future = async move {
@@ -871,6 +874,7 @@ mod await_epoch_completed_future {
                     iceberg_pk_index_sink_metadata,
                     truncate_tables,
                     refresh_finished_tables,
+                    eval_error_fragments,
                 }),
             )
         });
@@ -977,6 +981,7 @@ impl LocalBarrierWorker {
                 iceberg_pk_index_sink_metadata,
                 truncate_tables,
                 refresh_finished_tables,
+                eval_error_fragments,
             } = graph_state.pop_barrier_to_complete(prev_epoch);
 
             let complete_barrier_future = match &barrier.kind {
@@ -1014,6 +1019,7 @@ impl LocalBarrierWorker {
                         iceberg_pk_index_sink_metadata,
                         truncate_tables,
                         refresh_finished_tables,
+                        eval_error_fragments,
                     )
                 });
         }
@@ -1035,6 +1041,7 @@ impl LocalBarrierWorker {
             iceberg_pk_index_sink_metadata,
             truncate_tables,
             refresh_finished_tables,
+            eval_error_fragments,
         } = result;
 
         let (synced_sstables, table_watermarks, old_value_ssts, vector_index_adds) = sync_result
@@ -1098,6 +1105,10 @@ impl LocalBarrierWorker {
                         truncate_tables,
                         refresh_finished_tables,
                         iceberg_pk_index_sink_metadata,
+                        eval_error_fragment_ids: eval_error_fragments
+                            .into_iter()
+                            .map(|f| f.as_raw_id())
+                            .collect(),
                     },
                 )
             }

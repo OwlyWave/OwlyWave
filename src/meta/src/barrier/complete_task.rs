@@ -73,6 +73,12 @@ pub(super) struct CompleteBarrierTask {
     pub(super) refresh_finished_table_job_ids: Vec<JobId>,
     /// Iceberg pk-index sink reports collected during this barrier
     pub(super) iceberg_pk_index_sink_metadata: Vec<PbIcebergPkIndexSinkMetadata>,
+    /// Fork: fragments whose actors reported an evaluation error in the epochs committed by
+    /// this task. Persisted in the records of their materialized views before the commit.
+    pub(super) eval_error_fragment_ids: Vec<u32>,
+    /// Fork: materialized views converted in place on the condition that no evaluation error
+    /// was ever recorded, whose install barrier closes an epoch committed by this task.
+    pub(super) alter_in_place_no_eval_error_jobs: Vec<JobId>,
 }
 
 impl CompleteBarrierTask {
@@ -111,6 +117,20 @@ impl CompleteBarrierTask {
             //   2. commit_epoch: advance hummock.
             //   3. commit: drive iceberg overwrite_files for queued epochs.
             //   4. advance_committed_epochs: advance the per-partial-graph committed epoch cursor.
+            // Fork: the evaluation errors are recorded before the commit of the epochs whose
+            // effects they explain; a conversion conditioned on none fails the commit (the
+            // recovery then undoes it, its epoch not being committed).
+            if !self.eval_error_fragment_ids.is_empty()
+                || !self.alter_in_place_no_eval_error_jobs.is_empty()
+            {
+                context
+                    .record_eval_errors(
+                        self.eval_error_fragment_ids,
+                        self.alter_in_place_no_eval_error_jobs,
+                    )
+                    .await?;
+            }
+
             let mut iceberg_pk_index_commit_sink_ids = Vec::new();
             if !self.iceberg_pk_index_sink_metadata.is_empty() {
                 let res = context

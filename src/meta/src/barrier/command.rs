@@ -652,6 +652,61 @@ pub struct AlterInPlaceRewirePlan {
     pub ctx: crate::model::StreamContext,
     /// For tests: the finish step fails its barrier, as a crash between the two barriers would.
     pub fail_finish_for_test: bool,
+    /// The consumers converted in place: each fragment of each of them gets new actors, created
+    /// by the install barrier, whose state tables convert their rows to the widened types.
+    pub conversions: Vec<AlterInPlaceConversion>,
+}
+
+impl AlterInPlaceRewirePlan {
+    /// The converted consumers whose conversion holds only if they never had an evaluation
+    /// error: their records are checked again before the commit of the epoch that the install
+    /// barrier closes.
+    pub fn no_eval_error_jobs(&self) -> Vec<JobId> {
+        self.conversions
+            .iter()
+            .filter(|c| c.needs_no_eval_error)
+            .map(|c| c.job_id)
+            .collect()
+    }
+
+    /// The converted fragment `fragment_id`, if any.
+    pub fn converted_fragment(&self, fragment_id: FragmentId) -> Option<&AlterInPlaceConvertedFragment> {
+        self.conversions
+            .iter()
+            .flat_map(|c| &c.fragments)
+            .find(|f| f.fragment_id == fragment_id)
+    }
+}
+
+/// Fork: a consumer converted in place by a rewiring (widened column types).
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceConversion {
+    pub job_id: JobId,
+    /// Context of the consumer, for its new actors.
+    pub ctx: crate::model::StreamContext,
+    /// The conversion is exact only if the consumer never had an evaluation error.
+    pub needs_no_eval_error: bool,
+    /// Every fragment of the consumer.
+    pub fragments: Vec<AlterInPlaceConvertedFragment>,
+}
+
+/// Fork: one fragment of a consumer converted in place. It keeps its id, state tables, workers
+/// and vnodes; its actors are replaced.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceConvertedFragment {
+    pub fragment_id: FragmentId,
+    /// Node of the actors created by the install barrier: the converted state tables carry their
+    /// old column types. For the fragment that scans the old view, its merge reads the old table
+    /// fragment, replaced by the reconcile fragment when the actors are built.
+    pub install_node: PbStreamNode,
+    /// Node of the fragment once the rewiring is finished, as the catalog stores it.
+    pub final_node: PbStreamNode,
+    pub fragment_type_mask: risingwave_common::catalog::FragmentTypeMask,
+    pub state_table_ids: HashSet<TableId>,
+    /// Edges into the fragment, from fragments of the consumer or not, except from the old view.
+    pub upstream_relations: Vec<(FragmentId, crate::model::DownstreamFragmentRelation)>,
+    /// Edges from the fragment to fragments of other jobs.
+    pub downstream_relations: Vec<crate::model::DownstreamFragmentRelation>,
 }
 
 /// Fork: the rewiring of one fragment of a consumer.
@@ -1021,7 +1076,9 @@ impl Command {
             vector_index_adds,
             truncate_tables,
             iceberg_pk_index_sink_metadata,
+            eval_error_fragment_ids,
         ) = collect_resp_info(resps);
+        task.eval_error_fragment_ids.extend(eval_error_fragment_ids);
 
         let new_table_fragment_infos = match &barrier_info.post_collect_command {
             PostCollectCommand::CreateStreamingJob { info, job_type, .. } => {

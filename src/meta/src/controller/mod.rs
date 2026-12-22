@@ -42,6 +42,7 @@ pub mod alter_in_place_settings;
 pub mod alter_output_signature;
 pub mod alter_view_in_place;
 pub mod catalog;
+pub mod eval_error_record;
 pub mod cluster;
 pub mod fragment;
 pub mod id;
@@ -308,6 +309,7 @@ impl From<ObjectModel<table::Model>> for PbTable {
                 .0
                 .cdc_table_type
                 .map(|cdc_type| PbCdcTableType::from(cdc_type) as i32),
+            alter_in_place_conversion: None,
         }
     }
 }

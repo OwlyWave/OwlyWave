@@ -135,6 +135,8 @@ fn normalize_body(node: &mut StreamNode) {
             // Catalog-only state of a switch-over in progress.
             m.alter_in_place_switch_intent = None;
             m.alter_in_place_replacement_intent = None;
+            // Bookkeeping of the meta service.
+            m.eval_error_record = None;
         }
         Some(NodeBody::StreamScan(s)) => {
             s.snapshot_backfill_epoch = None;
