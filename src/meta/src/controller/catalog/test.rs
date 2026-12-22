@@ -1349,6 +1349,149 @@ mod tests {
         Ok(())
     }
 
+    /// Fork: the columns of the simple views with a `SELECT *` over an altered relation are stored
+    /// with the alteration, and refused if a view changed since they were computed.
+    #[tokio::test]
+    async fn test_view_columns_of_alterations() -> MetaResult<()> {
+        use risingwave_common::catalog::Field;
+        use risingwave_common::types::DataType;
+        use risingwave_pb::stream_plan::PbAlterInPlaceViewColumns;
+
+        use crate::controller::alter_view_columns::{
+            check_view_columns_as_planned, store_view_columns,
+        };
+        use crate::controller::alter_view_in_place::alter_in_place_view_updates;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let columns = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| Field::with_name(DataType::Int32, *n).to_prost())
+                .collect::<Vec<_>>()
+        };
+        let mut ids = vec![];
+        for (name, sql) in [
+            ("v", "SELECT k FROM t"),
+            ("w", "SELECT * FROM v"),
+            ("x", "SELECT * FROM w"),
+        ] {
+            mgr.create_view(
+                PbView {
+                    schema_id: TEST_SCHEMA_ID,
+                    database_id: TEST_DATABASE_ID,
+                    name: name.to_owned(),
+                    owner: TEST_OWNER_ID as _,
+                    sql: sql.to_owned(),
+                    columns: columns(&["k"]),
+                    ..Default::default()
+                },
+                // Binding a view records every view it goes through.
+                ids.iter()
+                    .map(|id: &risingwave_meta_model::ViewId| id.as_object_id())
+                    .collect(),
+                None,
+            )
+            .await?;
+            let view = View::find()
+                .filter(view::Column::Name.eq(name))
+                .one(&mgr.inner.read().await.db)
+                .await?
+                .unwrap();
+            ids.push(view.view_id);
+        }
+        let [v, w, x] = ids[..] else { unreachable!() };
+        let in_place = |id| mgr.alter_in_place_get_view(id);
+        let change = async |id, reads: &[risingwave_meta_model::ViewId], names: &[&str]| {
+            let mut view = in_place(id).await?;
+            let old_columns = std::mem::replace(&mut view.columns, columns(names));
+            MetaResult::Ok(PbAlterInPlaceViewColumns {
+                view: Some(view),
+                old_columns,
+                dependencies: reads.iter().map(|id| id.as_raw_id()).collect(),
+            })
+        };
+        let refused_with = |result: MetaResult<()>, text: &str| {
+            let err = result.expect_err("expected a refusal").to_string();
+            assert!(err.contains(text), "unexpected error: {err}");
+        };
+
+        let w_change = change(w, &[v], &["k", "a"]).await?;
+        let x_change = change(x, &[v, w], &["k", "a"]).await?;
+        let changes = vec![w_change.clone(), x_change.clone()];
+        let dependents = HashSet::from([w, x]);
+        mgr.check_dependent_view_columns(&dependents, &changes)
+            .await?;
+        // A reader of the view is missing.
+        refused_with(
+            mgr.check_dependent_view_columns(&dependents, &changes[..1])
+                .await,
+            "without being part of the alteration",
+        );
+        // Another query, other columns, other objects read, or dropped since the planning.
+        let check = async |change: PbAlterInPlaceViewColumns| {
+            check_view_columns_as_planned(&mgr.inner.read().await.db, &[change]).await
+        };
+        let mut other = w_change.clone();
+        other.view.as_mut().unwrap().sql = "SELECT k FROM v".to_owned();
+        refused_with(check(other).await, "was altered since");
+        let mut other = w_change.clone();
+        other.old_columns = columns(&["k", "b"]);
+        refused_with(check(other).await, "was altered since");
+        let mut other = w_change.clone();
+        other.dependencies = vec![x.as_raw_id()];
+        refused_with(check(other).await, "reads other objects");
+        let mut dropped = w_change.clone();
+        dropped.view.as_mut().unwrap().id = (x.as_raw_id() + 1000).into();
+        refused_with(check(dropped.clone()).await, "was dropped since");
+        // Nothing was stored so far, and a dropped view does not make the commit fail.
+        assert_eq!(in_place(w).await?.columns, columns(&["k"]));
+        let stored = store_view_columns(&mgr.inner.read().await.db, &[dropped]).await?;
+        assert!(stored.is_empty());
+
+        // The commit of an `ALTER VIEW` stores the view and the columns of its readers, whose
+        // query, name and dependencies stay.
+        let mut new_v = in_place(v).await?;
+        new_v.sql = "SELECT k, a FROM t".to_owned();
+        new_v.columns = columns(&["k", "a"]);
+        let updates =
+            alter_in_place_view_updates(vec![(new_v, HashSet::new())], vec![], changes.clone());
+        mgr.alter_in_place_update_views(&updates).await?;
+        for (id, sql) in [
+            (v, "SELECT k, a FROM t"),
+            (w, "SELECT * FROM v"),
+            (x, "SELECT * FROM w"),
+        ] {
+            let view = in_place(id).await?;
+            assert_eq!(view.sql, sql);
+            assert_eq!(view.columns, columns(&["k", "a"]));
+        }
+        // Planned before that commit: refused now, and accepted once planned again.
+        refused_with(check(w_change).await, "was altered since");
+        check(change(w, &[v], &["k"]).await?).await?;
+
+        // No simple view may start reading a view being altered.
+        let guard = mgr.alter_in_place_register_view(v).await?;
+        let new_reader = || PbView {
+            schema_id: TEST_SCHEMA_ID,
+            database_id: TEST_DATABASE_ID,
+            name: "y".to_owned(),
+            owner: TEST_OWNER_ID as _,
+            sql: "SELECT * FROM v".to_owned(),
+            columns: columns(&["k", "a"]),
+            ..Default::default()
+        };
+        let reads_v = HashSet::from([v.as_object_id()]);
+        refused_with(
+            mgr.create_view(new_reader(), reads_v.clone(), None)
+                .await
+                .map(|_| ()),
+            "is being altered in place",
+        );
+        drop(guard);
+        mgr.create_view(new_reader(), reads_v, None).await?;
+        Ok(())
+    }
+
     /// Fork: the new plans of an in-place alteration planned against a catalog that changed
     /// since are refused (shadows, switch-overs, replacements), and a subscription on an object
     /// dropped or replaced since its planning is refused with an invitation to retry.

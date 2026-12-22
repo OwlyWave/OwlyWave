@@ -21,25 +21,33 @@
 //! switch-over is committed. That is exact only for a sink that delivers updates and deletes and
 //! that delivered the whole result of the old definition: the others are refused.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use risingwave_common::catalog::TableId;
+use risingwave_common::id::ObjectId;
 use risingwave_common::util::alter_plan_diff::{
     AlterPlanDiff, PlanGraph, direct_sink_refusal, job_vnode_count,
 };
 use risingwave_connector::sink::SINK_SNAPSHOT_OPTION;
 use risingwave_connector::sink::catalog::SinkCatalog;
 use risingwave_pb::catalog::PbTable;
-use risingwave_sqlparser::ast::{ObjectName, Query, SqlOption, SqlOptionValue, Statement};
+use risingwave_sqlparser::ast::{
+    CreateSink, CreateSinkStatement, ObjectName, Query, SqlOption, SqlOptionValue, Statement,
+};
 use risingwave_sqlparser::parser::Parser;
 
 use super::HandlerArgs;
 use super::alter_mv_in_place::AlterInPlacePlan;
+use super::alter_view_columns::check_same_relations;
 use super::create_sink::{SINK_SINCE_TIMESTAMP_OPTION, SinkPlanContext, gen_sink_plan};
+use super::util::gen_query_from_table_name;
 use crate::TableCatalog;
 use crate::catalog::OwnedByUserCatalog;
+use crate::catalog::view_catalog::ViewCatalog;
 use crate::error::{ErrorCode, Result};
 use crate::optimizer::backfill_order_strategy::plan_backfill_order;
+use crate::session::SessionImpl;
 use crate::stream_fragmenter::{GraphJobType, build_graph_with_strategy};
 
 /// Why the definition of a sink says that it was created without the snapshot of its upstream
@@ -86,6 +94,42 @@ fn as_job_table(sink: &SinkCatalog) -> PbTable {
     }
 }
 
+/// The statement that created `sink`.
+fn sink_statement(sink: &SinkCatalog) -> Result<CreateSinkStatement> {
+    let statements = Parser::parse_sql(&sink.definition)
+        .map_err(|e| ErrorCode::InternalError(format!("definition of the sink: {e}")))?;
+    match <[Statement; 1]>::try_from(statements) {
+        Ok([Statement::CreateSink { stmt }]) => Ok(stmt),
+        _ => Err(ErrorCode::InternalError(format!(
+            "unexpected definition of the sink \"{}\"",
+            sink.name
+        ))
+        .into()),
+    }
+}
+
+/// [`check_same_relations`] for the query of `sink`.
+pub(super) fn check_same_relations_of_sink(
+    session: &SessionImpl,
+    sink: &SinkCatalog,
+    altered: &[&ViewCatalog],
+    reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+) -> Result<std::result::Result<(), String>> {
+    let query = match sink_statement(sink)?.sink_from {
+        CreateSink::From(name) => Box::new(gen_query_from_table_name(name)),
+        CreateSink::AsQuery(query) => query,
+    };
+    Ok(check_same_relations(
+        session,
+        "sink",
+        &sink.name,
+        sink.id.as_object_id(),
+        &query,
+        altered,
+        reads,
+    ))
+}
+
 /// Plans the sink `sink`, named `name`, with the view definitions of the session, and computes
 /// its impact plan against its fragments in place. Also returns its query.
 pub(super) async fn gen_alter_in_place_sink_plan(
@@ -94,15 +138,7 @@ pub(super) async fn gen_alter_in_place_sink_plan(
     name: ObjectName,
 ) -> Result<(AlterInPlacePlan, Box<Query>)> {
     let session = handler_args.session;
-    let statements = Parser::parse_sql(&sink.definition)
-        .map_err(|e| ErrorCode::InternalError(format!("definition of the sink: {e}")))?;
-    let Ok([Statement::CreateSink { mut stmt }]) = <[Statement; 1]>::try_from(statements) else {
-        return Err(ErrorCode::InternalError(format!(
-            "unexpected definition of the sink \"{}\"",
-            sink.name
-        ))
-        .into());
-    };
+    let mut stmt = sink_statement(sink)?;
     let refusal = snapshot_refusal(&stmt.with_properties.0);
     // The sink may have been renamed or moved since.
     stmt.sink_name = name;

@@ -66,8 +66,9 @@ select count(*) from vs_target1;
 
 # The sinks keep their identifiers.
 
-statement ok
-create table vs_ids as select id, name from rw_sinks where name like 'vs_s%';
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select id, name from rw_sinks where name like 'vs_s%' order by name" > /tmp/rw_vs_ids.txt
 
 ######## EXPLAIN ALTER VIEW says what happens to each sink.
 
@@ -78,6 +79,7 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter view
 4
 2
 4
+
 
 query TT
 show create view vs_v;
@@ -241,10 +243,9 @@ drop materialized view vs_fresh1;
 statement ok
 drop view vs_fresh_v;
 
-query I
-select count(*) from vs_ids i join rw_sinks s on i.id = s.id and i.name = s.name;
-----
-4
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select id, name from rw_sinks where name like 'vs_s%' order by name" | diff /tmp/rw_vs_ids.txt -
 
 ######## Back to the first definition: successive alterations of the same sinks.
 
@@ -1206,9 +1207,6 @@ drop table vs_target2;
 
 statement ok
 drop table vs_target1;
-
-statement ok
-drop table vs_ids;
 
 statement ok
 drop view vs_v;

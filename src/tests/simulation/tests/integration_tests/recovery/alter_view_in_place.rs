@@ -29,6 +29,9 @@
 //! switched with them, `v2` directly and `v1` through a materialized view that is not switched.
 //! All of them roll back or forward together.
 //!
+//! A fourth shape adds a column to `v` with the alteration, and a simple view `vs` that reads `v`
+//! with a `SELECT *`: its stored columns must follow the outcome.
+//!
 //! A last test puts sinks directly on a simple view: one without state, whose diff is computed by
 //! a scan of the upstream table, one with an aggregation, and a materialized view switched with
 //! them. The tables that the sinks fill must equal fresh views.
@@ -46,14 +49,26 @@ use super::alter_in_place::{
 struct Def {
     mul: i32,
     min_a: i32,
+    /// One more column, which only `vs` reads.
+    extra: bool,
 }
 
 impl Def {
     fn query(self) -> String {
         format!(
-            "SELECT t.k, t.a * {} AS b2, u.b FROM t JOIN u ON t.k = u.k WHERE t.a > {}",
-            self.mul, self.min_a
+            "SELECT t.k, t.a * {} AS b2, u.b{} FROM t JOIN u ON t.k = u.k WHERE t.a > {}",
+            self.mul,
+            if self.extra { ", t.a + u.b AS ab" } else { "" },
+            self.min_a
         )
+    }
+
+    fn columns(self) -> Vec<&'static str> {
+        let mut columns = vec!["k", "b2", "b"];
+        if self.extra {
+            columns.push("ab");
+        }
+        columns
     }
 }
 
@@ -66,6 +81,8 @@ enum Shape {
     Indexes,
     /// More of them read `v` and other materialized views that read `v`.
     Chain,
+    /// The alteration adds a column to `v`, which a simple view reads with a `SELECT *`.
+    Columns,
 }
 
 /// A materialized view: name, query and columns. In the query, `{v}` is the simple view and
@@ -269,6 +286,23 @@ async fn check_contents(
     Ok(())
 }
 
+/// The view `vs` (`SELECT * FROM v`) has the columns of `def`, and can be read.
+async fn check_star_view(session: &mut Session, def: Def) -> Result<()> {
+    let columns = session
+        .run(
+            "SELECT string_agg(column_name, ', ' ORDER BY ordinal_position) \
+             FROM information_schema.columns WHERE table_name = 'vs'",
+        )
+        .await?;
+    if columns != def.columns().join(", ") {
+        bail!("the columns of vs are ({columns}) with {def:?}");
+    }
+    if diff_rows(session, "vs", "v", &def.columns()).await? != 0 {
+        bail!("vs differs from v with {def:?}");
+    }
+    Ok(())
+}
+
 /// An `ALTER VIEW` of two materialized views interrupted at `phase`, then a further one.
 async fn view_switch(phase: Phase, crash: Crash) -> Result<()> {
     view_switch_shape(phase, crash, Shape::Independent).await
@@ -284,15 +318,33 @@ async fn view_switch_chain(phase: Phase, crash: Crash) -> Result<()> {
     view_switch_shape(phase, crash, Shape::Chain).await
 }
 
+/// The same, with one more column of `v`, that the view `vs` reads with a `SELECT *`.
+async fn view_switch_columns(phase: Phase, crash: Crash) -> Result<()> {
+    view_switch_shape(phase, crash, Shape::Columns).await
+}
+
 async fn view_switch_shape(phase: Phase, crash: Crash, shape: Shape) -> Result<()> {
     let mut cluster = Cluster::start(cluster_config()).await?;
     let mut session = cluster.start_session();
     let mut writer = Writer { next: 1 };
-    let base = Def { mul: 2, min_a: 100 };
+    let star = shape == Shape::Columns;
+    let base = Def {
+        mul: 2,
+        min_a: 100,
+        extra: false,
+    };
     setup(&mut session, base, &mut writer, shape).await?;
+    if star {
+        session.run("CREATE VIEW vs AS SELECT * FROM v").await?;
+        check_star_view(&mut session, base).await?;
+    }
     let before = ids(&mut session, shape).await?;
 
-    let to = Def { mul: 2, min_a: 300 };
+    let to = Def {
+        mul: 2,
+        min_a: 300,
+        extra: star,
+    };
     let answer = interrupt(
         &mut cluster,
         format!("ALTER VIEW v AS {}", to.query()),
@@ -318,11 +370,15 @@ async fn view_switch_shape(phase: Phase, crash: Crash, shape: Shape) -> Result<(
         bail!("{phase:?} with a crash of {crash:?}: a reader or an index changed identifier");
     }
     check_contents(&mut session, def, &mut writer, shape).await?;
+    if star {
+        check_star_view(&mut session, def).await?;
+    }
 
     // A further alteration of the view still works, on the definition in force.
     let next = Def {
         mul: 3,
         min_a: def.min_a,
+        extra: star && !def.extra,
     };
     session
         .run(format!("ALTER VIEW v AS {}", next.query()))
@@ -333,6 +389,9 @@ async fn view_switch_shape(phase: Phase, crash: Crash, shape: Shape) -> Result<(
     check_no_leftovers(&mut session).await?;
     if ids(&mut session, shape).await? != before {
         bail!("further alteration: a reader or an index changed identifier");
+    }
+    if star {
+        check_star_view(&mut session, next).await?;
     }
     check_contents(&mut session, next, &mut writer, shape).await
 }
@@ -552,4 +611,6 @@ crash_tests! {
     test_alter_view_in_place_sinks_compute_crash_before_catalog_commit: view_switch_sinks(BeforeCatalogCommit, Compute);
     test_alter_view_in_place_sinks_meta_crash_after_catalog_commit: view_switch_sinks(AfterCatalogCommit, Meta);
     test_alter_view_in_place_sinks_compute_crash_after_catalog_commit: view_switch_sinks(AfterCatalogCommit, Compute);
+    test_alter_view_in_place_columns_meta_crash_between_barriers: view_switch_columns(BetweenBarriers, Meta);
+    test_alter_view_in_place_columns_meta_crash_before_catalog_commit: view_switch_columns(BeforeCatalogCommit, Meta);
 }

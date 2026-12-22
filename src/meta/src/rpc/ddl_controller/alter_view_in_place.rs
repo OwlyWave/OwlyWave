@@ -51,12 +51,15 @@ use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_meta_model::{DatabaseId, JobStatus, ObjectId, ViewId};
 use risingwave_pb::catalog::{PbTable, PbView};
 use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
-use risingwave_pb::stream_plan::StreamFragmentGraph as StreamFragmentGraphProto;
+use risingwave_pb::stream_plan::{
+    PbAlterInPlaceViewColumns, StreamFragmentGraph as StreamFragmentGraphProto,
+};
 use thiserror_ext::AsReport;
 
 use super::DdlController;
 use super::alter_in_place::{ComputedSwitch, TestFailure, refused};
 use crate::controller::alter_in_place::test_pause_at;
+use crate::controller::alter_view_columns::same_view_columns;
 use crate::controller::alter_view_in_place::{
     AlterInPlaceUnchangedJob, AlterInPlaceViewDependent, alter_in_place_view_updates,
 };
@@ -71,6 +74,9 @@ pub struct AlterInPlaceSet {
     /// Every materialized view that reads one of `views`, and every materialized view whose own
     /// definition changes.
     pub jobs: Vec<AlterViewInPlaceJob>,
+    /// The simple views that read one of `views` whose columns change and are not in `views`, with
+    /// their new columns.
+    pub dependent_views: Vec<PbAlterInPlaceViewColumns>,
     /// Checks everything before any shadow is built, and changes nothing.
     pub dry_run: bool,
     /// See `TestFailure`.
@@ -122,6 +128,7 @@ impl DdlController {
         let AlterInPlaceSet {
             views,
             jobs,
+            dependent_views,
             dry_run,
             test_failure,
         } = set;
@@ -145,7 +152,9 @@ impl DdlController {
         for v in &views {
             view_guards.push(catalog.alter_in_place_register_view(v.view.id).await?);
         }
-        let database_id = self.check_alter_in_place_set(&views, &jobs).await?;
+        let database_id = self
+            .check_alter_in_place_set(&views, &jobs, &dependent_views)
+            .await?;
         // The new queries of the views and the new plan of every materialized view were planned
         // against the catalog of the frontend: refused if what they bound changed since, such as
         // another view that a materialized view reads, altered by another session. The shadows
@@ -293,6 +302,7 @@ impl DdlController {
                 .map(|v| (v.view, v.dependencies))
                 .collect(),
             unchanged,
+            dependent_views,
         );
         let mut planned = vec![];
         for ((c, shadow_job_id, dependencies), elsewhere) in
@@ -335,6 +345,7 @@ impl DdlController {
         &self,
         views: &[AlterInPlaceSetView],
         jobs: &[AlterViewInPlaceJob],
+        dependent_views: &[PbAlterInPlaceViewColumns],
     ) -> MetaResult<DatabaseId> {
         let catalog = &self.metadata_manager.catalog_controller;
         // The shadow jobs of the set read the views too.
@@ -358,6 +369,10 @@ impl DdlController {
             _ => Ok(()),
         };
         let mut found = HashSet::new();
+        // The simple views that read a view whose columns change and are not altered themselves:
+        // they were bound again by the frontend. (Binding a view records every view it goes
+        // through: the dependents are all the readers.)
+        let mut views_to_bind = HashSet::new();
         for AlterInPlaceSetView { view, .. } in views {
             // The view in place: only its query and columns change.
             let view_in_place = catalog.alter_in_place_get_view(view.id).await?;
@@ -371,16 +386,20 @@ impl DdlController {
                 )));
             }
             check_database(view.database_id, format!("the view \"{}\"", view.name))?;
-            let mut has_dependents = false;
+            let columns_change = !same_view_columns(&view_in_place.columns, &view.columns);
             for dependent in catalog.alter_in_place_view_dependents(view.id).await? {
                 match dependent {
-                    AlterInPlaceViewDependent::View(_) => has_dependents = true,
+                    AlterInPlaceViewDependent::View(oid) => {
+                        let reader = oid.as_view_id();
+                        if columns_change && !altered_views.contains(&reader) {
+                            views_to_bind.insert(reader);
+                        }
+                    }
                     AlterInPlaceViewDependent::MaterializedView(job_id, _)
                         if shadow_jobs.contains(&job_id) => {}
                     AlterInPlaceViewDependent::MaterializedView(job_id, status)
                     | AlterInPlaceViewDependent::Sink(job_id, status) => {
                         let is_sink = matches!(dependent, AlterInPlaceViewDependent::Sink(..));
-                        has_dependents = true;
                         if requested.get(&job_id).is_none_or(|j| j.is_sink != is_sink) {
                             return Err(refused(format!(
                                 "the {} {job_id} reads the view and is not part of the \
@@ -404,19 +423,22 @@ impl DdlController {
                     }
                 }
             }
-            // The columns of the view are those fixed when its readers were created.
-            let same_columns = view_in_place.columns.len() == view.columns.len()
-                && view_in_place
-                    .columns
-                    .iter()
-                    .zip_eq_fast(&view.columns)
-                    .all(|(old, new)| old.name == new.name && old.data_type == new.data_type);
-            if has_dependents && !same_columns {
-                return Err(refused(
-                    "the new query changes the columns of a view that other objects read",
-                ));
-            }
         }
+        if let Some(change) = dependent_views.iter().find(|change| {
+            !change
+                .view
+                .as_ref()
+                .is_some_and(|view| views_to_bind.contains(&view.id))
+        }) {
+            return Err(refused(format!(
+                "the columns of the view {:?} cannot change: it reads no altered view whose \
+                 columns change",
+                change.view.as_ref().map(|view| &view.name)
+            )));
+        }
+        catalog
+            .check_dependent_view_columns(&views_to_bind, dependent_views)
+            .await?;
         for (job_id, job) in &requested {
             check_database(
                 catalog.get_object_database_id(*job_id).await?,

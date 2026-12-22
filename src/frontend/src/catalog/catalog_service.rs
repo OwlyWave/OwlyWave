@@ -38,7 +38,7 @@ use risingwave_pb::ddl_service::{
     create_connection_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::PbTableParallelism;
-use risingwave_pb::stream_plan::StreamFragmentGraph;
+use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, StreamFragmentGraph};
 use risingwave_rpc_client::MetaClient;
 use tokio::sync::watch::Receiver;
 
@@ -159,14 +159,15 @@ pub trait CatalogWriter: Send + Sync {
     /// pair of `replacements` is (object in place, shadow, what the planning of a shadow
     /// materialized view bound), the view first. `rewired_jobs` read the view and are rewired
     /// onto the new view instead of being replaced; `converted_jobs`, among them, are converted
-    /// in place to widened column types. Refused with nothing changed when the catalog is not
-    /// as planned.
+    /// in place to widened column types. `views` are the simple views whose columns change with
+    /// the replacement. Refused with nothing changed when the catalog is not as planned.
     async fn replace_materialized_view_in_place(
         &self,
         table: PbTable,
         replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         rewired_jobs: Vec<JobId>,
         converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: String,
     ) -> Result<()>;
 
@@ -531,6 +532,7 @@ impl CatalogWriter for CatalogWriterImpl {
                         bound_catalog,
                         rewired_jobs: vec![],
                         converted_jobs: vec![],
+                        views: vec![],
                     }),
                 }),
             )
@@ -545,6 +547,7 @@ impl CatalogWriter for CatalogWriterImpl {
         replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         rewired_jobs: Vec<JobId>,
         converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: String,
     ) -> Result<()> {
         let version = self
@@ -567,6 +570,7 @@ impl CatalogWriter for CatalogWriterImpl {
                             .collect(),
                         rewired_jobs,
                         converted_jobs,
+                        views,
                         ..Default::default()
                     }),
                 }),

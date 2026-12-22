@@ -77,10 +77,12 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c
 ----
 same
 
+
 system ok retry 60 backoff 1s
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
 ----
 same
+
 
 statement ok
 drop materialized view pvs_fresh2;
@@ -114,10 +116,12 @@ PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) from audit where t
 ----
 0
 
+
 system ok
 PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) from audit a where target = 't2' and v is distinct from (select s from t2 where k = a.key)"
 ----
 0
+
 
 statement ok
 create view pvs_fresh_v as select id, k, a, a * 2 as c from pvs_t where a > 100;
@@ -133,10 +137,12 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c
 ----
 same
 
+
 system ok retry 60 backoff 1s
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
 ----
 same
+
 
 statement ok
 insert into pvs_t select x, x % 30, x - 600 from generate_series(901, 930) t(x);
@@ -152,10 +158,12 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c
 ----
 same
 
+
 system ok retry 60 backoff 1s
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
 ----
 same
+
 
 statement ok
 drop materialized view pvs_fresh2;
@@ -190,10 +198,12 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c
 ----
 same
 
+
 system ok retry 60 backoff 1s
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
 ----
 same
+
 
 # Rows that are the same under both definitions are not sent again, and no row or group is sent
 # twice: no intermediate state.
@@ -203,20 +213,24 @@ PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) from audit a join 
 ----
 0
 
+
 system ok
 PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) from (select target, key from audit group by target, key having count(*) > 1) d"
 ----
 0
+
 
 system ok
 PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) > 0 from audit where target = 't1'"
 ----
 t
 
+
 system ok
 PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) > 0 from audit where target = 't2'"
 ----
 t
+
 
 statement ok
 insert into pvs_t select x, x % 30, x - 600 from generate_series(904, 933) t(x);
@@ -232,10 +246,12 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c
 ----
 same
 
+
 system ok retry 60 backoff 1s
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
 ----
 same
+
 
 statement ok
 drop materialized view pvs_fresh2;
@@ -271,10 +287,12 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c
 ----
 same
 
+
 system ok retry 60 backoff 1s
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
 ----
 same
+
 
 statement ok
 insert into pvs_t select x, x % 30, x - 600 from generate_series(906, 935) t(x);
@@ -290,10 +308,12 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c
 ----
 same
 
+
 system ok retry 60 backoff 1s
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
 ----
 same
+
 
 statement ok
 drop materialized view pvs_fresh2;
