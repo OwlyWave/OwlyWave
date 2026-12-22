@@ -640,22 +640,43 @@ message AlterInPlaceJob {
   optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
-// Fork (alter a view in place): `ALTER VIEW ... AS` or `CREATE OR REPLACE VIEW` of a simple view
-// with `alter_in_place`. Every materialized view that reads the view is switched to its new plan
-// in one atomic switch-over (one pair of barriers), and the view gets its new definition in the
-// same catalog commit.
-message AlterViewInPlaceRequest {
+// Fork (alter a view in place): one more simple view of an `AlterViewInPlaceRequest`.
+message AlterInPlaceView {
   // The new catalog of the simple view: same id, new query and columns.
+  catalog.View view = 1;
+  // The objects that its new query depends on.
+  repeated uint32 dependencies = 2;
+  // What the planning of its new query bound (see `BoundCatalogSnapshot`).
+  optional BoundCatalogSnapshot bound_catalog = 3;
+}
+
+// Fork (alter a view in place): alters a set of simple views and materialized views at once, with
+// `alter_in_place`: `ALTER VIEW ... AS` or `CREATE OR REPLACE VIEW` of one simple view, and the
+// set of alterations of a DDL transaction. Every materialized view whose plan changes, whether
+// its own definition changes or that of a simple view it reads, is switched to its new plan in one
+// atomic switch-over (one pair of barriers, one catalog commit), and the simple views get their
+// new definitions in the same catalog commit. A switched materialized view may read others.
+message AlterViewInPlaceRequest {
+  // The new catalog of the simple view: same id, new query and columns. Unset when no simple view
+  // is altered.
   catalog.View view = 1;
   // The objects that the new query of the view depends on.
   repeated uint32 view_dependencies = 2;
-  // Every materialized view that depends on the view.
+  // Every materialized view that depends on an altered simple view, and every materialized view
+  // whose own definition changes.
   repeated AlterInPlaceJob jobs = 3;
   // For tests: simulate a crash at a point of the switch-over (`alter_in_place_test_failure`).
   string test_failure = 4;
   // What the planning of the new query of the view bound (see `BoundCatalogSnapshot`). Checked
   // before the switch-over. Absent from older frontends: not checked.
   optional BoundCatalogSnapshot bound_catalog = 1001;
+  // The other altered simple views.
+  repeated AlterInPlaceView more_views = 1003;
+  // Dry run, before any shadow is built: plans every switch-over against its shadow as it would
+  // be deployed, checks everything the switch-over checks, and changes nothing. A job whose plan
+  // changes has no `shadow_job_id` yet, a job whose plan does not change neither: which one it is
+  // follows from its plan.
+  bool dry_run = 1004;
 }
 
 message AlterViewInPlaceResponse {

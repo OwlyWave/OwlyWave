@@ -19,9 +19,9 @@
 //! views that read it: it travels in the intent of one of their switch-overs
 //! ([`PbAlterInPlaceViewUpdate`]), so that a recovery that rolls the switch-over forward commits
 //! it too. When no materialized view changes its plan, it is committed alone
-//! ([`CatalogController::alter_in_place_update_view`]).
+//! ([`CatalogController::alter_in_place_update_views`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use risingwave_common::id::JobId;
@@ -108,55 +108,52 @@ pub(super) struct ViewUpdateNotification {
 }
 
 /// Applies the catalog changes of an `ALTER VIEW` in `txn`: the new query, columns and
-/// dependencies of the simple view, and the new dependencies of the materialized views whose
-/// plan does not change. `excluded` (shadow jobs about to be dropped) is never recorded as a
+/// dependencies of the simple view, if any, and the new definition and dependencies of the
+/// materialized views whose plan does not change. `excluded` (shadow jobs about to be dropped) is never recorded as a
 /// dependency.
 pub(super) async fn apply_view_update_in_txn(
     txn: &DatabaseTransaction,
     update: &PbAlterInPlaceViewUpdate,
     excluded: &HashSet<ObjectId>,
 ) -> MetaResult<ViewUpdateNotification> {
-    let new_view = update.view.as_ref().ok_or_else(|| {
-        MetaError::from(anyhow::anyhow!(
-            "the view update of an ALTER VIEW has no view"
-        ))
-    })?;
-    let view_id: ViewId = new_view.id;
-    let view_oid = view_id.as_object_id();
-    let res = View::update(view::ActiveModel {
-        view_id: Set(view_id),
-        definition: Set(new_view.sql.clone()),
-        columns: Set(new_view.columns.clone().into()),
-        ..Default::default()
-    })
-    .exec(txn)
-    .await;
-    if let Err(e) = res {
-        return Err(MetaError::from(anyhow::anyhow!(
-            "cannot update the view {view_id}: {e}"
-        )));
-    }
-    replace_dependencies_in_txn(
-        txn,
-        view_oid,
-        update.view_dependencies.iter().copied().map(ObjectId::from),
-        excluded,
-    )
-    .await?;
     let mut notification = ViewUpdateNotification::default();
-    notification
-        .dependencies
-        .extend(list_object_dependencies_by_object_id(txn, view_oid).await?);
-    let (view, obj) = View::find_by_id(view_id)
-        .find_also_related(Object)
-        .one(txn)
-        .await?
-        .ok_or_else(|| MetaError::catalog_id_not_found("view", view_id))?;
-    notification.objects.push(PbObject {
-        object_info: Some(PbObjectInfo::View(
-            ObjectModel(view, obj.unwrap(), None).into(),
-        )),
-    });
+    if let Some(new_view) = &update.view {
+        let view_id: ViewId = new_view.id;
+        let view_oid = view_id.as_object_id();
+        let res = View::update(view::ActiveModel {
+            view_id: Set(view_id),
+            definition: Set(new_view.sql.clone()),
+            columns: Set(new_view.columns.clone().into()),
+            ..Default::default()
+        })
+        .exec(txn)
+        .await;
+        if let Err(e) = res {
+            return Err(MetaError::from(anyhow::anyhow!(
+                "cannot update the view {view_id}: {e}"
+            )));
+        }
+        replace_dependencies_in_txn(
+            txn,
+            view_oid,
+            update.view_dependencies.iter().copied().map(ObjectId::from),
+            excluded,
+        )
+        .await?;
+        notification
+            .dependencies
+            .extend(list_object_dependencies_by_object_id(txn, view_oid).await?);
+        let (view, obj) = View::find_by_id(view_id)
+            .find_also_related(Object)
+            .one(txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("view", view_id))?;
+        notification.objects.push(PbObject {
+            object_info: Some(PbObjectInfo::View(
+                ObjectModel(view, obj.unwrap(), None).into(),
+            )),
+        });
+    }
 
     for unchanged in &update.unchanged_jobs {
         let job_id = JobId::from(unchanged.job_id);
@@ -171,6 +168,15 @@ pub(super) async fn apply_view_update_in_txn(
         notification
             .dependencies
             .extend(list_object_dependencies_by_object_id(txn, job_oid).await?);
+        if let Some(definition) = &unchanged.definition {
+            Table::update(table::ActiveModel {
+                table_id: Set(job_id.as_mv_table_id()),
+                definition: Set(definition.clone()),
+                ..Default::default()
+            })
+            .exec(txn)
+            .await?;
+        }
         let (table, obj) = Table::find_by_id(job_id.as_mv_table_id())
             .find_also_related(Object)
             .one(txn)
@@ -188,30 +194,49 @@ pub(super) async fn apply_view_update_in_txn(
     Ok(notification)
 }
 
-/// The view update of an `ALTER VIEW`, as carried by a switch-over intent.
-pub fn alter_in_place_view_update(
-    view: PbView,
-    view_dependencies: &HashSet<ObjectId>,
-    unchanged_jobs: Vec<(JobId, HashSet<ObjectId>)>,
-) -> PbAlterInPlaceViewUpdate {
+/// A materialized view of an in-place alteration whose plan does not change.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceUnchangedJob {
+    pub job_id: JobId,
+    pub definition: String,
+    pub dependencies: HashSet<ObjectId>,
+}
+
+/// The catalog changes, besides those of the switch-overs, of an alteration of `views` (with the
+/// objects their new query reads), as carried by a switch-over intent.
+pub fn alter_in_place_view_updates(
+    views: Vec<(PbView, HashSet<ObjectId>)>,
+    unchanged_jobs: Vec<AlterInPlaceUnchangedJob>,
+) -> Vec<PbAlterInPlaceViewUpdate> {
     let sorted = |ids: &HashSet<ObjectId>| {
         let mut ids: Vec<u32> = ids.iter().map(|id| id.as_raw_id()).collect();
         ids.sort_unstable();
         ids
     };
-    PbAlterInPlaceViewUpdate {
-        view: Some(view),
-        view_dependencies: sorted(view_dependencies),
-        unchanged_jobs: unchanged_jobs
+    let mut updates: Vec<_> = views
+        .into_iter()
+        .map(|(view, dependencies)| PbAlterInPlaceViewUpdate {
+            view: Some(view),
+            view_dependencies: sorted(&dependencies),
+            unchanged_jobs: vec![],
+        })
+        .collect();
+    if !unchanged_jobs.is_empty() {
+        if updates.is_empty() {
+            updates.push(PbAlterInPlaceViewUpdate::default());
+        }
+        updates[0].unchanged_jobs = unchanged_jobs
             .into_iter()
-            .map(|(job_id, dependencies)| {
+            .map(|job| {
                 risingwave_pb::stream_plan::alter_in_place_view_update::PbDependencyUpdate {
-                    job_id: job_id.as_raw_id(),
-                    dependencies: sorted(&dependencies),
+                    job_id: job.job_id.as_raw_id(),
+                    dependencies: sorted(&job.dependencies),
+                    definition: Some(job.definition),
                 }
             })
-            .collect(),
+            .collect();
     }
+    updates
 }
 
 impl CatalogController {
@@ -320,31 +345,49 @@ impl CatalogController {
         Ok(result)
     }
 
-    /// Commits the catalog changes of an `ALTER VIEW` that switches no materialized view (none
-    /// reads the view, or none changes its plan), and notifies the frontends.
-    pub async fn alter_in_place_update_view(
+    /// The objects that each object reads directly.
+    pub async fn alter_in_place_object_dependencies(
         &self,
-        update: &PbAlterInPlaceViewUpdate,
+    ) -> MetaResult<HashMap<ObjectId, Vec<ObjectId>>> {
+        let inner = self.inner.read().await;
+        let edges: Vec<(ObjectId, ObjectId)> = ObjectDependency::find()
+            .select_only()
+            .columns([
+                object_dependency::Column::UsedBy,
+                object_dependency::Column::Oid,
+            ])
+            .into_tuple()
+            .all(&inner.db)
+            .await?;
+        let mut reads: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+        for (used_by, oid) in edges {
+            reads.entry(used_by).or_default().push(oid);
+        }
+        Ok(reads)
+    }
+
+    /// Commits, in one transaction, the catalog changes of an alteration that switches no
+    /// materialized view (none reads the altered views, or none changes its plan), and notifies
+    /// the frontends.
+    pub async fn alter_in_place_update_views(
+        &self,
+        updates: &[PbAlterInPlaceViewUpdate],
     ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        let notification = apply_view_update_in_txn(&txn, update, &HashSet::new()).await?;
+        let mut group = PbObjectGroup::default();
+        for update in updates {
+            let notification = apply_view_update_in_txn(&txn, update, &HashSet::new()).await?;
+            group.objects.extend(notification.objects);
+            group.dependencies.extend(notification.dependencies);
+        }
         txn.commit().await?;
         drop(inner);
-        Ok(self.notify_view_update(notification).await)
-    }
-
-    pub(super) async fn notify_view_update(
-        &self,
-        notification: ViewUpdateNotification,
-    ) -> NotificationVersion {
-        self.notify_frontend(
-            NotificationOperation::Update,
-            NotificationInfo::ObjectGroup(PbObjectGroup {
-                objects: notification.objects,
-                dependencies: notification.dependencies,
-            }),
-        )
-        .await
+        Ok(self
+            .notify_frontend(
+                NotificationOperation::Update,
+                NotificationInfo::ObjectGroup(group),
+            )
+            .await)
     }
 }

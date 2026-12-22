@@ -853,25 +853,12 @@ impl MetaClient {
         Ok(resp.snapshot_id)
     }
 
-    /// Fork: in-place `ALTER VIEW` of a simple view (`alter_in_place`).
+    /// Fork: in-place alteration of a set of simple views and materialized views
+    /// (`alter_in_place`).
     pub async fn alter_view_in_place(
         &self,
-        view: PbView,
-        view_dependencies: HashSet<ObjectId>,
-        jobs: Vec<PbAlterInPlaceJob>,
-        test_failure: String,
-        bound_catalog: Option<PbBoundCatalogSnapshot>,
+        request: AlterViewInPlaceRequest,
     ) -> Result<WaitVersion> {
-        let request = AlterViewInPlaceRequest {
-            view: Some(view),
-            view_dependencies: view_dependencies
-                .into_iter()
-                .map(|id| id.as_raw_id())
-                .collect(),
-            jobs,
-            test_failure,
-            bound_catalog,
-        };
         let resp = self.inner.alter_view_in_place(request).await?;
         Ok(resp
             .version

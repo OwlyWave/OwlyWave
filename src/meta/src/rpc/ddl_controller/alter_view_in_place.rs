@@ -12,97 +12,316 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fork: `ALTER VIEW ... AS` / `CREATE OR REPLACE VIEW` of a simple view with `alter_in_place`
-//! (lot 5 of `docs/fork/alter-view-in-place.md`).
+//! Fork: in-place alteration of a set of simple views and materialized views with
+//! `alter_in_place` (lot 5 and section 11 of `docs/fork/alter-view-in-place.md`): `ALTER VIEW ...
+//! AS` / `CREATE OR REPLACE VIEW` of one simple view, and the set of a DDL transaction.
 //!
 //! A simple view is inlined into the materialized views that read it. The frontend replans each
-//! of them with the new query of the view and builds one shadow job per materialized view whose
-//! plan changes. The meta service then switches all of them in **one** atomic switch-over: one
-//! install barrier and one finish barrier carry the plans of every materialized view, and the
-//! new definition of the simple view travels in the intent of one of the switch-overs, so it is
-//! committed with them, by the statement or by a recovery.
+//! of them with the new queries of the views and builds one shadow job per materialized view
+//! whose plan changes. The meta service then switches all of them in **one** atomic switch-over:
+//! one install barrier and one finish barrier carry the plans of every materialized view, and
+//! the new definitions of the simple views travel in the intent of one of the switch-overs, so
+//! they are committed with them, in one catalog transaction, by the statement or by a recovery.
 //!
-//! The crash safety of a single switch-over carries over unchanged: every intent is resolved on
-//! its own from the committed epochs of its view and staging tables, and since all the plans are
-//! switched by the same barriers in one database, the epochs committed in Hummock roll all of
-//! them forward or all of them back.
+//! A switched materialized view may read another one (a chain, section 11.3). Its shadow was
+//! built on the content that the upstream one had until the install barrier; during the switch
+//! epoch, its reconcile fragments first emit the diff of its own new definition on that content,
+//! then read their live input, where the diff of the upstream one arrives once, through the
+//! adopted fragments.
 //!
-//! A streaming job that starts reading the view after the check of its readers is refused until
-//! the catalog commit (`CatalogController::alter_in_place_register_view`).
+//! The crash safety of a single switch-over carries over: since all the plans are switched by the
+//! same barriers in one database, the epochs committed in Hummock roll all of them forward or
+//! all of them back, and a recovery resolves them together.
 //!
-//! Refused, with nothing changed: a dependent that is not a materialized view (sink...), a
-//! materialized view still being created, materialized views in different databases, and a chain
-//! (a switched materialized view downstream of another one): the shadow of the downstream one
-//! would read the old version of the upstream one.
+//! A streaming job that starts reading an altered simple view after the check of its readers is
+//! refused until the catalog commit (`CatalogController::alter_in_place_register_view`).
+//!
+//! Refused, with nothing changed: a dependent of a simple view that is not a materialized view
+//! (sink...), a materialized view still being created, materialized views in different databases,
+//! a set whose new definitions read each other in a cycle or reverse a dependency in place, and
+//! a materialized view whose output is recomputed (it would be replaced by a new one).
 
 use std::collections::{HashMap, HashSet};
 
 use risingwave_common::id::JobId;
-use risingwave_common::util::alter_plan_diff::{AlterPlanDiff, PlanGraph};
+use risingwave_common::util::alter_plan_diff::{
+    AlterPlanDiff, PlanGraph, ShadowPlan, downstream_refusal,
+};
 use risingwave_common::util::iter_util::ZipEqFast;
-use risingwave_meta_model::{JobStatus, ObjectId};
+use risingwave_meta_model::{DatabaseId, JobStatus, ObjectId, ViewId};
 use risingwave_pb::catalog::{PbTable, PbView};
 use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::stream_plan::StreamFragmentGraph as StreamFragmentGraphProto;
 use thiserror_ext::AsReport;
 
 use super::DdlController;
-use super::alter_in_place::{PlannedSwitch, TestFailure, refused};
-use crate::barrier::{AlterInPlaceSwitchStep, Command};
-use crate::controller::alter_in_place::{commit_alter_in_place_switch, test_pause_at};
+use super::alter_in_place::{ComputedSwitch, TestFailure, refused};
+use crate::controller::alter_in_place::test_pause_at;
 use crate::controller::alter_view_in_place::{
-    AlterInPlaceViewDependent, alter_in_place_view_update,
+    AlterInPlaceUnchangedJob, AlterInPlaceViewDependent, alter_in_place_view_updates,
 };
-use crate::manager::NotificationVersion;
+use crate::manager::{IGNORED_NOTIFICATION_VERSION, NotificationVersion};
 use crate::model::FragmentId;
 use crate::{MetaError, MetaResult};
 
-/// One materialized view of an in-place `ALTER VIEW`.
+/// A set of simple views and materialized views altered in place by one operation.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceSet {
+    pub views: Vec<AlterInPlaceSetView>,
+    /// Every materialized view that reads one of `views`, and every materialized view whose own
+    /// definition changes.
+    pub jobs: Vec<AlterViewInPlaceJob>,
+    /// Checks everything before any shadow is built, and changes nothing.
+    pub dry_run: bool,
+    /// See `TestFailure`.
+    pub test_failure: String,
+}
+
+/// One simple view of an [`AlterInPlaceSet`].
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceSetView {
+    /// Its new catalog: same id, new query and columns.
+    pub view: PbView,
+    /// The objects its new query reads.
+    pub dependencies: HashSet<ObjectId>,
+    /// What the planning of its new query bound.
+    pub bound_catalog: Option<PbBoundCatalogSnapshot>,
+}
+
+/// One materialized view of an [`AlterInPlaceSet`].
 #[derive(Debug, Clone)]
 pub struct AlterViewInPlaceJob {
-    /// Its new catalog, planned with the new query of the view.
+    /// Its new catalog, planned with the new queries of the views.
     pub table: PbTable,
     pub fragment_graph: StreamFragmentGraphProto,
-    /// `None` when its plan does not change.
+    /// `None` when its plan does not change, or in a dry run.
     pub shadow_job_id: Option<JobId>,
     pub dependencies: HashSet<ObjectId>,
-    /// What the planning of its new plan bound, the altered view recorded with its definition
+    /// What the planning of its new plan bound, the altered views recorded with their definitions
     /// in place (see `PbBoundCatalogSnapshot`).
     pub bound_catalog: Option<PbBoundCatalogSnapshot>,
 }
 
 impl DdlController {
-    /// Gives the simple view `view` its new query and columns, and switches every materialized
-    /// view that reads it (`jobs`) to its new plan in one atomic switch-over. Refused, with
-    /// nothing changed, when that cannot be done safely; the frontend then drops the shadows.
-    pub(crate) async fn alter_view_in_place(
+    /// Gives the simple views of `set` their new query and columns, and switches every
+    /// materialized view of `set` whose plan changes to its new plan, in one atomic switch-over.
+    /// Refused, with nothing changed, when that cannot be done safely; the frontend then drops
+    /// the shadows.
+    pub(crate) async fn alter_set_in_place(
         &self,
-        view: PbView,
-        view_dependencies: HashSet<ObjectId>,
-        jobs: Vec<AlterViewInPlaceJob>,
-        test_failure: String,
-        bound_catalog: Option<PbBoundCatalogSnapshot>,
+        set: AlterInPlaceSet,
     ) -> MetaResult<NotificationVersion> {
+        let AlterInPlaceSet {
+            views,
+            jobs,
+            dry_run,
+            test_failure,
+        } = set;
         let test_failure = TestFailure::parse(&test_failure)?;
         let catalog = &self.metadata_manager.catalog_controller;
-        test_pause_at("alter_in_place_before_switch").await;
+        if !dry_run {
+            test_pause_at("alter_in_place_before_switch").await;
+        }
         // No reschedule may change the actors between the planning and the barriers.
-        let _reschedule_guard = self.stream_manager.reschedule_lock_write_guard().await;
+        let (_read_guard, _write_guard) = if dry_run {
+            let guard = self.stream_manager.reschedule_lock_read_guard().await;
+            (Some(guard), None)
+        } else {
+            let guard = self.stream_manager.reschedule_lock_write_guard().await;
+            (None, Some(guard))
+        };
 
-        // The view in place: only its query and columns change.
-        let view_in_place = catalog.alter_in_place_get_view(view.id).await?;
-        if view_in_place.name != view.name
-            || view_in_place.schema_id != view.schema_id
-            || view_in_place.database_id != view.database_id
+        // From here to the catalog commit, no streaming job may start reading the views: it
+        // would be planned with the old definitions and not switched.
+        let mut view_guards = vec![];
+        for v in &views {
+            view_guards.push(catalog.alter_in_place_register_view(v.view.id).await?);
+        }
+        let database_id = self.check_alter_in_place_set(&views, &jobs).await?;
+        // The new queries of the views and the new plan of every materialized view were planned
+        // against the catalog of the frontend: refused if what they bound changed since, such as
+        // another view that a materialized view reads, altered by another session. The shadows
+        // were checked at their creation; this also covers the materialized views without a
+        // shadow (unchanged plan) and what changed while the shadows were built. The views
+        // themselves are recorded with their definitions in place, which they keep until the
+        // catalog commit, and the lock held until then keeps the check true (see
+        // `check_alteration_bound_catalogs`).
         {
-            return Err(refused(format!(
-                "the view \"{}\" changed during the alteration",
-                view_in_place.name
-            )));
+            let plans: Vec<_> = views
+                .iter()
+                .map(|v| {
+                    (
+                        v.view.name.as_str(),
+                        &v.dependencies,
+                        v.bound_catalog.as_ref(),
+                    )
+                })
+                .chain(jobs.iter().map(|job| {
+                    (
+                        job.table.name.as_str(),
+                        &job.dependencies,
+                        job.bound_catalog.as_ref(),
+                    )
+                }))
+                .collect();
+            catalog.check_alteration_bound_catalogs(&plans).await?;
+        }
+        let order = SetOrder::new(
+            catalog.alter_in_place_object_dependencies().await?,
+            views
+                .iter()
+                .map(|v| (v.view.id.as_object_id(), &v.dependencies))
+                .chain(
+                    jobs.iter()
+                        .map(|job| (job.table.id.as_object_id(), &job.dependencies)),
+                ),
+        );
+        order.check().map_err(refused)?;
+
+        // Plan every materialized view, on the fragments in place.
+        let of_job = |name: &str, e: MetaError| {
+            MetaError::invalid_parameter(format!("materialized view \"{name}\": {}", e.as_report()))
+        };
+        let mut unchanged = vec![];
+        let mut computed: Vec<(ComputedSwitch, Option<JobId>, HashSet<ObjectId>)> = vec![];
+        for job in jobs {
+            let name = job.table.name.clone();
+            let unchanged_plan = match job.shadow_job_id {
+                Some(_) => false,
+                None => {
+                    let diff = self
+                        .alter_in_place_diff(&job.table, &job.fragment_graph)
+                        .await?;
+                    if !diff.is_unchanged() && !dry_run {
+                        return Err(refused(format!(
+                            "the plan of materialized view \"{name}\" is not the plan in \
+                             place:\n{}",
+                            diff.explain_lines().join("\n")
+                        )));
+                    }
+                    diff.is_unchanged()
+                }
+            };
+            if unchanged_plan {
+                unchanged.push(AlterInPlaceUnchangedJob {
+                    job_id: job.table.id.as_job_id(),
+                    definition: job.table.definition,
+                    dependencies: job.dependencies,
+                });
+                continue;
+            }
+            let switch = self
+                .compute_alter_in_place_switch(job.table, job.fragment_graph, job.shadow_job_id)
+                .await
+                .map_err(|e| of_job(&name, e))?;
+            computed.push((switch, job.shadow_job_id, job.dependencies));
+        }
+        // The fragments that receive the diff of a switch-over may belong to another one: those
+        // it stops never receive it, those it rebuilds are checked there with their new node.
+        let own: Vec<HashSet<FragmentId>> = computed
+            .iter()
+            .map(|(c, ..)| {
+                c.plan
+                    .replaced_fragments
+                    .iter()
+                    .copied()
+                    .chain(c.plan.rebuilt_consumers().map(|r| r.fragment_id))
+                    .map(FragmentId::from)
+                    .collect()
+            })
+            .collect();
+        let elsewhere: Vec<HashSet<FragmentId>> = (0..own.len())
+            .map(|i| {
+                own.iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .flat_map(|(_, fragments)| fragments.iter().copied())
+                    .collect()
+            })
+            .collect();
+
+        if dry_run {
+            for ((c, ..), elsewhere) in computed.iter().zip_eq_fast(&elsewhere) {
+                let name = &c.view_in_place.name;
+                self.check_alter_in_place_switch_targets(&c.plan, &c.view_in_place, elsewhere)
+                    .await
+                    .map_err(|e| of_job(name, e))?;
+                for rebuilt in c.plan.rebuilt_consumers() {
+                    self.alter_in_place_rebuilt_consumer(rebuilt)
+                        .await
+                        .map_err(|e| of_job(name, e))?;
+                }
+                // The recomputed fragments that will receive the diff of another switch-over do
+                // not run yet: they are checked in the plan of the shadow.
+                let reads_change = |table: ObjectId| {
+                    computed.iter().any(|(other, ..)| {
+                        let other = other.view.id.as_object_id();
+                        other == table || order.reads(table, other)
+                    })
+                };
+                if let Some(reason) = recomputed_refusal(&c.plan.shadow, reads_change) {
+                    return Err(of_job(name, refused(reason)));
+                }
+            }
+            tracing::info!(
+                views = ?views.iter().map(|v| &v.view.name).collect::<Vec<_>>(),
+                switched = ?computed.iter().map(|(c, ..)| &c.view.name).collect::<Vec<_>>(),
+                unchanged = ?unchanged.iter().map(|u| u.job_id).collect::<Vec<_>>(),
+                "dry run of the switch-over of a set of in-place alterations accepted"
+            );
+            return Ok(IGNORED_NOTIFICATION_VERSION);
         }
 
-        // Every materialized view that reads the view is in the request, and nothing else
-        // reads it. The shadow jobs of the request read it too.
+        let view_updates = alter_in_place_view_updates(
+            views
+                .into_iter()
+                .map(|v| (v.view, v.dependencies))
+                .collect(),
+            unchanged,
+        );
+        let mut planned = vec![];
+        for ((c, shadow_job_id, dependencies), elsewhere) in
+            computed.into_iter().zip_eq_fast(&elsewhere)
+        {
+            let name = c.view_in_place.name.clone();
+            let shadow_job_id = shadow_job_id
+                .ok_or_else(|| refused(format!("materialized view \"{name}\" has no shadow")))?;
+            planned.push(
+                self.plan_alter_in_place_switch(
+                    c,
+                    shadow_job_id,
+                    dependencies,
+                    test_failure,
+                    elsewhere,
+                )
+                .await
+                .map_err(|e| of_job(&name, e))?,
+            );
+        }
+        let Some(first) = planned.first_mut() else {
+            tracing::info!("in-place alteration with no materialized view to switch");
+            return catalog.alter_in_place_update_views(&view_updates).await;
+        };
+        first.catalog_switch.view_updates = view_updates;
+        tracing::info!(
+            jobs = ?planned.iter().map(|p| p.switch.view_job_id).collect::<Vec<_>>(),
+            "atomic switch-over of a set of materialized views"
+        );
+        self.run_alter_in_place_switches(database_id, planned, test_failure)
+            .await
+    }
+
+    /// Checks the set against the catalog, and returns its database: every altered simple view is
+    /// still there, with the same name; every materialized view that reads one of them is in the
+    /// set, and nothing else reads them; every materialized view of the set reads one of them or
+    /// has a new definition.
+    async fn check_alter_in_place_set(
+        &self,
+        views: &[AlterInPlaceSetView],
+        jobs: &[AlterViewInPlaceJob],
+    ) -> MetaResult<DatabaseId> {
+        let catalog = &self.metadata_manager.catalog_controller;
+        // The shadow jobs of the set read the views too.
         let shadow_jobs: HashSet<JobId> = jobs.iter().filter_map(|j| j.shadow_job_id).collect();
         let requested: HashMap<JobId, &AlterViewInPlaceJob> = jobs
             .iter()
@@ -111,281 +330,97 @@ impl DdlController {
         if requested.len() != jobs.len() {
             return Err(refused("a materialized view is listed twice"));
         }
+        let altered_views: HashSet<ViewId> = views.iter().map(|v| v.view.id).collect();
+        if altered_views.len() != views.len() {
+            return Err(refused("a view is listed twice"));
+        }
+        let mut database_id = None;
+        let mut check_database = |id: DatabaseId, what: String| match database_id.replace(id) {
+            Some(other) if other != id => Err(refused(format!(
+                "{what} is in another database than the other altered objects"
+            ))),
+            _ => Ok(()),
+        };
         let mut found = HashSet::new();
-        // From here to the catalog commit, no streaming job may start reading the view: it
-        // would be planned with the old definition and not switched.
-        let _view_guard = catalog.alter_in_place_register_view(view.id).await?;
-        let dependents = catalog.alter_in_place_view_dependents(view.id).await?;
-        let mut has_dependents = false;
-        for dependent in dependents {
-            match dependent {
-                AlterInPlaceViewDependent::View(_) => has_dependents = true,
-                AlterInPlaceViewDependent::MaterializedView(job_id, _)
-                    if shadow_jobs.contains(&job_id) => {}
-                AlterInPlaceViewDependent::MaterializedView(job_id, status) => {
-                    has_dependents = true;
-                    if !requested.contains_key(&job_id) {
-                        return Err(refused(format!(
-                            "the materialized view {job_id} reads the view and is not part of \
-                             the alteration (created meanwhile?)"
-                        )));
-                    }
-                    if status != JobStatus::Created {
-                        return Err(refused(format!(
-                            "the materialized view {job_id} that reads the view is still being \
-                             created"
-                        )));
-                    }
-                    found.insert(job_id);
-                }
-                AlterInPlaceViewDependent::Other(oid, kind) => {
-                    return Err(refused(format!(
-                        "object {oid} ({kind}) reads the view: only materialized views and \
-                         simple views are supported"
-                    )));
-                }
-            }
-        }
-        if let Some(job_id) = requested.keys().find(|job_id| !found.contains(*job_id)) {
-            return Err(refused(format!(
-                "the materialized view {job_id} does not read the view"
-            )));
-        }
-        // The columns of the view are those fixed when its readers were created.
-        let same_columns = view_in_place.columns.len() == view.columns.len()
-            && view_in_place
-                .columns
-                .iter()
-                .zip_eq_fast(&view.columns)
-                .all(|(old, new)| old.name == new.name && old.data_type == new.data_type);
-        if has_dependents && !same_columns {
-            return Err(refused(
-                "the new query changes the columns of a view that other objects read",
-            ));
-        }
-        // The new query of the view and the new plan of every materialized view were planned
-        // against the catalog of the frontend: refused if what they bound changed since, such as
-        // another view that a materialized view reads, altered by another session. The shadows
-        // were checked at their creation; this also covers the materialized views without a
-        // shadow (unchanged plan) and what changed while the shadows were built. The view itself
-        // is recorded with its definition in place, which it keeps until the catalog commit, and
-        // the lock held until then keeps the check true (see `check_alteration_bound_catalogs`).
-        {
-            let mut plans = vec![(
-                view.name.as_str(),
-                &view_dependencies,
-                bound_catalog.as_ref(),
-            )];
-            plans.extend(jobs.iter().map(|job| {
-                (
-                    job.table.name.as_str(),
-                    &job.dependencies,
-                    job.bound_catalog.as_ref(),
-                )
-            }));
-            catalog.check_alteration_bound_catalogs(&plans).await?;
-        }
-
-        // Plan every materialized view, on the fragments in place.
-        let mut unchanged = vec![];
-        let mut planned: Vec<PlannedSwitch> = vec![];
-        for job in jobs {
-            let job_id = job.table.id.as_job_id();
-            match job.shadow_job_id {
-                None => {
-                    self.check_alter_in_place_unchanged(&job.table, &job.fragment_graph)
-                        .await?;
-                    unchanged.push((job_id, job.dependencies));
-                }
-                Some(shadow_job_id) => {
-                    let name = job.table.name.clone();
-                    let switch = self
-                        .plan_alter_in_place_switch(
-                            job.table,
-                            job.fragment_graph,
-                            shadow_job_id,
-                            job.dependencies,
-                            test_failure,
-                        )
-                        .await
-                        .map_err(|e| {
-                            MetaError::invalid_parameter(format!(
-                                "materialized view \"{name}\": {}",
-                                e.as_report()
-                            ))
-                        })?;
-                    planned.push(switch);
-                }
-            }
-        }
-        for job_id in planned.iter().map(|p| p.switch.view_job_id) {
-            let database_id = catalog.get_object_database_id(job_id).await?;
-            if database_id != view.database_id {
+        for AlterInPlaceSetView { view, .. } in views {
+            // The view in place: only its query and columns change.
+            let view_in_place = catalog.alter_in_place_get_view(view.id).await?;
+            if view_in_place.name != view.name
+                || view_in_place.schema_id != view.schema_id
+                || view_in_place.database_id != view.database_id
+            {
                 return Err(refused(format!(
-                    "the materialized view {job_id} is in another database than the view"
+                    "the view \"{}\" changed during the alteration",
+                    view_in_place.name
+                )));
+            }
+            check_database(view.database_id, format!("the view \"{}\"", view.name))?;
+            let mut has_dependents = false;
+            for dependent in catalog.alter_in_place_view_dependents(view.id).await? {
+                match dependent {
+                    AlterInPlaceViewDependent::View(_) => has_dependents = true,
+                    AlterInPlaceViewDependent::MaterializedView(job_id, _)
+                        if shadow_jobs.contains(&job_id) => {}
+                    AlterInPlaceViewDependent::MaterializedView(job_id, status) => {
+                        has_dependents = true;
+                        if !requested.contains_key(&job_id) {
+                            return Err(refused(format!(
+                                "the materialized view {job_id} reads the view and is not part \
+                                 of the alteration (created meanwhile?)"
+                            )));
+                        }
+                        if status != JobStatus::Created {
+                            return Err(refused(format!(
+                                "the materialized view {job_id} that reads the view is still \
+                                 being created"
+                            )));
+                        }
+                        found.insert(job_id);
+                    }
+                    AlterInPlaceViewDependent::Other(oid, kind) => {
+                        return Err(refused(format!(
+                            "object {oid} ({kind}) reads the view: only materialized views and \
+                             simple views are supported"
+                        )));
+                    }
+                }
+            }
+            // The columns of the view are those fixed when its readers were created.
+            let same_columns = view_in_place.columns.len() == view.columns.len()
+                && view_in_place
+                    .columns
+                    .iter()
+                    .zip_eq_fast(&view.columns)
+                    .all(|(old, new)| old.name == new.name && old.data_type == new.data_type);
+            if has_dependents && !same_columns {
+                return Err(refused(
+                    "the new query changes the columns of a view that other objects read",
+                ));
+            }
+        }
+        for (job_id, job) in &requested {
+            check_database(
+                catalog.get_object_database_id(*job_id).await?,
+                format!("the materialized view \"{}\"", job.table.name),
+            )?;
+            if !found.contains(job_id)
+                && catalog.get_table_by_id(job.table.id).await?.definition == job.table.definition
+            {
+                return Err(refused(format!(
+                    "the materialized view {job_id} neither has a new definition nor reads an \
+                     altered view"
                 )));
             }
         }
-        // A chain cannot be switched at once: the shadow of the downstream materialized view
-        // read the old version of the upstream one.
-        for upstream in &planned {
-            for downstream in &planned {
-                let downstream_job = downstream.switch.view_job_id;
-                if downstream_job != upstream.switch.view_job_id
-                    && upstream.downstream_jobs.contains(&downstream_job)
-                {
-                    return Err(refused(format!(
-                        "the materialized view {downstream_job} reads the materialized view {} \
-                         and both read the view: a chain of materialized views to switch is not \
-                         supported yet",
-                        upstream.switch.view_job_id
-                    )));
-                }
-            }
-        }
-
-        let view_update = alter_in_place_view_update(view, &view_dependencies, unchanged);
-        if planned.is_empty() {
-            tracing::info!(
-                view = %view_in_place.name,
-                "in-place alteration of a view with no materialized view to switch"
-            );
-            return catalog.alter_in_place_update_view(&view_update).await;
-        }
-        tracing::info!(
-            view = %view_in_place.name,
-            jobs = ?planned.iter().map(|p| p.switch.view_job_id).collect::<Vec<_>>(),
-            "atomic switch-over of the materialized views that read an altered view"
-        );
-        planned[0].catalog_switch.view_update = Some(view_update);
-
-        // The intents, persisted before the first barrier. Any failure rolls back the ones
-        // persisted so far.
-        let switches: Vec<(JobId, JobId, FragmentId, FragmentId)> = planned
-            .iter()
-            .map(|p| {
-                (
-                    p.switch.view_job_id,
-                    p.switch.shadow_job_id,
-                    p.catalog_switch.staging_fragment(),
-                    p.catalog_switch.producer_fragment(),
-                )
-            })
-            .collect();
-        for (i, p) in planned.iter().enumerate() {
-            if let Err(e) = catalog.begin_alter_in_place_switch(&p.catalog_switch).await {
-                for &(_, shadow_job_id, staging_fragment, _) in &switches[..i] {
-                    catalog
-                        .abort_alter_in_place_switch(shadow_job_id, staging_fragment)
-                        .await?;
-                }
-                return Err(e);
-            }
-        }
-        test_pause_at("alter_in_place_before_install").await;
-        if test_failure == TestFailure::BeforeInstall {
-            tracing::warn!("simulated crash before the install barrier of a switch-over");
-            return self.alter_in_place_switches_outcome(&switches, true).await;
-        }
-        if test_failure == TestFailure::DelayBeforeInstall {
-            tracing::warn!("simulated delay before the install barrier of a switch-over");
-            tokio::time::sleep(TestFailure::DELAY).await;
-        }
-
-        let plans: Vec<_> = planned.into_iter().map(|p| p.switch).collect();
-        let result = self
-            .stream_manager
-            .barrier_scheduler
-            .run_multiple_commands_reporting_injection(
-                view_in_place.database_id,
-                vec![
-                    Command::AlterInPlaceSwitch(AlterInPlaceSwitchStep::Install(plans.clone())),
-                    Command::AlterInPlaceSwitch(AlterInPlaceSwitchStep::Finish(plans)),
-                ],
-            )
-            .await;
-        match result {
-            // No barrier ran and none will: roll back at once.
-            Err((false, e)) => {
-                let mut all_aborted = true;
-                for &(_, shadow_job_id, staging_fragment, _) in &switches {
-                    all_aborted &= catalog
-                        .abort_alter_in_place_switch(shadow_job_id, staging_fragment)
-                        .await?;
-                }
-                if all_aborted {
-                    Err(e)
-                } else {
-                    // A recovery resolved them first (necessarily by a rollback).
-                    self.alter_in_place_switches_outcome(&switches, false).await
-                }
-            }
-            // A barrier failed: the recovery that follows resolves the switch-overs.
-            Err((true, e)) => {
-                tracing::warn!(
-                    error = %e.as_report(),
-                    "the switch-over of an in-place alteration was interrupted by a failure"
-                );
-                self.alter_in_place_switches_outcome(&switches, false).await
-            }
-            // Both barriers are committed: commit the catalog of every switch-over.
-            Ok(()) => {
-                test_pause_at("alter_in_place_before_catalog_commit").await;
-                match test_failure {
-                    TestFailure::BeforeCatalogCommit => {
-                        tracing::warn!(
-                            "simulated crash before the catalog commit of a switch-over"
-                        );
-                        return self.alter_in_place_switches_outcome(&switches, true).await;
-                    }
-                    TestFailure::HangBeforeCatalogCommit => {
-                        tracing::warn!("simulated hang before the catalog commit of a switch-over");
-                        return std::future::pending().await;
-                    }
-                    _ => {}
-                }
-                let mut version = None;
-                for (i, &(_, shadow_job_id, staging_fragment, _)) in switches.iter().enumerate() {
-                    match commit_alter_in_place_switch(
-                        catalog,
-                        &self.stream_manager.hummock_manager,
-                        shadow_job_id,
-                        staging_fragment,
-                    )
-                    .await
-                    {
-                        Ok(Some(v)) => version = Some(v),
-                        // Already rolled forward by a recovery, with the remaining ones.
-                        Ok(None) => {
-                            return self
-                                .alter_in_place_switches_outcome(&switches[i..], false)
-                                .await;
-                        }
-                        // Only a recovery can bring the catalog and the running graph
-                        // together, and it rolls the remaining ones forward.
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e.as_report(),
-                                "failed to commit the catalog of a switch-over, recovering"
-                            );
-                            return self
-                                .alter_in_place_switches_outcome(&switches[i..], true)
-                                .await;
-                        }
-                    }
-                }
-                version.ok_or_else(|| MetaError::from(anyhow::anyhow!("no switch-over")))
-            }
-        }
+        database_id.ok_or_else(|| refused("nothing to alter"))
     }
 
-    /// Refuses, with nothing changed, a materialized view whose new plan `fragment_graph` is not
-    /// its plan in place.
-    async fn check_alter_in_place_unchanged(
+    /// The impact plan of the new plan `fragment_graph` of a created materialized view.
+    async fn alter_in_place_diff(
         &self,
         table: &PbTable,
         fragment_graph: &StreamFragmentGraphProto,
-    ) -> MetaResult<()> {
+    ) -> MetaResult<AlterPlanDiff> {
         let catalog = &self.metadata_manager.catalog_controller;
         let job_id = table.id.as_job_id();
         if catalog.get_streaming_job_status(job_id).await? != JobStatus::Created {
@@ -396,53 +431,181 @@ impl DdlController {
             .map_err(|e| refused(format!("fragments in place: {}", e.0)))?;
         let new = PlanGraph::from_fragment_graph(fragment_graph, Some(table))
             .map_err(|e| refused(format!("new plan: {}", e.0)))?;
-        let diff = AlterPlanDiff::compute(&old, &new);
-        if !diff.is_unchanged() {
-            return Err(refused(format!(
-                "the plan of materialized view \"{}\" is not the plan in place:\n{}",
-                table.name,
-                diff.explain_lines().join("\n")
-            )));
+        Ok(AlterPlanDiff::compute(&old, &new))
+    }
+}
+
+/// Why a recomputed fragment of the shadow could not absorb the diff that another switch-over of
+/// the statement sends through a table that `reads_change`: the same check as for the fragments
+/// in place downstream of a switch-over, on the fragments reached from the scans of such tables.
+fn recomputed_refusal(
+    shadow: &ShadowPlan,
+    reads_change: impl Fn(ObjectId) -> bool,
+) -> Option<String> {
+    use risingwave_common::util::stream_graph_visitor::visit_stream_node;
+    use risingwave_pb::stream_plan::stream_node::NodeBody;
+
+    let graph = &shadow.graph;
+    let staging: HashSet<u32> = shadow.cuts.iter().map(|c| c.staging_fragment_id).collect();
+    let mut queue = vec![];
+    for (id, fragment) in &graph.fragments {
+        let mut reached = false;
+        if let Some(node) = &fragment.node {
+            visit_stream_node(node, |n| {
+                if let Some(NodeBody::StreamScan(scan)) = &n.node_body {
+                    reached |= reads_change(scan.table_id.as_object_id());
+                }
+            });
+        }
+        if reached {
+            queue.push(id.as_raw_id());
+        }
+    }
+    let mut seen: HashSet<u32> = queue.iter().copied().collect();
+    while let Some(id) = queue.pop() {
+        // The staging fragments stop at the install barrier.
+        if staging.contains(&id) {
+            continue;
+        }
+        let node = graph
+            .fragments
+            .iter()
+            .find(|(f, _)| f.as_raw_id() == id)
+            .and_then(|(_, f)| f.node.as_ref());
+        if let Some(reason) = node.and_then(downstream_refusal) {
+            return Some(format!(
+                "a recomputed fragment reads a materialized view changed by the same \
+                 alteration, directly or not, and would receive its diff: {reason}"
+            ));
+        }
+        for edge in &graph.edges {
+            if edge.upstream_id.as_raw_id() == id && seen.insert(edge.downstream_id.as_raw_id()) {
+                queue.push(edge.downstream_id.as_raw_id());
+            }
+        }
+    }
+    None
+}
+
+/// Which object reads which, before the alteration of a set and after it.
+struct SetOrder {
+    before: HashMap<ObjectId, Vec<ObjectId>>,
+    after: HashMap<ObjectId, Vec<ObjectId>>,
+    altered: Vec<ObjectId>,
+}
+
+impl SetOrder {
+    /// `before` gives the objects that each object reads, `altered` those that each altered
+    /// object reads afterwards.
+    fn new<'a>(
+        before: HashMap<ObjectId, Vec<ObjectId>>,
+        altered: impl Iterator<Item = (ObjectId, &'a HashSet<ObjectId>)>,
+    ) -> Self {
+        let mut after = before.clone();
+        let mut altered_ids = vec![];
+        for (oid, dependencies) in altered {
+            altered_ids.push(oid);
+            after.insert(oid, dependencies.iter().copied().collect());
+        }
+        Self {
+            before,
+            after,
+            altered: altered_ids,
+        }
+    }
+
+    fn reaches(graph: &HashMap<ObjectId, Vec<ObjectId>>, from: ObjectId, to: ObjectId) -> bool {
+        let mut seen = HashSet::new();
+        let mut queue = vec![from];
+        while let Some(oid) = queue.pop() {
+            for &read in graph.get(&oid).into_iter().flatten() {
+                if read == to {
+                    return true;
+                }
+                if seen.insert(read) {
+                    queue.push(read);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `reader` reads `read`, directly or not, after the alteration.
+    fn reads(&self, reader: ObjectId, read: ObjectId) -> bool {
+        Self::reaches(&self.after, reader, read)
+    }
+
+    /// The diffs of a set flow along the new edges while the shadows were built along the old
+    /// ones: both must agree on which altered object is upstream. Refuses a cycle in the new
+    /// definitions, and a new definition that reads an object which reads it in place.
+    fn check(&self) -> Result<(), String> {
+        for &a in &self.altered {
+            if self.reads(a, a) {
+                return Err(format!(
+                    "the new definitions form a cycle: object {a} would read itself"
+                ));
+            }
+            for &b in &self.altered {
+                if self.reads(a, b) && Self::reaches(&self.before, b, a) {
+                    return Err(format!(
+                        "the new definition of object {a} reads object {b}, directly or not, \
+                         which reads {a} before the alteration: reversing a dependency in one \
+                         alteration is not supported"
+                    ));
+                }
+            }
         }
         Ok(())
     }
+}
 
-    /// The outcome of switch-overs of one statement resolved by a recovery (see
-    /// `decide_alter_in_place_switch`). They were switched by the same barriers, so they are
-    /// all rolled forward or all rolled back; `recover` asks for a recovery at once.
-    async fn alter_in_place_switches_outcome(
-        &self,
-        switches: &[(JobId, JobId, FragmentId, FragmentId)],
-        recover: bool,
-    ) -> MetaResult<NotificationVersion> {
-        let mut forward = None;
-        let mut back = None;
-        for (i, &(view_job_id, shadow_job_id, staging_fragment, producer_fragment)) in
-            switches.iter().enumerate()
-        {
-            match self
-                .alter_in_place_switch_outcome(
-                    view_job_id,
-                    shadow_job_id,
-                    staging_fragment,
-                    producer_fragment,
-                    recover && i == 0,
-                )
-                .await
-            {
-                Ok(version) => forward = Some(version),
-                Err(e) => back = back.or(Some(e)),
-            }
-        }
-        match (forward, back) {
-            (Some(version), None) => Ok(version),
-            (None, Some(e)) => Err(e),
-            (Some(_), Some(e)) => Err(MetaError::from(anyhow::anyhow!(
-                "the switch-overs of the in-place alteration were not all resolved the same way \
-                 by the recovery: {}",
-                e.as_report()
-            ))),
-            (None, None) => Err(MetaError::from(anyhow::anyhow!("no switch-over"))),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(before: &[(u32, &[u32])], altered: &[(u32, &[u32])]) -> SetOrder {
+        let ids = |reads: &[u32]| reads.iter().copied().map(ObjectId::from).collect::<Vec<_>>();
+        let altered: Vec<(ObjectId, HashSet<ObjectId>)> = altered
+            .iter()
+            .map(|(o, r)| (ObjectId::from(*o), ids(r).into_iter().collect()))
+            .collect();
+        SetOrder::new(
+            before
+                .iter()
+                .map(|(o, r)| (ObjectId::from(*o), ids(r)))
+                .collect(),
+            altered.iter().map(|(o, r)| (*o, r)),
+        )
+    }
+
+    /// Table 1; 2 reads 1; 3 reads 2; 4 reads 3 and 1.
+    const CHAIN: &[(u32, &[u32])] = &[(2, &[1]), (3, &[2]), (4, &[3, 1])];
+
+    #[test]
+    fn test_set_order() {
+        let id = ObjectId::from;
+        // Both ends of the chain, the middle unmodified.
+        let o = order(CHAIN, &[(2, &[1]), (4, &[3])]);
+        assert!(o.check().is_ok());
+        assert!(o.reads(id(4), id(2)));
+        assert!(!o.reads(id(2), id(4)));
+        // The downstream one no longer reads the upstream one.
+        let o = order(CHAIN, &[(2, &[1]), (4, &[1])]);
+        assert!(o.check().is_ok());
+        assert!(!o.reads(id(4), id(2)));
+        // An independent object starts reading an altered one.
+        assert!(order(&[(2, &[1]), (5, &[1])], &[(2, &[1]), (5, &[2])]).check().is_ok());
+    }
+
+    #[test]
+    fn test_set_order_refusals() {
+        // 2 and 5, independent before, read each other.
+        let e = order(&[(2, &[1]), (5, &[1])], &[(2, &[5]), (5, &[2])]);
+        assert!(e.check().unwrap_err().contains("form a cycle"));
+        // Through an unmodified object.
+        assert!(order(CHAIN, &[(2, &[4])]).check().unwrap_err().contains("form a cycle"));
+        // 4 read 2, now 2 reads 4.
+        let e = order(CHAIN, &[(2, &[4]), (4, &[1]), (3, &[1])]);
+        assert!(e.check().unwrap_err().contains("reversing a dependency"));
     }
 }

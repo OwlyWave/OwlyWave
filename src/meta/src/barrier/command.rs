@@ -606,7 +606,9 @@ pub enum Command {
 ///
 /// A step carries one plan per materialized view switched (several for an `ALTER VIEW` of a
 /// simple view read by several materialized views, lot 5): all of them are switched by the same
-/// barrier, so that the epochs committed in Hummock decide the fate of all of them at once.
+/// barrier, so that the epochs committed in Hummock decide the fate of all of them at once. Some
+/// may read others (section 11.3): the diff of the upstream one reaches the recomputed fragments
+/// of the downstream one as live input, which its reconcile fragments read after their merge.
 #[derive(Debug, Clone)]
 pub enum AlterInPlaceSwitchStep {
     /// Stops the replaced fragments of the view and the staging fragments of the shadow job,
@@ -747,6 +749,29 @@ pub struct AlterInPlaceSwitchPlan {
     /// Decoupled sinks downstream of the change: the install barrier makes their log store
     /// reader hold the switch epoch until it is committed (`sinks_held_until_committed`).
     pub held_sinks: Vec<risingwave_pb::id::SinkId>,
+}
+
+impl AlterInPlaceSwitchPlan {
+    /// The fragments that the install barrier stops: the replaced fragments of the view, and the
+    /// staging fragments of the shadow job.
+    pub fn stopped_fragments(&self) -> impl Iterator<Item = FragmentId> + '_ {
+        self.replaced_fragments
+            .iter()
+            .copied()
+            .chain(self.cuts.iter().map(|cut| cut.staging_fragment))
+    }
+
+    /// The rebuilt consumers of the high cuts, each once (all the high cuts into a rebuilt
+    /// fragment carry the same one).
+    pub fn rebuilt_consumers(
+        &self,
+    ) -> impl Iterator<Item = (FragmentId, &AlterInPlaceRebuiltConsumer)> + '_ {
+        let mut seen = HashSet::new();
+        self.cuts
+            .iter()
+            .filter_map(|cut| Some((cut.consumer_fragment, cut.rebuilt_consumer.as_ref()?)))
+            .filter(move |(fragment_id, _)| seen.insert(*fragment_id))
+    }
 }
 
 /// Fork: the switch-over of one high cut.

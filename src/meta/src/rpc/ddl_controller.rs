@@ -234,16 +234,9 @@ pub enum DdlCommand {
         /// the new node of each of their fragments.
         converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
     },
-    /// Fork: in-place `ALTER VIEW` of a simple view, with an atomic switch-over of the
-    /// materialized views that read it.
-    AlterViewInPlace {
-        view: View,
-        view_dependencies: HashSet<ObjectId>,
-        jobs: Vec<AlterViewInPlaceJob>,
-        test_failure: String,
-        /// What the planning of the new query of the view bound (see `PbBoundCatalogSnapshot`).
-        bound_catalog: Option<PbBoundCatalogSnapshot>,
-    },
+    /// Fork: in-place alteration of a set of simple views and materialized views, with one atomic
+    /// switch-over of the materialized views whose plan changes.
+    AlterSetInPlace(AlterInPlaceSet),
 }
 
 impl DdlCommand {
@@ -285,7 +278,15 @@ impl DdlCommand {
             DdlCommand::AlterDatabaseResourceGroup(id, _, _) => Right(id.as_object_id()),
             DdlCommand::AlterStreamingJobConfig(job_id, _, _) => Right(job_id.as_object_id()),
             DdlCommand::AlterMaterializedViewInPlace { view, .. } => Left(view.name.clone()),
-            DdlCommand::AlterViewInPlace { view, .. } => Left(view.name.clone()),
+            DdlCommand::AlterSetInPlace(set) => Left(
+                set.views
+                    .iter()
+                    .map(|v| v.view.name.as_str())
+                    .chain(set.jobs.iter().map(|job| job.table.name.as_str()))
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
         }
     }
 
@@ -320,7 +321,7 @@ impl DdlCommand {
             | DdlCommand::CreateNonSharedSource(_, _)
             | DdlCommand::ReplaceStreamJob(_)
             | DdlCommand::AlterMaterializedViewInPlace { .. }
-            | DdlCommand::AlterViewInPlace { .. }
+            | DdlCommand::AlterSetInPlace(_)
             | DdlCommand::AlterNonSharedSource(_)
             | DdlCommand::ResetSource(_)
             | DdlCommand::CreateSubscription(_) => false,
@@ -667,22 +668,7 @@ impl DdlController {
                         .await
                     }
                 }
-                DdlCommand::AlterViewInPlace {
-                    view,
-                    view_dependencies,
-                    jobs,
-                    test_failure,
-                    bound_catalog,
-                } => {
-                    Box::pin(ctrl.alter_view_in_place(
-                        view,
-                        view_dependencies,
-                        jobs,
-                        test_failure,
-                        bound_catalog,
-                    ))
-                    .await
-                }
+                DdlCommand::AlterSetInPlace(set) => Box::pin(ctrl.alter_set_in_place(set)).await,
             }
         })
         .in_current_span();
@@ -2852,4 +2838,4 @@ mod tests {
 mod alter_in_place;
 mod alter_output_signature;
 mod alter_view_in_place;
-pub use alter_view_in_place::AlterViewInPlaceJob;
+pub use alter_view_in_place::{AlterInPlaceSet, AlterInPlaceSetView, AlterViewInPlaceJob};
