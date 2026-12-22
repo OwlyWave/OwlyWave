@@ -42,9 +42,10 @@ impl StatelessSimpleAggExecutor {
         aggs: &[BoxedAggregateFunction],
         states: &mut [AggregateState],
         chunk: &StreamChunk,
+        ctx: &ActorContextRef,
     ) -> StreamExecutorResult<()> {
         for ((agg, call), state) in aggs.iter().zip_eq_fast(agg_calls).zip_eq_fast(states) {
-            let vis = agg_call_filter_res(call, chunk).await?;
+            let vis = agg_call_filter_res(call, chunk, ctx).await?;
             let chunk = chunk.project_with_vis(call.args.val_indices(), vis);
             agg.update(state, &chunk).await?;
         }
@@ -70,7 +71,7 @@ impl StatelessSimpleAggExecutor {
             match msg {
                 Message::Watermark(_) => {}
                 Message::Chunk(chunk) => {
-                    Self::apply_chunk(&agg_calls, &aggs, &mut states, &chunk).await?;
+                    Self::apply_chunk(&agg_calls, &aggs, &mut states, &chunk, &_ctx).await?;
                     is_dirty = true;
                 }
                 m @ Message::Barrier(_) => {

@@ -45,14 +45,19 @@ mod propagate;
 mod rewire;
 mod shadow;
 mod switch;
+mod widening;
 #[cfg(test)]
 mod tests;
 
 pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment};
-pub use rewire::{RewireCut, plan_rewire, rewire_refusal};
+pub use rewire::{RewireCut, plan_rewire, rewire_refusal, rewire_widening};
 pub use shadow::{
     LowCutRead, ShadowCut, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan,
     ShadowRefusal, relocate, staging_table_catalog,
+};
+pub use widening::{
+    ConversionCheck, check_conversion, conversion_install_node, converted_table_catalogs,
+    plan_conversion, read_column_refusal,
 };
 pub use switch::{
     CutSwitch, RebuiltConsumer, SinkDelivery, SwitchPlan, cross_db_downstream_refusal,

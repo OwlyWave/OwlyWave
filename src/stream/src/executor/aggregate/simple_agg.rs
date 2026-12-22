@@ -151,7 +151,7 @@ impl<S: StateStore> SimpleAggExecutor<S> {
         // Calculate the row visibility for every agg call.
         let mut call_visibilities = Vec::with_capacity(this.agg_calls.len());
         for agg_call in &this.agg_calls {
-            let vis = agg_call_filter_res(agg_call, &chunk).await?;
+            let vis = agg_call_filter_res(agg_call, &chunk, &this.actor_ctx).await?;
             call_visibilities.push(vis);
         }
 

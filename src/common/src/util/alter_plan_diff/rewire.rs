@@ -133,6 +133,18 @@ fn views_refusal(old_view: &PbTable, new_view: &PbTable) -> Option<String> {
     if pk_ids(old_view) != pk_ids(new_view) {
         return Some("the primary key of the view changes".to_owned());
     }
+    // A column widened losslessly keeps its identifier: a key column must also keep its type,
+    // as both copies are merged by key and partitioned the same way.
+    for (id, _) in pk_ids(old_view) {
+        if column_type(old_view, id) != column_type(new_view, id) {
+            return Some("a primary key column of the view changes type".to_owned());
+        }
+    }
+    for id in dist_key_ids(old_view) {
+        if column_type(old_view, id) != column_type(new_view, id) {
+            return Some("a distribution key column of the view changes type".to_owned());
+        }
+    }
     if dist_key_ids(old_view) != dist_key_ids(new_view)
         || old_view.vnode_col_index.is_some()
         || new_view.vnode_col_index.is_some()
@@ -152,8 +164,16 @@ fn views_refusal(old_view: &PbTable, new_view: &PbTable) -> Option<String> {
     None
 }
 
-/// Why the scan `scan` of the old view cannot be rewired to the new view, if it cannot.
-fn scan_refusal(scan: &StreamScanNode, old_view: &PbTable, new_view: &PbTable) -> Option<String> {
+/// Why the scan `scan` of the old view cannot be rewired to the new view, if it cannot. With
+/// `allow_widening`, a read column whose type widens losslessly is accepted (its consumer is
+/// converted in place) and returned in the list of widened columns.
+fn scan_refusal(
+    scan: &StreamScanNode,
+    old_view: &PbTable,
+    new_view: &PbTable,
+    allow_widening: bool,
+    widened: &mut Vec<String>,
+) -> Option<String> {
     let scan_type = scan.stream_scan_type();
     if !matches!(
         scan_type,
@@ -191,7 +211,8 @@ fn scan_refusal(scan: &StreamScanNode, old_view: &PbTable, new_view: &PbTable) -
                 old_view.name
             ));
         }
-        if column_type(new_view, id) != old_type {
+        let new_type = column_type(new_view, id);
+        if new_type != old_type {
             let name = old_view
                 .columns
                 .iter()
@@ -199,6 +220,17 @@ fn scan_refusal(scan: &StreamScanNode, old_view: &PbTable, new_view: &PbTable) -
                 .find(|d| d.column_id == id)
                 .map(|d| d.name.clone())
                 .unwrap_or_default();
+            if allow_widening && let (Some(o), Some(n)) = (&old_type, &new_type) {
+                if let Some(reason) = super::widening::read_column_refusal(&name, o, n) {
+                    return Some(reason);
+                }
+                widened.push(format!(
+                    "\"{name}\" {} to {}",
+                    crate::types::DataType::from(o),
+                    crate::types::DataType::from(n)
+                ));
+                continue;
+            }
             return Some(format!(
                 "it reads the column \"{name}\", dropped or with another type in the new \
                  definition"
@@ -225,7 +257,36 @@ pub fn rewire_refusal(old_view: &PbTable, new_view: &PbTable, node: &StreamNode)
             old_view.name
         ));
     }
-    scan_refusal(&scans[0], old_view, new_view)
+    scan_refusal(&scans[0], old_view, new_view, false, &mut vec![])
+}
+
+/// Like [`rewire_refusal`], but a read column whose type widens losslessly is accepted: returns
+/// the widened columns read by the fragment (`"x" integer to bigint`), whose consumer must then
+/// be converted in place (see `widening.rs`), or the reason why the fragment cannot be rewired
+/// even so.
+pub fn rewire_widening(
+    old_view: &PbTable,
+    new_view: &PbTable,
+    node: &StreamNode,
+) -> Result<Vec<String>, String> {
+    let scans = scans_of(node, old_view.id.as_raw_id());
+    if scans.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(reason) = views_refusal(old_view, new_view) {
+        return Err(reason);
+    }
+    if scans.len() > 1 {
+        return Err(format!(
+            "one of its fragments scans \"{}\" several times",
+            old_view.name
+        ));
+    }
+    let mut widened = vec![];
+    match scan_refusal(&scans[0], old_view, new_view, true, &mut widened) {
+        Some(reason) => Err(reason),
+        None => Ok(widened),
+    }
 }
 
 /// Positions of the columns `ids` among the columns `in_ids`.
@@ -261,6 +322,8 @@ fn reconcile_side(
 /// Plans the rewiring of the fragment `node` of a consumer of `old_view` (fed by the table
 /// fragment `old_upstream_fragment` through `old_strategy`) to `new_view`, whose table fragment
 /// is `new_upstream_fragment`. Refused with the reason when the fragment cannot be rewired.
+/// With `allow_widening`, read columns may widen losslessly (the consumer is converted in
+/// place): the reconcile fragment then converts the rows of the old view to the new types.
 pub fn plan_rewire(
     old_view: &PbTable,
     new_view: &PbTable,
@@ -268,6 +331,7 @@ pub fn plan_rewire(
     old_upstream_fragment: u32,
     new_upstream_fragment: u32,
     old_strategy: &DispatchStrategy,
+    allow_widening: bool,
 ) -> Result<RewireCut, String> {
     let scans = scans_of(node, old_view.id.as_raw_id());
     let [scan] = scans.as_slice() else {
@@ -277,9 +341,14 @@ pub fn plan_rewire(
             scans.len()
         ));
     };
-    if let Some(reason) = rewire_refusal(old_view, new_view, node) {
-        return Err(reason);
-    }
+    let widened = if allow_widening {
+        rewire_widening(old_view, new_view, node)?
+    } else {
+        if let Some(reason) = rewire_refusal(old_view, new_view, node) {
+            return Err(reason);
+        }
+        vec![]
+    };
     let upstream_ids = scan.upstream_column_ids.clone();
     let new_ids = column_ids(new_view);
     let mapping = DispatchOutputMapping::simple(positions(&upstream_ids, &new_ids)?);
@@ -394,6 +463,7 @@ pub fn plan_rewire(
             old_copy: Some(reconcile_side(old_view, &upstream_ids, upstream_ids.len())?),
             new_copy: Some(reconcile_side(new_view, &upstream_ids, upstream_ids.len())?),
             merge_at_first_barrier: true,
+            widen_old_copy: !widened.is_empty(),
         }))),
         input: vec![merge],
     };
@@ -525,7 +595,7 @@ mod tests {
         );
         let node = consumer(10, vec![1, 2], 100);
         assert_eq!(rewire_refusal(&old_view(), &new, &node), None);
-        let cut = plan_rewire(&old_view(), &new, &node, 100, 200, &hash_edge()).unwrap();
+        let cut = plan_rewire(&old_view(), &new, &node, 100, 200, &hash_edge(), false).unwrap();
 
         // The scan and its snapshot read name the new table, the merge the new fragment.
         let scans = scans_of(&cut.consumer_node, 20);
@@ -661,9 +731,9 @@ mod tests {
             r#type: DispatcherType::NoShuffle as i32,
             ..Default::default()
         };
-        assert!(plan_rewire(&old_view(), &new, &node, 100, 200, &no_shuffle_edge).is_err());
+        assert!(plan_rewire(&old_view(), &new, &node, 100, 200, &no_shuffle_edge, false).is_err());
         // The merge comes from another fragment.
-        assert!(plan_rewire(&old_view(), &new, &node, 101, 200, &hash_edge()).is_err());
+        assert!(plan_rewire(&old_view(), &new, &node, 101, 200, &hash_edge(), false).is_err());
         // A fragment without scan of the view is not concerned.
         assert_eq!(
             rewire_refusal(&old_view(), &new, &consumer(11, vec![1], 100)),

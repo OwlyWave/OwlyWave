@@ -66,6 +66,13 @@ pub(super) enum LocalBarrierEvent {
         table_id: TableId,
         staging_table_id: TableId,
     },
+    /// Fork (alter a view in place): the actor turned a value into NULL because an expression
+    /// failed, in the epoch that `epoch` closes.
+    ReportEvalError {
+        epoch: EpochPair,
+        actor_id: ActorId,
+        fragment_id: FragmentId,
+    },
     RegisterBarrierSender {
         actor_id: ActorId,
         barrier_sender: mpsc::UnboundedSender<Barrier>,
@@ -230,6 +237,16 @@ impl LocalBarrierManager {
             actor_id,
             table_id,
             associated_source_id,
+        });
+    }
+
+    /// Fork (alter a view in place): reports that the actor turned a value into NULL because an
+    /// expression failed, before collecting the barrier that closes the epoch.
+    pub fn report_eval_error(&self, epoch: EpochPair, actor_id: ActorId, fragment_id: FragmentId) {
+        self.send_event(LocalBarrierEvent::ReportEvalError {
+            epoch,
+            actor_id,
+            fragment_id,
         });
     }
 
