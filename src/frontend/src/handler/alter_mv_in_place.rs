@@ -48,7 +48,7 @@ use std::sync::Arc;
 use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::ObjectId;
 use risingwave_common::util::alter_plan_diff::{
-    AlterPlanDiff, PlanGraph, ShadowOptions, ShadowPlan,
+    AlterPlanDiff, PlanGraph, ShadowOptions, ShadowPlan, job_vnode_count,
 };
 use risingwave_pb::catalog::{PbCreateType, PbTable};
 use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, streaming_job_resource_type};
@@ -113,6 +113,9 @@ pub(super) struct AlterInPlacePlan {
     /// What the planning of the new definition bound, sent with the shadow and the switch-over
     /// for the meta service to refuse them if it changed since (see `PbBoundCatalogSnapshot`).
     pub bound_catalog: PbBoundCatalogSnapshot,
+    /// Vnode count of the hash fragments of the view in place, for its shadow (`job_vnode_count`):
+    /// not that of its table, which has one vnode when the view is a singleton.
+    pub vnode_count: u32,
 }
 
 /// Plans the new definition of the materialized view `name` and computes its impact plan
@@ -141,6 +144,7 @@ pub(super) async fn gen_alter_in_place_plan(
         graph: graph.clone(),
         dependencies: dependencies.clone(),
         bound_catalog: bound_catalog.clone(),
+        vnode_count: original.vnode_count() as u32,
     };
     let Some(in_place) = in_place.remove(&job_id) else {
         return Ok(refused(
@@ -156,6 +160,7 @@ pub(super) async fn gen_alter_in_place_plan(
         Err(e) => return Ok(refused(format!("new plan: {}", e.0))),
     };
     let diff = AlterPlanDiff::compute(&old, &new);
+    let vnode_count = job_vnode_count(&in_place, graph.max_parallelism);
     Ok(AlterInPlacePlan {
         diff,
         original,
@@ -163,6 +168,7 @@ pub(super) async fn gen_alter_in_place_plan(
         graph,
         dependencies,
         bound_catalog,
+        vnode_count,
     })
 }
 
@@ -226,6 +232,7 @@ pub async fn handle_alter_mv_in_place(
         graph,
         mut dependencies,
         bound_catalog,
+        vnode_count,
     } = gen_alter_in_place_plan(handler_args, name.clone(), new_query.clone()).await?;
 
     if original.name.ends_with(SHADOW_NAME_SUFFIX) {
@@ -331,7 +338,7 @@ pub async fn handle_alter_mv_in_place(
             Ident::from_real_value(&shadow_name),
             new_query
         ),
-        vnode_count: original.vnode_count() as u32,
+        vnode_count,
     };
     let ShadowPlan {
         graph: shadow_graph,

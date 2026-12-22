@@ -464,7 +464,8 @@ fn fill_materialize_table(node: &mut StreamNode, job_table: &PbTable) {
 /// tested without a meta service, and by the dry run of a switch-over
 /// ([`super::AlterPlanDiff::check_switch`]), which plans the switch-over against the shadow job
 /// as it would be deployed, before building it. Global ids are `fragment_id_base + local id` and
-/// `table_id_base + local id`.
+/// `table_id_base + local id`. The state tables of a singleton fragment have one vnode, the
+/// others 256.
 pub fn simulate_deployment(
     graph: &PbStreamFragmentGraph,
     job_table: Option<&PbTable>,
@@ -499,6 +500,7 @@ pub fn simulate_deployment(
         edge_by_link: &HashMap<(u32, u64), (u32, i32)>,
         table_id_base: u32,
         job_table: Option<&PbTable>,
+        vnode_count: u32,
     ) {
         if let Some(NodeBody::Exchange(_)) = node.node_body.as_ref()
             && node.input.is_empty()
@@ -520,7 +522,7 @@ pub fn simulate_deployment(
             |table, _| {
                 table.id = TableId::new(table_id_base + table.id.as_raw_id());
                 table.fragment_id = FragmentId::new(fragment_id);
-                table.maybe_vnode_count = Some(256);
+                table.maybe_vnode_count = Some(vnode_count);
             },
         );
         if let Some(job_table) = job_table {
@@ -533,6 +535,7 @@ pub fn simulate_deployment(
                 edge_by_link,
                 table_id_base,
                 job_table,
+                vnode_count,
             );
         }
     }
@@ -559,6 +562,9 @@ pub fn simulate_deployment(
                 &edge_by_link,
                 table_id_base,
                 job_table,
+                // A singleton fragment has one vnode, the others 256 (adjusted by callers that
+                // know the vnode count of the job).
+                if fragment.requires_singleton { 1 } else { 256 },
             );
             let dispatcher = dispatchers
                 .get(&local_id.as_raw_id())
