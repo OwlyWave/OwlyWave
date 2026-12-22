@@ -66,6 +66,11 @@ use crate::rpc::ddl_controller::{
 };
 use crate::stream::{GlobalStreamManagerRef, SourceManagerRef};
 
+/// Fork: how many times the schema change of a CDC table is planned when the simple views that
+/// read the table change meanwhile, and the time between two plans.
+const MAX_STALE_VIEWS_ATTEMPTS: usize = 5;
+const STALE_VIEWS_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct DdlServiceImpl {
     env: MetaSrvEnv,
@@ -121,29 +126,35 @@ impl DdlServiceImpl {
             replace_job,
         }: ReplaceJobPlan,
     ) -> ReplaceStreamJobInfo {
-        let replace_streaming_job: StreamingJob = match replace_job.unwrap() {
+        let (replace_streaming_job, dependent_views) = match replace_job.unwrap() {
             replace_job_plan::ReplaceJob::ReplaceTable(ReplaceTable {
                 table,
                 source,
                 job_type,
-            }) => StreamingJob::Table(
-                source,
-                table.unwrap(),
-                TableJobType::try_from(job_type).unwrap(),
+                dependent_views,
+            }) => (
+                StreamingJob::Table(
+                    source,
+                    table.unwrap(),
+                    TableJobType::try_from(job_type).unwrap(),
+                ),
+                dependent_views,
             ),
-            replace_job_plan::ReplaceJob::ReplaceSource(ReplaceSource { source }) => {
-                StreamingJob::Source(source.unwrap())
-            }
+            replace_job_plan::ReplaceJob::ReplaceSource(ReplaceSource {
+                source,
+                dependent_views,
+            }) => (StreamingJob::Source(source.unwrap()), dependent_views),
             replace_job_plan::ReplaceJob::ReplaceMaterializedView(ReplaceMaterializedView {
                 table,
                 ..
-            }) => StreamingJob::MaterializedView(table.unwrap()),
+            }) => (StreamingJob::MaterializedView(table.unwrap()), None),
             replace_job_plan::ReplaceJob::ReplaceSink(_) => unreachable!("use replace sink path"),
         };
 
         ReplaceStreamJobInfo {
             streaming_job: replace_streaming_job,
             fragment_graph: fragment_graph.unwrap(),
+            dependent_views,
         }
     }
 
@@ -1030,10 +1041,16 @@ impl DdlService for DdlServiceImpl {
         &self,
         request: Request<AlterSourceRequest>,
     ) -> Result<Response<AlterSourceResponse>, Status> {
-        let AlterSourceRequest { source } = request.into_inner();
+        let AlterSourceRequest {
+            source,
+            dependent_views,
+        } = request.into_inner();
         let version = self
             .ddl_controller
-            .run_command(DdlCommand::AlterNonSharedSource(source.unwrap()))
+            .run_command(DdlCommand::AlterNonSharedSource(
+                source.unwrap(),
+                dependent_views,
+            ))
             .await?;
         Ok(Response::new(AlterSourceResponse {
             status: None,
@@ -1609,97 +1626,120 @@ impl DdlService for DdlServiceImpl {
                     .auto_schema_change_latency
                     .with_guarded_label_values(&[&table.id.to_string(), &table.name])
                     .start_timer();
-                // send a request to the frontend to get the ReplaceJobPlan
-                // will retry with exponential backoff if the request fails
-                let resp = client
-                    .get_table_replace_plan(GetTableReplacePlanRequest {
-                        database_id: table.database_id,
-                        table_id: table.id,
-                        cdc_table_change: Some(table_change.clone()),
-                    })
-                    .await;
+                let mut attempts = 0;
+                loop {
+                    // send a request to the frontend to get the ReplaceJobPlan
+                    // will retry with exponential backoff if the request fails
+                    let resp = client
+                        .get_table_replace_plan(GetTableReplacePlanRequest {
+                            database_id: table.database_id,
+                            table_id: table.id,
+                            cdc_table_change: Some(table_change.clone()),
+                        })
+                        .await;
 
-                match resp {
-                    Ok(resp) => {
-                        let resp = resp.into_inner();
-                        if let Some(plan) = resp.replace_plan {
-                            let plan = Self::extract_replace_table_info(plan);
-                            plan.streaming_job.table().inspect(|t| {
-                                tracing::info!(
+                    match resp {
+                        Ok(resp) => {
+                            let resp = resp.into_inner();
+                            if let Some(plan) = resp.replace_plan {
+                                let plan = Self::extract_replace_table_info(plan);
+                                plan.streaming_job.table().inspect(|t| {
+                                    tracing::info!(
                                     target: "auto_schema_change",
                                     table_id = %t.id,
                                     cdc_table_id = t.cdc_table_id,
                                     upstraem_ddl = table_change.upstream_ddl,
                                     "Start the replace config change")
-                            });
-                            // start the schema change procedure
-                            let replace_res = self
-                                .ddl_controller
-                                .run_command(DdlCommand::ReplaceStreamJob(plan))
-                                .await;
+                                });
+                                // start the schema change procedure
+                                let replace_res = self
+                                    .ddl_controller
+                                    .run_command(DdlCommand::ReplaceStreamJob(plan))
+                                    .await;
 
-                            match replace_res {
-                                Ok(_) => {
-                                    tracing::info!(
+                                // Fork: a simple view that reads the table changed since the plan was
+                                // made (the command may have waited for an in-place alteration): plan
+                                // again, once the frontend has seen the change.
+                                attempts += 1;
+                                if let Err(e) = &replace_res
+                                    && e.is_stale_dependent_views()
+                                    && attempts < MAX_STALE_VIEWS_ATTEMPTS
+                                {
+                                    tracing::warn!(
+                                    target: "auto_schema_change",
+                                    error = %e.as_report(),
+                                    table_id = %table.id,
+                                    "views changed since the plan, planning again");
+                                    tokio::time::sleep(STALE_VIEWS_RETRY_INTERVAL).await;
+                                    continue;
+                                }
+
+                                match replace_res {
+                                    Ok(_) => {
+                                        tracing::info!(
                                         target: "auto_schema_change",
                                         table_id = %table.id,
                                         cdc_table_id = table.cdc_table_id,
                                         "Table replaced success");
 
-                                    self.meta_metrics
-                                        .auto_schema_change_success_cnt
-                                        .with_guarded_label_values(&[
-                                            &table.id.to_string(),
-                                            &table.name,
-                                        ])
-                                        .inc();
-                                    latency_timer.observe_duration();
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        target: "auto_schema_change",
-                                        error = %e.as_report(),
-                                        table_id = %table.id,
-                                        cdc_table_id = table.cdc_table_id,
-                                        upstraem_ddl = table_change.upstream_ddl,
-                                        "failed to replace the table",
-                                    );
-                                    let fail_info =
-                                        format!("failed to replace the table: {}", e.as_report());
-                                    add_auto_schema_change_fail_event_log(
-                                        &self.meta_metrics,
-                                        table.id,
-                                        table.name.clone(),
-                                        table_change.cdc_table_id.clone(),
-                                        table_change.upstream_ddl.clone(),
-                                        &self.env.event_log_manager_ref(),
-                                        fail_info,
-                                    );
-                                }
-                            };
+                                        self.meta_metrics
+                                            .auto_schema_change_success_cnt
+                                            .with_guarded_label_values(&[
+                                                &table.id.to_string(),
+                                                &table.name,
+                                            ])
+                                            .inc();
+                                        latency_timer.observe_duration();
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(
+                                            target: "auto_schema_change",
+                                            error = %e.as_report(),
+                                            table_id = %table.id,
+                                            cdc_table_id = table.cdc_table_id,
+                                            upstraem_ddl = table_change.upstream_ddl,
+                                            "failed to replace the table",
+                                        );
+                                        let fail_info = format!(
+                                            "failed to replace the table: {}",
+                                            e.as_report()
+                                        );
+                                        add_auto_schema_change_fail_event_log(
+                                            &self.meta_metrics,
+                                            table.id,
+                                            table.name.clone(),
+                                            table_change.cdc_table_id.clone(),
+                                            table_change.upstream_ddl.clone(),
+                                            &self.env.event_log_manager_ref(),
+                                            fail_info,
+                                        );
+                                    }
+                                };
+                            }
                         }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            target: "auto_schema_change",
-                            error = %e.as_report(),
-                            table_id = %table.id,
-                            cdc_table_id = table.cdc_table_id,
-                            "failed to get replace table plan",
-                        );
-                        let fail_info =
-                            format!("failed to get replace table plan: {}", e.as_report());
-                        add_auto_schema_change_fail_event_log(
-                            &self.meta_metrics,
-                            table.id,
-                            table.name.clone(),
-                            table_change.cdc_table_id.clone(),
-                            table_change.upstream_ddl.clone(),
-                            &self.env.event_log_manager_ref(),
-                            fail_info,
-                        );
-                    }
-                };
+                        Err(e) => {
+                            tracing::error!(
+                                target: "auto_schema_change",
+                                error = %e.as_report(),
+                                table_id = %table.id,
+                                cdc_table_id = table.cdc_table_id,
+                                "failed to get replace table plan",
+                            );
+                            let fail_info =
+                                format!("failed to get replace table plan: {}", e.as_report());
+                            add_auto_schema_change_fail_event_log(
+                                &self.meta_metrics,
+                                table.id,
+                                table.name.clone(),
+                                table_change.cdc_table_id.clone(),
+                                table_change.upstream_ddl.clone(),
+                                &self.env.event_log_manager_ref(),
+                                fail_info,
+                            );
+                        }
+                    };
+                    break;
+                }
             }
         }
 

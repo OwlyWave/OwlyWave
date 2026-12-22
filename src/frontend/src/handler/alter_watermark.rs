@@ -17,6 +17,7 @@ use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_sqlparser::ast::{Expr, Ident, ObjectName, Statement};
 
 use super::alter_table_column::{fetch_table_catalog_for_alter, get_replace_table_plan};
+use super::alter_view_columns::views_following_table;
 use super::create_source::SqlColumnStrategy;
 use super::{HandlerArgs, RwPgResponse};
 use crate::TableCatalog;
@@ -82,6 +83,7 @@ pub async fn handle_alter_watermark(
 
     check_replace_safe(&original_catalog, &new_table)?;
 
+    let dependent_views = views_following_table(&session, &original_catalog, &new_table);
     let catalog_writer = session.catalog_writer()?;
     catalog_writer
         .replace_table(
@@ -89,8 +91,10 @@ pub async fn handle_alter_watermark(
             new_table.to_prost(),
             graph,
             job_type,
+            dependent_views.changes.clone(),
         )
         .await?;
+    dependent_views.notify_user(&session);
     Ok(PgResponse::empty_result(StatementType::ALTER_TABLE))
 }
 

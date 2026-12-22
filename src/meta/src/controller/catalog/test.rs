@@ -1355,7 +1355,7 @@ mod tests {
     async fn test_view_columns_of_alterations() -> MetaResult<()> {
         use risingwave_common::catalog::Field;
         use risingwave_common::types::DataType;
-        use risingwave_pb::stream_plan::PbAlterInPlaceViewColumns;
+        use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbDependentViewColumns};
 
         use crate::controller::alter_view_columns::{
             check_view_columns_as_planned, store_view_columns,
@@ -1408,6 +1408,7 @@ mod tests {
                 view: Some(view),
                 old_columns,
                 dependencies: reads.iter().map(|id| id.as_raw_id()).collect(),
+                new_dependencies: vec![],
             })
         };
         let refused_with = |result: MetaResult<()>, text: &str| {
@@ -1445,7 +1446,9 @@ mod tests {
         refused_with(check(dropped.clone()).await, "was dropped since");
         // Nothing was stored so far, and a dropped view does not make the commit fail.
         assert_eq!(in_place(w).await?.columns, columns(&["k"]));
-        let stored = store_view_columns(&mgr.inner.read().await.db, &[dropped]).await?;
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let stored = store_view_columns(&txn, &[dropped], &HashSet::new()).await?;
+        txn.rollback().await?;
         assert!(stored.is_empty());
 
         // The commit of an `ALTER VIEW` stores the view and the columns of its readers, whose
@@ -1487,7 +1490,67 @@ mod tests {
             "is being altered in place",
         );
         drop(guard);
-        mgr.create_view(new_reader(), reads_v, None).await?;
+        mgr.create_view(new_reader(), reads_v.clone(), None).await?;
+
+        // The columns of a relation change (`v` stands for a table): every view that reads it is
+        // planned again, and none may be created until the change is committed.
+        let y = View::find()
+            .filter(view::Column::Name.eq("y"))
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap()
+            .view_id;
+        let relation = v.as_object_id();
+        let new_columns = ["k", "a", "b"];
+        let views = vec![
+            change(w, &[v], &new_columns).await?,
+            change(x, &[v, w], &new_columns).await?,
+            change(y, &[v], &new_columns).await?,
+        ];
+        let start = async |views: &[PbAlterInPlaceViewColumns]| {
+            let views = PbDependentViewColumns {
+                views: views.to_vec(),
+            };
+            mgr.start_relation_columns_change(relation, &views).await
+        };
+        let guard = start(&views).await?;
+        let other_reader = || PbView {
+            name: "z".to_owned(),
+            ..new_reader()
+        };
+        refused_with(
+            mgr.create_view(other_reader(), reads_v.clone(), None)
+                .await
+                .map(|_| ()),
+            "are being changed",
+        );
+        drop(guard);
+        let stale = |result: MetaResult<_>, text: &str| {
+            let err = result.err().expect("expected a refusal");
+            assert!(err.is_stale_dependent_views());
+            assert!(err.to_string().contains(text), "unexpected error: {err}");
+        };
+        // Created, or altered, since the planning.
+        stale(start(&views[..2]).await, "\"y\" was created");
+        let mut altered = views.clone();
+        altered[0].old_columns = columns(&["k"]);
+        stale(start(&altered).await, "\"w\" was altered");
+        // A refused change leaves nothing behind.
+        mgr.create_view(other_reader(), reads_v, None).await?;
+
+        // What a view depends on is stored with its columns when it changes.
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let mut change = views[1].clone();
+        change.new_dependencies = vec![w.as_raw_id()];
+        store_view_columns(&txn, &[change], &HashSet::new()).await?;
+        let reads: Vec<ObjectId> = ObjectDependency::find()
+            .select_only()
+            .column(object_dependency::Column::Oid)
+            .filter(object_dependency::Column::UsedBy.eq(x.as_object_id()))
+            .into_tuple()
+            .all(&txn)
+            .await?;
+        assert_eq!(reads, vec![w.as_object_id()]);
         Ok(())
     }
 

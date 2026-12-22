@@ -66,6 +66,11 @@ pub enum MetaErrorInner {
     #[error("{0}")]
     PermissionDenied(String),
 
+    // Fork: a table or a source changes its columns, and the simple views that read it changed
+    // since the new columns of these views were planned. The statement must be planned again.
+    #[error("{0}")]
+    StaleDependentViews(String),
+
     #[error("Invalid worker: {0}, {1}")]
     InvalidWorker(WorkerId, String),
 
@@ -165,6 +170,10 @@ impl MetaError {
 }
 
 impl MetaError {
+    pub fn is_stale_dependent_views(&self) -> bool {
+        matches!(self.inner(), MetaErrorInner::StaleDependentViews(..))
+    }
+
     pub fn is_invalid_worker(&self) -> bool {
         matches!(self.inner(), MetaErrorInner::InvalidWorker(..))
     }
@@ -203,7 +212,9 @@ impl From<MetaError> for tonic::Status {
         use tonic::Code;
 
         let code = match err.inner() {
-            MetaErrorInner::PermissionDenied(_) => Code::PermissionDenied,
+            MetaErrorInner::PermissionDenied(_) | MetaErrorInner::StaleDependentViews(_) => {
+                Code::PermissionDenied
+            }
             MetaErrorInner::CatalogIdNotFound(_, _) => Code::NotFound,
             MetaErrorInner::Duplicated(_, _, _) => Code::AlreadyExists,
             MetaErrorInner::Unavailable(_) => Code::Unavailable,

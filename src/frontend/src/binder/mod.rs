@@ -71,8 +71,9 @@ pub use values::BoundValues;
 use crate::catalog::catalog_service::CatalogReadGuard;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::schema_catalog::SchemaCatalog;
+use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::view_catalog::ViewCatalog;
-use crate::catalog::{CatalogResult, DatabaseId, SecretId, TableId, ViewId};
+use crate::catalog::{CatalogResult, DatabaseId, SecretId, SourceId, TableId, ViewId};
 use crate::error::ErrorCode;
 use crate::session::{AuthContext, SessionImpl, StagingCatalogManager, TemporarySourceManager};
 use crate::user::user_service::UserInfoReadGuard;
@@ -158,6 +159,9 @@ pub struct Binder {
     /// Fork (alter a view in place): catalogs of materialized views bound instead of the
     /// catalog with the same id.
     table_overrides: HashMap<TableId, Arc<crate::catalog::TableCatalog>>,
+
+    /// Fork: catalogs of sources bound instead of the catalog with the same id.
+    source_overrides: HashMap<SourceId, SourceCatalog>,
 
     /// Information for `secure_compare` function. It's ONLY available when binding the
     /// `VALIDATE` clause of Webhook source i.e. `VALIDATE SECRET ... AS SECURE_COMPARE(...)`.
@@ -285,6 +289,7 @@ impl Binder {
             view_definition_overrides: session.view_definition_overrides(),
             bound_view_definitions: HashMap::new(),
             table_overrides: session.table_overrides(),
+            source_overrides: session.source_overrides(),
             secure_compare_context: None,
         }
     }
@@ -308,6 +313,12 @@ impl Binder {
     /// Set the specified parameter types.
     pub fn with_specified_params_types(mut self, param_types: Vec<Option<DataType>>) -> Self {
         self.param_types = ParameterTypes::new(param_types);
+        self
+    }
+
+    /// Fork: resolves the names without schema in `search_path` instead of the path of the session.
+    pub fn with_search_path(mut self, search_path: SearchPath) -> Self {
+        self.search_path = search_path;
         self
     }
 

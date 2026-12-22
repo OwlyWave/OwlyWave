@@ -75,8 +75,9 @@ Décisions prises le 2026-12-22 :
 | Sujet | Décision | Réalisation au 2026-12-22 |
 |---|---|---|
 | Sinks qui lisent directement une vue simple modifiée | **Pris en charge.** Opérateur à état dans le job du sink : il absorbe le différentiel. Plan sans état : relecture de la table amont pendant l'époque de bascule, seuls les écarts sont émis (section 6.4). | À faire. |
-| Droits sur les MV reconstruites | La session doit être **propriétaire** de chaque MV reconstruite avec la MV remplacée. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »). Même contrôle que pour un `ALTER` de cette MV : le propriétaire de son schéma et un superutilisateur passent aussi. |
-| `SELECT *` dans une vue simple | **Accepté.** La liste des colonnes est fixée à la création de la vue, puis mise à jour quand un `ALTER` change les colonnes de la relation qu'elle lit. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »), pour `ALTER MATERIALIZED VIEW` et `ALTER VIEW`, à travers les vues simples imbriquées. Refusé : vue créée avec une liste de noms de colonnes. |
+| Droits sur les MV reconstruites ou converties | La session doit être **propriétaire** de chaque MV reconstruite avec la MV remplacée, et de chaque MV **convertie en place** (colonne élargie). Rien n'est demandé pour une MV seulement rebranchée ou intouchée, ni pour une vue simple `SELECT *` dont les colonnes sont mises à jour. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs », puis « Vues `SELECT *` d'une table modifiée » pour les MV converties). Même contrôle que pour un `ALTER` de cette MV : le propriétaire de son schéma et un superutilisateur passent aussi. |
+| `SELECT *` dans une vue simple | **Accepté.** La liste des colonnes est fixée à la création de la vue, puis mise à jour quand un `ALTER` change les colonnes de la relation qu'elle lit. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »), pour `ALTER MATERIALIZED VIEW` et `ALTER VIEW`, à travers les vues simples imbriquées. Aussi quand les colonnes d'une table ou d'une source changent, avec ou sans `alter_in_place` (14.3.3, « Vues `SELECT *` d'une table modifiée »). |
+| Vue simple créée avec une liste de noms de colonnes, dont les colonnes changeraient | **Refusé** dans la 1.1.0. Dans une version ultérieure : **autorisé**, à condition que les vues en aval soient adaptées dans la même opération pour prendre en compte le changement. | Refus en place. Pour la suite : enregistrer la liste dans le catalogue, car une liste identique aux noms d'origine n'est pas reconnue comme explicite aujourd'hui. |
 | Identifiant d'une MV qui change (question 9) | **Accepté seulement si tous les consommateurs** de l'ancien identifiant passent au nouveau dans la même opération ou transaction. Refusé sinon. | À vérifier cas par cas. |
 | Ombre après une reprise sans rapport (question 10) | **Supprimée** dans la 1.1.0. À revoir ensuite. | Comportement actuel. |
 | Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | À faire (lot 7). |
@@ -1055,7 +1056,7 @@ Ce qui diffère de la cible décrite ci-dessus :
 - **MV en aval avec `SELECT *`**, directement ou à travers une vue simple : reconstruite, elle
   prend les nouvelles colonnes, comme si on la recréait (RisingWave garde le `*` dans sa
   définition). Ses propres lecteurs sont vérifiés comme ceux de la MV modifiée.
-- **Droits** : la session doit pouvoir modifier chaque MV reconstruite (propriétaire de la MV ou
+- **Droits** : la session doit pouvoir modifier chaque MV reconstruite ou convertie en place (propriétaire de la MV ou
   de son schéma, ou superutilisateur). Rien n'est demandé pour une MV rebranchée ou intouchée.
 
 ### 8.1 Colonne élargie : lecteurs convertis en place
@@ -4180,9 +4181,8 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
 - Rien n'est demandé pour les MV **rebranchées** ou **intouchées** : leur contenu, leur définition
   et leur identifiant ne changent pas. `ALTER VIEW` demandait déjà le droit de modifier chaque MV
   lectrice, qu'il change en place : inchangé.
-- Même règle pour une MV **convertie en place** (section 8.1) : elle n'est pas reconstruite, aucun
-  droit sur elle n'est demandé, bien que le type de sa sortie puisse s'élargir. À confirmer si l'on
-  veut l'exiger aussi dans ce cas.
+- Une MV **convertie en place** (section 8.1) est soumise à la même règle qu'une MV reconstruite,
+  depuis la décision du 2026-12-22 : le type de sa sortie peut s'élargir.
 - Chaque MV reconstruite garde son propriétaire.
 
 **Colonnes des vues `SELECT *`.**
@@ -4225,8 +4225,9 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
   colonnes (une surcharge sans requête, que le binder n'ouvre pas). Ce qu'elle lit alors doit être
   ce que le catalogue enregistre, sans compter ce qui venait de la vue. L'ancienne et la nouvelle
   requête de la vue n'entrent donc pas en compte. Même message que pour un remplacement.
-- **Vues simples lectrices** : contrôlées quand elles sont liées de nouveau, donc quand les colonnes
-  de la vue changent. Sinon rien n'en est calculé, sauf à travers les MV, qui sont contrôlées.
+- **Vues simples lectrices** : elles sont liées de nouveau pour leurs colonnes et leurs dépendances.
+  Un écart fait refuser quand les colonnes de la vue modifiée changent. Sinon la lectrice garde ses
+  colonnes, et ses dépendances sont complétées par celles de la nouvelle requête.
 - **Limite.** Le catalogue enregistre un ensemble de relations, pas quel nom désigne laquelle : un
   chemin de recherche qui **échange** deux relations déjà lues par la même MV n'est pas vu. Pour
   une vue simple, une relation déjà lue par la vue modifiée ne se distingue pas non plus.
@@ -4236,9 +4237,9 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
 
 - **Vue créée avec une liste de noms de colonnes** (`CREATE VIEW v (a, b) AS SELECT *`), si ses
   colonnes changent. Le catalogue ne garde pas la liste : elle se déduit de noms différents de
-  ceux de la requête, et une liste identique aux noms d'origine n'est pas reconnue. Options :
-  garder le refus ; garder les noms donnés pour les colonnes d'origine et nommer les autres comme
-  la requête ; enregistrer la liste dans le catalogue pour la connaître exactement.
+  ceux de la requête, et une liste identique aux noms d'origine n'est pas reconnue. Refus gardé
+  pour la 1.1.0 ; évolution prévue ensuite (section 1), qui demande d'enregistrer la liste dans le
+  catalogue.
 - **Colonne supprimée encore lue par son nom**, dans une vue simple ou une MV : refusée avec le nom
   de l'objet et l'erreur de liaison.
 - **`ALTER VIEW` lue par une MV `SELECT *`** (directement ou par une vue) quand les colonnes
@@ -4280,10 +4281,49 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
 - **Comparaison de colonnes** (de ce travail). L'égalité de `Field` ignore les noms : une colonne
   renommée passait pour inchangée. Noms et types sont comparés explicitement.
 
-**Hors de ce travail.** `ALTER TABLE … ADD COLUMN` sur une table lue par une vue `SELECT *` rend la
-vue illisible (« The SQL's schema is different from catalog's schema »), avec ou sans
-`alter_in_place` : comportement d'upstream, reproduit, non modifié. Une MV déjà créée sur la vue
-continue.
+**Traité ensuite.** `ALTER TABLE … ADD COLUMN` sur une table lue par une vue `SELECT *` rendait la vue
+illisible : voir l'entrée suivante.
+
+##### Vues `SELECT *` d'une table modifiée (2026-12-22)
+
+Branche de travail `work/star-views-follow-table-columns`. Correction d'un défaut d'upstream, décrite
+dans [star-view-after-table-change.md](corrections/star-view-after-table-change.md). Tests :
+[star_views_of_tables.slt](../../e2e_test/streaming/alter_in_place/star_views_of_tables.slt),
+[postgres_schema_change_star_view.slt](../../e2e_test/source_inline/cdc/postgres/postgres_schema_change_star_view.slt),
+[ownership.slt](../../e2e_test/streaming/alter_in_place/ownership.slt).
+
+**Colonnes.**
+
+- **Règle.** Quand les colonnes visibles d'une table ou d'une source changent, les vues simples
+  `SELECT *` qui la lisent, directement ou à travers d'autres, prennent les nouvelles colonnes dans
+  la même transaction de catalogue. Instructions concernées : `ALTER TABLE … ADD/DROP/ALTER COLUMN`,
+  rafraîchissement du schéma, retrait du connecteur, `ALTER SOURCE`, changement de schéma
+  automatique d'une table CDC. **Toujours actif**, sans `alter_in_place`.
+- **MV déjà créées** sur une telle vue : inchangées, comme avant.
+- **Vue qui ne peut pas suivre** (elle nomme une colonne supprimée, ou a été créée avec une liste de
+  noms) : l'instruction passe, comme avant, et la vue n'est pas lisible tant que la colonne manque.
+  Un message (`NOTICE`) la nomme avec la raison. Upstream ne refuse un `DROP COLUMN` que pour un job
+  de streaming qui lit la colonne.
+- **Droits et chemin de recherche.** Le propriétaire de la table n'a pas forcément le droit de lire la
+  vue, et le changement de schéma CDC n'a pas de session utilisateur. Les vues sont donc liées sans
+  contrôle des droits, avec le chemin de la session, puis avec les schémas de la vue et de ce qu'elle
+  lit. Les relations trouvées doivent être celles que le catalogue enregistre.
+- **Instructions simultanées.** Le meta vérifie, sous le verrou qui exclut les modifications en
+  place, que chaque vue lectrice est telle que planifiée et qu'aucune n'a été créée depuis. Sinon il
+  refuse et demande de relancer ; pour une table CDC, le plan est refait, cinq fois au plus.
+  `CREATE VIEW` sur une table dont les colonnes sont en train de changer est refusé.
+- **Vue déjà illisible** à cause d'un changement antérieur : elle est réparée par le prochain
+  changement de colonnes de sa table, si elle la lit directement. Sinon il faut la recréer.
+
+**Dépendances après `ALTER VIEW`.** Une vue simple dépend de tout ce qu'elle lit à travers d'autres
+vues. Après `ALTER VIEW v`, les vues qui lisent `v` gardaient les dépendances de l'ancienne requête.
+Conséquences : `DROP TABLE` refusé à tort pour une table qui n'est plus lue, et `DROP TABLE … CASCADE`
+qui supprimait une vue sans rapport. L'inverse n'arrivait pas : une table lue reste protégée par la
+dépendance de `v` elle-même. Ces dépendances sont maintenant recalculées et committées avec la vue.
+
+**Droits.** Le contrôle couvre aussi les MV converties en place, avec le même message, qui nomme
+toutes les MV, et le même texte dans `EXPLAIN ALTER`. `ALTER VIEW` nomme de la même façon toutes les
+MV lectrices que la session ne possède pas, au lieu de s'arrêter à la première.
 
 ### 14.4 Lot 0 : ce qui est en place
 

@@ -49,9 +49,10 @@ use super::alter_mv_in_place::{
     AlterInPlacePlan, SHADOW_NAME_SUFFIX, check_no_alter_in_place_in_progress, find_shadow,
     gen_alter_in_place_plan, not_supported, shadow_name,
 };
+use super::alter_mv_output_signature::check_ownership_of_changed;
 use super::alter_view_columns::{
-    CatalogOverrideGuard, CatalogOverrides, check_same_relations, describe_columns, refreshed_view,
-    same_columns, view_columns_change,
+    CatalogOverrideGuard, CatalogOverrides, ReboundView, check_same_relations, describe_columns,
+    rebound_reader_of_view, same_columns, sort_views_by_reads, view_columns_change,
 };
 use super::create_view::plan_view_query;
 use super::util::{
@@ -228,12 +229,12 @@ pub async fn handle_alter_view_in_place(
             "the new query reads the view, or an object that reads the view".to_owned(),
         ));
     }
-    // When the columns of the view change, the simple views that read it are bound again: those
-    // with a `SELECT *` over it get new columns, the others must keep theirs. Every reader of the
-    // view depends on it directly, so each simple view is bound after those it reads.
+    // The simple views that read the view are bound again: when its columns change, those with a
+    // `SELECT *` over it get new columns, the others must keep theirs; and they depend on what
+    // its new query reads. Every reader of the view depends on it directly.
     let mut overrides = CatalogOverrides {
-        tables: HashMap::new(),
         views: HashMap::from([(view.id, ViewCatalog::from(&new_view))]),
+        ..Default::default()
     };
     let columns_change = !same_columns(&view.columns, &fields);
     let mut dependent_changes = vec![];
@@ -241,44 +242,58 @@ pub async fn handle_alter_view_in_place(
         .iter()
         .map(|(oid, referenced)| (*oid, referenced.iter().copied().collect()))
         .collect();
-    if columns_change {
-        let mut pending = dependent_views;
-        while !pending.is_empty() {
-            let pending_ids: HashSet<ObjectId> =
-                pending.iter().map(|v| v.id.as_object_id()).collect();
-            let (ready, blocked): (Vec<_>, Vec<_>) = pending.into_iter().partition(|v| {
-                reads
-                    .get(&v.id.as_object_id())
-                    .is_none_or(|read| read.is_disjoint(&pending_ids))
-            });
-            if ready.is_empty() {
-                return Err(refuse("the views that read it read each other".to_owned()));
+    let dependent_views = sort_views_by_reads(dependent_views, &reads)
+        .ok_or_else(|| refuse("the views that read it read each other".to_owned()))?;
+    for dependent in dependent_views {
+        let rebound = match rebound_reader_of_view(&session, &dependent, &reads, &overrides, &view)
+        {
+            Ok(rebound) => rebound,
+            Err(e) if columns_change => {
+                return Err(refuse(format!(
+                    "the new query changes the columns of the view, from ({}) to ({}), and the \
+                     view \"{}\" that reads it cannot follow: {e}",
+                    describe_columns(&view.columns),
+                    describe_columns(&fields),
+                    dependent.name
+                )));
             }
-            for dependent in ready {
-                let new = refreshed_view(&session, &dependent, &reads, &overrides, Some(&view))
-                    .map_err(|e| {
-                        refuse(format!(
-                            "the new query changes the columns of the view, from ({}) to ({}), and \
-                         the view \"{}\" that reads it cannot follow: {e}",
-                            describe_columns(&view.columns),
-                            describe_columns(&fields),
-                            dependent.name
-                        ))
-                    })?;
-                // Sent even if its columns do not change: the meta service checks that no view
-                // that reads the altered view is missing.
-                dependent_changes.push(view_columns_change(
-                    &dependent,
-                    new.as_ref().unwrap_or(&dependent),
-                    &reads,
-                ));
-                if let Some(new) = new {
-                    overrides.views.insert(dependent.id, new);
+            // Its columns do not depend on this alteration. It keeps what it depends on, with
+            // what the new query reads: nothing that it reads is missing.
+            Err(e) => {
+                tracing::warn!(view = %dependent.name, error = %e, "cannot bind a reader of a view");
+                let mut dependencies = view_dependencies.clone();
+                dependencies.extend(
+                    reads
+                        .get(&dependent.id.as_object_id())
+                        .into_iter()
+                        .flatten(),
+                );
+                ReboundView {
+                    refreshed: None,
+                    dependencies,
                 }
             }
-            pending = blocked;
+        };
+        // Sent even if its columns do not change: the meta service checks that no view that
+        // reads the altered view is missing.
+        dependent_changes.push(view_columns_change(
+            &dependent,
+            rebound.refreshed.as_ref().unwrap_or(&dependent),
+            &reads,
+            &rebound.dependencies,
+        ));
+        if let Some(new) = rebound.refreshed {
+            overrides.views.insert(dependent.id, new);
         }
     }
+
+    check_ownership_of_changed(
+        session.as_ref(),
+        &view.name,
+        materialized_views
+            .iter()
+            .map(|(mv, schema)| (&**mv, schema.as_str())),
+    )?;
 
     // The definitions of the materialized views do not change, and are planned in this session:
     // they must read the same relations as when they were created.

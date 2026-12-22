@@ -111,7 +111,7 @@ use risingwave_pb::monitor_service::monitor_service_client::MonitorServiceClient
 use risingwave_pb::monitor_service::stack_trace_request::ActorTracesFormat;
 use risingwave_pb::monitor_service::{StackTraceRequest, StackTraceResponse};
 use risingwave_pb::secret::PbSecretRef;
-use risingwave_pb::stream_plan::StreamFragmentGraph;
+use risingwave_pb::stream_plan::{PbDependentViewColumns, StreamFragmentGraph};
 use risingwave_pb::user::alter_default_privilege_request::Operation as AlterDefaultPrivilegeOperation;
 use risingwave_pb::user::update_user_request::UpdateField;
 use risingwave_pb::user::user_service_client::UserServiceClient;
@@ -652,9 +652,14 @@ impl MetaClient {
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn alter_source(&self, source: PbSource) -> Result<WaitVersion> {
+    pub async fn alter_source(
+        &self,
+        source: PbSource,
+        dependent_views: Option<PbDependentViewColumns>,
+    ) -> Result<WaitVersion> {
         let request = AlterSourceRequest {
             source: Some(source),
+            dependent_views,
         };
         let resp = self.inner.alter_source(request).await?;
         Ok(resp

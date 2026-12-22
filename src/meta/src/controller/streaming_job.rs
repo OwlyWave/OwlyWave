@@ -66,7 +66,9 @@ use risingwave_pb::plan_common::source_refresh_mode::{
 use risingwave_pb::secret::PbSecretRef;
 use risingwave_pb::stream_plan::stream_fragment_graph::Parallelism;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use risingwave_pb::stream_plan::{PbSinkLogStoreType, PbStreamNode, StreamScanType};
+use risingwave_pb::stream_plan::{
+    PbAlterInPlaceViewColumns, PbSinkLogStoreType, PbStreamNode, StreamScanType,
+};
 use risingwave_pb::user::PbUserInfo;
 use risingwave_sqlparser::ast::{Engine, SqlOption, Statement};
 use risingwave_sqlparser::parser::{Parser, ParserError};
@@ -85,6 +87,7 @@ use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
 use crate::controller::alter_in_place_guard::{
     BoundCatalogSubject, check_bound_catalog_snapshot_of, check_read_objects_exist,
 };
+use crate::controller::alter_view_columns::{load_views, store_view_columns};
 use crate::controller::catalog::{
     CatalogController, DropTableConnectorContext, load_object_models,
 };
@@ -1854,11 +1857,12 @@ impl CatalogController {
         sink_into_table_context: SinkIntoTableContext,
         drop_table_connector_ctx: Option<&DropTableConnectorContext>,
         auto_refresh_schema_sinks: Option<Vec<FinishAutoRefreshSchemaSinkContext>>,
+        view_changes: &[PbAlterInPlaceViewColumns],
     ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
-        let (objects, delete_notification_objs, old_fragment_ids, new_fragment_ids) =
+        let (mut objects, delete_notification_objs, old_fragment_ids, new_fragment_ids) =
             Self::finish_replace_streaming_job_inner(
                 tmp_id,
                 replace_upstream,
@@ -1869,6 +1873,9 @@ impl CatalogController {
                 auto_refresh_schema_sinks,
             )
             .await?;
+        // Fork: the simple views that read the table or the source get their new columns.
+        let changed_views = store_view_columns(&txn, view_changes, &HashSet::new()).await?;
+        objects.extend(load_views(&txn, changed_views).await?);
 
         txn.commit().await?;
 

@@ -634,6 +634,7 @@ impl CatalogController {
         // Fork: no simple view may start reading a simple view being altered in place, whose
         // columns may change, nor a materialized view being altered in place.
         self.check_no_view_altered_in_place(&dependencies)?;
+        self.check_no_relation_changing_columns(&dependencies)?;
         self.check_no_reader_of_object_altered_in_place(
             &txn,
             &pb_view.name,

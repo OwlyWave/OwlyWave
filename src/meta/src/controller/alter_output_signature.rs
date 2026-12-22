@@ -798,7 +798,7 @@ async fn stage_replacement(
     }
     // The columns of those whose `SELECT *` gives other columns now.
     view_ids.extend(
-        store_view_columns(txn, views)
+        store_view_columns(txn, views, &HashSet::new())
             .await?
             .into_iter()
             .map(|view| view.as_object_id()),
@@ -1455,6 +1455,7 @@ mod tests {
             rewires: vec![],
             conversions: vec![],
             views: vec![PbAlterInPlaceViewColumns {
+                new_dependencies: vec![],
                 view: Some(risingwave_pb::catalog::PbView {
                     id: 3.into(),
                     sql: "SELECT * FROM a".to_owned(),

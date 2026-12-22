@@ -473,6 +473,7 @@ CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_null_with_default.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_publication_reuse.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_quoted_column_identifier.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_schema_change_star_view.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_select_privilege.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_variant_reject.slt
 )

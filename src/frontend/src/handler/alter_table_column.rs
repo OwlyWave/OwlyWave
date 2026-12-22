@@ -26,6 +26,7 @@ use risingwave_sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, ColumnOption, ObjectName, Statement,
 };
 
+use super::alter_view_columns::views_following_table;
 use super::create_source::SqlColumnStrategy;
 use super::create_table::{ColumnIdGenerator, generate_stream_graph_for_replace_table};
 use super::{HandlerArgs, RwPgResponse};
@@ -305,6 +306,7 @@ pub async fn handle_alter_table_column(
     ))
     .await?;
 
+    let dependent_views = views_following_table(&session, &original_catalog, &table);
     let catalog_writer = session.catalog_writer()?;
 
     catalog_writer
@@ -313,8 +315,10 @@ pub async fn handle_alter_table_column(
             table.to_prost(),
             graph,
             job_type,
+            dependent_views.changes.clone(),
         )
         .await?;
+    dependent_views.notify_user(&session);
     Ok(PgResponse::empty_result(StatementType::ALTER_TABLE))
 }
 

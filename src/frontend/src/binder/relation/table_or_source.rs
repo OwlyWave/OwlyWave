@@ -570,6 +570,11 @@ impl Binder {
         as_of: Option<&AsOf>,
         is_temporary: bool,
     ) -> Result<(Relation, Vec<(bool, Field)>)> {
+        // Fork: an `ALTER SOURCE` binds the new catalog of the source.
+        let overridden = (!is_temporary)
+            .then(|| self.source_overrides.get(&source_catalog.id).cloned())
+            .flatten();
+        let source_catalog = overridden.as_ref().unwrap_or(source_catalog);
         debug_assert_column_ids_distinct(&source_catalog.columns);
         if !is_temporary {
             self.check_privilege(

@@ -51,7 +51,6 @@ use super::DdlController;
 use super::alter_in_place::{PlannedSwitch, TestFailure, refused};
 use crate::barrier::{AlterInPlaceSwitchStep, Command};
 use crate::controller::alter_in_place::{commit_alter_in_place_switch, test_pause_at};
-use crate::controller::alter_view_columns::same_view_columns;
 use crate::controller::alter_view_in_place::{
     AlterInPlaceViewDependent, alter_in_place_view_update,
 };
@@ -155,18 +154,12 @@ impl DdlController {
                 "the materialized view {job_id} does not read the view"
             )));
         }
-        // When the columns of the view change, every simple view that reads it was bound again
-        // by the frontend, as every materialized view is replanned. (Binding a view records
-        // every view it goes through: the dependents are all the readers.)
-        if !same_view_columns(&view_in_place.columns, &view.columns) {
-            catalog
-                .check_dependent_view_columns(&dependent_view_ids, &dependent_views)
-                .await?;
-        } else if !dependent_views.is_empty() {
-            return Err(refused(
-                "the columns of the view do not change, those of its readers cannot either",
-            ));
-        }
+        // Every simple view that reads the view was bound again by the frontend, for its columns
+        // and what it depends on, as every materialized view is replanned. (Binding a view
+        // records every view it goes through: the dependents are all the readers.)
+        catalog
+            .check_dependent_view_columns(&dependent_view_ids, &dependent_views)
+            .await?;
         // The new query of the view and the new plan of every materialized view were planned
         // against the catalog of the frontend: refused if what they bound changed since, such as
         // another view that a materialized view reads, altered by another session. The shadows

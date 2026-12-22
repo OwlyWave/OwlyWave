@@ -77,6 +77,8 @@ message DropSourceResponse {
 // Only for non-shared source
 message AlterSourceRequest {
   catalog.Source source = 1;
+  // Fork: see `ReplaceJobPlan.ReplaceTable.dependent_views`.
+  optional stream_plan.DependentViewColumns dependent_views = 1001;
 }
 
 // Only for non-shared source
@@ -520,10 +522,15 @@ message ReplaceJobPlan {
     // Source catalog of table's associated source
     catalog.Source source = 2;
     TableJobType job_type = 3;
+    // Fork: set when the visible columns of the table change. Absent from older frontends:
+    // nothing is checked and no view follows.
+    optional stream_plan.DependentViewColumns dependent_views = 1001;
   }
 
   message ReplaceSource {
     catalog.Source source = 1;
+    // Fork: see `ReplaceTable.dependent_views`.
+    optional stream_plan.DependentViewColumns dependent_views = 1001;
   }
 
   message ReplaceMaterializedView {

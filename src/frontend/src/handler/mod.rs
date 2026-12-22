@@ -162,6 +162,7 @@ fn ensure_rate_limit_type_supported(
 pub use alter_table_column::{
     fetch_table_catalog_for_alter, get_new_table_definition_for_cdc_table, get_replace_table_plan,
 };
+pub use alter_view_columns::views_following_table;
 
 /// The [`PgResponseBuilder`] used by RisingWave.
 pub type RwPgResponseBuilder = PgResponseBuilder<PgResponseStream>;

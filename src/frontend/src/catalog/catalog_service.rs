@@ -38,7 +38,9 @@ use risingwave_pb::ddl_service::{
     create_connection_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::PbTableParallelism;
-use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, StreamFragmentGraph};
+use risingwave_pb::stream_plan::{
+    PbAlterInPlaceViewColumns, PbDependentViewColumns, StreamFragmentGraph,
+};
 use risingwave_rpc_client::MetaClient;
 use tokio::sync::watch::Receiver;
 
@@ -209,9 +211,15 @@ pub trait CatalogWriter: Send + Sync {
         table: PbTable,
         graph: StreamFragmentGraph,
         job_type: TableJobType,
+        dependent_views: Option<PbDependentViewColumns>,
     ) -> Result<()>;
 
-    async fn replace_source(&self, source: PbSource, graph: StreamFragmentGraph) -> Result<()>;
+    async fn replace_source(
+        &self,
+        source: PbSource,
+        graph: StreamFragmentGraph,
+        dependent_views: Option<PbDependentViewColumns>,
+    ) -> Result<()>;
 
     async fn create_index(
         &self,
@@ -340,7 +348,11 @@ pub trait CatalogWriter: Send + Sync {
     ) -> Result<()>;
 
     /// Replace the source in the catalog.
-    async fn alter_source(&self, source: PbSource) -> Result<()>;
+    async fn alter_source(
+        &self,
+        source: PbSource,
+        dependent_views: Option<PbDependentViewColumns>,
+    ) -> Result<()>;
 
     async fn alter_parallelism(
         &self,
@@ -694,6 +706,7 @@ impl CatalogWriter for CatalogWriterImpl {
         table: PbTable,
         graph: StreamFragmentGraph,
         job_type: TableJobType,
+        dependent_views: Option<PbDependentViewColumns>,
     ) -> Result<()> {
         let version = self
             .meta_client
@@ -703,19 +716,26 @@ impl CatalogWriter for CatalogWriterImpl {
                     source,
                     table: Some(table),
                     job_type: job_type as _,
+                    dependent_views,
                 }),
             )
             .await?;
         self.wait_version(version).await
     }
 
-    async fn replace_source(&self, source: PbSource, graph: StreamFragmentGraph) -> Result<()> {
+    async fn replace_source(
+        &self,
+        source: PbSource,
+        graph: StreamFragmentGraph,
+        dependent_views: Option<PbDependentViewColumns>,
+    ) -> Result<()> {
         let version = self
             .meta_client
             .replace_job(
                 graph,
                 ReplaceJob::ReplaceSource(ReplaceSource {
                     source: Some(source),
+                    dependent_views,
                 }),
             )
             .await?;
@@ -954,8 +974,15 @@ impl CatalogWriter for CatalogWriterImpl {
         self.wait_version(version).await
     }
 
-    async fn alter_source(&self, source: PbSource) -> Result<()> {
-        let version = self.meta_client.alter_source(source).await?;
+    async fn alter_source(
+        &self,
+        source: PbSource,
+        dependent_views: Option<PbDependentViewColumns>,
+    ) -> Result<()> {
+        let version = self
+            .meta_client
+            .alter_source(source, dependent_views)
+            .await?;
         self.wait_version(version).await
     }
 

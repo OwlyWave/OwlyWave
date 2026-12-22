@@ -650,6 +650,16 @@ message AlterInPlaceViewColumns {
   // alteration is refused if they changed since.
   repeated plan_common.Field old_columns = 2;
   repeated uint32 dependencies = 3;
+  // The objects it depends on after the alteration. Empty: they do not change.
+  repeated uint32 new_dependencies = 4;
+}
+
+// Fork: the simple views that read, directly or through other simple views, a table or a source
+// whose columns change.
+message DependentViewColumns {
+  // Every such view of the database, those whose columns stay the same included: the change is
+  // refused if one of them was created or altered since it was planned.
+  repeated AlterInPlaceViewColumns views = 1;
 }
 
 // Fork (alter a view in place): the catalog commit of a switch-over, persisted before its first

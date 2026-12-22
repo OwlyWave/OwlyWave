@@ -20,6 +20,7 @@ use risingwave_sqlparser::ast::{FormatEncodeOptions, ObjectName, Statement};
 use thiserror_ext::AsReport;
 
 use super::alter_table_column::fetch_table_catalog_for_alter;
+use super::alter_view_columns::views_following_table;
 use super::create_source::{SqlColumnStrategy, schema_has_schema_registry};
 use super::util::SourceSchemaCompatExt;
 use super::{HandlerArgs, RwPgResponse, get_replace_table_plan};
@@ -91,6 +92,7 @@ pub async fn handle_refresh_schema(
             }
         }
     }?;
+    let dependent_views = views_following_table(&session, &original_table, &table);
     let catalog_writer = session.catalog_writer()?;
 
     catalog_writer
@@ -99,8 +101,10 @@ pub async fn handle_refresh_schema(
             table.to_prost(),
             graph,
             job_type,
+            dependent_views.changes.clone(),
         )
         .await?;
 
+    dependent_views.notify_user(&session);
     Ok(PgResponse::empty_result(StatementType::ALTER_TABLE))
 }
