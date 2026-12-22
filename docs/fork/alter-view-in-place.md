@@ -81,6 +81,8 @@ Décisions prises le 2026-12-22 :
 | Ombre après une reprise sans rapport (question 10) | **Supprimée** dans la 1.1.0. À revoir ensuite. | Comportement actuel. |
 | Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | À faire (lot 7). |
 | Verrou des DDL pendant la bascule (question 12) | **Global** dans la 1.1.0. | Comportement actuel. |
+| `search_path` | Celui de la **session** qui lance l'`ALTER`. **Refus** si une MV que l'instruction ne redéfinit pas désignerait alors d'autres relations que dans le catalogue. | Fait pour les MV en aval d'un remplacement. À faire pour `ALTER VIEW`. |
+| Plan qui s'écarte à chaque bascule (question 13) | **Nettoyage automatique après chaque bascule**, dans la 1.1.0 : les fragments reliés par un échange marqué sont fusionnés en un seul, avec les mêmes tables d'état, sans recalcul ni copie. Un échec du nettoyage laisse la MV juste, avec son échange en trop. Les fragments gardés en double ne sont pas concernés. | À faire, après les transactions et les sinks. Faisabilité établie par lecture du code seulement. |
 
 ## 2. Vocabulaire
 
@@ -1605,7 +1607,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `d86b34e14e` (« Fork Validation » 51030364523, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `cfda915f5d` (« Fork Validation » 51059660990, section 14.3.2). Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -1774,6 +1776,7 @@ est poussée telle quelle.
 | 2026-12-22 | réglages des jobs repris (parallélisme, groupe de ressources, configuration, limite de débit du backfill) | `8cbcfb0af1` (pointe de travail fusionnée avec `fork/ci-validation`) | 51002800244, vert du premier coup | sans objet |
 | 2026-12-22 | fusion d'OwlyWave 1.0.2 | `9b3885f109` | 51015194153, vert du premier coup | sans objet |
 | 2026-12-22 | fusion d'OwlyWave 1.0.2 et réglages des jobs repris, ensemble | `d86b34e14e` | 51030364523, vert du premier coup | sans objet |
+| 2026-12-22 | plusieurs coupes hautes dans un même fragment reconstruit, ombre d'une vue singleton | `cfda915f5d` | 51059660990, vert du premier coup | sans objet |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
