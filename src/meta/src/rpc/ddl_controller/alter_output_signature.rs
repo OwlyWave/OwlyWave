@@ -44,7 +44,7 @@ use risingwave_pb::catalog::PbTable;
 use risingwave_pb::catalog::table::PbTableType;
 use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use risingwave_pb::stream_plan::{PbDispatchStrategy, PbDispatcherType};
+use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbDispatchStrategy, PbDispatcherType};
 use thiserror_ext::AsReport;
 
 use super::alter_in_place::{RECOVERY_WAIT, TestFailure};
@@ -83,7 +83,8 @@ enum ShadowCleanup {
 impl DdlController {
     /// Replaces the materialized view `view` (its catalog in place), the materialized views
     /// downstream of it and their indexes by their shadows (`replacements`, the view first),
-    /// built by the frontend with the new definitions.
+    /// built by the frontend with the new definitions. The simple views of `views` get their new
+    /// columns in the same transaction.
     /// Refused, with nothing changed, when the catalog is not as planned; the shadows are then
     /// dropped here, whether the statement still waits or not.
     pub(crate) async fn alter_materialized_view_by_replacement(
@@ -92,6 +93,7 @@ impl DdlController {
         replacements: Vec<(ObjectId, ObjectId)>,
         bound_catalogs: HashMap<ObjectId, PbBoundCatalogSnapshot>,
         rewired_jobs: Vec<JobId>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: String,
     ) -> MetaResult<NotificationVersion> {
         let test_failure = TestFailure::parse(&test_failure)?;
@@ -116,6 +118,7 @@ impl DdlController {
                 view,
                 replacements,
                 bound_catalogs,
+                views,
                 test_failure,
             ))
             .await
@@ -125,6 +128,7 @@ impl DdlController {
                 replacements,
                 bound_catalogs,
                 rewired_jobs,
+                views,
                 test_failure,
             ))
             .await
@@ -248,6 +252,7 @@ impl DdlController {
         view: PbTable,
         replacements: Vec<(ObjectId, ObjectId)>,
         bound_catalogs: HashMap<ObjectId, PbBoundCatalogSnapshot>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: TestFailure,
     ) -> Result<NotificationVersion, (MetaError, bool)> {
         if matches!(
@@ -274,6 +279,7 @@ impl DdlController {
             .commit_alter_in_place_replacement(
                 &replacements,
                 &bound_catalogs,
+                &views,
                 (test_failure == TestFailure::ErrorAfterCatalogCommit)
                     .then_some(TestFailure::NOTIFICATION_DELAY),
             )
@@ -309,6 +315,7 @@ impl DdlController {
         replacements: Vec<(ObjectId, ObjectId)>,
         bound_catalogs: HashMap<ObjectId, PbBoundCatalogSnapshot>,
         rewired_jobs: Vec<JobId>,
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: TestFailure,
     ) -> Result<NotificationVersion, (MetaError, bool)> {
         let catalog = &self.metadata_manager.catalog_controller;
@@ -320,7 +327,7 @@ impl DdlController {
         let not_committed = |e: MetaError| (e, false);
 
         let (plan, intent) = self
-            .plan_alter_in_place_rewires(&replacements, &rewired_jobs, test_failure)
+            .plan_alter_in_place_rewires(&replacements, &rewired_jobs, views, test_failure)
             .await
             .map_err(not_committed)?;
         let database_id = catalog
@@ -514,6 +521,7 @@ impl DdlController {
         &self,
         replacements: &[(ObjectId, ObjectId)],
         rewired_jobs: &[JobId],
+        views: Vec<PbAlterInPlaceViewColumns>,
         test_failure: TestFailure,
     ) -> MetaResult<(AlterInPlaceRewirePlan, ReplacementIntent)> {
         let catalog = &self.metadata_manager.catalog_controller;
@@ -651,6 +659,7 @@ impl DdlController {
         let intent = ReplacementIntent {
             replacements: replacements.to_vec(),
             rewires,
+            views,
         };
         Ok((plan, intent))
     }

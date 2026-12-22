@@ -70,6 +70,7 @@ pub mod alter_table_props;
 mod alter_table_with_sr;
 pub mod alter_user;
 mod alter_utils;
+mod alter_view_columns;
 mod alter_view_in_place;
 mod alter_watermark;
 mod backup;

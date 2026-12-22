@@ -1742,6 +1742,7 @@ mod tests {
                 }),
                 view_dependencies: vec![1, 3],
                 unchanged_jobs: vec![],
+                dependent_views: vec![],
             }),
         }
     }

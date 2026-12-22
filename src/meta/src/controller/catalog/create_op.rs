@@ -631,7 +631,9 @@ impl CatalogController {
         ensure_object_id(ObjectType::Schema, pb_view.schema_id, &txn).await?;
         check_relation_name_duplicate(&pb_view.name, pb_view.database_id, pb_view.schema_id, &txn)
             .await?;
-        // Fork: no simple view may start reading a materialized view being altered in place.
+        // Fork: no simple view may start reading a simple view being altered in place, whose
+        // columns may change, nor a materialized view being altered in place.
+        self.check_no_view_altered_in_place(&dependencies)?;
         self.check_no_reader_of_object_altered_in_place(
             &txn,
             &pb_view.name,

@@ -601,6 +601,21 @@ message AlterInPlaceReplacementIntent {
     DispatchStrategy strategy = 6;
   }
   repeated Rewire rewires = 2;
+  // The simple views whose columns change with the replacement (`SELECT *` over a replaced
+  // view): committed with it. Absent from the intents of older versions: no view changes.
+  repeated AlterInPlaceViewColumns views = 1001;
+}
+
+// Fork (alter a view in place): a simple view with a `SELECT *` over a relation whose columns
+// change. Its query stays the same; its stored columns are updated in the catalog commit of the
+// alteration.
+message AlterInPlaceViewColumns {
+  // The view with its new columns: same id, name and query.
+  catalog.View view = 1;
+  // Its columns, and the objects it depended on, when the alteration was planned: the
+  // alteration is refused if they changed since.
+  repeated plan_common.Field old_columns = 2;
+  repeated uint32 dependencies = 3;
 }
 
 // Fork (alter a view in place): the catalog commit of a switch-over, persisted before its first
@@ -663,6 +678,8 @@ message AlterInPlaceViewUpdate {
   // The materialized views that read the view and whose plan does not change: their new
   // dependencies.
   repeated DependencyUpdate unchanged_jobs = 3;
+  // The simple views that read the view, when its columns change: their new columns.
+  repeated AlterInPlaceViewColumns dependent_views = 1001;
 }
 
 message AggCallState {

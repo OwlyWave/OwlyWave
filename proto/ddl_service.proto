@@ -589,6 +589,9 @@ message AlterMaterializedViewInPlace {
   // again by the switch-over (or the definition update) under the lock that serializes the
   // in-place alterations, before anything changes. Absent from older frontends: not checked.
   optional BoundCatalogSnapshot bound_catalog = 1001;
+  // With `replacements`: the simple views whose columns change with the replacement (`SELECT *`
+  // over a replaced view), updated in the same catalog transaction.
+  repeated stream_plan.AlterInPlaceViewColumns views = 1002;
 }
 
 // Fork (alter a view in place): an object replaced by its shadow when the output signature of a
@@ -637,6 +640,10 @@ message AlterViewInPlaceRequest {
   // What the planning of the new query of the view bound (see `BoundCatalogSnapshot`). Checked
   // before the switch-over. Absent from older frontends: not checked.
   optional BoundCatalogSnapshot bound_catalog = 1001;
+  // When the columns of the view change: every simple view that reads it, directly or not, with
+  // its columns after the alteration (`SELECT *` over the view), updated in the same catalog
+  // commit. Refused if one is missing.
+  repeated stream_plan.AlterInPlaceViewColumns dependent_views = 1002;
 }
 
 message AlterViewInPlaceResponse {

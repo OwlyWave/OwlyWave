@@ -168,3 +168,36 @@
       select k, sum(a) as sa, count(*) as n from t group by k;
   expected_outputs:
     - explain_output
+- name: the output of the view changes, SELECT * views refreshed, their readers rewired, rebuilt and untouched
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa from t group by k;
+    create view v1 as select * from a;
+    create view v2 as select v.* from v1 v;
+    create view v3 as select k from v1;
+    create materialized view b as select * from v2;
+    create materialized view c as select k, sa from v2;
+    create materialized view d as select k from c;
+    create materialized view e as select * from a;
+    create materialized view f as select count(*) as n from (select distinct * from v2) s;
+    create view v4 as select * from b;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x) as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a SELECT * EXCEPT view names a dropped column
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create view v as select * except (mx) from a;
+    explain alter materialized view a as select k, sum(a) as sa from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a view created with a list of column names cannot follow
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa from t group by k;
+    create view v (c1, c2) as select * from a;
+    explain alter materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+  expected_outputs:
+    - explain_output
