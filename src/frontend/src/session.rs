@@ -111,8 +111,8 @@ use crate::catalog::{
 use crate::error::{
     ErrorCode, Result, RwError, bail_catalog_error, bail_permission_denied, bail_protocol_error,
 };
-use crate::handler::describe::infer_describe;
 use crate::handler::ddl_transaction::DdlTransaction;
+use crate::handler::describe::infer_describe;
 use crate::handler::extended_handle::{
     Portal, PrepareStatement, handle_bind, handle_execute, handle_parse,
 };
