@@ -263,13 +263,10 @@ alter materialized view dt_c as select g, c, s from dt_b where c > 1;
 # Nothing is applied before COMMIT.
 
 connection other
-
 query TT
 show create view dt_v;
 ----
 public.dt_v CREATE VIEW dt_v AS SELECT k, a FROM dt_t WHERE a > 10
-
-connection default
 
 statement ok
 explain alter materialized view dt_a as select k, count(*) as n, sum(a) as s from dt_t where a > 41 group by k;
@@ -842,14 +839,12 @@ statement ok
 alter view dt_v as select k, a from dt_t where a > 1;
 
 connection other
-
 statement ok
 set alter_in_place = true;
 
+connection other
 statement ok
 alter view dt_v as select k, a from dt_t where a > 60;
-
-connection default
 
 statement error (?s)could not serialize access due to concurrent DDL.*"dt_v" changed
 commit;
@@ -868,20 +863,20 @@ statement ok
 alter materialized view dt_a as select k, count(*) as n from dt_t where a > 70 group by k;
 
 connection other
-
 statement ok
 set ddl_transaction = on;
 
+connection other
 statement ok
 begin;
 
+connection other
 statement ok
 alter view dt_v as select k, a from dt_t where a > 80;
 
+connection other
 statement ok
 commit;
-
-connection default
 
 statement ok
 commit;
