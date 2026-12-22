@@ -89,10 +89,10 @@ skipif madsim
 system ok
 nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set alter_in_place_test_failure = delay_before_catalog_commit" -c "alter materialized view wr_a as select id, v::bigint as v, k, name from wr_t" > /tmp/rw_wr_alter.out 2>&1; echo "exit=$?" >> /tmp/rw_wr_alter.out; touch /tmp/rw_wr_alter.done' > /dev/null 2>&1 &
 
-# The converted rows are committed, the catalog is not.
+# The converted rows are committed, the catalog is not (the uncommitted reads see them earlier).
 skipif madsim
 system ok
-timeout 200 bash -c 'until grep -q "widened in place" /tmp/rw_wr_loop.out || [ -f /tmp/rw_wr_alter.done ]; do sleep 0.2; done'; test ! -f /tmp/rw_wr_alter.done || { cat /tmp/rw_wr_alter.out; sort /tmp/rw_wr_loop.out | uniq -c; exit 1; }
+timeout 200 bash -c 'until psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(k) from wr_p" 2>&1 | grep -q "widened in place" || [ -f /tmp/rw_wr_alter.done ]; do sleep 0.2; done'; test ! -f /tmp/rw_wr_alter.done || { cat /tmp/rw_wr_alter.out; sort /tmp/rw_wr_loop.out | uniq -c; exit 1; }
 
 skipif madsim
 statement error widened in place by an ALTER statement, and this statement was planned with older column types(.|\n)*retry the statement
