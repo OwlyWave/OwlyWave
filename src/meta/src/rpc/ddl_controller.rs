@@ -2089,21 +2089,22 @@ impl DdlController {
 
         match result {
             Ok((replace_upstream, auto_refresh_schema_sink_finish_ctx)) => {
-                let version = self
-                    .metadata_manager
-                    .catalog_controller
-                    .finish_replace_streaming_job(
-                        tmp_id,
-                        streaming_job,
-                        replace_upstream,
-                        SinkIntoTableContext {
-                            updated_sink_catalogs,
-                        },
-                        drop_table_connector_ctx.as_ref(),
-                        auto_refresh_schema_sink_finish_ctx,
-                        &view_changes,
-                    )
-                    .await?;
+                let version = Box::pin(
+                    self.metadata_manager
+                        .catalog_controller
+                        .finish_replace_streaming_job(
+                            tmp_id,
+                            streaming_job,
+                            replace_upstream,
+                            SinkIntoTableContext {
+                                updated_sink_catalogs,
+                            },
+                            drop_table_connector_ctx.as_ref(),
+                            auto_refresh_schema_sink_finish_ctx,
+                            &view_changes,
+                        ),
+                )
+                .await?;
                 if let Some(drop_table_connector_ctx) = &drop_table_connector_ctx {
                     self.source_manager
                         .apply_source_change(SourceChange::DropSource {
