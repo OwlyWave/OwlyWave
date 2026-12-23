@@ -1,0 +1,716 @@
+# Sinks that read a simple view altered in a DDL transaction (`ddl_transaction`, sections 6.4 and 11
+# of docs/fork/alter-view-in-place.md). The materialized view that the view reads is altered in the
+# same transaction: the sink without state computes its difference from the rows of that view
+# before the switch-over, and receives the changes of the view in the same epoch.
+# Each target must hold what the same objects freshly created hold, multiplicities included.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table st_t (id int primary key, k int, a int);
+
+statement ok
+insert into st_t select x, x % 20, x from generate_series(1, 900) t(x);
+
+statement ok
+create materialized view st_m as select id, k, a, a * 2 as b from st_t where a > 10;
+
+statement ok
+create view st_v as select id, k, b + 1 as c from st_m where b > 100;
+
+statement ok
+create materialized view st_w as select k, count(*) as n, sum(c) as s from st_v group by k;
+
+statement ok
+create table st_target1 (id int primary key, k int, c int);
+
+statement ok
+create table st_target2 (k int primary key, n bigint, s bigint);
+
+statement ok
+create sink st_s1 into st_target1 as select id, k, c from st_v with (type = 'upsert', primary_key = 'id');
+
+statement ok
+create sink st_s2 into st_target2 as select k, count(*) as n, sum(c) as s from st_v group by k with (type = 'upsert', primary_key = 'k');
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+set ddl_transaction = on;
+
+statement ok
+create materialized view st_fm as select id, k, a, a * 2 as b from st_t where a > 10;
+
+statement ok
+create view st_fv as select id, k, b + 1 as c from st_fm where b > 100;
+
+statement ok
+create materialized view st_f1 as select * from st_fv;
+
+statement ok
+create materialized view st_f2 as select k, count(*) as n, sum(c) as s from st_fv group by k;
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+# ROLLBACK changes nothing.
+
+statement ok
+begin;
+
+statement ok
+alter materialized view st_m as select id, k, a, case when a > 500 then a * 3 else a * 2 end as b from st_t where a > 70;
+
+statement ok
+alter view st_v as select id, k, b + 2 as c from st_m where b > 120 and b < 1700;
+
+statement ok
+rollback;
+
+statement ok
+insert into st_t select x, x % 20, x % 900 from generate_series(2040, 2079) t(x);
+
+statement ok
+update st_t set a = a + 45 where id % 13 = 1;
+
+statement ok
+delete from st_t where id % 19 = 1;
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+# A failure between the two barriers: the whole transaction is rolled back.
+
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement ok
+begin;
+
+statement ok
+alter materialized view st_m as select id, k, a, case when a > 500 then a * 3 else a * 2 end as b from st_t where a > 70;
+
+statement ok
+alter view st_v as select id, k, b + 2 as c from st_m where b > 120 and b < 1700;
+
+statement error (?s)rolled back by the recovery
+commit;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+sleep 3s
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into st_t select x, x % 20, x % 900 from generate_series(2080, 2119) t(x);
+
+statement ok
+update st_t set a = a + 45 where id % 13 = 2;
+
+statement ok
+delete from st_t where id % 19 = 2;
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view st_f2;
+
+statement ok
+drop materialized view st_f1;
+
+statement ok
+drop view st_fv;
+
+statement ok
+drop materialized view st_fm;
+
+# COMMIT switches the materialized views and the sinks at once.
+
+statement ok
+create materialized view st_fm as select id, k, a, case when a > 500 then a * 3 else a * 2 end as b from st_t where a > 70;
+
+statement ok
+create view st_fv as select id, k, b + 2 as c from st_fm where b > 120 and b < 1700;
+
+statement ok
+create materialized view st_f1 as select * from st_fv;
+
+statement ok
+create materialized view st_f2 as select k, count(*) as n, sum(c) as s from st_fv group by k;
+
+statement ok
+begin;
+
+statement ok
+alter materialized view st_m as select id, k, a, case when a > 500 then a * 3 else a * 2 end as b from st_t where a > 70;
+
+statement ok
+alter view st_v as select id, k, b + 2 as c from st_m where b > 120 and b < 1700;
+
+statement ok
+commit;
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into st_t select x, x % 20, x % 900 from generate_series(2120, 2159) t(x);
+
+statement ok
+update st_t set a = a + 45 where id % 13 = 3;
+
+statement ok
+delete from st_t where id % 19 = 3;
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view st_f2;
+
+statement ok
+drop materialized view st_f1;
+
+statement ok
+drop view st_fv;
+
+statement ok
+drop materialized view st_fm;
+
+# A failure once the switch-over is committed: the recovery completes it.
+
+statement ok
+create materialized view st_fm as select id, k, a, a * 2 as b from st_t where a > 10;
+
+statement ok
+create view st_fv as select id, k, b + 1 as c from st_fm where b > 100;
+
+statement ok
+create materialized view st_f1 as select * from st_fv;
+
+statement ok
+create materialized view st_f2 as select k, count(*) as n, sum(c) as s from st_fv group by k;
+
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement ok
+begin;
+
+statement ok
+alter materialized view st_m as select id, k, a, a * 2 as b from st_t where a > 10;
+
+statement ok
+alter view st_v as select id, k, b + 1 as c from st_m where b > 100;
+
+statement ok
+commit;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into st_t select x, x % 20, x % 900 from generate_series(2160, 2199) t(x);
+
+statement ok
+update st_t set a = a + 45 where id % 13 = 4;
+
+statement ok
+delete from st_t where id % 19 = 4;
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+# A sink cannot move to a materialized view that gets a new identifier: refused.
+
+statement ok
+begin;
+
+statement ok
+alter materialized view st_m as select id, k, a, (a * 2)::bigint as b from st_t where a > 10;
+
+statement error (?s)sink "st_s[12]" reads
+commit;
+
+# The same alteration alone, outside a transaction.
+
+statement error (?s)sink "st_s[12]"
+alter materialized view st_m as select id, k, a, (a * 2)::bigint as b from st_t where a > 10;
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+# A sink that cannot be corrected refuses the whole transaction.
+
+statement ok
+create sink st_ao from st_v with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+
+statement ok
+begin;
+
+statement ok
+alter materialized view st_m as select id, k, a, case when a > 500 then a * 3 else a * 2 end as b from st_t where a > 70;
+
+statement ok
+alter view st_v as select id, k, b + 2 as c from st_m where b > 120 and b < 1700;
+
+statement error (?s)sink "st_ao" cannot be altered in place.*append-only or ignores deletes
+commit;
+
+statement ok
+drop sink st_ao;
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+flush;
+
+sleep 2s
+
+query I
+select count(*) from
+  (select id, k, a, b, count(*) as cnt from st_m group by id, k, a, b) x
+  full join (select id, k, a, b, count(*) as cnt from st_fm group by id, k, a, b) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c, count(*) as cnt from st_target1 group by id, k, c) x
+  full join (select id, k, c, count(*) as cnt from st_f1 group by id, k, c) y
+  on x.id = y.id and x.k = y.k and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_target2 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from st_w group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from st_f2 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view st_f2;
+
+statement ok
+drop materialized view st_f1;
+
+statement ok
+drop view st_fv;
+
+statement ok
+drop materialized view st_fm;
+
+statement ok
+set ddl_transaction = off;
+
+statement ok
+drop sink st_s2;
+
+statement ok
+drop sink st_s1;
+
+statement ok
+drop table st_target2;
+
+statement ok
+drop table st_target1;
+
+statement ok
+drop materialized view st_w;
+
+statement ok
+drop view st_v;
+
+statement ok
+drop materialized view st_m;
+
+statement ok
+drop table st_t;

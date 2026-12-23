@@ -31,6 +31,10 @@
 //!
 //! A fourth shape adds a column to `v` with the alteration, and a simple view `vs` that reads `v`
 //! with a `SELECT *`: its stored columns must follow the outcome.
+//!
+//! A last test puts sinks directly on a simple view: one without state, whose diff is computed by
+//! a scan of the upstream table, one with an aggregation, and a materialized view switched with
+//! them. The tables that the sinks fill must equal fresh views.
 
 use anyhow::{Result, anyhow, bail};
 use risingwave_simulation::cluster::{Cluster, Session};
@@ -392,6 +396,187 @@ async fn view_switch_shape(phase: Phase, crash: Crash, shape: Shape) -> Result<(
     check_contents(&mut session, next, &mut writer, shape).await
 }
 
+/// The query of the view `sv` that sinks read: a function of one row of the table `s`.
+fn sink_view_query(def: Def) -> String {
+    format!(
+        "SELECT id, k, a * {} AS c FROM s WHERE a > {}",
+        def.mul, def.min_a
+    )
+}
+
+/// What reads `sv`: the relation that holds the result, its query (`{v}` is the view) and its
+/// columns. The first two are tables filled by the sinks `s_copy` and `s_by_k`.
+const SINK_READERS: [Reader; 3] = [
+    (
+        "t_copy",
+        "SELECT r.id, r.k, r.c FROM {v} AS r",
+        &["id", "k", "c"],
+    ),
+    (
+        "t_by_k",
+        "SELECT r.k, count(*) AS n, sum(r.c) AS s FROM {v} AS r GROUP BY r.k",
+        &["k", "n", "s"],
+    ),
+    (
+        "m_max",
+        "SELECT r.k, max(r.c) AS mx FROM {v} AS r GROUP BY r.k",
+        &["k", "mx"],
+    ),
+];
+
+async fn current_sink_view(session: &mut Session, candidates: &[Def]) -> Result<Def> {
+    let shown = session.run("SHOW CREATE VIEW sv").await?;
+    candidates
+        .iter()
+        .copied()
+        .find(|def| shown.ends_with(&format!("CREATE VIEW sv AS {}", sink_view_query(*def))))
+        .ok_or_else(|| anyhow!("unexpected definition of sv: {shown}"))
+}
+
+/// Inserts rows after `next`, updates and deletes some of the previous ones.
+async fn write_sink_input(session: &mut Session, next: &mut i32) -> Result<()> {
+    let (lo, hi) = (*next, *next + 99);
+    *next += 100;
+    session
+        .run(format!(
+            "INSERT INTO s SELECT x, x % 40, x FROM generate_series({lo}, {hi}) t(x)"
+        ))
+        .await?;
+    session
+        .run(format!(
+            "UPDATE s SET a = a + 250 WHERE id % 9 = {}",
+            lo % 9
+        ))
+        .await?;
+    session
+        .run(format!("DELETE FROM s WHERE id % 13 = {}", lo % 13))
+        .await?;
+    session.run("FLUSH").await?;
+    Ok(())
+}
+
+/// The tables filled by the sinks and the materialized view equal fresh views of `def`, before
+/// and after new writes.
+async fn check_sink_contents(session: &mut Session, def: Def, next: &mut i32) -> Result<()> {
+    let view = format!("({})", sink_view_query(def));
+    for (name, query, _) in SINK_READERS {
+        session
+            .run(format!(
+                "CREATE MATERIALIZED VIEW r_{name} AS {}",
+                query.replace("{v}", &view)
+            ))
+            .await?;
+    }
+    for round in 0..2 {
+        if round == 1 {
+            write_sink_input(session, next).await?;
+        }
+        for (name, _, cols) in SINK_READERS {
+            if session.run(format!("SELECT count(*) FROM {name}")).await? == "0" {
+                bail!("{name} is empty");
+            }
+            let diff = diff_rows(session, name, &format!("r_{name}"), cols).await?;
+            if diff != 0 {
+                bail!("{name} differs from a fresh view of {def:?} on {diff} rows (round {round})");
+            }
+        }
+    }
+    for (name, ..) in SINK_READERS {
+        session
+            .run(format!("DROP MATERIALIZED VIEW r_{name}"))
+            .await?;
+    }
+    Ok(())
+}
+
+/// An `ALTER VIEW` of a view read by sinks and a materialized view interrupted at `phase`, then a
+/// further one.
+async fn view_switch_sinks(phase: Phase, crash: Crash) -> Result<()> {
+    let mut cluster = Cluster::start(cluster_config()).await?;
+    let mut session = cluster.start_session();
+    let base = Def {
+        mul: 2,
+        min_a: 100,
+        extra: false,
+    };
+    let mut next = 1;
+    session
+        .run("CREATE TABLE s (id INT PRIMARY KEY, k INT, a INT)")
+        .await?;
+    for _ in 0..4 {
+        write_sink_input(&mut session, &mut next).await?;
+    }
+    session
+        .run(format!("CREATE VIEW sv AS {}", sink_view_query(base)))
+        .await?;
+    session
+        .run("CREATE TABLE t_copy (id INT PRIMARY KEY, k INT, c INT)")
+        .await?;
+    session
+        .run("CREATE TABLE t_by_k (k INT PRIMARY KEY, n BIGINT, s BIGINT)")
+        .await?;
+    session
+        .run("CREATE SINK s_copy INTO t_copy FROM sv")
+        .await?;
+    session
+        .run(format!(
+            "CREATE SINK s_by_k INTO t_by_k AS {}",
+            SINK_READERS[1].1.replace("{v}", "sv")
+        ))
+        .await?;
+    session
+        .run(format!(
+            "CREATE MATERIALIZED VIEW m_max AS {}",
+            SINK_READERS[2].1.replace("{v}", "sv")
+        ))
+        .await?;
+    let sink_ids = "SELECT id, name FROM rw_catalog.rw_sinks ORDER BY name";
+    let before = session.run(sink_ids).await?;
+
+    let to = Def {
+        mul: 3,
+        min_a: 300,
+        extra: false,
+    };
+    let answer = interrupt(
+        &mut cluster,
+        format!("ALTER VIEW sv AS {}", sink_view_query(to)),
+        phase,
+        crash,
+    )
+    .await?;
+    let mut session = cluster.start_session();
+    check_no_leftovers(&mut session).await?;
+    let def = current_sink_view(&mut session, &[base, to]).await?;
+    let outcome = if def == to {
+        Outcome::RolledForward
+    } else {
+        Outcome::RolledBack
+    };
+    if let Some(expected) = expected(phase, crash)
+        && outcome != expected
+    {
+        bail!("{phase:?} with a crash of {crash:?}: {outcome:?}, expected {expected:?}");
+    }
+    check_answer(&answer, outcome)?;
+    check_sink_contents(&mut session, def, &mut next).await?;
+
+    let further = Def {
+        mul: 5,
+        min_a: 200,
+        extra: false,
+    };
+    session
+        .run(format!("ALTER VIEW sv AS {}", sink_view_query(further)))
+        .await?;
+    current_sink_view(&mut session, &[further]).await?;
+    check_no_leftovers(&mut session).await?;
+    if session.run(sink_ids).await? != before {
+        bail!("a sink changed identifier");
+    }
+    check_sink_contents(&mut session, further, &mut next).await
+}
+
 macro_rules! crash_tests {
     ($($name:ident: $runner:ident($phase:ident, $crash:ident);)*) => {
         $(
@@ -428,6 +613,16 @@ crash_tests! {
     test_alter_view_in_place_chain_compute_crash_before_catalog_commit: view_switch_chain(BeforeCatalogCommit, Compute);
     test_alter_view_in_place_chain_meta_crash_after_catalog_commit: view_switch_chain(AfterCatalogCommit, Meta);
     test_alter_view_in_place_chain_compute_crash_after_catalog_commit: view_switch_chain(AfterCatalogCommit, Compute);
+    test_alter_view_in_place_sinks_meta_crash_before_switch: view_switch_sinks(BeforeSwitch, Meta);
+    test_alter_view_in_place_sinks_compute_crash_before_switch: view_switch_sinks(BeforeSwitch, Compute);
+    test_alter_view_in_place_sinks_meta_crash_before_install: view_switch_sinks(BeforeInstall, Meta);
+    test_alter_view_in_place_sinks_compute_crash_before_install: view_switch_sinks(BeforeInstall, Compute);
+    test_alter_view_in_place_sinks_meta_crash_between_barriers: view_switch_sinks(BetweenBarriers, Meta);
+    test_alter_view_in_place_sinks_compute_crash_between_barriers: view_switch_sinks(BetweenBarriers, Compute);
+    test_alter_view_in_place_sinks_meta_crash_before_catalog_commit: view_switch_sinks(BeforeCatalogCommit, Meta);
+    test_alter_view_in_place_sinks_compute_crash_before_catalog_commit: view_switch_sinks(BeforeCatalogCommit, Compute);
+    test_alter_view_in_place_sinks_meta_crash_after_catalog_commit: view_switch_sinks(AfterCatalogCommit, Meta);
+    test_alter_view_in_place_sinks_compute_crash_after_catalog_commit: view_switch_sinks(AfterCatalogCommit, Compute);
     test_alter_view_in_place_columns_meta_crash_between_barriers: view_switch_columns(BetweenBarriers, Meta);
     test_alter_view_in_place_columns_meta_crash_before_catalog_commit: view_switch_columns(BeforeCatalogCommit, Meta);
 }

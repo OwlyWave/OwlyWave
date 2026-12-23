@@ -205,14 +205,16 @@ pub(super) fn other_relations_message(
     )
 }
 
-/// Checks that the query of the materialized view `mv` reads the same relations in this session as
-/// when it was created: another search path could resolve its names to other objects. The simple
+/// Checks that the query of the job `job_id` (`kind` and `name` for the messages), a materialized
+/// view or a sink, reads the same relations in this session as when it was created: another search path could resolve its names to other objects. The simple
 /// views `altered`, that the statement gives a new query, and what they read are left out: they
 /// may change. `reads` is what each object reads according to the catalog. The error is why the
 /// alteration must be refused.
 pub(super) fn check_same_relations(
     session: &SessionImpl,
-    mv: &TableCatalog,
+    kind: &str,
+    name: &str,
+    job_id: ObjectId,
     query: &Query,
     altered: &[&ViewCatalog],
     reads: &HashMap<ObjectId, HashSet<ObjectId>>,
@@ -228,9 +230,8 @@ pub(super) fn check_same_relations(
         let mut binder = Binder::new_for_stream(session);
         binder.bind_query(query).map_err(|e| {
             format!(
-                "the materialized view \"{}\" that reads the view cannot be planned again in this \
+                "the {kind} \"{name}\" that reads the view cannot be planned again in this \
                  session: {}",
-                mv.name,
                 e.as_report()
             )
         })?;
@@ -239,10 +240,7 @@ pub(super) fn check_same_relations(
     let reader = session.env().catalog_reader().read_guard();
     let db_name = session.database();
     let is_view = |oid: ObjectId| reader.get_view_by_id(&db_name, oid.as_raw_id()).is_ok();
-    let recorded = reads
-        .get(&mv.id.as_object_id())
-        .cloned()
-        .unwrap_or_default();
+    let recorded = reads.get(&job_id).cloned().unwrap_or_default();
     let of_altered: HashSet<ObjectId> = altered
         .iter()
         .flat_map(|view| reads_through_views(view.id.as_object_id(), reads, is_view))
@@ -257,7 +255,7 @@ pub(super) fn check_same_relations(
     match changed_relations(&now, &recorded, &of_altered, is_relation) {
         None => Ok(()),
         Some((now, before)) => Err(other_relations_message(
-            &mv.name,
+            name,
             &altered.iter().map(|view| &view.name).join("\", \""),
             &now,
             &before,

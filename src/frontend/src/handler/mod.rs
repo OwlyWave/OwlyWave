@@ -72,6 +72,7 @@ pub mod alter_user;
 mod alter_utils;
 mod alter_view_columns;
 mod alter_view_in_place;
+mod alter_view_in_place_sink;
 mod alter_watermark;
 mod backup;
 pub mod cancel_job;

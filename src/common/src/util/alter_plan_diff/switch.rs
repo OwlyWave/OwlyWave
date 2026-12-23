@@ -53,10 +53,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use risingwave_pb::catalog::{PbSinkType, PbTable};
 use risingwave_pb::id::SinkId;
 use risingwave_pb::meta::list_table_fragments_response::{FragmentInfo, TableFragmentInfo};
-use risingwave_pb::stream_plan::stream_node::NodeBody;
+use risingwave_pb::stream_plan::stream_node::{NodeBody, StreamKind};
 use risingwave_pb::stream_plan::{
     DispatchStrategy, DispatcherType, MergeNode, PbStreamFragmentGraph, ReconcileNode,
-    ReconcileSide, SinkLogStoreType, SinkNode, StreamNode,
+    ReconcileSide, SinkLogStoreType, SinkNode, StreamNode, StreamScanType,
 };
 
 use super::canonical::{is_cleaned, is_time_dependent};
@@ -141,6 +141,17 @@ pub struct CutSwitch {
     /// The staging table: the table of the shadow job for the first high cut, an internal
     /// table of the shadow job for the others.
     pub staging_table_id: u32,
+}
+
+impl CutSwitch {
+    /// Whether the diff is computed from a scan of an upstream table
+    /// ([`Self::stored_copy_table_id`]) during the switch-over.
+    pub fn recomputes_upstream_table(&self) -> bool {
+        matches!(
+            self.reconcile_node.node_body.as_ref(),
+            Some(NodeBody::Reconcile(r)) if r.recompute.is_some()
+        )
+    }
 }
 
 impl SwitchPlan {
@@ -235,9 +246,14 @@ fn rebuild_refusal(node: &StreamNode) -> Option<String> {
                     | NodeBody::ProjectSet(_)
                     | NodeBody::DynamicFilter(_)
                     | NodeBody::OverWindow(_)
+                    | NodeBody::Sink(_)
             )
         );
-        if !allowed {
+        if let Some(NodeBody::Sink(sink)) = n.node_body.as_ref()
+            && let Some(reason) = sink_rebuild_refusal(sink)
+        {
+            refusal = Some(reason);
+        } else if !allowed {
             refusal = Some(format!(
                 "{} is kept above the cut, in the fragment whose actors the switch-over \
                  rebuilds: recreating it is not supported",
@@ -255,6 +271,112 @@ fn rebuild_refusal(node: &StreamNode) -> Option<String> {
         }
     });
     refusal
+}
+
+/// Connectors whose sink actors register with a coordinator of the meta service.
+const COORDINATED_CONNECTORS: &[&str] = &["iceberg", "deltalake", "snowflake_v2", "redshift"];
+
+fn sink_connector(sink: &SinkNode) -> String {
+    sink.sink_desc
+        .as_ref()
+        .and_then(|desc| desc.properties.get("connector"))
+        .map(|c| c.to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Why the actors of `sink` cannot be recreated by a switch-over. The new actors of a decoupled
+/// sink read its log store again from the last position committed by the old ones, like after a
+/// recovery.
+fn sink_rebuild_refusal(sink: &SinkNode) -> Option<String> {
+    let name = sink
+        .sink_desc
+        .as_ref()
+        .map(|d| d.name.as_str())
+        .unwrap_or_default();
+    let connector = sink_connector(sink);
+    if COORDINATED_CONNECTORS.contains(&connector.as_str()) {
+        return Some(format!(
+            "the actors of sink {name} would be rebuilt, and those of a {connector} sink commit \
+             together through a coordinator: replacing them during a switch-over is not supported"
+        ));
+    }
+    matches!(
+        sink_delivery(sink),
+        SinkDelivery::CheckpointTransactional | SinkDelivery::Unsafe
+    )
+    .then(|| {
+        format!(
+            "the actors of sink {name} would be rebuilt, which needs a decoupled sink. Recreate \
+             the sink after `SET sink_decouple = true`, then retry"
+        )
+    })
+}
+
+/// Whether the table forgets rows by watermark or TTL.
+pub fn table_forgets_rows(table: &PbTable) -> bool {
+    is_cleaned(table)
+}
+
+/// Why the job in place `job`, a sink, cannot receive the diff of an alteration of a view that it
+/// reads directly, whatever the alteration: the target must end up as if the sink had been
+/// created with the new definition.
+pub fn direct_sink_refusal(job: &TableFragmentInfo) -> Option<String> {
+    let mut found = false;
+    let mut refusal = None;
+    for fragment in &job.fragments {
+        let Ok(node) = fragment_node(fragment) else {
+            return Some(format!("fragment {} has no actor in place", fragment.id));
+        };
+        visit_stream_node(node, |n| {
+            if refusal.is_some() {
+                return;
+            }
+            match n.node_body.as_ref() {
+                Some(NodeBody::Sink(sink)) => {
+                    found = true;
+                    let Some(desc) = sink.sink_desc.as_ref() else {
+                        refusal = Some("the sink has no description".to_owned());
+                        return;
+                    };
+                    let exact = [PbSinkType::Upsert as i32, PbSinkType::Retract as i32]
+                        .contains(&desc.sink_type);
+                    refusal = if !exact || desc.ignore_delete() {
+                        Some(format!(
+                            "sink {} is append-only or ignores deletes: the rows already \
+                             delivered under the old definition could not be corrected at its \
+                             target",
+                            desc.name
+                        ))
+                    } else {
+                        sink_delivery_refusal(sink)
+                    };
+                }
+                Some(NodeBody::StreamScan(scan)) => {
+                    // `since_timestamp` reads the changes of the table as an upsert stream.
+                    let since_timestamp = scan.stream_scan_type()
+                        == StreamScanType::SnapshotBackfill
+                        && n.stream_kind == StreamKind::Upsert as i32;
+                    if scan.stream_scan_type() == StreamScanType::UpstreamOnly || since_timestamp {
+                        refusal = Some(
+                            "the sink was created without the snapshot of its upstream table \
+                             (snapshot = false): its target does not hold the whole result of \
+                             the old definition, so the difference between the two definitions \
+                             would be wrong for it"
+                                .to_owned(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    refusal.or_else(|| {
+        (!found).then(|| {
+            "the job in place has no sink operator that can receive a diff (iceberg sink with a \
+             primary key index, or fragments not available)"
+                .to_owned()
+        })
+    })
 }
 
 /// Upstream fragments of the `Merge` leaves of a tree.
@@ -983,13 +1105,6 @@ impl AlterPlanDiff {
 
             // The stored copy and the staging table.
             let stored_copy_table_id = high_cut.stored_copy.old_table_id();
-            let stored_copy = view
-                .fragments
-                .iter()
-                .filter_map(|f| fragment_node(f).ok())
-                .flat_map(|node| tables_of(node, false))
-                .find(|t| t.id.as_raw_id() == stored_copy_table_id)
-                .ok_or_else(|| refuse!("stored copy {stored_copy_table_id} not found in place"))?;
             let staging_node = fragment_node(shadow_in_place[&staging_fragment])?;
             let staging = match staging_node.node_body.as_ref() {
                 Some(NodeBody::Materialize(m)) => m.table.clone(),
@@ -1002,7 +1117,48 @@ impl AlterPlanDiff {
                 }
             }
             .ok_or_else(|| refuse!("the staging fragment {staging_fragment} has no table"))?;
-            check_mergeable(&stored_copy, &staging)?;
+            let reconcile = match &high_cut.recompute {
+                Some(recompute) => {
+                    // The reconcile fragment is placed like the staging fragment and reads the
+                    // upstream table with its vnodes.
+                    let upstream = recompute
+                        .table_desc
+                        .as_ref()
+                        .map(|t| t.vnode_count())
+                        .unwrap_or_default();
+                    if upstream != staging.vnode_count() {
+                        return Err(refuse!(
+                            "the upstream table {stored_copy_table_id} has {upstream} vnodes and \
+                             the job of the sink {}: the table cannot be read again by the \
+                             switch-over",
+                            staging.vnode_count()
+                        ));
+                    }
+                    ReconcileNode {
+                        merge_at_first_barrier: true,
+                        recompute: Some(recompute.clone()),
+                        ..Default::default()
+                    }
+                }
+                None => {
+                    let stored_copy = view
+                        .fragments
+                        .iter()
+                        .filter_map(|f| fragment_node(f).ok())
+                        .flat_map(|node| tables_of(node, false))
+                        .find(|t| t.id.as_raw_id() == stored_copy_table_id)
+                        .ok_or_else(|| {
+                            refuse!("stored copy {stored_copy_table_id} not found in place")
+                        })?;
+                    check_mergeable(&stored_copy, &staging)?;
+                    ReconcileNode {
+                        old_copy: Some(reconcile_side(&stored_copy)?),
+                        new_copy: Some(reconcile_side(&staging)?),
+                        merge_at_first_barrier: true,
+                        ..Default::default()
+                    }
+                }
+            };
             let staging_strategy = shadow_edges
                 .get(&(producer_fragment, staging_fragment))
                 .cloned()
@@ -1060,12 +1216,19 @@ impl AlterPlanDiff {
             // `Materialize` (or `Arrange`), reading its input from the same exchange.
             let mut reconcile_node = staging_node.clone();
             reconcile_node.identity = "StreamReconcile".to_owned();
-            reconcile_node.node_body = Some(NodeBody::Reconcile(Box::new(ReconcileNode {
-                old_copy: Some(reconcile_side(&stored_copy)?),
-                new_copy: Some(reconcile_side(&staging)?),
-                merge_at_first_barrier: true,
-                widen_old_copy: false,
-            })));
+            reconcile_node.node_body = Some(NodeBody::Reconcile(Box::new(reconcile)));
+            if high_cut.recompute.is_some() {
+                // The filter that keeps the staging table empty goes with the staging table.
+                let filter = reconcile_node.input.pop();
+                match filter.map(|f| (f.node_body, f.input)) {
+                    Some((Some(NodeBody::Filter(_)), input)) => reconcile_node.input = input,
+                    _ => {
+                        return Err(refuse!(
+                            "the staging fragment {staging_fragment} of a sink stores rows"
+                        ));
+                    }
+                }
+            }
 
             staging_table_ids.push(staging.id.as_raw_id());
             cuts.push(CutSwitch {
@@ -1444,11 +1607,7 @@ pub fn sink_delivery(sink: &SinkNode) -> SinkDelivery {
     let Some(desc) = sink.sink_desc.as_ref() else {
         return SinkDelivery::Unsafe;
     };
-    let connector = desc
-        .properties
-        .get("connector")
-        .map(|c| c.to_lowercase())
-        .unwrap_or_default();
+    let connector = sink_connector(sink);
     if desc.target_table.is_some() || INTERNAL_SINK_CONNECTORS.contains(&connector.as_str()) {
         SinkDelivery::Internal
     } else if sink.log_store_type() == SinkLogStoreType::KvLogStore {

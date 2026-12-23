@@ -93,10 +93,12 @@ pub struct AlterInPlaceSetView {
     pub bound_catalog: Option<PbBoundCatalogSnapshot>,
 }
 
-/// One materialized view of an [`AlterInPlaceSet`].
+/// One materialized view of an [`AlterInPlaceSet`], or one sink that reads an altered view
+/// directly.
 #[derive(Debug, Clone)]
 pub struct AlterViewInPlaceJob {
-    /// Its new catalog, planned with the new queries of the views.
+    /// Its new catalog, planned with the new queries of the views. For a sink, only the
+    /// identifier, name, schema, database and owner, under the form of a table.
     pub table: PbTable,
     pub fragment_graph: StreamFragmentGraphProto,
     /// `None` when its plan does not change, or in a dry run.
@@ -105,6 +107,12 @@ pub struct AlterViewInPlaceJob {
     /// What the planning of its new plan bound, the altered views recorded with their definitions
     /// in place (see `PbBoundCatalogSnapshot`).
     pub bound_catalog: Option<PbBoundCatalogSnapshot>,
+    pub is_sink: bool,
+}
+
+/// The kind of a job of the set, for the messages.
+fn kind(is_sink: bool) -> &'static str {
+    if is_sink { "sink" } else { "materialized view" }
 }
 
 impl DdlController {
@@ -187,13 +195,14 @@ impl DdlController {
         order.check().map_err(refused)?;
 
         // Plan every materialized view, on the fragments in place.
-        let of_job = |name: &str, e: MetaError| {
-            MetaError::invalid_parameter(format!("materialized view \"{name}\": {}", e.as_report()))
+        let of_job = |is_sink: bool, name: &str, e: MetaError| {
+            MetaError::invalid_parameter(format!("{} \"{name}\": {}", kind(is_sink), e.as_report()))
         };
         let mut unchanged = vec![];
         let mut computed: Vec<(ComputedSwitch, Option<JobId>, HashSet<ObjectId>)> = vec![];
         for job in jobs {
             let name = job.table.name.clone();
+            let is_sink = job.is_sink;
             let unchanged_plan = match job.shadow_job_id {
                 Some(_) => false,
                 None => {
@@ -202,8 +211,8 @@ impl DdlController {
                         .await?;
                     if !diff.is_unchanged() && !dry_run {
                         return Err(refused(format!(
-                            "the plan of materialized view \"{name}\" is not the plan in \
-                             place:\n{}",
+                            "the plan of {} \"{name}\" is not the plan in place:\n{}",
+                            kind(is_sink),
                             diff.explain_lines().join("\n")
                         )));
                     }
@@ -213,15 +222,21 @@ impl DdlController {
             if unchanged_plan {
                 unchanged.push(AlterInPlaceUnchangedJob {
                     job_id: job.table.id.as_job_id(),
-                    definition: job.table.definition,
+                    // The definition of a sink names the view: it does not change.
+                    definition: (!is_sink).then_some(job.table.definition),
                     dependencies: job.dependencies,
                 });
                 continue;
             }
             let switch = self
-                .compute_alter_in_place_switch(job.table, job.fragment_graph, job.shadow_job_id)
+                .compute_alter_in_place_switch(
+                    job.table,
+                    is_sink,
+                    job.fragment_graph,
+                    job.shadow_job_id,
+                )
                 .await
-                .map_err(|e| of_job(&name, e))?;
+                .map_err(|e| of_job(is_sink, &name, e))?;
             computed.push((switch, job.shadow_job_id, job.dependencies));
         }
         // The fragments that receive the diff of a switch-over may belong to another one: those
@@ -253,11 +268,11 @@ impl DdlController {
                 let name = &c.view_in_place.name;
                 self.check_alter_in_place_switch_targets(&c.plan, &c.view_in_place, elsewhere)
                     .await
-                    .map_err(|e| of_job(name, e))?;
+                    .map_err(|e| of_job(c.is_sink, name, e))?;
                 for rebuilt in c.plan.rebuilt_consumers() {
                     self.alter_in_place_rebuilt_consumer(rebuilt)
                         .await
-                        .map_err(|e| of_job(name, e))?;
+                        .map_err(|e| of_job(c.is_sink, name, e))?;
                 }
                 // The recomputed fragments that will receive the diff of another switch-over do
                 // not run yet: they are checked in the plan of the shadow.
@@ -268,7 +283,7 @@ impl DdlController {
                     })
                 };
                 if let Some(reason) = recomputed_refusal(&c.plan.shadow, reads_change) {
-                    return Err(of_job(name, refused(reason)));
+                    return Err(of_job(c.is_sink, name, refused(reason)));
                 }
             }
             tracing::info!(
@@ -293,8 +308,9 @@ impl DdlController {
             computed.into_iter().zip_eq_fast(&elsewhere)
         {
             let name = c.view_in_place.name.clone();
+            let is_sink = c.is_sink;
             let shadow_job_id = shadow_job_id
-                .ok_or_else(|| refused(format!("materialized view \"{name}\" has no shadow")))?;
+                .ok_or_else(|| refused(format!("{} \"{name}\" has no shadow", kind(is_sink))))?;
             planned.push(
                 self.plan_alter_in_place_switch(
                     c,
@@ -304,7 +320,7 @@ impl DdlController {
                     elsewhere,
                 )
                 .await
-                .map_err(|e| of_job(&name, e))?,
+                .map_err(|e| of_job(is_sink, &name, e))?,
             );
         }
         let Some(first) = planned.first_mut() else {
@@ -338,7 +354,7 @@ impl DdlController {
             .map(|job| (job.table.id.as_job_id(), job))
             .collect();
         if requested.len() != jobs.len() {
-            return Err(refused("a materialized view is listed twice"));
+            return Err(refused("a materialized view or a sink is listed twice"));
         }
         let altered_views: HashSet<ViewId> = views.iter().map(|v| v.view.id).collect();
         if altered_views.len() != views.len() {
@@ -379,25 +395,28 @@ impl DdlController {
                     }
                     AlterInPlaceViewDependent::MaterializedView(job_id, _)
                         if shadow_jobs.contains(&job_id) => {}
-                    AlterInPlaceViewDependent::MaterializedView(job_id, status) => {
-                        if !requested.contains_key(&job_id) {
+                    AlterInPlaceViewDependent::MaterializedView(job_id, status)
+                    | AlterInPlaceViewDependent::Sink(job_id, status) => {
+                        let is_sink = matches!(dependent, AlterInPlaceViewDependent::Sink(..));
+                        if requested.get(&job_id).is_none_or(|j| j.is_sink != is_sink) {
                             return Err(refused(format!(
-                                "the materialized view {job_id} reads the view and is not part \
-                                 of the alteration (created meanwhile?)"
+                                "the {} {job_id} reads the view and is not part of the \
+                                 alteration (created meanwhile?)",
+                                kind(is_sink)
                             )));
                         }
                         if status != JobStatus::Created {
                             return Err(refused(format!(
-                                "the materialized view {job_id} that reads the view is still \
-                                 being created"
+                                "the {} {job_id} that reads the view is still being created",
+                                kind(is_sink)
                             )));
                         }
                         found.insert(job_id);
                     }
                     AlterInPlaceViewDependent::Other(oid, kind) => {
                         return Err(refused(format!(
-                            "object {oid} ({kind}) reads the view: only materialized views and \
-                             simple views are supported"
+                            "object {oid} ({kind}) reads the view: only materialized views, \
+                             sinks and simple views are supported"
                         )));
                     }
                 }
@@ -420,8 +439,13 @@ impl DdlController {
         for (job_id, job) in &requested {
             check_database(
                 catalog.get_object_database_id(*job_id).await?,
-                format!("the materialized view \"{}\"", job.table.name),
+                format!("the {} \"{}\"", kind(job.is_sink), job.table.name),
             )?;
+            if !found.contains(job_id) && job.is_sink {
+                return Err(refused(format!(
+                    "the sink {job_id} does not read an altered view"
+                )));
+            }
             if !found.contains(job_id)
                 && catalog.get_table_by_id(job.table.id).await?.definition == job.table.definition
             {

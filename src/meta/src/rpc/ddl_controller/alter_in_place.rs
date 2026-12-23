@@ -55,8 +55,10 @@ use risingwave_common::catalog::FragmentTypeMask;
 use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{
     AlterPlanDiff, PlanGraph, RebuiltConsumer, ShadowOptions, SwitchPlan,
-    cross_db_downstream_refusal, downstream_refusal, job_vnode_count, sinks_held_until_committed,
+    cross_db_downstream_refusal, direct_sink_refusal, downstream_refusal, job_vnode_count,
+    sinks_held_until_committed, table_forgets_rows,
 };
+use risingwave_common::util::stream_graph_visitor::visit_stream_node_body;
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::{DatabaseId, JobStatus, ObjectId, StreamingParallelism, TableId};
 use risingwave_pb::catalog::PbTable;
@@ -66,6 +68,7 @@ use risingwave_pb::meta::list_table_fragments_response::{
     ActorInfo, FragmentInfo, TableFragmentInfo,
 };
 use risingwave_pb::stream_plan::StreamFragmentGraph as StreamFragmentGraphProto;
+use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use thiserror_ext::AsReport;
 
 use super::{DdlController, DropMode};
@@ -170,6 +173,9 @@ pub(super) struct ComputedSwitch {
     pub view_in_place: PbTable,
     pub view_info: TableFragmentInfo,
     pub plan: SwitchPlan,
+    /// The job is a sink that reads an altered simple view directly. `view` and `view_in_place`
+    /// then only carry what is common to every job, and the fragment of the sink operator.
+    pub is_sink: bool,
 }
 
 /// The identifiers of a switch-over that runs, to find its outcome after a recovery.
@@ -363,7 +369,7 @@ impl DdlController {
             plan,
             ..
         } = self
-            .compute_alter_in_place_switch(view, fragment_graph, None)
+            .compute_alter_in_place_switch(view, false, fragment_graph, None)
             .await?;
         self.check_alter_in_place_switch_targets(&plan, &view_in_place, &HashSet::new())
             .await?;
@@ -404,7 +410,8 @@ impl DdlController {
                 .any(|r| r.fragment_id == view_table_fragment)
         {
             return Err(refused(
-                "the fragment of the table of the view is recomputed: not supported yet",
+                "the fragment of the table of the view (or of the sink operator) is recomputed: not \
+                 supported yet",
             ));
         }
 
@@ -597,12 +604,18 @@ impl DdlController {
         else {
             return annotate("No shadow of the in-place alteration is left.".to_owned());
         };
-        let Ok(view) = catalog.get_table_by_id(view_job_id.as_mv_table_id()).await else {
-            return error;
-        };
-        if shadow.name != format!("{}{SHADOW_NAME_SUFFIX}", view.name)
-            || shadow.schema_id != view.schema_id
-            || shadow.database_id != view.database_id
+        // A materialized view, or a sink that reads an altered simple view.
+        let (kind, name, schema_id, database_id) =
+            if let Ok(view) = catalog.get_table_by_id(view_job_id.as_mv_table_id()).await {
+                ("view", view.name, view.schema_id, view.database_id)
+            } else if let Ok(Some(sink)) = catalog.get_sink_by_id(view_job_id.as_sink_id()).await {
+                ("sink", sink.name, sink.schema_id, sink.database_id)
+            } else {
+                return error;
+            };
+        if shadow.name != format!("{name}{SHADOW_NAME_SUFFIX}")
+            || shadow.schema_id != schema_id
+            || shadow.database_id != database_id
         {
             // Not the shadow of this view: never touched.
             return error;
@@ -630,8 +643,8 @@ impl DdlController {
                     "dropped the shadow of a failed in-place alteration"
                 );
                 annotate(format!(
-                    "The shadow \"{}\" was dropped; the view \"{}\" is unchanged.",
-                    shadow.name, view.name
+                    "The shadow \"{}\" was dropped; the {kind} \"{name}\" is unchanged.",
+                    shadow.name
                 ))
             }
             Err(drop_err) => {
@@ -678,7 +691,7 @@ impl DdlController {
             )])
             .await?;
         let computed = self
-            .compute_alter_in_place_switch(view, fragment_graph, Some(shadow_job_id))
+            .compute_alter_in_place_switch(view, false, fragment_graph, Some(shadow_job_id))
             .await?;
         let planned = self
             .plan_alter_in_place_switch(
@@ -869,14 +882,31 @@ impl DdlController {
     pub(super) async fn compute_alter_in_place_switch(
         &self,
         view: PbTable,
+        is_sink: bool,
         fragment_graph: StreamFragmentGraphProto,
         shadow_job_id: Option<JobId>,
     ) -> MetaResult<ComputedSwitch> {
         let catalog = &self.metadata_manager.catalog_controller;
         let view_job_id = view.id.as_job_id();
-        let view_in_place = catalog.get_table_by_id(view.id).await?;
+        let mut view_in_place = if is_sink {
+            let sink = catalog
+                .get_sink_by_id(view_job_id.as_sink_id())
+                .await?
+                .ok_or_else(|| MetaError::catalog_id_not_found("sink", view_job_id))?;
+            PbTable {
+                id: view.id,
+                name: sink.name,
+                schema_id: sink.schema_id,
+                database_id: sink.database_id,
+                owner: sink.owner,
+                definition: sink.definition,
+                ..Default::default()
+            }
+        } else {
+            catalog.get_table_by_id(view.id).await?
+        };
         catalog
-            .check_alteration_row_formats(&view.name, &fragment_graph)
+            .check_alteration_row_formats(&view_in_place.name, &fragment_graph)
             .await?;
         let Some(shadow_job_id) = shadow_job_id else {
             if catalog.get_streaming_job_status(view_job_id).await? != JobStatus::Created {
@@ -891,11 +921,17 @@ impl DdlController {
             };
             let plan = AlterPlanDiff::check_switch(&view_info, fragment_graph, &options)
                 .map_err(refused)?;
+            if is_sink {
+                view_in_place.fragment_id = self
+                    .check_alter_in_place_direct_sink(&view_info, &plan)
+                    .await?;
+            }
             return Ok(ComputedSwitch {
                 view,
                 view_in_place,
                 view_info,
                 plan,
+                is_sink,
             });
         };
 
@@ -944,12 +980,67 @@ impl DdlController {
             "switch-over of an in-place alteration:\n{}",
             plan.explain_lines().join("\n")
         );
+        if is_sink {
+            view_in_place.fragment_id = self
+                .check_alter_in_place_direct_sink(&view_info, &plan)
+                .await?;
+        }
         Ok(ComputedSwitch {
             view,
             view_in_place,
             view_info,
             plan,
+            is_sink,
         })
+    }
+
+    /// Checks of the switch-over `plan` of a sink that reads an altered view directly, whose
+    /// fragments in place are `sink_info`, besides those of any switch-over. Returns the fragment
+    /// of the sink operator, which must stay in place, like the fragment of the table of a
+    /// materialized view.
+    async fn check_alter_in_place_direct_sink(
+        &self,
+        sink_info: &TableFragmentInfo,
+        plan: &SwitchPlan,
+    ) -> MetaResult<FragmentId> {
+        if let Some(reason) = direct_sink_refusal(sink_info) {
+            return Err(refused(reason));
+        }
+        // A recovery reads in these tables whether the switch epoch is committed
+        // (`alter_in_place_switch_epochs`).
+        if plan.adopted_state_table_ids.is_empty() {
+            return Err(refused(
+                "no recomputed fragment has a state table, which a recovery needs to know whether \
+                 the switch-over is committed",
+            ));
+        }
+        for cut in &plan.cuts {
+            if cut.recomputes_upstream_table() {
+                let table = self
+                    .metadata_manager
+                    .catalog_controller
+                    .get_table_by_id(TableId::from(cut.stored_copy_table_id))
+                    .await?;
+                if table_forgets_rows(&table) {
+                    return Err(refused(format!(
+                        "the table \"{}\" forgets rows by TTL or watermark: what the sink \
+                         received cannot be computed again",
+                        table.name
+                    )));
+                }
+            }
+        }
+        let mut fragment_id = None;
+        for fragment in &sink_info.fragments {
+            if let Some(node) = fragment.actors.first().and_then(|a| a.node.as_ref()) {
+                visit_stream_node_body(node, |body| {
+                    if matches!(body, PbNodeBody::Sink(_)) {
+                        fragment_id = Some(fragment.id);
+                    }
+                });
+            }
+        }
+        fragment_id.ok_or_else(|| refused("the job has no sink operator"))
     }
 
     /// Plans the switch-over `computed` to the shadow job in place `shadow_job_id`, once the
@@ -969,6 +1060,7 @@ impl DdlController {
             view_in_place,
             view_info,
             plan,
+            is_sink,
         } = computed;
         let view_job_id = view.id.as_job_id();
         let held_sinks = self
@@ -1051,7 +1143,12 @@ impl DdlController {
         let catalog_switch = AlterInPlaceCatalogSwitch {
             view_job_id,
             shadow_job_id,
-            definition: view.definition.clone(),
+            // The definition of a sink names the view: it does not change.
+            definition: if is_sink {
+                view_in_place.definition.clone()
+            } else {
+                view.definition.clone()
+            },
             dependencies,
             adopted_fragments: fragments(&plan.adopted_fragments),
             adopted_table_ids: plan

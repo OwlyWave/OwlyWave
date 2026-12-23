@@ -1,0 +1,372 @@
+# Postgres sinks that read an altered simple view directly (`alter_in_place`, section 6.4 of
+# docs/fork/alter-view-in-place.md): after the alteration, each target holds what a freshly loaded
+# one would hold, and it only received the difference, once the switch-over was committed.
+#
+# - `t1`: a sink without state, whose difference is computed by a scan of the upstream table;
+# - `t2`: a sink with an aggregation above the view, which absorbs the difference.
+#
+# Triggers record every change that the targets receive. Needs a Postgres reachable with the `PG*`
+# variables of `psql` (as `postgres_sink.slt`).
+
+control substitution on
+
+system ok
+PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS alter_view_direct_sinks WITH (FORCE)"
+
+system ok
+PGDATABASE=postgres psql -c "CREATE DATABASE alter_view_direct_sinks"
+
+system ok
+PGDATABASE=alter_view_direct_sinks psql -v ON_ERROR_STOP=1 -c "CREATE TABLE t1 (id INT PRIMARY KEY, k INT, a INT, c INT)" -c "CREATE TABLE t2 (k INT PRIMARY KEY, n BIGINT, s BIGINT)" -c "CREATE TABLE audit (seq SERIAL, target TEXT, op TEXT, key INT, v BIGINT)" -c "CREATE FUNCTION log1() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO audit (target, op, key, v) VALUES (TG_TABLE_NAME, TG_OP, coalesce(NEW.id, OLD.id), coalesce(NEW.c, OLD.c)); RETURN NULL; END'" -c "CREATE FUNCTION log2() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO audit (target, op, key, v) VALUES (TG_TABLE_NAME, TG_OP, coalesce(NEW.k, OLD.k), coalesce(NEW.s, OLD.s)); RETURN NULL; END'" -c "CREATE TRIGGER t1_log AFTER INSERT OR UPDATE OR DELETE ON t1 FOR EACH ROW EXECUTE FUNCTION log1()" -c "CREATE TRIGGER t2_log AFTER INSERT OR UPDATE OR DELETE ON t2 FOR EACH ROW EXECUTE FUNCTION log2()"
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+set sink_decouple = true;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+create table pvs_t (id int primary key, k int, a int);
+
+statement ok
+insert into pvs_t select x, x % 30, x from generate_series(1, 900) t(x);
+
+statement ok
+create view pvs_v as select id, k, a, a * 2 as c from pvs_t where a > 100;
+
+statement ok
+create sink pvs_s1 from pvs_v with (
+  connector = 'postgres',
+  host = '$PGHOST',
+  port = '$PGPORT',
+  user = '$PGUSER',
+  password = '${PGPASSWORD:postgres}',
+  database = 'alter_view_direct_sinks',
+  table = 't1',
+  type = 'upsert',
+  primary_key = 'id'
+);
+
+statement ok
+create sink pvs_s2 as select k, count(*) as n, sum(c) as s from pvs_v group by k with (
+  connector = 'postgres',
+  host = '$PGHOST',
+  port = '$PGPORT',
+  user = '$PGUSER',
+  password = '${PGPASSWORD:postgres}',
+  database = 'alter_view_direct_sinks',
+  table = 't2',
+  type = 'upsert',
+  primary_key = 'k'
+);
+
+statement ok
+create view pvs_fresh_v as select id, k, a, a * 2 as c from pvs_t where a > 100;
+
+statement ok
+create materialized view pvs_fresh1 as select * from pvs_fresh_v;
+
+statement ok
+create materialized view pvs_fresh2 as select k, count(*) as n, sum(c) as s from pvs_fresh_v group by k;
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c from pvs_fresh1" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh1.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select id, k, a, c from t1" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh1.txt - > /dev/null && echo same
+----
+same
+
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
+----
+same
+
+
+statement ok
+drop materialized view pvs_fresh2;
+
+statement ok
+drop materialized view pvs_fresh1;
+
+statement ok
+drop view pvs_fresh_v;
+
+######## Crash between the two barriers: rolled back, and the targets received nothing.
+
+sleep 5s
+
+system ok
+PGDATABASE=alter_view_direct_sinks psql -Atc "truncate audit"
+
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement error (?s)rolled back by the recovery
+alter view pvs_v as select id, k, a, case when a > 700 then a * 3 else a * 2 end as c from pvs_t where a > 50;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+sleep 10s
+
+query I
+select count(*) from rw_streaming_jobs where name like '%alter_in_place_shadow';
+----
+0
+
+system ok
+PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) from audit where target = 't1' and (key <= 100 or v <> key * 2)"
+----
+0
+
+
+system ok
+PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) from audit a where target = 't2' and v is distinct from (select s from t2 where k = a.key)"
+----
+0
+
+
+statement ok
+create view pvs_fresh_v as select id, k, a, a * 2 as c from pvs_t where a > 100;
+
+statement ok
+create materialized view pvs_fresh1 as select * from pvs_fresh_v;
+
+statement ok
+create materialized view pvs_fresh2 as select k, count(*) as n, sum(c) as s from pvs_fresh_v group by k;
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c from pvs_fresh1" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh1.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select id, k, a, c from t1" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh1.txt - > /dev/null && echo same
+----
+same
+
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
+----
+same
+
+
+statement ok
+insert into pvs_t select x, x % 30, x - 600 from generate_series(901, 930) t(x);
+
+statement ok
+update pvs_t set a = a + 60 where id % 11 = 0;
+
+statement ok
+delete from pvs_t where id % 17 = 0;
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c from pvs_fresh1" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh1.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select id, k, a, c from t1" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh1.txt - > /dev/null && echo same
+----
+same
+
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
+----
+same
+
+
+statement ok
+drop materialized view pvs_fresh2;
+
+statement ok
+drop materialized view pvs_fresh1;
+
+statement ok
+drop view pvs_fresh_v;
+
+######## The switch-over succeeds: the targets receive the difference and nothing else.
+
+statement ok
+create view pvs_fresh_v as select id, k, a, case when a > 700 then a * 3 else a * 2 end as c from pvs_t where a > 50;
+
+statement ok
+create materialized view pvs_fresh1 as select * from pvs_fresh_v;
+
+statement ok
+create materialized view pvs_fresh2 as select k, count(*) as n, sum(c) as s from pvs_fresh_v group by k;
+
+sleep 5s
+
+system ok
+PGDATABASE=alter_view_direct_sinks psql -Atc "truncate audit"
+
+statement ok
+alter view pvs_v as select id, k, a, case when a > 700 then a * 3 else a * 2 end as c from pvs_t where a > 50;
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c from pvs_fresh1" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh1.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select id, k, a, c from t1" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh1.txt - > /dev/null && echo same
+----
+same
+
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
+----
+same
+
+
+# Rows that are the same under both definitions are not sent again, and no row or group is sent
+# twice: no intermediate state.
+
+system ok
+PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) from audit a join t1 on t1.id = a.key where a.target = 't1' and t1.a between 101 and 700"
+----
+0
+
+
+system ok
+PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) from (select target, key from audit group by target, key having count(*) > 1) d"
+----
+0
+
+
+system ok
+PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) > 0 from audit where target = 't1'"
+----
+t
+
+
+system ok
+PGDATABASE=alter_view_direct_sinks psql -Atc "select count(*) > 0 from audit where target = 't2'"
+----
+t
+
+
+statement ok
+insert into pvs_t select x, x % 30, x - 600 from generate_series(904, 933) t(x);
+
+statement ok
+update pvs_t set a = a + 60 where id % 11 = 3;
+
+statement ok
+delete from pvs_t where id % 17 = 3;
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c from pvs_fresh1" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh1.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select id, k, a, c from t1" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh1.txt - > /dev/null && echo same
+----
+same
+
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
+----
+same
+
+
+statement ok
+drop materialized view pvs_fresh2;
+
+statement ok
+drop materialized view pvs_fresh1;
+
+statement ok
+drop view pvs_fresh_v;
+
+######## Crash once the switch-over is committed: the recovery completes it, the targets get the whole difference.
+
+statement ok
+create view pvs_fresh_v as select id, k, a, a * 2 as c from pvs_t where a > 100;
+
+statement ok
+create materialized view pvs_fresh1 as select * from pvs_fresh_v;
+
+statement ok
+create materialized view pvs_fresh2 as select k, count(*) as n, sum(c) as s from pvs_fresh_v group by k;
+
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement ok
+alter view pvs_v as select id, k, a, a * 2 as c from pvs_t where a > 100;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c from pvs_fresh1" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh1.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select id, k, a, c from t1" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh1.txt - > /dev/null && echo same
+----
+same
+
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
+----
+same
+
+
+statement ok
+insert into pvs_t select x, x % 30, x - 600 from generate_series(906, 935) t(x);
+
+statement ok
+update pvs_t set a = a + 60 where id % 11 = 5;
+
+statement ok
+delete from pvs_t where id % 17 = 5;
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select id, k, a, c from pvs_fresh1" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh1.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select id, k, a, c from t1" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh1.txt - > /dev/null && echo same
+----
+same
+
+
+system ok retry 60 backoff 1s
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k, n, s from pvs_fresh2" | LC_ALL=C sort > /tmp/rw_pvs_pvs_fresh2.txt; PGDATABASE=alter_view_direct_sinks psql -Atc "select k, n, s from t2" | LC_ALL=C sort | diff -q /tmp/rw_pvs_pvs_fresh2.txt - > /dev/null && echo same
+----
+same
+
+
+statement ok
+drop materialized view pvs_fresh2;
+
+statement ok
+drop materialized view pvs_fresh1;
+
+statement ok
+drop view pvs_fresh_v;
+
+######## A sink that is not decoupled cannot hold the switch epoch: refused.
+
+statement ok
+set sink_decouple = false;
+
+statement ok
+create sink pvs_s3 from pvs_v with (
+  connector = 'postgres',
+  host = '$PGHOST',
+  port = '$PGPORT',
+  user = '$PGUSER',
+  password = '${PGPASSWORD:postgres}',
+  database = 'alter_view_direct_sinks',
+  table = 't1',
+  type = 'upsert',
+  primary_key = 'id'
+);
+
+statement error (?s)sink "?pvs_s3.*SET sink_decouple = true
+alter view pvs_v as select id, k, a, case when a > 700 then a * 3 else a * 2 end as c from pvs_t where a > 50;
+
+statement ok
+drop sink pvs_s3;
+
+statement ok
+drop sink pvs_s2;
+
+statement ok
+drop sink pvs_s1;
+
+statement ok
+drop view pvs_v;
+
+statement ok
+drop table pvs_t;
+
+statement ok
+set sink_decouple = default;
+
+system ok
+PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS alter_view_direct_sinks WITH (FORCE)"

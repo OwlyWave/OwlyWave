@@ -171,8 +171,15 @@ pub(in crate::handler) async fn plan_set_replacement(
             let schema_name = schema_name_of(session, mv)?;
             check_no_alter_in_place_in_progress(session, mv)?;
             if alteration.is_none()
-                && let Err(e) =
-                    check_same_relations(session, mv, &query, &altered_views, &descendance.reads)
+                && let Err(e) = check_same_relations(
+                    session,
+                    "materialized view",
+                    &mv.name,
+                    mv.id.as_object_id(),
+                    &query,
+                    &altered_views,
+                    &descendance.reads,
+                )
             {
                 failed.insert(*oid);
                 problems.push(e);
