@@ -4498,19 +4498,22 @@ continue.
 
 Branche de travail `work/alter-view-in-place-exchange-cleanup`. Une bascule qui reconstruit le
 consommateur d'une coupe haute laisse un **échange marqué** entre le producteur adopté (*U*) et le
-consommateur (*D*), là où le plan a un seul fragment. Sans nettoyage, chaque `ALTER` peut en ajouter.
+consommateur (*D*), là où le plan a un seul fragment. Une coupe basse au milieu d'un fragment en
+laisse un aussi (`NoShuffle`), entre les opérateurs reconstruits par l'ombre : il porte maintenant la
+même marque. Sans nettoyage, chaque `ALTER` peut en ajouter.
 Après chaque bascule réussie, *U* est désormais refondu dans *D*.
 
 - **Mécanisme.** Un seul checkpoint `B` pour toutes les fusions de l'instruction, même quand plusieurs
   MV sont basculées. À `B`, les acteurs de *U* et de *D* s'arrêtent ; de nouveaux acteurs exécutent
   l'arbre fusionné (le `Merge` marqué est remplacé par l'arbre de *U*) sous l'identifiant de *D*, sur
-  les mêmes nœuds de calcul et les mêmes vnodes. Aucune table créée, supprimée ni copiée ; les
+  les nœuds de calcul et les vnodes des acteurs de *D*. Aucune table créée, supprimée ni copiée ; les
   amonts et les consommateurs sont rebranchés sans redémarrer.
 - **Pourquoi c'est juste.** Une barrière ne laisse aucune ligne en transit dans l'échange : à `B`,
   l'état de *U* et celui de *D* correspondent à la même entrée. L'échange répartit les lignes
-  comme l'état de *D* : à répartition des vnodes identique, la ligne que l'acteur de *U* envoyait est
-  destinée au même vnode dans l'acteur fusionné. Les nouveaux acteurs n'ouvrent les tables qu'une
-  fois l'époque de `B` committée.
+  comme l'état de *D*, et les deux fragments ont le même nombre de vnodes : une ligne garde son vnode.
+  Avec plusieurs nœuds de calcul, les vnodes de *U* peuvent changer d'acteur et de nœud, comme lors
+  d'un changement de parallélisme : les nouveaux acteurs n'ouvrent les tables qu'une fois l'époque
+  de `B` committée et visible sur leur nœud, et leurs caches partent vides.
 - **Panne.** La **transaction de catalogue**, après le commit de `B` dans Hummock, est le seul point de
   décision. Avant elle, une reprise reconstruit l'ancien graphe ; après elle, le graphe fusionné. Les
   deux donnent les mêmes résultats sur les mêmes tables. Il n'y a donc pas d'intention à trancher, et
@@ -4527,7 +4530,9 @@ L'échange est laissé en place, sans erreur, quand :
 
 - *U* a un autre consommateur, ou *D* ne reçoit pas toutes ses colonnes telles quelles ;
 - un même fragment alimente *U* et *D* (un dispatcher est identifié par sa cible) ;
-- la répartition, le nombre de vnodes, le parallélisme ou les acteurs diffèrent ;
+- la répartition, le nombre de vnodes, le parallélisme ou le nombre d'acteurs diffèrent ;
+- une arête `NoShuffle` venant d'un fragment qui continue de tourner entre dans *U*, et les acteurs
+  de *U* et de *D* n'ont pas les mêmes vnodes (l'amont ne suivrait pas) ;
 - un opérateur n'est pas dans la liste de ceux que l'on sait recréer hors d'une reprise (source, DML,
   filtre temporel, watermark, `TemporalJoin`…) ;
 - la base est en pause, la MV est en création ou en backfill, ou un voisin est en création.
@@ -4548,10 +4553,12 @@ après une **reprise complète** (qui reconstruit les acteurs depuis le graphe p
 changements de parallélisme, et écritures continues pendant les bascules et les fusions.
 `successive.slt` et `two_joins_one_fragment.slt` désactivent la fusion pour continuer à tester les
 bascules sur un échange marqué. Unitaires : choix des fusions, cas laissés en place, arbre fusionné,
-arêtes. Simulation des pannes : treize tests `recovery::alter_in_place_cleanup::*` (meta ou nœud de
-calcul tué avant la fusion, entre le commit de sa barrière et sa transaction, et après), une MV,
-MV avec index et chaîne ; chacun force ensuite une reprise, modifie de nouveau et change le
-parallélisme.
+arêtes. Simulation des pannes : dix-huit tests `recovery::alter_in_place_cleanup::*`, sur deux et trois
+nœuds de calcul (meta ou nœud de calcul tué avant la fusion, avant le commit de l'époque de sa
+barrière, entre ce commit et la transaction, et après ; perte définitive d'un nœud après la fusion),
+sur une MV, des MV avec index et une chaîne. Chacun vérifie que la fusion a bien eu lieu (nombre de
+fragments), puis force une reprise, modifie de nouveau et change le parallélisme, avec insertions,
+mises à jour et suppressions.
 
 @@RESULTS@@
 
