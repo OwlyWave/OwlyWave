@@ -100,6 +100,7 @@ cluster_start
 risedev slt -p 4566 -d dev './e2e_test/streaming/**/*.slt' --junit "streaming-${profile}" --label "serial"
 # AI_DECIDE recovery restarts streaming actors and must run outside the parallel suite.
 risedev slt -p 4566 -d dev './e2e_test/streaming/ai_decide_recovery.slt.serial' --junit "streaming-ai-decide-recovery-${profile}"
+risedev slt -p 4566 -d dev './e2e_test/streaming/changelog_singleton_recovery.slt.serial' --junit "streaming-changelog-singleton-recovery-${profile}"
 
 echo "--- Kill cluster"
 cluster_stop
