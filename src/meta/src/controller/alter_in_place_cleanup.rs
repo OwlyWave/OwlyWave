@@ -49,7 +49,7 @@ use thiserror_ext::AsReport;
 use crate::controller::ObjectModel;
 use crate::controller::alter_in_place::test_pause_at;
 use crate::controller::catalog::CatalogController;
-use crate::model::{DownstreamFragmentRelation, StreamContext};
+use crate::model::{DownstreamFragmentRelation, StreamContext, StreamingJobModelContextExt as _};
 use crate::{MetaError, MetaResult};
 
 /// Fragments of one job fused into one, as the barrier installs them.
@@ -335,15 +335,21 @@ impl CatalogController {
                     output_mapping: relation.output_mapping.clone(),
                 })
                 .collect();
-            let FusionPlan { fusions, left } =
-                FusionPlan::compute(&nodes.iter().map(|(id, node)| (*id, node)).collect(), &edges);
+            let FusionPlan { fusions, left } = FusionPlan::compute(
+                &nodes.iter().map(|(id, node)| (*id, node)).collect(),
+                &edges,
+            );
             for reason in left {
                 tracing::info!(%job_id, %reason, "exchange of an in-place alteration left in place");
             }
             for fusion in fusions {
                 let root = FragmentId::from(fusion.root);
-                let merged: Vec<FragmentId> =
-                    fusion.merged.iter().copied().map(FragmentId::from).collect();
+                let merged: Vec<FragmentId> = fusion
+                    .merged
+                    .iter()
+                    .copied()
+                    .map(FragmentId::from)
+                    .collect();
                 let planned = match self.fusion_actors_refusal(root, &merged) {
                     Some(reason) => Err(MetaError::from(anyhow::anyhow!(reason))),
                     None => {
@@ -372,12 +378,13 @@ impl CatalogController {
                     ),
                 }
             }
-            relations.extend(around.into_iter().map(|(source, relation)| {
-                ((source, relation.downstream_fragment_id), relation)
-            }));
+            relations.extend(
+                around.into_iter().map(|(source, relation)| {
+                    ((source, relation.downstream_fragment_id), relation)
+                }),
+            );
         }
-        let root_of =
-            root_of_fragments(plan.fused.iter().map(|f| (f.root, f.merged.as_slice())));
+        let root_of = root_of_fragments(plan.fused.iter().map(|f| (f.root, f.merged.as_slice())));
         plan.edges = fused_edges(
             &root_of,
             relations
@@ -431,8 +438,11 @@ impl CatalogController {
         let txn = inner.db.begin().await?;
         let mut moved_tables = vec![];
         for (job_id, root, merged) in fused {
-            moved_tables
-                .extend(fuse_fragments_in_txn(&txn, *job_id, *root, merged).await?.moved_tables);
+            moved_tables.extend(
+                fuse_fragments_in_txn(&txn, *job_id, *root, merged)
+                    .await?
+                    .moved_tables,
+            );
         }
         let mut objects = vec![];
         for (table, object) in Table::find()
@@ -460,8 +470,9 @@ impl CatalogController {
                 .flat_map(|(_, _, merged)| merged.iter().copied())
                 .collect(),
         );
-        notification_manager
-            .notify_serving_fragment_mapping_update(fused.iter().map(|(_, root, _)| *root).collect());
+        notification_manager.notify_serving_fragment_mapping_update(
+            fused.iter().map(|(_, root, _)| *root).collect(),
+        );
         if !objects.is_empty() {
             self.notify_frontend(
                 NotificationOperation::Update,
@@ -527,7 +538,13 @@ mod tests {
             .collect();
         assert_eq!(
             edges,
-            [(20, 1, 3), (21, 1, 1), (1, 10, 11), (1, 22, 22), (10, 23, 23)]
+            [
+                (20, 1, 3),
+                (21, 1, 1),
+                (1, 10, 11),
+                (1, 22, 22),
+                (10, 23, 23)
+            ]
         );
     }
 }

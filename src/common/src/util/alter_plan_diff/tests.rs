@@ -18,7 +18,7 @@
 //! (global ids, `Merge` nodes, dispatchers, as the meta service stores it), then compares it
 //! with a new plan built the same way.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use risingwave_pb::catalog::PbTable;
 use risingwave_pb::catalog::table::PbTableType;

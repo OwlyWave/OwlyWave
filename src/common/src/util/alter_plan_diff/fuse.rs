@@ -109,8 +109,7 @@ fn recreation_refusal(node: &StreamNode) -> Option<String> {
             ) => true,
             Some(NodeBody::StreamScan(scan)) => matches!(
                 scan.stream_scan_type(),
-                StreamScanType::Backfill
-                    | StreamScanType::ArrangementBackfill
+                StreamScanType::ArrangementBackfill
                     | StreamScanType::SnapshotBackfill
                     | StreamScanType::UpstreamOnly
             ),
@@ -203,9 +202,12 @@ fn edge_refusal(
     }
     let identical = edge.output_mapping.types.is_empty()
         && edge.output_mapping.indices.len() == node.fields.len()
-        && (0u32..)
-            .zip(&edge.output_mapping.indices)
-            .all(|(i, index)| i == *index);
+        && edge
+            .output_mapping
+            .indices
+            .iter()
+            .enumerate()
+            .all(|(i, index)| i == *index as usize);
     if !identical {
         return Some("the exchange does not forward every column as is".to_owned());
     }

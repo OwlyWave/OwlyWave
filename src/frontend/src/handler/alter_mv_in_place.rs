@@ -456,6 +456,7 @@ pub async fn handle_alter_mv_in_place(
     })?;
     let catalog_writer = session.catalog_writer()?;
     let test_failure = session.config().alter_in_place_test_failure();
+    let skip_cleanup = !session.config().alter_in_place_cleanup();
     let switched = execute_with_long_running_notification(
         catalog_writer.alter_materialized_view_in_place(
             table,
@@ -464,7 +465,7 @@ pub async fn handle_alter_mv_in_place(
             AlterInPlaceStep::Switch {
                 shadow_job_id: shadow.id.as_job_id(),
                 test_failure,
-                skip_cleanup: !session.config().alter_in_place_cleanup(),
+                skip_cleanup,
             },
             Some(bound_catalog),
         ),

@@ -516,7 +516,13 @@ impl CatalogWriter for CatalogWriterImpl {
                 shadow_job_id,
                 test_failure,
                 skip_cleanup,
-            } => (Some(shadow_job_id), false, false, test_failure, skip_cleanup),
+            } => (
+                Some(shadow_job_id),
+                false,
+                false,
+                test_failure,
+                skip_cleanup,
+            ),
         };
         let version = self
             .meta_client

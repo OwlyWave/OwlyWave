@@ -396,7 +396,9 @@ pub(super) fn render_actors(
 }
 impl DatabaseCheckpointControl {
     /// Collect table IDs to commit and actor IDs to collect from current fragment infos.
-    fn collect_base_info(&self) -> (HashSet<TableId>, HashMap<WorkerId, HashSet<ActorId>>) {
+    pub(super) fn collect_base_info(
+        &self,
+    ) -> (HashSet<TableId>, HashMap<WorkerId, HashSet<ActorId>>) {
         let table_ids_to_commit = self.database_info.existing_table_ids().collect();
         let node_actors =
             InflightFragmentInfo::actor_ids_to_collect(self.database_info.fragment_infos());
