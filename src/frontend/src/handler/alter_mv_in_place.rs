@@ -120,6 +120,9 @@ pub(super) struct AlterInPlacePlan {
     /// Vnode count of the hash fragments of the view in place, for its shadow (`job_vnode_count`):
     /// not that of its table, which has one vnode when the view is a singleton.
     pub vnode_count: u32,
+    /// The job is a sink that reads an altered simple view directly. `original` and `table` then
+    /// only carry what is common to every job.
+    pub is_sink: bool,
 }
 
 /// Plans the new definition of the materialized view `name` and computes its impact plan
@@ -150,6 +153,7 @@ pub(super) async fn gen_alter_in_place_plan(
         bound_catalog: bound_catalog.clone(),
         switch_refusal: None,
         vnode_count: original.vnode_count() as u32,
+        is_sink: false,
     };
     let Some(in_place) = in_place.remove(&job_id) else {
         return Ok(refused(
@@ -188,6 +192,7 @@ pub(super) async fn gen_alter_in_place_plan(
         bound_catalog,
         switch_refusal,
         vnode_count,
+        is_sink: false,
     })
 }
 
@@ -259,6 +264,7 @@ pub async fn handle_alter_mv_in_place(
         bound_catalog,
         vnode_count,
         switch_refusal: _,
+        is_sink: _,
     } = gen_alter_in_place_plan(handler_args, name.clone(), new_query.clone()).await?;
 
     if original.name.ends_with(SHADOW_NAME_SUFFIX) {

@@ -17,7 +17,8 @@
 //!
 //! An alteration is in progress while its shadow exists: a materialized view named
 //! `<view>__alter_in_place_shadow` that depends on the materialized view `<view>` of its schema
-//! (the DDL lock of the alteration). It is created at the start of the alteration, before it is
+//! (the DDL lock of the alteration), or on the sink of that name, altered with a simple view that
+//! it reads. It is created at the start of the alteration, before it is
 //! built, and disappears with the switch-over, the replacement (which renames it) or the failure
 //! of the alteration. Deriving the alterations in progress from the catalog, instead of
 //! registering them in memory, leaves nothing behind when a frontend stops in the middle of one:
@@ -49,7 +50,7 @@ use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::table::TableType;
 use risingwave_meta_model::{
     ColumnCatalogArray, JobStatus, ObjectId, SchemaId, SourceId, TableId, ViewId, index, object,
-    object_dependency, source, streaming_job, table, view,
+    object_dependency, sink, source, streaming_job, table, view,
 };
 use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::plan_common::PbField;
@@ -66,8 +67,10 @@ use crate::{MetaError, MetaResult};
 /// An in-place alteration in progress.
 #[derive(Debug, Clone)]
 struct AlterationInProgress {
-    /// The altered materialized view.
+    /// The altered materialized view, or sink.
     view_id: ObjectId,
+    /// `materialized view` or `sink`.
+    kind: &'static str,
     view_name: String,
     /// Its shadow.
     shadow_id: ObjectId,
@@ -111,9 +114,10 @@ async fn alterations_in_progress<C: ConnectionTrait>(
         if table_type != TableType::MaterializedView {
             continue;
         }
-        if let Some(view_id) = shadowed_view(db, shadow_id, view_name).await? {
+        if let Some((view_id, kind)) = shadowed_job(db, shadow_id, view_name).await? {
             alterations.push(AlterationInProgress {
                 view_id,
+                kind,
                 view_name: view_name.to_owned(),
                 shadow_id,
             });
@@ -122,13 +126,13 @@ async fn alterations_in_progress<C: ConnectionTrait>(
     Ok((shadow_like, alterations))
 }
 
-/// Among the objects that the shadow `shadow_id` depends on, the materialized view named
-/// `view_name` in the schema of the shadow.
-async fn shadowed_view<C: ConnectionTrait>(
+/// Among the objects that the shadow `shadow_id` depends on, the materialized view or the sink
+/// named `view_name` in the schema of the shadow, with its kind.
+async fn shadowed_job<C: ConnectionTrait>(
     db: &C,
     shadow_id: ObjectId,
     view_name: &str,
-) -> MetaResult<Option<ObjectId>> {
+) -> MetaResult<Option<(ObjectId, &'static str)>> {
     let Some(shadow) = Object::find_by_id(shadow_id).one(db).await? else {
         return Ok(None);
     };
@@ -139,20 +143,21 @@ async fn shadowed_view<C: ConnectionTrait>(
         .into_tuple()
         .all(db)
         .await?;
-    materialized_view_named(db, &used, view_name, shadow.schema_id).await
+    altered_job_named(db, &used, view_name, shadow.schema_id).await
 }
 
-/// Among `candidates`, the materialized view named `name` in the schema `schema_id`.
-async fn materialized_view_named<C: ConnectionTrait>(
+/// Among `candidates`, the materialized view or the sink named `name` in the schema `schema_id`,
+/// with its kind. The names of relations are unique in a schema.
+async fn altered_job_named<C: ConnectionTrait>(
     db: &C,
     candidates: &[ObjectId],
     name: &str,
     schema_id: Option<SchemaId>,
-) -> MetaResult<Option<ObjectId>> {
+) -> MetaResult<Option<(ObjectId, &'static str)>> {
     if candidates.is_empty() {
         return Ok(None);
     }
-    let found: Vec<(ObjectId, Option<SchemaId>)> = Table::find()
+    let tables: Vec<(ObjectId, Option<SchemaId>)> = Table::find()
         .select_only()
         .column(table::Column::TableId)
         .column(object::Column::SchemaId)
@@ -163,10 +168,26 @@ async fn materialized_view_named<C: ConnectionTrait>(
         .into_tuple()
         .all(db)
         .await?;
-    Ok(found
-        .into_iter()
-        .find(|(_, found_schema)| *found_schema == schema_id)
-        .map(|(oid, _)| oid))
+    let sinks: Vec<(ObjectId, Option<SchemaId>)> = Sink::find()
+        .select_only()
+        .column(sink::Column::SinkId)
+        .column(object::Column::SchemaId)
+        .inner_join(Object)
+        .filter(sink::Column::SinkId.is_in(candidates.iter().map(|oid| oid.as_sink_id())))
+        .filter(sink::Column::Name.eq(name))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let in_schema =
+        |(oid, schema): (ObjectId, Option<SchemaId>)| (schema == schema_id).then_some(oid);
+    let materialized_view = tables.into_iter().find_map(in_schema);
+    Ok(match materialized_view {
+        Some(oid) => Some((oid, "materialized view")),
+        None => sinks
+            .into_iter()
+            .find_map(in_schema)
+            .map(|oid| (oid, "sink")),
+    })
 }
 
 /// The objects that read `root`, directly or not.
@@ -558,10 +579,10 @@ impl CatalogController {
             reached.insert(alteration.view_id);
             if dependencies.iter().any(|oid| reached.contains(oid)) {
                 return Err(refused(format!(
-                    "the materialized view \"{}\" that the new object reads, directly or not, is \
-                     being altered in place (its shadow \"{}{SHADOW_NAME_SUFFIX}\" exists): retry \
-                     once the alteration is finished, or drop the shadow to cancel it",
-                    alteration.view_name, alteration.view_name
+                    "the {} \"{}\" that the new object reads, directly or not, is being altered in \
+                     place (its shadow \"{}{SHADOW_NAME_SUFFIX}\" exists): retry once the \
+                     alteration is finished, or drop the shadow to cancel it",
+                    alteration.kind, alteration.view_name, alteration.view_name
                 )));
             }
         }
@@ -608,17 +629,17 @@ impl CatalogController {
             .await?;
         if let Some(alteration) = readers.iter().find_map(|oid| shadows.get(oid)) {
             return Err(refused(format!(
-                "the materialized view \"{}\" is being altered in place (its shadow \"{}{}\" \
-                 exists), and the object {object_id} is that view or is read by its new \
-                 definition: retry the rename once the alteration is finished",
-                alteration.view_name, alteration.view_name, SHADOW_NAME_SUFFIX
+                "the {} \"{}\" is being altered in place (its shadow \"{}{}\" exists), and the \
+                 object {object_id} is that object or is read by its new definition: retry the \
+                 rename once the alteration is finished",
+                alteration.kind, alteration.view_name, alteration.view_name, SHADOW_NAME_SUFFIX
             )));
         }
         Ok(())
     }
 }
 
-/// The creation of the shadow `shadow_name` of the materialized view `view_name`, in the schema
+/// The creation of the shadow `shadow_name` of the materialized view or sink `view_name`, in the schema
 /// `schema_id`: the view must still have that name (it is among the `dependencies` of the
 /// shadow, its DDL lock), and no job downstream of it may be being created, which would make the
 /// switch-over refuse after the shadow is built. Shadows of other alterations do not count.
@@ -630,11 +651,11 @@ async fn check_alter_in_place_shadow_creation<C: ConnectionTrait>(
     dependencies: &HashSet<ObjectId>,
 ) -> MetaResult<()> {
     let dependencies: Vec<ObjectId> = dependencies.iter().copied().collect();
-    let Some(view_id) =
-        materialized_view_named(db, &dependencies, view_name, Some(schema_id)).await?
+    let Some((view_id, _)) =
+        altered_job_named(db, &dependencies, view_name, Some(schema_id)).await?
     else {
         return Err(refused(format!(
-            "the shadow \"{shadow_name}\" does not read a materialized view named \"{view_name}\": \
+            "the shadow \"{shadow_name}\" does not read a materialized view or a sink named \"{view_name}\": \
              it was renamed or dropped since the alteration was planned. Nothing was built; retry"
         )));
     };

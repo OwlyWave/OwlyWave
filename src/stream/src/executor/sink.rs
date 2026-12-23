@@ -284,6 +284,24 @@ macro_rules! dispatch_output_kind {
     };
 }
 
+/// Holds the epoch that `barrier` starts until it is committed, if `barrier` is the install
+/// barrier of a switch-over upstream of the sink `sink_id` (see [`hold_until_committed`]).
+fn hold_switch_epoch(barrier: &Barrier, sink_id: SinkId, held_epochs: Option<&HeldEpochs>) {
+    if !barrier.holds_sink_epoch_until_committed(sink_id) {
+        return;
+    }
+    if let Some(held_epochs) = held_epochs {
+        info!(
+            %sink_id,
+            epoch = barrier.epoch.curr,
+            "sink holds the switch epoch until it is committed"
+        );
+        held_epochs.hold(barrier.epoch.curr);
+    } else {
+        warn!(%sink_id, "sink asked to hold the switch epoch without a decoupled log store");
+    }
+}
+
 impl<F: LogStoreFactory> SinkExecutor<F> {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -530,6 +548,8 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
         let barrier = expect_first_barrier(&mut input).await?;
         let epoch_pair = barrier.epoch;
         let is_pause_on_startup = barrier.is_pause_on_startup();
+        // The actors of a sink rebuilt by a switch-over start with its install barrier.
+        hold_switch_epoch(&barrier, sink_id, held_epochs.as_ref());
         // Propagate the first barrier
         yield Message::Barrier(barrier);
 
@@ -561,21 +581,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                     }
                     // The install barrier of a switch-over: the epoch it starts is held before
                     // any chunk of it reaches the log store.
-                    if barrier.holds_sink_epoch_until_committed(sink_id) {
-                        if let Some(held_epochs) = &held_epochs {
-                            info!(
-                                %sink_id,
-                                epoch = barrier.epoch.curr,
-                                "sink holds the switch epoch until it is committed"
-                            );
-                            held_epochs.hold(barrier.epoch.curr);
-                        } else {
-                            warn!(
-                                %sink_id,
-                                "sink asked to hold the switch epoch without a decoupled log store"
-                            );
-                        }
-                    }
+                    hold_switch_epoch(&barrier, sink_id, held_epochs.as_ref());
                     let post_flush = log_writer
                         .flush_current_epoch(
                             barrier.epoch.curr,

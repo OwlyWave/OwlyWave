@@ -42,6 +42,7 @@ mod display;
 mod graph;
 mod no_shuffle;
 mod propagate;
+mod recompute;
 mod rewire;
 mod shadow;
 mod switch;
@@ -63,7 +64,8 @@ pub use widening::{
 };
 pub use switch::{
     CutSwitch, RebuiltConsumer, SinkDelivery, SwitchPlan, cross_db_downstream_refusal,
-    downstream_refusal, reachable_in_job, sink_delivery, sinks_held_until_committed,
+    direct_sink_refusal, downstream_refusal, reachable_in_job, sink_delivery,
+    sinks_held_until_committed, table_forgets_rows,
 };
 
 /// Position of an operator in a fragment graph: the fragment, then the path of input indices
@@ -153,6 +155,10 @@ pub enum StoredCopy {
     ConsumerState { old_table_id: u32, role: String },
     /// The result table of the recomputed producer, whose format is unchanged.
     ProducerState { old_table_id: u32, role: String },
+    /// Stored nowhere: the consumer is a sink fed by projections and filters over an upstream
+    /// table. Both versions are computed from that table during the switch epoch
+    /// ([`HighCut::recompute`]), and nothing is written to the staging table.
+    Recomputed { upstream_table_id: u32 },
 }
 
 impl StoredCopy {
@@ -160,6 +166,7 @@ impl StoredCopy {
         match self {
             StoredCopy::ConsumerState { old_table_id, .. }
             | StoredCopy::ProducerState { old_table_id, .. } => *old_table_id,
+            StoredCopy::Recomputed { upstream_table_id } => *upstream_table_id,
         }
     }
 }
@@ -181,6 +188,8 @@ pub struct HighCut {
     /// Format of the staging table: the stored copy, as planned in the new graph (ids are
     /// frontend local ones).
     pub staging_format: risingwave_pb::catalog::PbTable,
+    /// With [`StoredCopy::Recomputed`]: how both versions are computed.
+    pub recompute: Option<risingwave_pb::stream_plan::ReconcileRecompute>,
 }
 
 /// A `NoShuffle` exchange to insert between two chained operators of one fragment, because a

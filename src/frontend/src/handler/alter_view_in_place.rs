@@ -44,8 +44,9 @@ use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::TableId;
 use risingwave_common::error::code::PostgresErrorCode;
 use risingwave_common::id::ObjectId;
-use risingwave_common::util::alter_plan_diff::{ShadowOptions, ShadowPlan};
+use risingwave_common::util::alter_plan_diff::{ShadowOptions, ShadowPlan, StoredCopy};
 use risingwave_common::util::iter_util::ZipEqFast;
+use risingwave_connector::sink::catalog::SinkCatalog;
 use risingwave_pb::catalog::{PbCreateType, PbView};
 use risingwave_pb::ddl_service::{
     AlterViewInPlaceRequest, PbAlterInPlaceJob, PbAlterInPlaceView, PbBoundCatalogSnapshot,
@@ -64,12 +65,14 @@ use super::alter_view_columns::{
     CatalogOverrideGuard, CatalogOverrides, ReboundView, check_same_relations, describe_columns,
     rebound_reader_of_view, same_columns, view_columns_change,
 };
+use super::alter_view_in_place_sink::{check_same_relations_of_sink, gen_alter_in_place_sink_plan};
 use super::create_view::plan_view_query;
+use super::explain::ExplainRow;
 use super::util::{
     LongRunningNotificationAction, delay_alteration_after_planning_for_test,
     execute_with_long_running_notification,
 };
-use super::{HandlerArgs, RwPgResponse};
+use super::{HandlerArgs, RwPgResponse, RwPgResponseBuilderExt};
 use crate::TableCatalog;
 use crate::binder::Binder;
 use crate::catalog::root_catalog::SchemaPath;
@@ -136,11 +139,28 @@ pub async fn handle_create_or_replace_view(
     .await
 }
 
-/// A materialized view that reads an altered view or has a new definition, replanned.
+/// A materialized view that reads an altered view or has a new definition, or a sink that reads
+/// an altered view directly, replanned.
 struct DependentPlan {
     plan: AlterInPlacePlan,
-    /// The query of the materialized view, as in its (new) definition.
+    /// The query of the materialized view or of the sink, as in its (new) definition.
     query: Box<Query>,
+}
+
+impl DependentPlan {
+    /// `materialized view "m"`, `sink "s"`.
+    fn describe(&self) -> String {
+        describe_job(&self.plan)
+    }
+}
+
+fn describe_job(plan: &AlterInPlacePlan) -> String {
+    let kind = if plan.is_sink {
+        "sink"
+    } else {
+        "materialized view"
+    };
+    format!("{kind} \"{}\"", plan.original.name)
 }
 
 /// A simple view to alter: its new columns and query, as in the statement.
@@ -243,7 +263,7 @@ pub async fn handle_alter_view_in_place(
         }],
         ..Default::default()
     };
-    alter_set_in_place(handler_args, set, statement_type).await
+    Box::pin(alter_set_in_place(handler_args, set, statement_type)).await
 }
 
 /// The refusals of the alteration of a set, and how they name it.
@@ -261,9 +281,9 @@ impl SetNames {
             subject: set.describe(),
             several,
             readers: if several {
-                "the materialized views that read them"
+                "the materialized views and sinks that read them"
             } else {
-                "the materialized views that read it"
+                "the materialized views and sinks that read it"
             },
         }
     }
@@ -317,8 +337,8 @@ impl PlannedSet {
             .filter(|d| !d.plan.diff.is_supported())
             .map(|d| {
                 format!(
-                    "materialized view \"{}\" cannot be altered in place:\n{}",
-                    d.plan.original.name,
+                    "{} cannot be altered in place:\n{}",
+                    d.describe(),
                     plan_text(&d.plan)
                 )
             })
@@ -357,8 +377,8 @@ impl PlannedSet {
                     shadows.push((plan, shadow));
                 }
                 Err(e) => refusals.push(format!(
-                    "materialized view \"{}\": {e}\n{}",
-                    plan.original.name,
+                    "{}: {e}\n{}",
+                    dependent.describe(),
                     plan_text(plan)
                 )),
             }
@@ -393,6 +413,7 @@ impl PlannedSet {
                     shadow_job_id: None,
                     dependencies: plan.dependencies.iter().map(|id| id.as_raw_id()).collect(),
                     bound_catalog: Some(plan.bound_catalog.clone()),
+                    is_sink: plan.is_sink,
                 })
                 .collect(),
             test_failure,
@@ -429,6 +450,7 @@ async fn plan_set(
         .iter()
         .map(|m| (m.mv.clone(), m.name.clone(), Some(m.query.clone())))
         .collect();
+    let mut sinks: Vec<(Arc<SinkCatalog>, ObjectName)> = vec![];
     let mut reader_views: Vec<Arc<ViewCatalog>> = vec![];
     for view in &altered {
         collect_readers(
@@ -436,6 +458,7 @@ async fn plan_set(
             view,
             &references,
             &mut materialized_views,
+            &mut sinks,
             &mut reader_views,
         )?
         .map_err(|e| names.refuse(e))?;
@@ -625,15 +648,27 @@ async fn plan_set(
         return Err(names.refuse(problems.join("\n")));
     }
 
-    // The materialized views whose definition does not change are planned in this session: they
-    // must read the same relations as when they were created.
+    // The materialized views whose definition does not change, and the sinks, are planned in this
+    // session: they must read the same relations as when they were created.
     for (mv, _, new_query) in &materialized_views {
         if new_query.is_none()
             && let Statement::CreateView { query, .. } = mv.create_sql_ast()?
         {
-            check_same_relations(&session, mv, &query, &altered, &references)
-                .map_err(|e| names.refuse(e))?;
+            check_same_relations(
+                &session,
+                "materialized view",
+                &mv.name,
+                mv.id.as_object_id(),
+                &query,
+                &altered,
+                &references,
+            )
+            .map_err(|e| names.refuse(e))?;
         }
+    }
+    for (sink, _) in &sinks {
+        check_same_relations_of_sink(&session, sink, &altered, &references)?
+            .map_err(|e| names.refuse(e))?;
     }
 
     // Replan every materialized view with the new definitions of the views, against its
@@ -699,6 +734,24 @@ async fn plan_set(
             Err(e) => return Err(e),
         }
     }
+    for (sink, sink_name) in sinks {
+        if !sink.is_created() {
+            return Err(names.refuse(format!(
+                "the sink \"{}\" that reads the view is being created",
+                sink.name
+            )));
+        }
+        match gen_alter_in_place_sink_plan(handler_args.clone(), &sink, sink_name).await {
+            Ok((plan, query)) => {
+                check_no_alter_in_place_in_progress(session.as_ref(), &plan.original)?;
+                dependents.push(DependentPlan { plan, query });
+            }
+            Err(e) => problems.push(format!(
+                "the sink \"{}\", which reads an altered view, cannot be planned again: {e}",
+                sink.name
+            )),
+        }
+    }
     if !problems.is_empty() {
         return Err(names.refuse(problems.join("\n")));
     }
@@ -749,14 +802,8 @@ pub(super) async fn explain_set(
         Err(e) => return Ok(refused(&e.to_report_string())),
     };
     let mut lines = vec![format!("In-place alteration of {}", names.subject)];
-    for DependentPlan { plan, .. } in &planned.dependents {
-        lines.push(format!("Materialized view \"{}\":", plan.original.name));
-        lines.extend(
-            plan.diff
-                .explain_lines()
-                .into_iter()
-                .map(|line| format!("  {line}")),
-        );
+    for dependent in &planned.dependents {
+        lines.extend(explain_dependent(dependent));
     }
     let refusals = planned.refusals();
     if !refusals.is_empty() {
@@ -791,10 +838,81 @@ pub(super) async fn explain_set(
     Ok(lines)
 }
 
-/// Alters every object of `set` in place, and every materialized view that reads one of its
+/// `EXPLAIN ALTER VIEW name AS query`: prints the impact plan of the alteration on every
+/// materialized view and sink that reads the view.
+pub async fn handle_explain_alter_view(
+    handler_args: HandlerArgs,
+    name: ObjectName,
+    query: Box<Query>,
+) -> Result<RwPgResponse> {
+    let view = fetch_view_for_alter(handler_args.session.as_ref(), &name)?;
+    let set = AlterationSet {
+        views: vec![ViewAlteration {
+            view,
+            columns: vec![],
+            query,
+        }],
+        ..Default::default()
+    };
+    let planned = plan_set(&handler_args, &set, &SetNames::new(&set)).await?;
+    let dependents = &planned.dependents;
+    let mut lines = vec![];
+    if dependents.is_empty() {
+        lines.push(format!(
+            "No materialized view or sink reads {}: only its definition changes",
+            set.describe()
+        ));
+    }
+    for dependent in dependents {
+        lines.extend(explain_dependent(dependent));
+    }
+    let rows = lines.into_iter().map(|l| ExplainRow { query_plan: l });
+    Ok(PgResponse::builder(StatementType::EXPLAIN)
+        .rows(rows)
+        .into())
+}
+
+/// The impact plan of `dependent`, and what its target receives if it is a sink.
+fn explain_dependent(dependent: &DependentPlan) -> Vec<String> {
+    let plan = &dependent.plan;
+    let mut lines = vec![format!("{}:", capitalize(&dependent.describe()))];
+    lines.extend(plan.diff.explain_lines().iter().map(|l| format!("  {l}")));
+    if plan.is_sink {
+        lines.extend(explain_sink(plan).into_iter().map(|l| format!("  {l}")));
+    }
+    lines
+}
+
+/// What happens to a sink that reads the altered view directly.
+fn explain_sink(plan: &AlterInPlacePlan) -> Vec<String> {
+    let diff = &plan.diff;
+    if diff.is_unchanged() {
+        return vec!["Target of the sink: receives nothing".to_owned()];
+    }
+    if !diff.is_supported() {
+        return vec![];
+    }
+    let mut lines = vec![
+        "Target of the sink: receives the difference between the two definitions, once the \
+         switch-over is committed"
+            .to_owned(),
+    ];
+    for cut in diff.high_cuts() {
+        if let StoredCopy::Recomputed { upstream_table_id } = cut.stored_copy {
+            lines.push(format!(
+                "Switch-over: scans the whole table {upstream_table_id} while the barriers of the \
+                 database wait: the results of all its materialized views are frozen until the \
+                 scan ends"
+            ));
+        }
+    }
+    lines
+}
+
+/// Alters every object of `set` in place, and every materialized view and sink that reads one of its
 /// simple views, in one atomic switch-over. Refused as a whole, with nothing changed, when one of
 /// them cannot be altered in place. The caller has checked that the current user may alter the
-/// simple views of the set; the materialized views are checked here.
+/// simple views of the set; the materialized views and sinks are checked here.
 pub async fn alter_set_in_place(
     handler_args: HandlerArgs,
     set: AlterationSet,
@@ -950,6 +1068,7 @@ pub async fn alter_set_in_place(
         .collect();
     let switched_count = shadow_of.len();
     let jobs_count = request.jobs.len();
+    let sinks_count = request.jobs.iter().filter(|job| job.is_sink).count();
     for (job, dependent) in request.jobs.iter_mut().zip_eq_fast(&planned.dependents) {
         job.shadow_job_id = shadow_of
             .get(&dependent.plan.original.id)
@@ -988,8 +1107,12 @@ pub async fn alter_set_in_place(
     } else {
         response
             .notice(format!(
-                "{jobs_count} materialized views {}: {switched_count} switched to their new \
-                 plan, {} with an unchanged plan",
+                "{} {}: {switched_count} switched to their new plan, {} with an unchanged plan",
+                match (jobs_count - sinks_count, sinks_count) {
+                    (mvs, 0) => format!("{mvs} materialized views"),
+                    (0, sinks) => format!("{sinks} sinks"),
+                    (mvs, sinks) => format!("{mvs} materialized views and {sinks} sinks"),
+                },
                 match set.views.as_slice() {
                     [v] if !several => format!("read \"{}\"", v.view.name),
                     _ => format!("altered with {subject}"),
@@ -1030,15 +1153,16 @@ fn reads(references: &HashMap<ObjectId, HashSet<ObjectId>>, from: ObjectId, to: 
 /// changes.
 type ToReplan = (Arc<TableCatalog>, ObjectName, Option<Box<Query>>);
 
-/// Adds to `materialized_views` the materialized views that read `view` and are not there yet,
-/// and to `simple_views` the simple views that do. A materialized view that reads it through
-/// other simple views depends on it directly: binding a view records every view it goes through.
+/// Adds to `materialized_views` and `sinks` those that read `view` and are not there yet, and to
+/// `simple_views` the simple views that do. One that reads it through other simple views depends
+/// on it directly: binding a view records every view it goes through.
 /// The inner error is why the view cannot be altered.
 fn collect_readers(
     session: &SessionImpl,
     view: &ViewCatalog,
     references: &HashMap<ObjectId, HashSet<ObjectId>>,
     materialized_views: &mut Vec<ToReplan>,
+    sinks: &mut Vec<(Arc<SinkCatalog>, ObjectName)>,
     simple_views: &mut Vec<Arc<ViewCatalog>>,
 ) -> Result<std::result::Result<(), String>> {
     let view_oid = view.id.as_object_id();
@@ -1063,6 +1187,18 @@ fn collect_readers(
                 ]);
                 materialized_views.push((table.clone(), name, None));
             }
+        } else if let Some((sink, schema_name)) = reader
+            .iter_schemas(&db_name)?
+            .find_map(|s| Some((s.get_sink_by_id(oid.as_sink_id())?, s.name())))
+        {
+            session.check_privilege_for_drop_alter(&schema_name, &**sink)?;
+            if !sinks.iter().any(|(s, _)| s.id == sink.id) {
+                let name = ObjectName(vec![
+                    Ident::from_real_value(&schema_name),
+                    Ident::from_real_value(&sink.name),
+                ]);
+                sinks.push((sink.clone(), name));
+            }
         } else if let Ok(reader_view) = reader.get_view_by_id(&db_name, oid.as_raw_id()) {
             if simple_views.iter().all(|v| v.id != reader_view.id) {
                 simple_views.push(reader_view);
@@ -1075,7 +1211,7 @@ fn collect_readers(
         Ok(())
     } else {
         Err(format!(
-            "only materialized views and simple views may read the view; it is read by {}",
+            "only materialized views, sinks and simple views may read the view; it is read by {}",
             others.join(", ")
         ))
     })
@@ -1151,10 +1287,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let error = alter_set_in_place(handler_args, set, StatementType::ALTER_VIEW)
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = Box::pin(alter_set_in_place(
+            handler_args,
+            set,
+            StatementType::ALTER_VIEW,
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("altering these views in place"), "{error}");
     }
 }

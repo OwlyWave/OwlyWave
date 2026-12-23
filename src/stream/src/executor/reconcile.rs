@@ -41,6 +41,15 @@
 //! (for example `1.0` and `1.00` decimals, or `0.0` and `-0.0` floats, differ). A stricter test
 //! may only emit a harmless extra update, never miss a visible change.
 //!
+//! # Recomputed copies
+//!
+//! The edge into a sink whose job stores nothing has no old copy. When only projections and
+//! filters separate the sink from its upstream table, both versions are computed instead
+//! ([`Recompute`]): the upstream table is scanned at `B.prev`, which is exactly what the
+//! replaced fragments had consumed, and the old and the new expressions are evaluated on each
+//! row. The table above applies with "absent" meaning "filtered out". The live input holds the
+//! changes of the table since `B`, so none is lost nor counted twice.
+//!
 //! # Memory
 //!
 //! Vnodes are merged one after the other. For each vnode, the merge holds two storage
@@ -53,9 +62,12 @@ use std::cmp::Ordering;
 
 use anyhow::anyhow;
 use futures::TryStreamExt;
+use risingwave_common::array::DataChunk;
 use risingwave_common::array::stream_record::Record;
 use risingwave_common::hash::VnodeBitmapExt;
 use risingwave_common::row::RowExt;
+use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
+use risingwave_expr::expr::NonStrictExpression;
 use risingwave_hummock_sdk::HummockReadEpoch;
 use risingwave_storage::store::PrefetchOptions;
 use risingwave_storage::table::batch_table::BatchTable;
@@ -186,11 +198,64 @@ pub struct ReconcileStats {
 pub struct ReconcileExecutor<S: StateStore> {
     actor_ctx: ActorContextRef,
     input: Executor,
-    old_copy: ReconcileSide<S>,
-    new_copy: ReconcileSide<S>,
+    versions: Versions<S>,
     chunk_size: usize,
     output_data_types: Vec<DataType>,
     merge_at_first_barrier: bool,
+}
+
+/// Where the old and the new version of the flow come from.
+enum Versions<S: StateStore> {
+    Stored {
+        old_copy: ReconcileSide<S>,
+        new_copy: ReconcileSide<S>,
+    },
+    Recomputed(Recompute<S>),
+}
+
+/// An operator between the scan of the upstream table and the edge.
+pub enum RecomputeStep {
+    Filter(NonStrictExpression),
+    Project(Vec<NonStrictExpression>),
+}
+
+/// One version of the flow, as a function of the rows of the upstream table.
+pub struct RecomputeChain {
+    /// Positions, in the rows read from the table, of the output of the scan.
+    pub scan_output_indices: Vec<usize>,
+    pub steps: Vec<RecomputeStep>,
+}
+
+impl RecomputeChain {
+    /// The version of each row of `rows`, invisible when a filter drops it. The rows keep their
+    /// positions.
+    async fn eval(&self, rows: &DataChunk) -> StreamExecutorResult<DataChunk> {
+        let mut chunk = rows.project(&self.scan_output_indices);
+        for step in &self.steps {
+            chunk = match step {
+                RecomputeStep::Filter(condition) => {
+                    let result = condition.eval_infallible(&chunk).await;
+                    let visibility = chunk.visibility() & &result.as_bool().to_bitmap();
+                    chunk.with_visibility(visibility)
+                }
+                RecomputeStep::Project(exprs) => {
+                    let mut columns = Vec::with_capacity(exprs.len());
+                    for expr in exprs {
+                        columns.push(expr.eval_infallible(&chunk).await);
+                    }
+                    DataChunk::new(columns, chunk.visibility().clone())
+                }
+            };
+        }
+        Ok(chunk)
+    }
+}
+
+/// Both versions of the flow, computed from one table.
+pub struct Recompute<S: StateStore> {
+    pub table: BatchTable<S>,
+    pub old_chain: RecomputeChain,
+    pub new_chain: RecomputeChain,
 }
 
 impl<S: StateStore> ReconcileExecutor<S> {
@@ -247,8 +312,53 @@ impl<S: StateStore> ReconcileExecutor<S> {
         Ok(Self {
             actor_ctx,
             input,
-            old_copy,
-            new_copy,
+            versions: Versions::Stored { old_copy, new_copy },
+            chunk_size: chunk_size.max(1),
+            output_data_types,
+            merge_at_first_barrier,
+        })
+    }
+
+    /// Both versions are computed from an upstream table instead of being read. The output types
+    /// are those of the live input.
+    pub fn new_recompute(
+        actor_ctx: ActorContextRef,
+        input: Executor,
+        recompute: Recompute<S>,
+        chunk_size: usize,
+        merge_at_first_barrier: bool,
+    ) -> StreamResult<Self> {
+        let read_types = recompute.table.schema().data_types();
+        let output_data_types = input.schema().data_types();
+        for (version, chain) in [("old", &recompute.old_chain), ("new", &recompute.new_chain)] {
+            let mut types = vec![];
+            for &i in &chain.scan_output_indices {
+                types.push(read_types.get(i).cloned().ok_or_else(|| {
+                    anyhow!(
+                        "reconcile: the {version} version reads column {i} of table {}, which has \
+                         {} columns read",
+                        recompute.table.table_id(),
+                        read_types.len()
+                    )
+                })?);
+            }
+            for step in &chain.steps {
+                if let RecomputeStep::Project(exprs) = step {
+                    types = exprs.iter().map(|e| e.return_type()).collect();
+                }
+            }
+            if types != output_data_types {
+                return Err(anyhow!(
+                    "reconcile: types {types:?} of the {version} version differ from input types \
+                     {output_data_types:?}"
+                )
+                .into());
+            }
+        }
+        Ok(Self {
+            actor_ctx,
+            input,
+            versions: Versions::Recomputed(recompute),
             chunk_size: chunk_size.max(1),
             output_data_types,
             merge_at_first_barrier,
@@ -260,8 +370,7 @@ impl<S: StateStore> ReconcileExecutor<S> {
         let Self {
             actor_ctx,
             input,
-            old_copy,
-            new_copy,
+            versions,
             chunk_size,
             output_data_types,
             merge_at_first_barrier,
@@ -317,22 +426,42 @@ impl<S: StateStore> ReconcileExecutor<S> {
 
             let rebuild_interval = actor_ctx.config.developer.snapshot_iter_rebuild_interval();
             let mut stats = ReconcileStats::default();
-            #[for_await]
-            for chunk in reconcile_changelog(
-                &old_copy,
-                &new_copy,
-                HummockReadEpoch::Committed(epoch.prev),
-                chunk_size,
-                output_data_types,
-                rebuild_interval,
-                &mut stats,
-            ) {
-                yield Message::Chunk(chunk?);
-            }
+            let snapshot = HummockReadEpoch::Committed(epoch.prev);
+            let (old_table_id, new_table_id) = match &versions {
+                Versions::Stored { old_copy, new_copy } => {
+                    #[for_await]
+                    for chunk in reconcile_changelog(
+                        old_copy,
+                        new_copy,
+                        snapshot,
+                        chunk_size,
+                        output_data_types,
+                        rebuild_interval,
+                        &mut stats,
+                    ) {
+                        yield Message::Chunk(chunk?);
+                    }
+                    (old_copy.table.table_id(), new_copy.table.table_id())
+                }
+                Versions::Recomputed(recompute) => {
+                    #[for_await]
+                    for chunk in recompute_changelog(
+                        recompute,
+                        snapshot,
+                        chunk_size,
+                        output_data_types,
+                        rebuild_interval,
+                        &mut stats,
+                    ) {
+                        yield Message::Chunk(chunk?);
+                    }
+                    (recompute.table.table_id(), recompute.table.table_id())
+                }
+            };
             tracing::info!(
                 actor_id = %actor_ctx.id,
-                old_table_id = %old_copy.table.table_id(),
-                new_table_id = %new_copy.table.table_id(),
+                %old_table_id,
+                %new_table_id,
                 snapshot_epoch = epoch.prev,
                 ?stats,
                 "reconcile: merge finished"
@@ -495,6 +624,86 @@ async fn reconcile_changelog<'a, S: StateStore>(
     }
 }
 
+/// Scans the upstream table at `epoch`, computes both versions of each row, and yields the
+/// changelog in chunks of at most `chunk_size + 1` rows. Holds at most `chunk_size` rows of the
+/// table with both versions of them.
+#[try_stream(ok = StreamChunk, error = StreamExecutorError)]
+async fn recompute_changelog<'a, S: StateStore>(
+    recompute: &'a Recompute<S>,
+    epoch: HummockReadEpoch,
+    chunk_size: usize,
+    output_data_types: Vec<DataType>,
+    rebuild_interval: std::time::Duration,
+    stats: &'a mut ReconcileStats,
+) {
+    let table = &recompute.table;
+    let mut builder = StreamChunkBuilder::new(chunk_size, output_data_types);
+    let mut rows = DataChunkBuilder::new(table.schema().data_types(), chunk_size);
+    let (mut old_buf, mut new_buf) = (Vec::new(), Vec::new());
+
+    for vnode in table.vnodes().iter_vnodes() {
+        let stream = table
+            .batch_iter_vnode(
+                epoch,
+                None,
+                vnode,
+                PrefetchOptions::prefetch_for_large_range_scan(),
+                rebuild_interval,
+            )
+            .await?;
+        pin_mut!(stream);
+        loop {
+            let row = stream.try_next().await?;
+            let end_of_vnode = row.is_none();
+            let batch = match row {
+                Some(row) => rows.append_one_row(row),
+                // No row waits for the next vnode: its iterator may take long to open.
+                None => rows.consume_all(),
+            };
+            if let Some(batch) = batch {
+                let old = recompute.old_chain.eval(&batch).await?;
+                let new = recompute.new_chain.eval(&batch).await?;
+                for i in 0..batch.capacity() {
+                    let (old_row, old_visible) = old.row_at(i);
+                    let (new_row, new_visible) = new.row_at(i);
+                    let record = match (old_visible, new_visible) {
+                        (false, false) => None,
+                        (true, false) => {
+                            stats.deletes += 1;
+                            Some(Record::Delete { old_row })
+                        }
+                        (false, true) => {
+                            stats.inserts += 1;
+                            Some(Record::Insert { new_row })
+                        }
+                        (true, true)
+                            if identical_rows(old_row, new_row, &mut old_buf, &mut new_buf) =>
+                        {
+                            stats.unchanged += 1;
+                            None
+                        }
+                        (true, true) => {
+                            stats.updates += 1;
+                            Some(Record::Update { old_row, new_row })
+                        }
+                    };
+                    if let Some(record) = record
+                        && let Some(chunk) = builder.append_record(record)
+                    {
+                        yield chunk;
+                    }
+                }
+            }
+            if end_of_vnode {
+                break;
+            }
+        }
+    }
+    if let Some(chunk) = builder.take() {
+        yield chunk;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -511,6 +720,7 @@ mod tests {
     use risingwave_common::types::{Decimal, F64};
     use risingwave_common::util::epoch::{EpochPair, test_epoch};
     use risingwave_common::util::sort_util::OrderType;
+    use risingwave_expr::expr::build_from_pretty;
     use risingwave_pb::catalog::PbTable;
     use risingwave_pb::common::PbColumnOrder;
     use risingwave_pb::plan_common::{ColumnCatalog, StorageTableDesc};
@@ -1054,6 +1264,147 @@ mod tests {
             debug(&records(&diff_chunks(&messages), 16)),
             debug(&[upd(1, "a", "b")])
         );
+    }
+
+    /// Runs the switch of a sink fed by `SELECT <projection> FROM (k int, v int) WHERE <filter>`,
+    /// both versions being computed from the upstream table, and returns the executor.
+    fn recompute_executor(
+        store: &MemoryStateStore,
+        table: &TestTable,
+        old: (&str, &str),
+        new: (&str, &str),
+        chunk_size: usize,
+    ) -> (MessageSender, BoxedMessageStream) {
+        let chain = |(filter, value): (&str, &str)| RecomputeChain {
+            scan_output_indices: vec![0, 1],
+            steps: vec![
+                RecomputeStep::Filter(NonStrictExpression::for_test(build_from_pretty(filter))),
+                RecomputeStep::Project(vec![
+                    NonStrictExpression::for_test(build_from_pretty("$0:int4")),
+                    NonStrictExpression::for_test(build_from_pretty(value)),
+                ]),
+            ],
+        };
+        let recompute = Recompute {
+            table: BatchTable::new_partial(
+                store.clone(),
+                vec![ColumnId::new(0), ColumnId::new(1)],
+                table.vnodes.clone(),
+                &table.desc,
+            ),
+            old_chain: chain(old),
+            new_chain: chain(new),
+        };
+        let (tx, source) = MockSource::channel();
+        let schema = Schema::new(vec![Field::unnamed(DataType::Int32); 2]);
+        let executor = ReconcileExecutor::new_recompute(
+            ActorContext::for_test(ACTOR_ID),
+            source.into_executor(schema, vec![0]),
+            recompute,
+            chunk_size,
+            true,
+        )
+        .unwrap();
+        (tx, Box::new(executor).execute())
+    }
+
+    /// Both versions computed from the upstream table: only the rows whose version differs are
+    /// emitted, whatever the vnodes and the chunk size.
+    #[tokio::test]
+    async fn test_recompute_emits_only_the_differences() {
+        let pair = |k: i32, v: i32| row(vec![int(k), int(v)]);
+        for (vnode_count, chunk_size) in [(1, 1), (1, 3), (16, 4), (16, 1024)] {
+            let store = MemoryStateStore::new();
+            let table = TestTable::new(
+                1,
+                &[(0, DataType::Int32), (1, DataType::Int32)],
+                &[(0, OrderType::ascending())],
+                vnode_count,
+            );
+            let rows = (0..40).map(|k| pair(k, k)).collect_vec();
+            table.write(&store, test_epoch(1), &rows, &[]).await;
+            // `v` where v < 30 becomes `greatest(v, 20)` where v >= 10.
+            let (tx, mut stream) = recompute_executor(
+                &store,
+                &table,
+                ("(less_than:boolean $1:int4 30:int4)", "$1:int4"),
+                (
+                    "(greater_than_or_equal:boolean $1:int4 10:int4)",
+                    "(greatest:int4 $1:int4 20:int4)",
+                ),
+                chunk_size,
+            );
+            tx.send_barrier(switch_barrier(test_epoch(2), false));
+            tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
+            let messages = collect_until(&mut stream, test_epoch(3)).await;
+            let got = records(&diff_chunks(&messages), chunk_size);
+            let expected = (0..40)
+                .filter_map(|k| match k {
+                    0..10 => Some(Record::Delete {
+                        old_row: pair(k, k),
+                    }),
+                    10..20 => Some(Record::Update {
+                        old_row: pair(k, k),
+                        new_row: pair(k, 20),
+                    }),
+                    20..30 => None,
+                    _ => Some(Record::Insert {
+                        new_row: pair(k, k),
+                    }),
+                })
+                .collect_vec();
+            assert_eq!(
+                sorted_debug(&got),
+                sorted_debug(&expected),
+                "{vnode_count} vnodes, chunks of {chunk_size}"
+            );
+        }
+    }
+
+    /// The rows written after the switch barrier are not read by the scan: they only come through
+    /// the live input, after the diff.
+    #[tokio::test]
+    async fn test_recompute_does_not_count_live_rows_twice() {
+        let pair = |k: i32, v: i32| row(vec![int(k), int(v)]);
+        let store = MemoryStateStore::new();
+        let table = TestTable::new(
+            1,
+            &[(0, DataType::Int32), (1, DataType::Int32)],
+            &[(0, OrderType::ascending())],
+            1,
+        );
+        table
+            .write(&store, test_epoch(1), &[pair(1, 1), pair(2, 50)], &[])
+            .await;
+        table
+            .write(&store, test_epoch(2), &[pair(3, 60)], &[pair(2, 50)])
+            .await;
+        let (mut tx, mut stream) = recompute_executor(
+            &store,
+            &table,
+            ("(less_than:boolean $1:int4 10:int4)", "$1:int4"),
+            ("(less_than:boolean $1:int4 100:int4)", "$1:int4"),
+            1024,
+        );
+        tx.send_barrier(switch_barrier(test_epoch(2), false));
+        let live = StreamChunk::from_pretty(
+            " i i
+            - 2 50
+            + 3 60",
+        );
+        tx.push_chunk(live.clone());
+        tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
+        let messages = collect_until(&mut stream, test_epoch(3)).await;
+        let chunks = diff_chunks(&messages);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            chunks[0],
+            StreamChunk::from_pretty(
+                " i i
+                + 2 50"
+            )
+        );
+        assert_eq!(chunks[1], live);
     }
 
     #[tokio::test]

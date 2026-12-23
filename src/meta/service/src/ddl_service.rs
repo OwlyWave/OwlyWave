@@ -1008,6 +1008,7 @@ impl DdlService for DdlServiceImpl {
                 shadow_job_id: job.shadow_job_id.map(Into::into),
                 dependencies: job.dependencies.into_iter().map(Into::into).collect(),
                 bound_catalog: job.bound_catalog,
+                is_sink: job.is_sink,
             });
         }
         let version = self

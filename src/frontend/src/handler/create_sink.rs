@@ -110,7 +110,7 @@ static SINK_ALLOWED_CONNECTION_SCHEMA_REGISTRY: LazyLock<HashSet<PbConnectionTyp
         }
     });
 
-const SINK_SINCE_TIMESTAMP_OPTION: &str = "since_timestamp";
+pub(super) const SINK_SINCE_TIMESTAMP_OPTION: &str = "since_timestamp";
 
 // used to store result of `gen_sink_plan`
 pub struct SinkPlanContext {

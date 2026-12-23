@@ -24,6 +24,7 @@ use super::canonical::{
     is_temporal_filter, is_time_dependent, stored_input_role, stored_output_role,
 };
 use super::graph::{EdgeSig, OpIdx, PlanGraph};
+use super::recompute::recompute_input;
 use super::{
     AlterPlanDiff, FragmentDiff, FragmentStatus, HighCut, LowCut, LowCutSource, NoShuffleInsertion,
     OperatorRef, RecomputedOperator, Refusal, ReusedTable, StoredCopy, TableReuse,
@@ -420,6 +421,7 @@ impl<'a> Ctx<'a> {
                     role: role.to_owned(),
                 },
                 staging_format: new_table.table.clone(),
+                recompute: None,
             });
         }
 
@@ -444,6 +446,30 @@ impl<'a> Ctx<'a> {
                     role: role.to_owned(),
                 },
                 staging_format: new_table.table.clone(),
+                recompute: None,
+            });
+        }
+
+        // A sink without a stored copy of its input: both versions are computed from the
+        // upstream table, if only projections and filters separate them.
+        if matches!(new_op.node.node_body, Some(NodeBody::Sink(_))) {
+            let (staging_format, recompute) =
+                recompute_input(self.old, old_op.inputs[input].from, self.new, y)
+                    .map_err(|reason| format!("input {input}: stream not stored, and {reason}"))?;
+            return Ok(HighCut {
+                consumer: self.op_ref(n),
+                consumer_in_place: old_op.pos.clone(),
+                input: input as u32,
+                producer: self.op_ref(y),
+                stored_copy: StoredCopy::Recomputed {
+                    upstream_table_id: recompute
+                        .table_desc
+                        .as_ref()
+                        .map(|t| t.table_id.as_raw_id())
+                        .unwrap_or_default(),
+                },
+                staging_format,
+                recompute: Some(recompute),
             });
         }
 

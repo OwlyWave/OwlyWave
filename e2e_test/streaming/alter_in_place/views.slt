@@ -325,11 +325,12 @@ create or replace view vw_f as select k, a::bigint as a from vw_t where a > 350;
 statement error reads the view, or an object that reads the view
 alter view vw_f as select k, sa::int as a from vw_x;
 
-# A sink reads the view.
+# An append-only sink reads the view: what it delivered could not be corrected (view_sinks.slt has
+# the sinks that are switched with the view).
 statement ok
-create sink vw_sink as select k, a from vw_f with (connector = 'blackhole');
+create sink vw_sink as select k, a from vw_f with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
 
-statement error only materialized views and simple views may read the view
+statement error sink "vw_sink" cannot be altered in place
 alter view vw_f as select k, a from vw_t where a > 400;
 
 statement ok

@@ -53,7 +53,7 @@
 #                         the state of the cluster saved in $OUT/stall-<step> (default 40)
 #   MADSIM_TARGET_DIR     target directory of the simulation build (default: ./target/sim)
 #   MADSIM_JOBS           simulation tests run at once, each in its own process (default 4)
-#   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 88): a filter that matches
+#   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 98): a filter that matches
 #                         nothing, or a stale binary, fails the step instead of passing it
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -522,13 +522,20 @@ step_sink_final_delete() {
 # Sinks downstream of the switch-over of an in-place alteration: an HTTP sink posts to a local
 # mock server, started here outside `risedev slt` and stopped after, so that nothing it keeps
 # open outlives the file.
+# Postgres sinks that read an altered view directly are tested when a Postgres is available.
 step_sink_alter_in_place() {
   local rc=0 log="$OUT/slt-sink-alter-in-place.log" body=/tmp/rw_alter_in_place_sinks_body.txt pid
   fresh selbar-on || return 1
   : >"$body"
   python3 e2e_test/sink/http_sink_mock_server.py "$body" 18093 </dev/null >"$OUT/http-mock-alter-in-place.log" 2>&1 &
   pid=$!
-  run_slt sink-alter-in-place "$log" -p $PORT -d dev './e2e_test/sink/alter_in_place_sinks.slt' || rc=1
+  local files=(./e2e_test/sink/alter_in_place_sinks.slt)
+  if [[ -n "${PGHOST:-}" ]]; then
+    files+=(./e2e_test/sink/alter_in_place_view_sinks_postgres.slt)
+  else
+    echo "no Postgres: alter_in_place_view_sinks_postgres.slt skipped"
+  fi
+  run_slt sink-alter-in-place "$log" -p $PORT -d dev "${files[@]}" || rc=1
   # The SIGTERM handler of the mock server can hang: kill it outright.
   kill -9 "$pid" 2>/dev/null || true
   echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
@@ -613,7 +620,7 @@ step_madsim_compile() {
 }
 
 step_madsim_alter() {
-  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-88}
+  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-98}
   for seed in $seeds; do
     log="$OUT/madsim-alter-seed-$seed.log"
     echo "== seed $seed"

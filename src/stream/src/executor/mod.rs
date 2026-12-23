@@ -175,7 +175,9 @@ pub use no_op::NoOpExecutor;
 pub use now::*;
 pub use over_window::*;
 pub use receiver::ReceiverExecutor;
-pub use reconcile::{ReconcileExecutor, ReconcileSide, ReconcileStats};
+pub use reconcile::{
+    Recompute, RecomputeChain, RecomputeStep, ReconcileExecutor, ReconcileSide, ReconcileStats,
+};
 use risingwave_common::id::SourceId;
 pub use row_merge::RowMergeExecutor;
 pub use sink::{SinkExecutor, WaitEpochCommitted};

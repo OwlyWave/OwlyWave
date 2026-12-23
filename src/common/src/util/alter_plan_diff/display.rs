@@ -65,7 +65,12 @@ impl AlterPlanDiff {
             "supported"
         };
         lines.push(format!("In-place alteration: {status}"));
-        if self.output_changes {
+        // A sink is never replaced: the refusal below says that its output changes.
+        let is_sink = self
+            .recomputed_operators()
+            .iter()
+            .any(|r| r.operator.name == "Sink");
+        if self.output_changes && !is_sink {
             lines.push(
                 "Output signature changes: ALTER MATERIALIZED VIEW replaces the view by a new \
                  materialized view with the same name and a new identifier"
@@ -222,6 +227,11 @@ impl AlterPlanDiff {
                     StoredCopy::ProducerState { old_table_id, role } => {
                         format!("producer state table {old_table_id} ({role})")
                     }
+                    StoredCopy::Recomputed { upstream_table_id } => format!(
+                        "the old expressions, both versions computed from a scan of the whole \
+                         upstream table {upstream_table_id} during the switch-over, while the \
+                         barriers of the database wait"
+                    ),
                 };
                 lines.push(format!(
                     "  {} input {} from {}: diff against {copy}",

@@ -1,0 +1,1332 @@
+# Sinks that read an altered simple view directly (`alter_in_place`, section 6.4 of
+# docs/fork/alter-view-in-place.md), here into tables, whose content is compared with materialized
+# views freshly created on the definition in force, multiplicities included:
+#
+# - a sink without state (the whole view, a filter and a projection): the difference is computed
+#   by a scan of the upstream table during the switch-over;
+# - a sink with an aggregation or a join above the view, whose operators absorb the difference;
+# - with a materialized view that reads the same view, all switched by the same pair of barriers;
+# - crashes before, during and after the switch-over;
+# - refusals: nothing changes, no shadow is left.
+#
+# e2e_test/sink/alter_in_place_view_sinks_postgres.slt covers an external target.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+create table vs_t (id int primary key, k int, a int);
+
+statement ok
+create table vs_u (k int primary key, b int);
+
+statement ok
+insert into vs_t select x, x % 30, x from generate_series(1, 900) t(x);
+
+statement ok
+insert into vs_u select x, x from generate_series(0, 20) t(x);
+
+statement ok
+create view vs_v as select id, k, a, a * 2 as c from vs_t where a > 100;
+
+statement ok
+create table vs_target1 (id int primary key, k int, a int, c int);
+
+statement ok
+create table vs_target2 (id int primary key, k int, c1 int);
+
+statement ok
+create table vs_target3 (k int primary key, n bigint, s bigint);
+
+statement ok
+create table vs_target4 (id int, k int, uk int, a int, b int, primary key (id, k, uk));
+
+statement ok
+create sink vs_s1 into vs_target1 from vs_v;
+
+statement ok
+create sink vs_s2 into vs_target2 as select id, k, c + 1 as c1 from vs_v where k < 25;
+
+statement ok
+create sink vs_s3 into vs_target3 as select k, count(*) as n, sum(c) as s from vs_v group by k;
+
+statement ok
+create sink vs_s4 into vs_target4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_v v join vs_u u on v.k = u.k;
+
+statement ok
+create materialized view vs_m as select k, max(c) as mx from vs_v group by k;
+
+query I
+select count(*) from vs_target1;
+----
+800
+
+# The sinks keep their identifiers.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select id, name from rw_sinks where name like 'vs_s%' order by name" > /tmp/rw_vs_ids.txt
+
+######## EXPLAIN ALTER VIEW says what happens to each sink.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800" > /tmp/rw_vs_explain.txt; grep -c '^Sink "vs_s[1-4]":' /tmp/rw_vs_explain.txt; grep -c 'scans the whole table .* are frozen until the scan ends' /tmp/rw_vs_explain.txt; grep -c 'Target of the sink: receives the difference' /tmp/rw_vs_explain.txt
+----
+4
+2
+4
+
+
+query TT
+show create view vs_v;
+----
+public.vs_v CREATE VIEW vs_v AS SELECT id, k, a, a * 2 AS c FROM vs_t WHERE a > 100
+
+######## The filter and an expression of the view change.
+
+statement ok
+create view vs_fresh_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+statement ok
+create materialized view vs_fresh1 as select * from vs_fresh_v;
+
+statement ok
+create materialized view vs_fresh2 as select id, k, c + 1 as c1 from vs_fresh_v where k < 25;
+
+statement ok
+create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
+
+statement ok
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+
+statement ok
+create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
+
+statement ok
+alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+query TT
+show create view vs_v;
+----
+public.vs_v CREATE VIEW vs_v AS SELECT id, k, a, a * 3 AS c FROM vs_t WHERE a > 50 AND a < 800
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+query I
+select count(*) from vs_target1;
+----
+749
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into vs_t select x, x % 30, x - 600 from generate_series(901, 930) t(x);
+
+statement ok
+update vs_t set a = a + 60 where id % 11 = 0;
+
+statement ok
+update vs_t set k = (k + 1) % 30 where id % 13 = 0;
+
+statement ok
+delete from vs_t where id % 17 = 0;
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view vs_freshm;
+
+statement ok
+drop materialized view vs_fresh4;
+
+statement ok
+drop materialized view vs_fresh3;
+
+statement ok
+drop materialized view vs_fresh2;
+
+statement ok
+drop materialized view vs_fresh1;
+
+statement ok
+drop view vs_fresh_v;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select id, name from rw_sinks where name like 'vs_s%' order by name" | diff /tmp/rw_vs_ids.txt -
+
+######## Back to the first definition: successive alterations of the same sinks.
+
+statement ok
+create view vs_fresh_v as select id, k, a, a * 2 as c from vs_t where a > 100;
+
+statement ok
+create materialized view vs_fresh1 as select * from vs_fresh_v;
+
+statement ok
+create materialized view vs_fresh2 as select id, k, c + 1 as c1 from vs_fresh_v where k < 25;
+
+statement ok
+create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
+
+statement ok
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+
+statement ok
+create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
+
+statement ok
+alter view vs_v as select id, k, a, a * 2 as c from vs_t where a > 100;
+
+query TT
+show create view vs_v;
+----
+public.vs_v CREATE VIEW vs_v AS SELECT id, k, a, a * 2 AS c FROM vs_t WHERE a > 100
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into vs_t select x, x % 30, x - 603 from generate_series(904, 933) t(x);
+
+statement ok
+update vs_t set a = a + 60 where id % 11 = 3;
+
+statement ok
+update vs_t set k = (k + 1) % 30 where id % 13 = 3;
+
+statement ok
+delete from vs_t where id % 17 = 3;
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view vs_freshm;
+
+statement ok
+drop materialized view vs_fresh4;
+
+statement ok
+drop materialized view vs_fresh3;
+
+statement ok
+drop materialized view vs_fresh2;
+
+statement ok
+drop materialized view vs_fresh1;
+
+statement ok
+drop view vs_fresh_v;
+
+######## Writes going on during the switch-over.
+
+statement ok
+create view vs_fresh_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+statement ok
+create materialized view vs_fresh1 as select * from vs_fresh_v;
+
+statement ok
+create materialized view vs_fresh2 as select id, k, c + 1 as c1 from vs_fresh_v where k < 25;
+
+statement ok
+create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
+
+statement ok
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+
+statement ok
+create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_vs_load.done; nohup bash -c 'for i in $(seq 1 60); do psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -qc "insert into vs_t select x, x % 30, x % 900 from generate_series(10000 + $i * 50, 10049 + $i * 50) t(x)" -c "update vs_t set a = (a + 37) % 900 where id % 60 = $i" -c "delete from vs_t where id = 10000 + $i * 50 - 20"; done; touch /tmp/rw_vs_load.done' > /dev/null 2>&1 &
+
+statement ok
+alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+skipif madsim
+system ok
+timeout 180 bash -c 'until [ -e /tmp/rw_vs_load.done ]; do sleep 0.5; done'
+
+statement ok
+flush;
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into vs_t select x, x % 30, x - 605 from generate_series(906, 935) t(x);
+
+statement ok
+update vs_t set a = a + 60 where id % 11 = 5;
+
+statement ok
+update vs_t set k = (k + 1) % 30 where id % 13 = 5;
+
+statement ok
+delete from vs_t where id % 17 = 5;
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view vs_freshm;
+
+statement ok
+drop materialized view vs_fresh4;
+
+statement ok
+drop materialized view vs_fresh3;
+
+statement ok
+drop materialized view vs_fresh2;
+
+statement ok
+drop materialized view vs_fresh1;
+
+statement ok
+drop view vs_fresh_v;
+
+######## Crash before the switch-over, or between its two barriers: rolled back.
+
+statement ok
+create view vs_fresh_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+statement ok
+create materialized view vs_fresh1 as select * from vs_fresh_v;
+
+statement ok
+create materialized view vs_fresh2 as select id, k, c + 1 as c1 from vs_fresh_v where k < 25;
+
+statement ok
+create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
+
+statement ok
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+
+statement ok
+create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
+
+statement ok
+set alter_in_place_test_failure = 'before_install';
+
+statement error (?s)rolled back by the recovery
+alter view vs_v as select id, k, a, a * 2 as c from vs_t where a > 100;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+sleep 3s
+
+query TT
+show create view vs_v;
+----
+public.vs_v CREATE VIEW vs_v AS SELECT id, k, a, a * 3 AS c FROM vs_t WHERE a > 50 AND a < 800
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into vs_t select x, x % 30, x - 607 from generate_series(908, 937) t(x);
+
+statement ok
+update vs_t set a = a + 60 where id % 11 = 7;
+
+statement ok
+update vs_t set k = (k + 1) % 30 where id % 13 = 7;
+
+statement ok
+delete from vs_t where id % 17 = 7;
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement error (?s)rolled back by the recovery
+alter view vs_v as select id, k, a, a * 2 as c from vs_t where a > 100;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+sleep 3s
+
+query TT
+show create view vs_v;
+----
+public.vs_v CREATE VIEW vs_v AS SELECT id, k, a, a * 3 AS c FROM vs_t WHERE a > 50 AND a < 800
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into vs_t select x, x % 30, x - 608 from generate_series(909, 938) t(x);
+
+statement ok
+update vs_t set a = a + 60 where id % 11 = 8;
+
+statement ok
+update vs_t set k = (k + 1) % 30 where id % 13 = 8;
+
+statement ok
+delete from vs_t where id % 17 = 8;
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view vs_freshm;
+
+statement ok
+drop materialized view vs_fresh4;
+
+statement ok
+drop materialized view vs_fresh3;
+
+statement ok
+drop materialized view vs_fresh2;
+
+statement ok
+drop materialized view vs_fresh1;
+
+statement ok
+drop view vs_fresh_v;
+
+######## Crash once the switch-over is committed: the recovery completes it.
+
+statement ok
+create view vs_fresh_v as select id, k, a, a * 2 as c from vs_t where a > 100;
+
+statement ok
+create materialized view vs_fresh1 as select * from vs_fresh_v;
+
+statement ok
+create materialized view vs_fresh2 as select id, k, c + 1 as c1 from vs_fresh_v where k < 25;
+
+statement ok
+create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
+
+statement ok
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+
+statement ok
+create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
+
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement ok
+alter view vs_v as select id, k, a, a * 2 as c from vs_t where a > 100;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+query TT
+show create view vs_v;
+----
+public.vs_v CREATE VIEW vs_v AS SELECT id, k, a, a * 2 AS c FROM vs_t WHERE a > 100
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into vs_t select x, x % 30, x - 609 from generate_series(910, 939) t(x);
+
+statement ok
+update vs_t set a = a + 60 where id % 11 = 9;
+
+statement ok
+update vs_t set k = (k + 1) % 30 where id % 13 = 9;
+
+statement ok
+delete from vs_t where id % 17 = 9;
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view vs_freshm;
+
+statement ok
+drop materialized view vs_fresh4;
+
+statement ok
+drop materialized view vs_fresh3;
+
+statement ok
+drop materialized view vs_fresh2;
+
+statement ok
+drop materialized view vs_fresh1;
+
+statement ok
+drop view vs_fresh_v;
+
+######## Refusals: nothing changes, no shadow is left.
+
+# The new query joins the upstream table: a sink without state cannot compute it row by row.
+
+statement error (?s)sink "vs_s1" cannot be altered in place.*can be computed again row by row
+alter view vs_v as select id, k, a, a * 2 as c from vs_t where k in (select k from vs_u where b > 5);
+
+# An append-only target cannot be corrected.
+
+statement ok
+create sink vs_ao from vs_v with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+
+statement error (?s)sink "vs_ao" cannot be altered in place.*append-only or ignores deletes
+alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+# A definition that computes the same rows sends nothing: accepted even for that sink.
+
+statement ok
+alter view vs_v as select id, k, a, a * 2 as c from (select * from vs_t) t where a > 100;
+
+statement ok
+drop sink vs_ao;
+
+# The target of a sink created without snapshot does not hold the result of the view.
+
+statement ok
+create sink vs_ns from vs_v with (connector = 'blackhole', type = 'upsert', primary_key = 'id', snapshot = 'false');
+
+statement error (?s)sink "vs_ns" cannot be altered in place.*snapshot = false
+alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+statement ok
+drop sink vs_ns;
+
+# A sink that cannot be planned the same way: its primary key does not cover the stream key.
+
+statement ok
+create sink vs_pk as select id, k, c from vs_v with (connector = 'blackhole', type = 'upsert', primary_key = 'k');
+
+statement error (?s)sink "vs_pk".*reorders each epoch
+alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+statement ok
+drop sink vs_pk;
+
+# The changed expression is computed above the join: no copy of what the sink received is stored,
+# and it is not a function of one row of a table.
+
+statement ok
+create sink vs_j as select v.id, v.k, u.k as uk, v.c, u.b from vs_v v join vs_u u on v.k = u.k with (connector = 'blackhole', type = 'upsert', primary_key = 'id,k');
+
+statement error (?s)sink "vs_j" cannot be altered in place.*separates the sink from the upstream table
+alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+statement ok
+drop sink vs_j;
+
+# A column added to the view would be added to the sinks that read all its columns.
+
+statement error (?s)sink "vs_s1" cannot be altered in place
+alter view vs_v as select id, k, a, a * 2 as c, a + 1 as d from vs_t where a > 100;
+
+# The user must own each sink and each materialized view that is altered with the view.
+
+statement ok
+create user vs_alice;
+
+statement ok
+grant create, usage on schema public to vs_alice;
+
+statement ok
+grant select on all tables in schema public to vs_alice;
+
+statement ok
+grant select on all materialized views in schema public to vs_alice;
+
+statement ok
+alter view vs_v owner to vs_alice;
+
+# Neither the sinks nor the materialized view.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U vs_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800" > /tmp/rw_vs_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -i 'only the relation owner' /tmp/rw_vs_out.txt > /dev/null
+
+statement ok
+alter materialized view vs_m owner to vs_alice;
+
+# The materialized view, not the sinks.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U vs_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800" > /tmp/rw_vs_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -i 'only the relation owner' /tmp/rw_vs_out.txt > /dev/null
+
+statement ok
+alter materialized view vs_m owner to root;
+
+statement ok
+alter sink vs_s1 owner to vs_alice;
+
+statement ok
+alter sink vs_s2 owner to vs_alice;
+
+statement ok
+alter sink vs_s3 owner to vs_alice;
+
+statement ok
+alter sink vs_s4 owner to vs_alice;
+
+# The sinks, not the materialized view.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U vs_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800" > /tmp/rw_vs_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -i 'only the relation owner' /tmp/rw_vs_out.txt > /dev/null
+
+statement ok
+alter sink vs_s1 owner to root;
+
+statement ok
+alter sink vs_s2 owner to root;
+
+statement ok
+alter sink vs_s3 owner to root;
+
+statement ok
+alter sink vs_s4 owner to root;
+
+statement ok
+alter view vs_v owner to root;
+
+statement ok
+revoke create, usage on schema public from vs_alice;
+
+statement ok
+revoke select on all tables in schema public from vs_alice;
+
+statement ok
+revoke select on all materialized views in schema public from vs_alice;
+
+statement ok
+drop user vs_alice;
+
+query TT
+show create view vs_v;
+----
+public.vs_v CREATE VIEW vs_v AS SELECT id, k, a, a * 2 AS c FROM (SELECT * FROM vs_t) AS t WHERE a > 100
+
+query T
+select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
+----
+
+# Once those sinks are dropped, the alteration goes through.
+
+statement ok
+create view vs_fresh_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+statement ok
+create materialized view vs_fresh1 as select * from vs_fresh_v;
+
+statement ok
+create materialized view vs_fresh2 as select id, k, c + 1 as c1 from vs_fresh_v where k < 25;
+
+statement ok
+create materialized view vs_fresh3 as select k, count(*) as n, sum(c) as s from vs_fresh_v group by k;
+
+statement ok
+create materialized view vs_fresh4 as select v.id, v.k, u.k as uk, v.a, u.b from vs_fresh_v v join vs_u u on v.k = u.k;
+
+statement ok
+create materialized view vs_freshm as select k, max(c) as mx from vs_fresh_v group by k;
+
+statement ok
+alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800;
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into vs_t select x, x % 30, x - 602 from generate_series(903, 932) t(x);
+
+statement ok
+update vs_t set a = a + 60 where id % 11 = 2;
+
+statement ok
+update vs_t set k = (k + 1) % 30 where id % 13 = 2;
+
+statement ok
+delete from vs_t where id % 17 = 2;
+
+query I
+select count(*) from
+  (select id, k, a, c, count(*) as cnt from vs_target1 group by id, k, a, c) x
+  full join (select id, k, a, c, count(*) as cnt from vs_fresh1 group by id, k, a, c) y
+  on x.id = y.id and x.k = y.k and x.a = y.a and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, c1, count(*) as cnt from vs_target2 group by id, k, c1) x
+  full join (select id, k, c1, count(*) as cnt from vs_fresh2 group by id, k, c1) y
+  on x.id = y.id and x.k = y.k and x.c1 = y.c1 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n, s, count(*) as cnt from vs_target3 group by k, n, s) x
+  full join (select k, n, s, count(*) as cnt from vs_fresh3 group by k, n, s) y
+  on x.k = y.k and x.n = y.n and x.s = y.s and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, k, uk, a, b, count(*) as cnt from vs_target4 group by id, k, uk, a, b) x
+  full join (select id, k, uk, a, b, count(*) as cnt from vs_fresh4 group by id, k, uk, a, b) y
+  on x.id = y.id and x.k = y.k and x.uk = y.uk and x.a = y.a and x.b = y.b and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, count(*) as cnt from vs_m group by k, mx) x
+  full join (select k, mx, count(*) as cnt from vs_freshm group by k, mx) y
+  on x.k = y.k and x.mx = y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view vs_freshm;
+
+statement ok
+drop materialized view vs_fresh4;
+
+statement ok
+drop materialized view vs_fresh3;
+
+statement ok
+drop materialized view vs_fresh2;
+
+statement ok
+drop materialized view vs_fresh1;
+
+statement ok
+drop view vs_fresh_v;
+
+statement ok
+drop sink vs_s4;
+
+statement ok
+drop sink vs_s3;
+
+statement ok
+drop sink vs_s2;
+
+statement ok
+drop sink vs_s1;
+
+statement ok
+drop materialized view vs_m;
+
+statement ok
+drop table vs_target4;
+
+statement ok
+drop table vs_target3;
+
+statement ok
+drop table vs_target2;
+
+statement ok
+drop table vs_target1;
+
+statement ok
+drop view vs_v;
+
+statement ok
+drop table vs_u;
+
+statement ok
+drop table vs_t;

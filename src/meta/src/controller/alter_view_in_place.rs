@@ -38,8 +38,8 @@ use risingwave_pb::meta::{PbObject, PbObjectDependency, PbObjectGroup};
 use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbAlterInPlaceViewUpdate};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
-    ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, RelationTrait,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
+    RelationTrait, TransactionTrait,
 };
 
 use crate::controller::ObjectModel;
@@ -56,8 +56,44 @@ pub enum AlterInPlaceViewDependent {
     View(ObjectId),
     /// A materialized view, with the status of its streaming job.
     MaterializedView(JobId, JobStatus),
-    /// Anything else (sink, index, subscription...), with its object type for the message.
+    /// A sink, with the status of its streaming job.
+    Sink(JobId, JobStatus),
+    /// Anything else (index, subscription...), with its object type for the message.
     Other(ObjectId, String),
+}
+
+async fn job_status<C: ConnectionTrait>(db: &C, job_id: JobId) -> MetaResult<Option<JobStatus>> {
+    Ok(StreamingJob::find_by_id(job_id)
+        .select_only()
+        .column(streaming_job::Column::JobStatus)
+        .into_tuple()
+        .one(db)
+        .await?)
+}
+
+/// The catalog of a materialized view or a sink, as notified to the frontends.
+pub(super) async fn load_altered_job<C: ConnectionTrait>(
+    db: &C,
+    job_id: JobId,
+) -> MetaResult<PbObject> {
+    let job = StreamingJob::find_by_id(job_id).one(db).await?;
+    let sink = Sink::find_by_id(job_id.as_sink_id())
+        .find_also_related(Object)
+        .one(db)
+        .await?;
+    let object_info = if let Some((sink, obj)) = sink {
+        PbObjectInfo::Sink(ObjectModel(sink, obj.unwrap(), job).into())
+    } else {
+        let (table, obj) = Table::find_by_id(job_id.as_mv_table_id())
+            .find_also_related(Object)
+            .one(db)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("table", job_id))?;
+        PbObjectInfo::Table(ObjectModel(table, obj.unwrap(), job).into())
+    };
+    Ok(PbObject {
+        object_info: Some(object_info),
+    })
 }
 
 /// Keeps a simple view registered as altered in place; unregisters it when dropped.
@@ -176,28 +212,19 @@ pub(super) async fn apply_view_update_in_txn(
             .exec(txn)
             .await?;
         }
-        let (table, obj) = Table::find_by_id(job_id.as_mv_table_id())
-            .find_also_related(Object)
-            .one(txn)
-            .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found("table", job_id))?;
-        let job = streaming_job::Entity::find_by_id(table.job_id())
-            .one(txn)
-            .await?;
-        notification.objects.push(PbObject {
-            object_info: Some(PbObjectInfo::Table(
-                ObjectModel(table, obj.unwrap(), job).into(),
-            )),
-        });
+        notification
+            .objects
+            .push(load_altered_job(txn, job_id).await?);
     }
     Ok(notification)
 }
 
-/// A materialized view of an in-place alteration whose plan does not change.
+/// A materialized view, or a sink, of an in-place alteration whose plan does not change.
 #[derive(Debug, Clone)]
 pub struct AlterInPlaceUnchangedJob {
     pub job_id: JobId,
-    pub definition: String,
+    /// `None`: unchanged.
+    pub definition: Option<String>,
     pub dependencies: HashSet<ObjectId>,
 }
 
@@ -239,7 +266,7 @@ pub fn alter_in_place_view_updates(
                 |job| risingwave_pb::stream_plan::alter_in_place_view_update::PbDependencyUpdate {
                     job_id: job.job_id.as_raw_id(),
                     dependencies: sorted(&job.dependencies),
-                    definition: Some(job.definition),
+                    definition: job.definition,
                 },
             )
             .collect();
@@ -331,12 +358,7 @@ impl CatalogController {
                             .into_tuple()
                             .one(&inner.db)
                             .await?;
-                    let status: Option<JobStatus> = StreamingJob::find_by_id(oid.as_job_id())
-                        .select_only()
-                        .column(streaming_job::Column::JobStatus)
-                        .into_tuple()
-                        .one(&inner.db)
-                        .await?;
+                    let status = job_status(&inner.db, oid.as_job_id()).await?;
                     match (table_type, status) {
                         (Some(table::TableType::MaterializedView), Some(status)) => {
                             AlterInPlaceViewDependent::MaterializedView(oid.as_job_id(), status)
@@ -346,6 +368,10 @@ impl CatalogController {
                         }
                     }
                 }
+                object::ObjectType::Sink => match job_status(&inner.db, oid.as_job_id()).await? {
+                    Some(status) => AlterInPlaceViewDependent::Sink(oid.as_job_id(), status),
+                    None => AlterInPlaceViewDependent::Other(oid, "Sink".to_owned()),
+                },
                 other => AlterInPlaceViewDependent::Other(oid, format!("{other:?}")),
             };
             result.push(dependent);
