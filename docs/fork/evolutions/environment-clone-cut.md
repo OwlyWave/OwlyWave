@@ -122,6 +122,22 @@ whose writes complete asynchronously (Kafka, ...) may still have deliveries in f
 sink of a [Postgres sink group](postgres-sink-group.md) waits for the other sinks of its group,
 so pause the whole group.
 
+## Cut while a view is altered in place
+
+A backup is the image that a crash of the meta node would leave: the first recovery of the clone
+resolves an alteration in progress (`alter_in_place`) as the recovery of the source cluster would.
+
+- While the shadow is built, or before the finish barrier is committed: the clone keeps the old
+  definition and drops the shadow.
+- After the finish barrier, before the commit of the catalog: the clone finishes the alteration.
+  The sinks that it rebuilds keep the properties, the secrets and the rate limit written in the
+  catalog by the overrides of the restore, not those planned on the source cluster.
+
+On the source cluster, `ALTER SINK ... SET SINK_RATE_LIMIT` (with or without `UNTIL`) and the
+expiry of a deadline wait for the end of a switch-over that rebuilds sinks. Nothing is committed
+during the switch epoch, so a cut waits for its end: choose deadlines longer than it, or do not
+cut during an alteration.
+
 ## Tests
 
 - Unit tests: `translator::tests::test_fence_*` (between transactions, keepalive, start, partially

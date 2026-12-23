@@ -531,8 +531,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
-  # Joins the outputs of the test jobs into the artifacts of a whole run (`fork-validation`, and
-  # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
   # Restore of a hot backup as a clone with copy-on-write storage (scripts/fork/clone_storage_e2e.sh):
   # the clone reads the parent's objects, writes and collects garbage in its own directory only.
   clone-storage:
@@ -640,6 +638,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  # Joins the outputs of the test jobs into the artifacts of a whole run (`fork-validation`, and
+  # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
   report:
     name: Summary
     needs: [build, connectors, suite, giant-epoch, streaming, batch, alter-crash-tests]
