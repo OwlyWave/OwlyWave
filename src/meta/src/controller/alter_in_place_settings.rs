@@ -25,8 +25,10 @@
 //!   [`set_job_backfill_rate_limit_in_txn`]). The new jobs backfill with the rate limit of the
 //!   session, like any new job; once caught up, the value only shows in the catalog
 //!   (`rw_rate_limit`) and would only apply to a backfill, which a created job never runs again.
+//! - At the catalog commit, a rebuilt fragment keeps the connection properties and the rate limits
+//!   that its sinks and sources have in the catalog ([`keep_connector_settings`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use risingwave_common::catalog::{FragmentTypeFlag, FragmentTypeMask};
 use risingwave_common::id::JobId;
@@ -162,4 +164,66 @@ pub async fn set_job_backfill_rate_limit_in_txn<C: ConnectionTrait>(
         }
     }
     Ok(())
+}
+
+/// Gives the sinks and the sources of `new`, the node of a rebuilt fragment, the connection
+/// properties and the rate limits that they have in `stored`, the node of this fragment in the
+/// catalog. An alteration changes none of them, and `new` was planned before the switch-over: the
+/// catalog may have changed since, in particular in a restored environment clone, whose overrides
+/// (another target, a paused sink) are written on the fragments but not in the persisted intent
+/// from which its first recovery finishes the switch-over.
+pub fn keep_connector_settings(stored: &PbStreamNode, new: &mut PbStreamNode) {
+    let mut sinks = HashMap::new();
+    let mut sources = HashMap::new();
+    let mut fetches = HashMap::new();
+    visit_stream_node_body(stored, |body| match body {
+        PbNodeBody::Sink(node) => {
+            if let Some(desc) = &node.sink_desc {
+                sinks.insert(desc.id, node.clone());
+            }
+        }
+        PbNodeBody::Source(node) => {
+            if let Some(inner) = &node.source_inner {
+                sources.insert(inner.source_id, inner.clone());
+            }
+        }
+        PbNodeBody::StreamFsFetch(node) => {
+            if let Some(inner) = &node.node_inner {
+                fetches.insert(inner.source_id, inner.clone());
+            }
+        }
+        _ => {}
+    });
+    visit_stream_node_mut(new, |body| match body {
+        PbNodeBody::Sink(node) => {
+            if let Some(desc) = node.sink_desc.as_mut()
+                && let Some(stored) = sinks.get(&desc.id)
+                && let Some(stored_desc) = &stored.sink_desc
+            {
+                desc.properties = stored_desc.properties.clone();
+                desc.secret_refs = stored_desc.secret_refs.clone();
+                node.rate_limit = stored.rate_limit;
+                node.rate_limit_deadline = stored.rate_limit_deadline;
+            }
+        }
+        PbNodeBody::Source(node) => {
+            if let Some(inner) = node.source_inner.as_mut()
+                && let Some(stored) = sources.get(&inner.source_id)
+            {
+                inner.with_properties = stored.with_properties.clone();
+                inner.secret_refs = stored.secret_refs.clone();
+                inner.rate_limit = stored.rate_limit;
+            }
+        }
+        PbNodeBody::StreamFsFetch(node) => {
+            if let Some(inner) = node.node_inner.as_mut()
+                && let Some(stored) = fetches.get(&inner.source_id)
+            {
+                inner.with_properties = stored.with_properties.clone();
+                inner.secret_refs = stored.secret_refs.clone();
+                inner.rate_limit = stored.rate_limit;
+            }
+        }
+        _ => {}
+    });
 }

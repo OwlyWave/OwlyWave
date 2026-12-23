@@ -3028,4 +3028,147 @@ mod tests {
 
         Ok(())
     }
+
+    /// The overrides of a restored environment clone, written on a sink after the intent of a
+    /// switch-over that rebuilds it was persisted, survive the catalog commit from this intent:
+    /// the clone must not deliver to the target of the environment it was cloned from.
+    #[tokio::test]
+    async fn test_switch_commit_keeps_sink_overrides() -> MetaResult<()> {
+        use risingwave_pb::catalog::PbSink;
+        use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+        use risingwave_pb::stream_plan::{
+            MaterializeNode, PbDispatchStrategy, PbDispatcherType, PbSinkDesc, PbSinkLogStoreType,
+            PbSinkNode,
+        };
+
+        use crate::controller::alter_in_place::{
+            AlterInPlaceCatalogCut, AlterInPlaceCatalogSwitch,
+        };
+        use crate::controller::streaming_job::{
+            apply_sink_props_in_txn, apply_sink_rate_limit_in_txn,
+        };
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let [consumer, producer, staging] = [9101, 9102, 9103].map(FragmentId::new);
+
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let (sink_job_id, _, log_store_table) =
+            insert_test_streaming_job(&txn, "s", false, None).await?;
+        let (shadow_job_id, _, adopted_table) =
+            insert_test_streaming_job(&txn, "s__alter_in_place_shadow", true, None).await?;
+        let sink_id = sink_job_id.as_sink_id();
+        let properties = BTreeMap::from([
+            ("connector".to_owned(), "postgres".to_owned()),
+            ("host".to_owned(), "production".to_owned()),
+        ]);
+        sink::ActiveModel::from(PbSink {
+            id: sink_id,
+            name: "s".to_owned(),
+            properties: properties.clone(),
+            definition: "CREATE SINK s FROM v WITH (connector = 'postgres', host = 'production')"
+                .to_owned(),
+            sink_type: PbSinkType::Upsert as i32,
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        let sink_node = |identity: &str| PbStreamNode {
+            identity: identity.to_owned(),
+            node_body: Some(PbNodeBody::Sink(Box::new(PbSinkNode {
+                sink_desc: Some(PbSinkDesc {
+                    id: sink_id,
+                    properties: properties.clone(),
+                    ..Default::default()
+                }),
+                log_store_type: PbSinkLogStoreType::KvLogStore as i32,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let staging_node = PbStreamNode {
+            node_body: Some(PbNodeBody::Materialize(Box::<MaterializeNode>::default())),
+            ..Default::default()
+        };
+        let sink_mask = i32::from(FragmentTypeMask::from(FragmentTypeFlag::Sink as u32));
+        for (fragment_id, job_id, mask, node) in [
+            (consumer, sink_job_id, sink_mask, sink_node("in place")),
+            (producer, shadow_job_id, 0, PbStreamNode::default()),
+            (staging, shadow_job_id, 0, staging_node),
+        ] {
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                fragment_type_mask: Set(mask),
+                stream_node: Set(StreamNode::from(&node)),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+        }
+        txn.commit().await?;
+        drop(inner);
+
+        // Planned and persisted with the properties of the production.
+        let switch = AlterInPlaceCatalogSwitch {
+            view_job_id: sink_job_id,
+            shadow_job_id,
+            definition: String::new(),
+            dependencies: HashSet::new(),
+            adopted_fragments: vec![producer],
+            adopted_table_ids: vec![adopted_table],
+            replaced_fragments: vec![],
+            dropped_table_ids: vec![shadow_job_id.as_mv_table_id()],
+            cuts: vec![AlterInPlaceCatalogCut {
+                staging_fragment: staging,
+                producer_fragment: producer,
+                consumer_fragment: consumer,
+                old_producer_fragment: None,
+                rebuilt_consumer: Some((
+                    sink_node("rebuilt"),
+                    vec![log_store_table],
+                    sink_mask,
+                    vec![],
+                )),
+                high_cut_strategy: PbDispatchStrategy {
+                    r#type: PbDispatcherType::Hash as i32,
+                    dist_key_indices: vec![0],
+                    output_mapping: Some(Default::default()),
+                },
+            }],
+            view_updates: vec![],
+            statement_shadow_jobs: vec![],
+        };
+        mgr.begin_alter_in_place_switches([&switch]).await?;
+
+        // The overrides of the clone.
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let overrides = BTreeMap::from([("host".to_owned(), "clone".to_owned())]);
+        apply_sink_props_in_txn(&txn, sink_id, &overrides, false).await?;
+        apply_sink_rate_limit_in_txn(&txn, sink_id, Some(0)).await?;
+        txn.commit().await?;
+        drop(inner);
+
+        // The first recovery of the clone finishes the switch-over.
+        assert!(
+            mgr.finish_alter_in_place_switches(&[(shadow_job_id, staging)])
+                .await?
+                .is_some()
+        );
+        let inner = mgr.inner.read().await;
+        let node = risingwave_meta_model::prelude::Fragment::find_by_id(consumer)
+            .one(&inner.db)
+            .await?
+            .unwrap()
+            .stream_node
+            .to_protobuf();
+        assert_eq!(node.identity, "rebuilt");
+        let Some(PbNodeBody::Sink(node)) = node.node_body else {
+            panic!("not a sink node")
+        };
+        assert_eq!(node.sink_desc.unwrap().properties["host"], "clone");
+        assert_eq!(node.rate_limit, Some(0));
+        Ok(())
+    }
 }

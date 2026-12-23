@@ -57,7 +57,7 @@ use thiserror_ext::AsReport;
 
 use crate::controller::ObjectModel;
 use crate::controller::alter_in_place_settings::{
-    job_backfill_rate_limit_in_txn, set_job_backfill_rate_limit_in_txn,
+    job_backfill_rate_limit_in_txn, keep_connector_settings, set_job_backfill_rate_limit_in_txn,
 };
 use crate::controller::alter_view_in_place::{
     ViewUpdateNotification, apply_view_update_in_txn, load_altered_job,
@@ -761,9 +761,20 @@ async fn apply_switch_in_txn(
                     )
                     .exec(txn)
                     .await?;
+                let stored_node: StreamNode = Fragment::find_by_id(consumer_fragment)
+                    .select_only()
+                    .column(fragment::Column::StreamNode)
+                    .into_tuple()
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| {
+                        MetaError::catalog_id_not_found("fragment", consumer_fragment)
+                    })?;
+                let mut node = node.clone();
+                keep_connector_settings(&stored_node.to_protobuf(), &mut node);
                 Fragment::update(fragment::ActiveModel {
                     fragment_id: Set(consumer_fragment),
-                    stream_node: Set(StreamNode::from(node)),
+                    stream_node: Set(StreamNode::from(&node)),
                     state_table_ids: Set(state_table_ids.clone().into()),
                     fragment_type_mask: Set(*fragment_type_mask),
                     ..Default::default()

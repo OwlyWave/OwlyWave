@@ -64,6 +64,7 @@ use crate::controller::alter_view_in_place::{
 };
 use crate::manager::{IGNORED_NOTIFICATION_VERSION, NotificationVersion};
 use crate::model::FragmentId;
+use crate::stream::cut_deadline::lock_cut_deadline_changes;
 use crate::{MetaError, MetaResult};
 
 /// A set of simple views and materialized views altered in place by one operation.
@@ -143,6 +144,15 @@ impl DdlController {
         } else {
             let guard = self.stream_manager.reschedule_lock_write_guard().await;
             (None, Some(guard))
+        };
+        // The nodes of the rebuilt sinks are planned below with their rate limits in place, and
+        // run from the finish barrier on: no `ALTER SINK ... SET SINK_RATE_LIMIT` nor expiry of a
+        // temporary one may change them in between. Always taken after the reschedule lock, which
+        // no holder of this one takes.
+        let _sink_rate_limit_guard = if !dry_run && jobs.iter().any(|job| job.is_sink) {
+            Some(lock_cut_deadline_changes().await)
+        } else {
+            None
         };
 
         // From here to the catalog commit, no streaming job may start reading the views: it
