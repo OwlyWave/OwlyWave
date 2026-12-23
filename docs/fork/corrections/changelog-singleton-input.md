@@ -47,8 +47,12 @@ writer owns the singleton vnode. This is the upstream fix risingwavelabs/risingw
 
 ## Tests
 
-- Planner: `changelog.yaml`, case `changelog over a singleton input` (upstream).
+- Planner: `changelog.yaml`, case `changelog over a singleton input` (upstream), and case `aggregation and
+  join over a singleton changelog` (fork).
 - End to end: `e2e_test/streaming/changelog.slt` (upstream).
+- After a recovery: `e2e_test/streaming/changelog_singleton_recovery.slt.serial` (fork), contents after
+  insert, update, delete and `recover`. Run by `ci/scripts/e2e-test-serial.sh`, not by the fork's
+  GitHub validation workflow.
 - Deterministic simulation: `sink::basic::test_coordinated_sink_with_singleton_input` (upstream,
   from #26865).
 - Unit tests of the KV log store and of the changelog in `risingwave_stream`.

@@ -104,3 +104,11 @@
   expected_outputs:
   - stream_plan
   - stream_dist_plan
+
+- name: aggregation and join over a singleton changelog
+  sql: |
+    create table t (v int);
+    create materialized view mv as select count(*) as c from t;
+    with x as changelog from mv select x.changelog_op, count(*) as n from x join t on x.c = t.v::bigint group by x.changelog_op;
+  expected_outputs:
+  - stream_plan
