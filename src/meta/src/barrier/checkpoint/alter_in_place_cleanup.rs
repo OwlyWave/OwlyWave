@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use risingwave_meta_model::DispatcherType;
 use risingwave_pb::stream_plan::PbUpdateMutation;
 use risingwave_pb::stream_plan::barrier_mutation::Mutation;
 use risingwave_pb::stream_plan::update_mutation::PbDispatcherUpdate;
@@ -74,14 +75,29 @@ impl DatabaseCheckpointControl {
                 if merged.distribution_type != root.distribution_type
                     || merged.vnode_count != root.vnode_count
                     || merged.actors.len() != root.actors.len()
-                    || merged.actors.values().any(|actor| {
+                {
+                    return Err(format!(
+                        "fragments {fragment_id} and {} do not have the same distribution and \
+                         number of actors",
+                        fused.root
+                    ));
+                }
+                // The vnodes may move between actors, but not away from a running actor that
+                // feeds them without shuffle.
+                let fed_by_no_shuffle = plan.edges.iter().any(|edge| {
+                    edge.old_downstream == fragment_id
+                        && edge.relation.dispatcher_type == DispatcherType::NoShuffle
+                });
+                if fed_by_no_shuffle
+                    && merged.actors.values().any(|actor| {
                         root.actors
                             .values()
                             .all(|other| other.vnode_bitmap != actor.vnode_bitmap)
                     })
                 {
                     return Err(format!(
-                        "the actors of fragments {fragment_id} and {} do not have the same vnodes",
+                        "fragment {fragment_id} is fed without shuffle and its actors do not have \
+                         the vnodes of those of fragment {}",
                         fused.root
                     ));
                 }

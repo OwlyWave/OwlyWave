@@ -75,6 +75,8 @@ pub(super) enum Phase {
     AfterCatalogCommit,
     /// The switch-over is complete, the clean-up of the added exchanges is not planned yet.
     BeforeCleanup,
+    /// The barrier of the clean-up is collected, its epoch is not committed.
+    BeforeCleanupEpochCommit,
     /// The barrier of the clean-up is committed, the catalog still has the added exchanges.
     BeforeCleanupCommit,
     /// The clean-up is complete, the statement has not answered yet.
@@ -100,6 +102,7 @@ impl Phase {
             Phase::BeforeCatalogCommit => Some("alter_in_place_before_catalog_commit"),
             Phase::AfterCatalogCommit => Some("alter_in_place_after_catalog_commit"),
             Phase::BeforeCleanup => Some("alter_in_place_before_cleanup"),
+            Phase::BeforeCleanupEpochCommit => Some("alter_in_place_before_cleanup_epoch_commit"),
             Phase::BeforeCleanupCommit => Some("alter_in_place_before_cleanup_commit"),
             Phase::AfterCleanup => Some("alter_in_place_after_cleanup"),
         }
@@ -120,6 +123,7 @@ impl Phase {
                 Phase::BeforeCatalogCommit
                 | Phase::AfterCatalogCommit
                 | Phase::BeforeCleanup
+                | Phase::BeforeCleanupEpochCommit
                 | Phase::BeforeCleanupCommit
                 | Phase::AfterCleanup,
                 _,

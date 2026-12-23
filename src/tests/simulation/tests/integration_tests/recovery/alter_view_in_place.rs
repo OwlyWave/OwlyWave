@@ -168,6 +168,7 @@ fn expected(phase: Phase, crash: Crash) -> Option<Outcome> {
             Phase::BeforeCatalogCommit
             | Phase::AfterCatalogCommit
             | Phase::BeforeCleanup
+            | Phase::BeforeCleanupEpochCommit
             | Phase::BeforeCleanupCommit
             | Phase::AfterCleanup,
             _,

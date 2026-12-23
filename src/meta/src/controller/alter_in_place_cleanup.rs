@@ -31,7 +31,8 @@ use risingwave_common::id::JobId;
 use risingwave_common::util::alter_plan_diff::{FragmentFusion, FusionEdge, FusionPlan};
 use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::{
-    FragmentId, JobStatus, StreamNode, TableId, fragment, fragment_relation, streaming_job, table,
+    DispatcherType, FragmentId, JobStatus, StreamNode, TableId, fragment, fragment_relation,
+    streaming_job, table,
 };
 use risingwave_pb::meta::object::PbObjectInfo;
 use risingwave_pb::meta::subscribe_response::{
@@ -350,7 +351,7 @@ impl CatalogController {
                     .copied()
                     .map(FragmentId::from)
                     .collect();
-                let planned = match self.fusion_actors_refusal(root, &merged) {
+                let planned = match self.fusion_actors_refusal(root, &merged, &around) {
                     Some(reason) => Err(MetaError::from(anyhow::anyhow!(reason))),
                     None => {
                         let txn = inner.db.begin().await?;
@@ -397,9 +398,16 @@ impl CatalogController {
         Ok(plan)
     }
 
-    /// Why the actors of the fragments differ, if they do: each must have the vnodes of one
-    /// actor of the root.
-    fn fusion_actors_refusal(&self, root: FragmentId, merged: &[FragmentId]) -> Option<String> {
+    /// Why the actors of the root cannot take the place of those of the merged fragments, if they
+    /// cannot. The vnodes of the merged fragments may move between actors and workers, as with a
+    /// reschedule: the new actors open the state tables once the epoch of the barrier is
+    /// committed. A `NoShuffle` edge from a fragment that keeps running does not follow them.
+    fn fusion_actors_refusal(
+        &self,
+        root: FragmentId,
+        merged: &[FragmentId],
+        relations: &[(FragmentId, DownstreamFragmentRelation)],
+    ) -> Option<String> {
         let guard = self.env.shared_actor_infos().read_guard();
         let bitmaps = |fragment_id: FragmentId| {
             guard.get_fragment(fragment_id).map(|info| {
@@ -412,17 +420,28 @@ impl CatalogController {
         let Some(of_root) = bitmaps(root) else {
             return Some(format!("fragment {root} is not running"));
         };
-        merged.iter().find_map(|&fragment_id| match bitmaps(fragment_id) {
-            None => Some(format!("fragment {fragment_id} is not running")),
-            Some(of_merged)
-                if of_merged.len() != of_root.len()
-                    || of_merged.iter().any(|bitmap| !of_root.contains(bitmap)) =>
-            {
-                Some(format!(
-                    "the actors of fragments {fragment_id} and {root} do not have the same vnodes"
-                ))
+        merged.iter().find_map(|&fragment_id| {
+            let Some(of_merged) = bitmaps(fragment_id) else {
+                return Some(format!("fragment {fragment_id} is not running"));
+            };
+            if of_merged.len() != of_root.len() {
+                return Some(format!(
+                    "fragments {fragment_id} and {root} do not have the same number of actors"
+                ));
             }
-            Some(_) => None,
+            let fed_by_no_shuffle = relations.iter().any(|(source, relation)| {
+                relation.downstream_fragment_id == fragment_id
+                    && relation.dispatcher_type == DispatcherType::NoShuffle
+                    && !merged.contains(source)
+            });
+            (fed_by_no_shuffle && of_merged.iter().any(|bitmap| !of_root.contains(bitmap))).then(
+                || {
+                    format!(
+                        "fragment {fragment_id} is fed without shuffle and its actors do not have \
+                         the vnodes of those of fragment {root}"
+                    )
+                },
+            )
         })
     }
 
@@ -489,8 +508,6 @@ impl CatalogController {
 
 #[cfg(test)]
 mod tests {
-    use risingwave_meta_model::DispatcherType;
-
     use super::*;
 
     fn relation(source: u32, target: u32) -> (FragmentId, DownstreamFragmentRelation) {

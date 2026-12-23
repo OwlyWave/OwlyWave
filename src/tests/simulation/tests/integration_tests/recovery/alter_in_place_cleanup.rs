@@ -23,9 +23,12 @@
 //! rescaled, with writes and a comparison with fresh views after each step: a graph whose
 //! persisted form is wrong only shows once the actors are built again from the catalog.
 
+use std::time::Duration;
+
 use anyhow::{Result, bail};
 use itertools::Itertools;
-use risingwave_simulation::cluster::{Cluster, Session};
+use risingwave_simulation::cluster::{Cluster, Configuration, Session};
+use tokio::time::sleep;
 
 use super::alter_in_place::{
     self, Crash, Phase, Writer, check_no_leftovers, cluster_config, interrupt,
@@ -72,6 +75,34 @@ fn check_after_crash(phase: Phase, crash: Crash, fresh: &[u64], now: &[u64]) -> 
     Ok(())
 }
 
+/// Updates and deletes rows of both tables, old and recent ones: the altered views absorb them
+/// before they are compared with fresh views.
+async fn change(session: &mut Session, writer: &Writer) -> Result<()> {
+    let round = writer.next / 100 % 7;
+    session
+        .run(format!("UPDATE t SET a = a + 1 WHERE a % 7 = {round}"))
+        .await?;
+    session
+        .run(format!(
+            "UPDATE u SET k = (k + 1) % 40 WHERE b % 11 = {round}"
+        ))
+        .await?;
+    session
+        .run(format!("DELETE FROM t WHERE a % 23 = {round}"))
+        .await?;
+    session
+        .run(format!("DELETE FROM u WHERE b % 29 = {round}"))
+        .await?;
+    Ok(())
+}
+
+fn cluster_of(compute_nodes: usize) -> Configuration {
+    Configuration {
+        compute_nodes,
+        ..cluster_config()
+    }
+}
+
 /// Builds every actor again from the catalog.
 async fn recover(cluster: &mut Cluster) -> Result<Session> {
     cluster.start_session().run("RECOVER").await?;
@@ -80,10 +111,10 @@ async fn recover(cluster: &mut Cluster) -> Result<Session> {
 }
 
 /// Clean-up after an `ALTER MATERIALIZED VIEW`, interrupted at `phase`.
-async fn one_view(phase: Phase, crash: Crash) -> Result<()> {
+async fn one_view(phase: Phase, crash: Crash, compute_nodes: usize) -> Result<()> {
     use alter_in_place::{Def, alter_and_check, check_contents, crash_during_alter, setup};
 
-    let mut cluster = Cluster::start(cluster_config()).await?;
+    let mut cluster = Cluster::start(cluster_of(compute_nodes)).await?;
     let mut session = cluster.start_session();
     let mut writer = Writer { next: 1 };
     let base = Def { mul: 2, min_a: 100 };
@@ -103,6 +134,7 @@ async fn one_view(phase: Phase, crash: Crash) -> Result<()> {
     )?;
 
     let mut session = recover(&mut cluster).await?;
+    change(&mut session, &writer).await?;
     check_contents(&mut session, def, &mut writer).await?;
 
     // The next alterations remove what the interrupted clean-up left.
@@ -113,6 +145,7 @@ async fn one_view(phase: Phase, crash: Crash) -> Result<()> {
             bail!("{now:?} fragments after the alteration to {next:?}, {fresh:?} in a fresh view");
         }
         session = recover(&mut cluster).await?;
+        change(&mut session, &writer).await?;
         check_contents(&mut session, next, &mut writer).await?;
     }
     for parallelism in ["1", "3", "ADAPTIVE"] {
@@ -121,16 +154,17 @@ async fn one_view(phase: Phase, crash: Crash) -> Result<()> {
                 "ALTER MATERIALIZED VIEW m SET PARALLELISM = {parallelism}"
             ))
             .await?;
+        change(&mut session, &writer).await?;
         check_contents(&mut session, Def { mul: 5, min_a: 250 }, &mut writer).await?;
     }
     Ok(())
 }
 
 /// Clean-up after an `ALTER VIEW` of several materialized views, in one barrier for all of them.
-async fn views(phase: Phase, crash: Crash, shape: Shape) -> Result<()> {
+async fn views(phase: Phase, crash: Crash, compute_nodes: usize, shape: Shape) -> Result<()> {
     use alter_view_in_place::{Def, check_contents, current_def, ids, setup};
 
-    let mut cluster = Cluster::start(cluster_config()).await?;
+    let mut cluster = Cluster::start(cluster_of(compute_nodes)).await?;
     let mut session = cluster.start_session();
     let mut writer = Writer { next: 1 };
     let base = Def {
@@ -163,8 +197,10 @@ async fn views(phase: Phase, crash: Crash, shape: Shape) -> Result<()> {
         &fresh,
         &all_fragments(&mut session, &names).await?,
     )?;
+    change(&mut session, &writer).await?;
     check_contents(&mut session, to, &mut writer, shape).await?;
     let mut session = recover(&mut cluster).await?;
+    change(&mut session, &writer).await?;
     check_contents(&mut session, to, &mut writer, shape).await?;
 
     let next = Def { mul: 5, ..base };
@@ -180,6 +216,7 @@ async fn views(phase: Phase, crash: Crash, shape: Shape) -> Result<()> {
         bail!("a reader or an index changed identifier");
     }
     let mut session = recover(&mut cluster).await?;
+    change(&mut session, &writer).await?;
     check_contents(&mut session, next, &mut writer, shape).await?;
     for name in &names {
         session
@@ -188,40 +225,91 @@ async fn views(phase: Phase, crash: Crash, shape: Shape) -> Result<()> {
             ))
             .await?;
     }
+    change(&mut session, &writer).await?;
     check_contents(&mut session, next, &mut writer, shape).await
 }
 
-async fn view_indexes(phase: Phase, crash: Crash) -> Result<()> {
-    views(phase, crash, Shape::Indexes).await
+async fn view_indexes(phase: Phase, crash: Crash, compute_nodes: usize) -> Result<()> {
+    views(phase, crash, compute_nodes, Shape::Indexes).await
 }
 
-async fn view_chain(phase: Phase, crash: Crash) -> Result<()> {
-    views(phase, crash, Shape::Chain).await
+async fn view_chain(phase: Phase, crash: Crash, compute_nodes: usize) -> Result<()> {
+    views(phase, crash, compute_nodes, Shape::Chain).await
+}
+
+/// A compute node is lost for good right after the fusion, then comes back: the vnodes of the
+/// fused fragment move to the other nodes, and back.
+#[tokio::test]
+async fn test_cleanup_then_loss_of_a_compute_node() -> Result<()> {
+    use alter_view_in_place::{Def, check_contents, setup};
+
+    let shape = Shape::Chain;
+    let mut cluster = Cluster::start(cluster_of(3)).await?;
+    let mut session = cluster.start_session();
+    let mut writer = Writer { next: 1 };
+    let base = Def {
+        mul: 2,
+        min_a: 100,
+        extra: false,
+    };
+    setup(&mut session, base, &mut writer, shape).await?;
+    let names: Vec<_> = shape.readers().iter().map(|(name, ..)| *name).collect();
+    let fresh = all_fragments(&mut session, &names).await?;
+    let to = Def { mul: 3, ..base };
+    session
+        .run(format!("ALTER VIEW v AS {}", to.query()))
+        .await?;
+    let now = all_fragments(&mut session, &names).await?;
+    if now != fresh {
+        bail!("{now:?} fragments of {names:?} after the alteration, {fresh:?} when fresh");
+    }
+    cluster.simple_kill_nodes(["compute-3"]).await;
+    // Past the expiration of the node (`max_heartbeat_interval_secs`).
+    sleep(Duration::from_secs(120)).await;
+    wait_all_database_recovered(&mut cluster).await;
+    let mut session = cluster.start_session();
+    change(&mut session, &writer).await?;
+    check_contents(&mut session, to, &mut writer, shape).await?;
+
+    cluster.simple_restart_nodes(["compute-3"]).await;
+    sleep(Duration::from_secs(60)).await;
+    wait_all_database_recovered(&mut cluster).await;
+    let mut session = cluster.start_session();
+    let now = all_fragments(&mut session, &names).await?;
+    if now != fresh {
+        bail!("{now:?} fragments of {names:?} on the new nodes, {fresh:?} when fresh");
+    }
+    change(&mut session, &writer).await?;
+    check_contents(&mut session, to, &mut writer, shape).await
 }
 
 macro_rules! crash_tests {
-    ($($name:ident: $runner:ident($phase:ident, $crash:ident);)*) => {
+    ($($name:ident: $runner:ident($phase:ident, $crash:ident, $compute_nodes:literal);)*) => {
         $(
             #[tokio::test]
             async fn $name() -> Result<()> {
-                $runner(Phase::$phase, Crash::$crash).await
+                $runner(Phase::$phase, Crash::$crash, $compute_nodes).await
             }
         )*
     };
 }
 
 crash_tests! {
-    test_cleanup_meta_crash_before: one_view(BeforeCleanup, Meta);
-    test_cleanup_compute_crash_before: one_view(BeforeCleanup, Compute);
-    test_cleanup_meta_crash_before_commit: one_view(BeforeCleanupCommit, Meta);
-    test_cleanup_compute_crash_before_commit: one_view(BeforeCleanupCommit, Compute);
-    test_cleanup_meta_crash_after: one_view(AfterCleanup, Meta);
-    test_cleanup_compute_crash_after: one_view(AfterCleanup, Compute);
-    test_cleanup_indexes_meta_crash_before_commit: view_indexes(BeforeCleanupCommit, Meta);
-    test_cleanup_indexes_compute_crash_before_commit: view_indexes(BeforeCleanupCommit, Compute);
-    test_cleanup_chain_meta_crash_before: view_chain(BeforeCleanup, Meta);
-    test_cleanup_chain_meta_crash_before_commit: view_chain(BeforeCleanupCommit, Meta);
-    test_cleanup_chain_compute_crash_before_commit: view_chain(BeforeCleanupCommit, Compute);
-    test_cleanup_chain_meta_crash_after: view_chain(AfterCleanup, Meta);
-    test_cleanup_chain_compute_crash_after: view_chain(AfterCleanup, Compute);
+    test_cleanup_meta_crash_before: one_view(BeforeCleanup, Meta, 2);
+    test_cleanup_compute_crash_before: one_view(BeforeCleanup, Compute, 3);
+    test_cleanup_meta_crash_before_epoch_commit: one_view(BeforeCleanupEpochCommit, Meta, 3);
+    test_cleanup_compute_crash_before_epoch_commit: one_view(BeforeCleanupEpochCommit, Compute, 2);
+    test_cleanup_meta_crash_before_commit: one_view(BeforeCleanupCommit, Meta, 2);
+    test_cleanup_compute_crash_before_commit: one_view(BeforeCleanupCommit, Compute, 3);
+    test_cleanup_meta_crash_after: one_view(AfterCleanup, Meta, 3);
+    test_cleanup_compute_crash_after: one_view(AfterCleanup, Compute, 2);
+    test_cleanup_indexes_meta_crash_before_commit: view_indexes(BeforeCleanupCommit, Meta, 3);
+    test_cleanup_indexes_compute_crash_before_commit: view_indexes(BeforeCleanupCommit, Compute, 2);
+    test_cleanup_chain_meta_crash_before: view_chain(BeforeCleanup, Meta, 3);
+    test_cleanup_chain_meta_crash_before_epoch_commit: view_chain(BeforeCleanupEpochCommit, Meta, 2);
+    test_cleanup_chain_compute_crash_before_epoch_commit: view_chain(BeforeCleanupEpochCommit, Compute, 3);
+    test_cleanup_chain_meta_crash_before_commit: view_chain(BeforeCleanupCommit, Meta, 2);
+    test_cleanup_chain_compute_crash_before_commit: view_chain(BeforeCleanupCommit, Compute, 3);
+    test_cleanup_chain_meta_crash_after: view_chain(AfterCleanup, Meta, 2);
+    test_cleanup_chain_compute_crash_after: view_chain(AfterCleanup, Compute, 3);
 }
