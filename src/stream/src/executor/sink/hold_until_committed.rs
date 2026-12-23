@@ -231,7 +231,7 @@ mod tests {
         let factory = KvLogStoreFactory::new(
             test_env.storage.clone(),
             table.clone(),
-            Some(bitmap),
+            bitmap,
             1024,
             1024,
             KvLogStoreMetrics::for_test(),
@@ -321,7 +321,7 @@ mod tests {
             KvLogStoreFactory::new(
                 test_env.storage.clone(),
                 table.clone(),
-                Some(bitmap.clone()),
+                bitmap.clone(),
                 1024,
                 1024,
                 KvLogStoreMetrics::for_test(),

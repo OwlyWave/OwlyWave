@@ -84,7 +84,7 @@ impl ExecutorBuilder for ReconcileExecutorBuilder {
         store: impl StateStore,
     ) -> StreamResult<Executor> {
         let [input]: [_; 1] = params.input.try_into().unwrap();
-        let vnodes = params.vnode_bitmap.map(Arc::new);
+        let vnodes = Some(Arc::new(params.vnode_bitmap));
         if let Some(recompute) = &node.recompute {
             let column_ids = recompute.column_ids.iter().map(ColumnId::from).collect();
             let table =
