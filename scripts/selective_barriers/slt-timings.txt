@@ -4,12 +4,14 @@
 # Validation runs 47390242696, 47532024127 and 47539876257 (the slowest files vary by up to half
 # from one run to the next). Streaming: the mean of the runs 51313486009 and 51295574460, except
 # star_views_of_tables, table_change_race, view_sinks_transaction and widening_reads of
-# alter_in_place, estimated from local runs. Regenerate it from the logs of runs with:
+# alter_in_place, estimated from local runs, and sink_rate_limit_deadline and
+# clone_base_repatriation_status, estimated by reading them. Regenerate it from the logs of runs with:
 # slt_shards.py timings slt-streaming.log slt-batch.log
 158 e2e_test/batch/broadcast_cross_join.slt
 3 e2e_test/batch/cardinality_feedback.slt
 4 e2e_test/batch/cardinality_feedback_learning.slt
 3 e2e_test/batch/catalog/information_schema.slt
+1 e2e_test/batch/clone_base_repatriation_status.slt
 3 e2e_test/batch/config.slt
 9 e2e_test/batch/correctness_fixes.slt
 102 e2e_test/batch/cost_based_join_ordering.slt
@@ -278,6 +280,7 @@
 72 e2e_test/streaming/sink_group/wal_retention.slt
 2 e2e_test/streaming/sink_into_table_ignore_delete.slt
 3 e2e_test/streaming/sink_into_wide_table.slt
+30 e2e_test/streaming/sink_rate_limit_deadline.slt
 438 e2e_test/streaming/status_ladder_case.slt
 6 e2e_test/streaming/struct_table.slt
 66 e2e_test/streaming/subquery_agg_left_join.slt
