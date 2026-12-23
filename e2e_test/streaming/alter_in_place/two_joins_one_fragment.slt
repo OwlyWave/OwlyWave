@@ -1,0 +1,1295 @@
+# In-place alteration of a materialized view that joins three tables on the same key
+# (`alter_in_place`, docs/fork/alter-view-in-place.md): both joins, the projection above them and
+# the materialize are chained in one fragment. An expression above the joins changes: the high cut
+# falls under the materialize and a low cut between the two joins, in the same fragment. The state
+# of the lower join is not reused: the shadow rebuilds it from the tables, and the switch-over drops
+# the one in place.
+#
+# Acceptance criterion: after each alteration, and after one that a failure rolls back, the
+# materialized view and the one that reads it hold what fresh ones hold, multiplicities included,
+# before and after new inserts, updates and deletes; no internal table is left behind.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+create table tj_t (k int, a int);
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1, 600) t(x);
+
+statement ok
+create table tj_u (k int, b int);
+
+statement ok
+insert into tj_u select x % 20, x from generate_series(1, 60) t(x);
+
+statement ok
+create table tj_w (k int, c int);
+
+statement ok
+insert into tj_w select x % 20, x from generate_series(1, 60) t(x);
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1, 200) t(x);
+
+statement ok
+create materialized view tj_m as select t.k, t.a * 2 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 100;
+
+statement ok
+create materialized view tj_down as select g.k, count(*) as n, sum(g.x) as x from tj_m g group by g.k;
+
+statement ok
+create view tj_v as select t.k, t.a * 2 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100;
+
+statement ok
+create materialized view tj_vm as select v.k, v.x, v.b, w.c from tj_v v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view tj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from tj_v v join tj_w w on v.k = w.k group by v.k;
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" > /tmp/rw_two_joins_tables.txt
+
+# What EXPLAIN announces is what the alteration does: the state of both joins is replaced.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tA -c "set alter_in_place = true" -c "explain alter materialized view tj_m as select t.k, t.a * 3 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 100" > /tmp/rw_two_joins_explain.txt; grep -q 'In-place alteration: supported' /tmp/rw_two_joins_explain.txt && grep -q 'HashJoin.*replaced, rebuilt in the shadow' /tmp/rw_two_joins_explain.txt && ! grep -qE 'HashJoin.*kept in place|would be refused' /tmp/rw_two_joins_explain.txt || { cat /tmp/rw_two_joins_explain.txt; false; }
+
+######## ALTER MATERIALIZED VIEW: the expression, twice, then the filter, then both.
+
+statement ok
+alter materialized view tj_m as select t.k, t.a * 3 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 100;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 3 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 100;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 2 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 2 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1000, 1040) t(x);
+
+statement ok
+insert into tj_u values (10, 1000), (10, 1000);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1000 and 1010 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 10;
+
+statement ok
+delete from tj_t where a between 1020 and 1030;
+
+statement ok
+delete from tj_u where b = 11;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+statement ok
+alter materialized view tj_m as select t.k, t.a * 4 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 100;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 4 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 100;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 2 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 2 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1100, 1140) t(x);
+
+statement ok
+insert into tj_u values (11, 1100), (11, 1100);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1100 and 1110 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 11;
+
+statement ok
+delete from tj_t where a between 1120 and 1130;
+
+statement ok
+delete from tj_u where b = 12;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+statement ok
+alter materialized view tj_m as select t.k, t.a * 4 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 200;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 4 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 200;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 2 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 2 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1200, 1240) t(x);
+
+statement ok
+insert into tj_u values (12, 1200), (12, 1200);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1200 and 1210 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 12;
+
+statement ok
+delete from tj_t where a between 1220 and 1230;
+
+statement ok
+delete from tj_u where b = 13;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+statement ok
+alter materialized view tj_m as select t.k, t.a * 5 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 150;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 5 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 150;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 2 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 2 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1300, 1340) t(x);
+
+statement ok
+insert into tj_u values (13, 1300), (13, 1300);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1300 and 1310 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 13;
+
+statement ok
+delete from tj_t where a between 1320 and 1330;
+
+statement ok
+delete from tj_u where b = 14;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+######## ALTER VIEW of a view that joins two tables, read by materialized views that join it.
+
+statement ok
+alter view tj_v as select t.k, t.a * 3 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 5 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 150;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 3 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 3 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1400, 1440) t(x);
+
+statement ok
+insert into tj_u values (14, 1400), (14, 1400);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1400 and 1410 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 14;
+
+statement ok
+delete from tj_t where a between 1420 and 1430;
+
+statement ok
+delete from tj_u where b = 15;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+statement ok
+alter view tj_v as select t.k, t.a * 4 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 5 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 150;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 4 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 4 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 100) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1500, 1540) t(x);
+
+statement ok
+insert into tj_u values (15, 1500), (15, 1500);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1500 and 1510 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 15;
+
+statement ok
+delete from tj_t where a between 1520 and 1530;
+
+statement ok
+delete from tj_u where b = 16;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+statement ok
+alter view tj_v as select t.k, t.a * 4 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 200;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 5 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 150;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 4 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 200) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 4 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 200) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1600, 1640) t(x);
+
+statement ok
+insert into tj_u values (16, 1600), (16, 1600);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1600 and 1610 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 16;
+
+statement ok
+delete from tj_t where a between 1620 and 1630;
+
+statement ok
+delete from tj_u where b = 17;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+statement ok
+alter view tj_v as select t.k, t.a * 5 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 150;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 5 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 150;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 5 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 150) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 5 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 150) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1700, 1740) t(x);
+
+statement ok
+insert into tj_u values (17, 1700), (17, 1700);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1700 and 1710 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 17;
+
+statement ok
+delete from tj_t where a between 1720 and 1730;
+
+statement ok
+delete from tj_u where b = 18;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+######## A failure between the two barriers rolls the switch-over back.
+
+skipif madsim
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+skipif madsim
+statement error rolled back by the recovery
+alter materialized view tj_m as select t.k, t.a * 7 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 100;
+
+skipif madsim
+statement ok
+set alter_in_place_test_failure = '';
+
+sleep 5s
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 5 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 150;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 5 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 150) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 5 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 150) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1800, 1840) t(x);
+
+statement ok
+insert into tj_u values (18, 1800), (18, 1800);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1800 and 1810 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 18;
+
+statement ok
+delete from tj_t where a between 1820 and 1830;
+
+statement ok
+delete from tj_u where b = 19;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+######## The rolled back alteration can be done again.
+
+statement ok
+alter materialized view tj_m as select t.k, t.a * 7 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 100;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# Nothing is left of the replaced fragments nor of the shadows.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_internal_tables where name like '%tj\_%'" | diff /tmp/rw_two_joins_tables.txt -
+
+statement ok
+create materialized view fj_m as select t.k, t.a * 7 as x, u.b, w.c from tj_t t join tj_u u on t.k = u.k join tj_w w on t.k = w.k where t.a > 100;
+
+statement ok
+create materialized view fj_down as select g.k, count(*) as n, sum(g.x) as x from fj_m g group by g.k;
+
+statement ok
+create materialized view fj_vm as select v.k, v.x, v.b, w.c from (select t.k, t.a * 5 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 150) v join tj_w w on v.k = w.k;
+
+statement ok
+create materialized view fj_va as select v.k, count(*) as n, sum(v.x + w.c) as x from (select t.k, t.a * 5 as x, u.b from tj_t t join tj_u u on t.k = u.k where t.a > 150) v join tj_w w on v.k = w.k group by v.k;
+
+query B
+select count(*) > 0 from tj_m;
+----
+t
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into tj_t select x % 20, x from generate_series(1900, 1940) t(x);
+
+statement ok
+insert into tj_u values (19, 1900), (19, 1900);
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+update tj_t set a = a + 5 where a between 1900 and 1910 or a between 301 and 310;
+
+statement ok
+update tj_w set c = c + 1 where k = 19;
+
+statement ok
+delete from tj_t where a between 1920 and 1930;
+
+statement ok
+delete from tj_u where b = 20;
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_m union all select k, x, b, c, -1 from fj_m) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_down union all select k, n, x, -1 from fj_down) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, b, c, sum(sgn) as d from (select k, x, b, c, 1 as sgn from tj_vm union all select k, x, b, c, -1 from fj_vm) z group by k, x, b, c) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from tj_va union all select k, n, x, -1 from fj_va) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fj_va;
+
+statement ok
+drop materialized view fj_vm;
+
+statement ok
+drop materialized view fj_down;
+
+statement ok
+drop materialized view fj_m;
+
+statement ok
+drop materialized view tj_va;
+
+statement ok
+drop materialized view tj_vm;
+
+statement ok
+drop view tj_v;
+
+statement ok
+drop materialized view tj_down;
+
+statement ok
+drop materialized view tj_m;
+
+statement ok
+drop table tj_w;
+
+statement ok
+drop table tj_u;
+
+statement ok
+drop table tj_t;

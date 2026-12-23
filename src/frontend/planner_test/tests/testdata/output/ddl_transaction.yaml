@@ -29,7 +29,7 @@
         Project@f0/0 input 0 from HashAgg@f0/0/0: diff against producer state table 6500 (HashAggState)
       NoShuffle insertions:
         below f0/0 input 0
-      Reused state tables:
+      State tables of unchanged operators:
         Materialize@f0 Materialize: table 6 kept in place
     Materialized view "c":
       In-place alteration: supported
@@ -45,7 +45,7 @@
         Materialize@f0 input 0 from Filter@f0/0: diff against consumer state table 8 (Materialize)
       NoShuffle insertions:
         below f0 input 0
-      Reused state tables:
+      State tables of unchanged operators:
         Materialize@f0 Materialize: table 8 kept in place
     Materialized view "w":
       In-place alteration: supported
@@ -64,7 +64,7 @@
         Materialize@f0 input 0 from HashAgg@f0/0: diff against consumer state table 9 (Materialize)
       NoShuffle insertions:
         below f0 input 0
-      Reused state tables:
+      State tables of unchanged operators:
         Materialize@f0 Materialize: table 9 kept in place
     Shadow of "a":
       Shadow: 3 fragments, 1 high cuts, job table `a__alter_in_place_shadow`

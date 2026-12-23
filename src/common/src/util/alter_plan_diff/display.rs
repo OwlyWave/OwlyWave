@@ -14,6 +14,7 @@
 
 //! Text rendering of an [`AlterPlanDiff`], used by `EXPLAIN ALTER`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use itertools::Itertools;
@@ -84,9 +85,37 @@ impl AlterPlanDiff {
 
         if !self.fragments.is_empty() {
             lines.push("Fragments:".to_owned());
+            let root = |fragment_id| OperatorPos {
+                fragment_id,
+                path: vec![],
+            };
             for fragment in &self.fragments {
                 let id = fragment.new_fragment_id;
                 let text = match &fragment.status {
+                    FragmentStatus::Kept {
+                        old_fragment_id,
+                        chained_old_fragments,
+                        absorbs_diff,
+                    } if self.rebuilt_below.contains_key(&root(id)) => format!(
+                        "{}{}",
+                        if self.rebuilt_below[&root(id)] {
+                            format!(
+                                "kept as fragment {old_fragment_id}, with a copy rebuilt in the \
+                                 shadow for the recomputed zone"
+                            )
+                        } else {
+                            format!(
+                                "unchanged, rebuilt in the shadow for the recomputed zone, \
+                                 replaces fragment {old_fragment_id}"
+                            )
+                        },
+                        // An operator below the zone never receives the diff.
+                        if *absorbs_diff {
+                            ", absorbs the diff"
+                        } else {
+                            ""
+                        }
+                    ),
                     FragmentStatus::Kept {
                         old_fragment_id,
                         chained_old_fragments,
@@ -125,9 +154,28 @@ impl AlterPlanDiff {
             }
         }
         if !self.replaced_fragments.is_empty() && !self.recomputed.is_empty() {
+            // Those rebuilt below the zone, that nothing kept reads, are replaced too.
+            let rebuilt = self.fragments.iter().filter_map(|f| match &f.status {
+                FragmentStatus::Kept {
+                    old_fragment_id,
+                    chained_old_fragments,
+                    ..
+                } if self.rebuilt_below.get(&OperatorPos {
+                    fragment_id: f.new_fragment_id,
+                    path: vec![],
+                }) == Some(&false) =>
+                {
+                    Some(std::iter::once(*old_fragment_id).chain(chained_old_fragments.clone()))
+                }
+                _ => None,
+            });
+            let replaced: BTreeSet<u32> = rebuilt
+                .flatten()
+                .chain(self.replaced_fragments.iter().copied())
+                .collect();
             lines.push(format!(
                 "Fragments in place replaced: {}",
-                self.replaced_fragments.iter().join(", ")
+                replaced.iter().join(", ")
             ));
         }
 
@@ -149,12 +197,16 @@ impl AlterPlanDiff {
                     LowCutSource::UpstreamTable { table_id } => {
                         format!("backfills table {table_id}")
                     }
-                    LowCutSource::ProducerState { old_table_id, role } => {
-                        format!("reads producer state table {old_table_id} ({role})")
-                    }
-                    LowCutSource::ConsumerOldState { old_table_id, role } => {
-                        format!("reads old consumer state table {old_table_id} ({role})")
-                    }
+                    // Reading an internal table in place needs a change log on it: the shadow
+                    // rebuilds the operators below the cut instead.
+                    LowCutSource::ProducerState { old_table_id, role } => format!(
+                        "rebuilds its input from the scans (stored in producer state table \
+                         {old_table_id}, {role})"
+                    ),
+                    LowCutSource::ConsumerOldState { old_table_id, role } => format!(
+                        "rebuilds its input from the scans (stored in old consumer state table \
+                         {old_table_id}, {role})"
+                    ),
                 };
                 lines.push(format!("  {at} {source}"));
             }
@@ -190,11 +242,15 @@ impl AlterPlanDiff {
         }
 
         if !self.reused_tables.is_empty() && !self.recomputed.is_empty() {
-            lines.push("Reused state tables:".to_owned());
+            lines.push("State tables of unchanged operators:".to_owned());
             for t in &self.reused_tables {
-                let how = match t.reuse {
-                    TableReuse::InPlace => "kept in place",
-                    TableReuse::CopyIntoShadow => "copied into the shadow",
+                let how = match (t.reuse, self.rebuilt_below.get(&t.operator.pos)) {
+                    (TableReuse::InPlace, None) => "kept in place",
+                    (TableReuse::InPlace, Some(true)) => {
+                        "kept in place, with a copy rebuilt in the shadow"
+                    }
+                    (TableReuse::InPlace, Some(false)) => "replaced, rebuilt in the shadow",
+                    (TableReuse::CopyIntoShadow, _) => "replaced, recomputed in the shadow",
                 };
                 lines.push(format!(
                     "  {} {}: table {} {how}",

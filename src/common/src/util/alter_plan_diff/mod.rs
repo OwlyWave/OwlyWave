@@ -49,6 +49,8 @@ mod widening;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
+
 pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment};
 pub use rewire::{RewireCut, plan_rewire, rewire_refusal, rewire_widening};
 pub use shadow::{
@@ -244,6 +246,11 @@ pub struct AlterPlanDiff {
     pub(crate) high_cuts: Vec<HighCut>,
     pub(crate) no_shuffle_insertions: Vec<NoShuffleInsertion>,
     pub(crate) reused_tables: Vec<ReusedTable>,
+    /// The unchanged operators below the zone inside the job. The shadow rebuilds them from
+    /// their scans ([`LowCutRead::RebuiltBelow`]): their state in place is not reused. `true`
+    /// when a kept operator still reads the one in place, which then keeps running next to its
+    /// copy.
+    pub(crate) rebuilt_below: BTreeMap<OperatorPos, bool>,
     pub(crate) refusals: Vec<Refusal>,
     pub(crate) warnings: Vec<String>,
     /// Temporal filters of the recomputed zone (decision of 2026-12-16): their bound is
