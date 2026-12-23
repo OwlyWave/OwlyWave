@@ -53,7 +53,9 @@ mod tests;
 use std::collections::BTreeMap;
 
 pub use fuse::{FragmentFusion, FusionEdge, FusionPlan};
-pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment};
+pub use graph::{
+    DeployedFragment, PlanGraph, PlanGraphError, merge_identity_of_exchange, simulate_deployment,
+};
 pub use rewire::{RewireCut, plan_rewire, rewire_refusal, rewire_widening};
 pub use shadow::{
     LowCutRead, ShadowCut, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan,

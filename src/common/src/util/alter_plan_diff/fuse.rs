@@ -15,7 +15,9 @@
 //! Clean-up of the exchanges added by the switch-overs of in-place alterations.
 //!
 //! A switch-over that cuts a chain of operators leaves two fragments linked by a `Merge` marked
-//! with [`CHAIN_MERGE_IDENTITY`], where the plan has one fragment. Both graphs give the same
+//! with [`CHAIN_MERGE_IDENTITY`], where the plan has one fragment: above the recomputed zone in the
+//! rebuilt fragment of a consumer (hash exchange), and below it in the adopted fragments of the
+//! shadow (`NoShuffle` exchange). Both graphs give the same
 //! results over the same state tables: the exchange partitions the rows like the state of its
 //! consumer, and a barrier leaves no row in flight. The clean-up *fuses* them back: the
 //! downstream fragment (the *root*) keeps its id and takes the operators and the state tables of
