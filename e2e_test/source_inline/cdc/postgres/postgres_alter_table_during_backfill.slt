@@ -1,0 +1,106 @@
+# A CDC table is altered while its initial snapshot is still read: the actor that reads it is
+# replaced. The changes of the rows it already read, received since the last barrier, are not lost
+# (`Mutation::is_stop` in cdc_backfill.rs).
+#
+# The barrier interval is so long that the barriers of the test are those of its statements: the
+# changes always arrive between the last barrier and the ALTER TABLE.
+
+control substitution on
+
+system ok
+psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'alter_during_backfill_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'alter_during_backfill_slot';
+    DROP TABLE IF EXISTS alter_during_backfill;
+    CREATE TABLE alter_during_backfill (id int PRIMARY KEY, a varchar, b int);
+    INSERT INTO alter_during_backfill SELECT i, 'old', i FROM generate_series(1, 2000) AS i;
+"
+
+statement ok
+create source alter_during_backfill_s with (
+  connector = 'postgres-cdc',
+  cdc.engine = 'native',
+  hostname = '${PGHOST:localhost}',
+  port = '${PGPORT:5432}',
+  username = '${PGUSER:$USER}',
+  password = '${PGPASSWORD:}',
+  database.name = '${PGDATABASE:postgres}',
+  schema.name = 'public',
+  slot.name = 'alter_during_backfill_slot'
+);
+
+statement ok
+set backfill_rate_limit = 2;
+
+statement ok
+create table alter_during_backfill_t (id int primary key, a varchar) from alter_during_backfill_s table 'public.alter_during_backfill';
+
+statement ok
+set backfill_rate_limit = default;
+
+query B retry 30 backoff 1s
+select count(*) >= 5 from alter_during_backfill_t;
+----
+t
+
+statement ok
+alter system set barrier_interval_ms = 600000;
+
+sleep 2s
+
+statement ok
+flush;
+
+system ok
+psql -c "
+    UPDATE alter_during_backfill SET a = 'new' WHERE id = 1;
+    DELETE FROM alter_during_backfill WHERE id = 2;
+"
+
+# The changes reach the table, whose snapshot is still being read.
+sleep 5s
+
+query B
+select count(*) < 1000 from alter_during_backfill_t;
+----
+t
+
+statement ok
+alter table alter_during_backfill_t add column b int;
+
+statement ok
+alter system set barrier_interval_ms to default;
+
+statement ok
+alter table alter_during_backfill_t set backfill_rate_limit = default;
+
+query II retry 60 backoff 1s
+select count(*), max(id) from alter_during_backfill_t;
+----
+1999 2000
+
+query IT rowsort
+select id, a from alter_during_backfill_t where id <= 3;
+----
+1 new
+3 old
+
+statement ok
+drop source alter_during_backfill_s cascade;
+
+system ok
+psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'alter_during_backfill_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'alter_during_backfill_slot';
+    DROP TABLE alter_during_backfill;
+"
