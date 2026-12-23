@@ -498,6 +498,7 @@ impl DatabaseCheckpointControl {
             self.selective.plan_command(
                 self.database_info.fragment_infos(),
                 barrier_info.kind.is_checkpoint(),
+                matches!(command, Some(Command::Flush)),
             )
         });
         let mut throttle_config: Option<ThrottleConfigMap> = None;

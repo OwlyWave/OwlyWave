@@ -304,6 +304,16 @@ impl GraphView {
             .copied()
     }
 
+    /// Routes to send to the sources, which keep their last routes when a barrier carries none: a
+    /// route that belongs to no source makes them forget those they had.
+    fn cdc_routes_to_send(&self) -> Vec<PbCdcRoute> {
+        if self.cdc_routes.is_empty() {
+            vec![PbCdcRoute::default()]
+        } else {
+            self.cdc_routes.clone()
+        }
+    }
+
     fn descendants(&self, seeds: impl IntoIterator<Item = FragmentId>) -> HashSet<FragmentId> {
         let mut seen: HashSet<FragmentId> = HashSet::new();
         let mut stack: Vec<FragmentId> = seeds.into_iter().collect();
@@ -380,7 +390,7 @@ impl SelectiveBarrierState {
         // Sources keep the last routes they received: send them after each reset (recovery or
         // command), the only times the graph may change.
         let cdc_routes = if self.prev_woken.is_none() {
-            view.cdc_routes.clone()
+            view.cdc_routes_to_send()
         } else {
             vec![]
         };
@@ -468,13 +478,28 @@ impl SelectiveBarrierState {
     /// to every fragment with the actor and table sets of the command; it only tells fragments
     /// that were asleep that they wake up. Afterwards every fragment is awake, so the scheduler
     /// restarts as after its first selective barrier.
+    ///
+    /// `release` releases every fragment that may hold rows: they emit them right after this
+    /// barrier. Every fragment receives the next barrier too, which closes that epoch.
     pub(super) fn plan_command<'a>(
         &mut self,
         fragments: impl Iterator<Item = &'a InflightFragmentInfo>,
         is_checkpoint: bool,
+        release: bool,
     ) -> PbSelectiveBarrierInfo {
+        let fragments: Vec<_> = fragments.collect();
+        let released: Vec<u32> = if release {
+            GraphView::new(fragments.iter().copied())
+                .ringing
+                .iter()
+                .map(|fragment_id| fragment_id.as_raw_id())
+                .collect()
+        } else {
+            vec![]
+        };
         let waking: Vec<u32> = match &self.prev_woken {
             Some(prev_woken) => fragments
+                .iter()
                 .map(|fragment| fragment.fragment_id)
                 .filter(|fragment_id| !prev_woken.contains(fragment_id))
                 .map(|fragment_id| fragment_id.as_raw_id())
@@ -482,8 +507,8 @@ impl SelectiveBarrierState {
             None => vec![],
         };
         tracing::debug!(waking = waking.len(), "selective barrier plan for command");
-        // Held data of origins that rang is released by this barrier, which every fragment
-        // receives; the next barrier is full again and closes the epoch.
+        // Fragments that hold rows ring again if this barrier does not release them; the next
+        // barrier is full again.
         self.pending_rings.clear();
         self.prev_released.clear();
         self.prev_woken = None;
@@ -493,7 +518,7 @@ impl SelectiveBarrierState {
         PbSelectiveBarrierInfo {
             sleeping_fragment_ids: vec![],
             waking_fragment_ids: waking,
-            released_fragment_ids: vec![],
+            released_fragment_ids: released,
             cdc_routes: vec![],
         }
     }
@@ -973,7 +998,8 @@ mod tests {
 
         // A command barrier wakes the sleepers, then the scheduler restarts with a full barrier.
         state.plan(&fragments, true, true, 0);
-        let info = state.plan_command(fragments.iter().copied(), true);
+        let info = state.plan_command(fragments.iter().copied(), true, false);
+        assert!(info.released_fragment_ids.is_empty());
         assert!(info.sleeping_fragment_ids.is_empty());
         assert_eq!(
             info.waking_fragment_ids
@@ -1081,7 +1107,7 @@ mod tests {
 
         state.plan(&fragments, true, true, 0);
         state.plan(&fragments, true, false, 0);
-        state.plan_command(fragments.iter().copied(), true);
+        state.plan_command(fragments.iter().copied(), true, false);
         assert!(state.plan(&fragments, true, false, 0).full);
         let plan = state.plan(&fragments, true, false, 0);
         assert_eq!(woken(&plan, &ALL), ids(&ALL));
@@ -1308,8 +1334,12 @@ mod tests {
         assert_eq!(ids(&plan.info.waking_fragment_ids), ids(&[11, 13, 15]));
         assert!(plan.info.released_fragment_ids.contains(&11));
 
+        // A command barrier releases the fragments for which rows may be held, if asked to.
+        let info = state.plan_command(fragments.iter().copied(), true, true);
+        assert!(info.released_fragment_ids.contains(&11));
+        assert!(info.cdc_routes.is_empty());
+
         // After a command, routes are sent again.
-        state.plan_command(fragments.iter().copied(), true);
         let plan = state.plan(&fragments, true, true, 0);
         assert_eq!(plan.info.cdc_routes.len(), 1);
     }
@@ -1329,7 +1359,8 @@ mod tests {
         let fragments: Vec<_> = graph.iter().collect();
         let mut state = SelectiveBarrierState::default();
         let plan = state.plan(&fragments, true, true, 0);
-        assert!(plan.info.cdc_routes.is_empty());
+        // The source is told that there is no route, to forget those it had.
+        assert_eq!(plan.info.cdc_routes, vec![PbCdcRoute::default()]);
         let plan = state.plan(&fragments, true, true, 0);
         assert!(woken(&plan, &CDC_ALL).is_superset(&ids(&[10, 11, 12])));
     }

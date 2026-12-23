@@ -1,0 +1,202 @@
+# The rows of a CDC table written around a change of the table are not lost. With selective
+# barriers, the shared source holds them for the table, whose fragments are replaced meanwhile
+# (docs/fork/corrections/selective-barriers-rows-lost-by-table-change.md).
+#
+# The native engine is used for the ALTER TABLE statements. The long barrier interval leaves time
+# to write rows between the ALTER TABLE and the next barrier.
+
+control substitution on
+
+system ok
+psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'alter_keeps_rows_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'alter_keeps_rows_slot';
+    DROP TABLE IF EXISTS alter_keeps_rows;
+    DROP TABLE IF EXISTS alter_keeps_rows_other;
+    CREATE TABLE alter_keeps_rows (id int PRIMARY KEY, a varchar, b int);
+    CREATE TABLE alter_keeps_rows_other (id int PRIMARY KEY, a varchar);
+    INSERT INTO alter_keeps_rows VALUES (1, 'x', 10), (2, 'y', 20), (3, 'z', 30);
+    INSERT INTO alter_keeps_rows_other VALUES (1, 'x');
+"
+
+statement ok
+create source alter_keeps_rows_s with (
+  connector = 'postgres-cdc',
+  cdc.engine = 'native',
+  hostname = '${PGHOST:localhost}',
+  port = '${PGPORT:5432}',
+  username = '${PGUSER:$USER}',
+  password = '${PGPASSWORD:}',
+  database.name = '${PGDATABASE:postgres}',
+  schema.name = 'public',
+  slot.name = 'alter_keeps_rows_slot'
+);
+
+statement ok
+create table alter_keeps_rows_t (id int primary key, a varchar) from alter_keeps_rows_s table 'public.alter_keeps_rows';
+
+statement ok
+create table alter_keeps_rows_other_t (*) from alter_keeps_rows_s table 'public.alter_keeps_rows_other';
+
+statement ok
+create materialized view alter_keeps_rows_m as select count(*) as c, sum(id) as s from alter_keeps_rows_t;
+
+query IT rowsort retry 20 backoff 1s
+select * from alter_keeps_rows_t;
+----
+1 x
+2 y
+3 z
+
+query IT rowsort retry 20 backoff 1s
+select * from alter_keeps_rows_other_t;
+----
+1 x
+
+statement ok
+alter system set barrier_interval_ms = 5000;
+
+sleep 6s
+
+# An insert, an update and a delete, in one transaction with another table, right after the change.
+statement ok
+alter table alter_keeps_rows_t add column b int;
+
+system ok
+psql -c "
+    BEGIN;
+    INSERT INTO alter_keeps_rows VALUES (4, 'after', 40);
+    INSERT INTO alter_keeps_rows_other VALUES (2, 'after');
+    UPDATE alter_keeps_rows SET a = 'updated' WHERE id = 2;
+    DELETE FROM alter_keeps_rows WHERE id = 3;
+    COMMIT;
+"
+
+query ITI rowsort retry 30 backoff 1s
+select * from alter_keeps_rows_t;
+----
+1 x NULL
+2 updated 20
+4 after 40
+
+query IT rowsort retry 10 backoff 1s
+select * from alter_keeps_rows_other_t;
+----
+1 x
+2 after
+
+query II retry 10 backoff 1s
+select * from alter_keeps_rows_m;
+----
+3 7
+
+# The table falls asleep, then rows are written right before the change.
+sleep 12s
+
+system ok
+psql -c "INSERT INTO alter_keeps_rows VALUES (5, 'before', 50); UPDATE alter_keeps_rows SET a = 'before' WHERE id = 1;"
+
+statement ok
+alter table alter_keeps_rows_t drop column b;
+
+system ok
+psql -c "INSERT INTO alter_keeps_rows VALUES (6, 'after', 60);"
+
+query IT rowsort retry 30 backoff 1s
+select * from alter_keeps_rows_t;
+----
+1 before
+2 updated
+4 after
+5 before
+6 after
+
+query II retry 10 backoff 1s
+select * from alter_keeps_rows_m;
+----
+5 18
+
+# A second table reads the same upstream table: the source has no route for it any more. Its rows
+# still arrive once one of the two tables is changed, then dropped.
+statement ok
+create table alter_keeps_rows_t2 (id int primary key, b int) from alter_keeps_rows_s table 'public.alter_keeps_rows';
+
+statement ok
+drop table alter_keeps_rows_other_t;
+
+statement ok
+alter table alter_keeps_rows_t add column b int;
+
+system ok
+psql -c "INSERT INTO alter_keeps_rows VALUES (7, 'twice', 70);"
+
+query ITI retry 30 backoff 1s
+select * from alter_keeps_rows_t where id = 7;
+----
+7 twice 70
+
+query II rowsort retry 30 backoff 1s
+select * from alter_keeps_rows_t2;
+----
+1 10
+2 20
+4 40
+5 50
+6 60
+7 70
+
+statement ok
+drop materialized view alter_keeps_rows_m;
+
+statement ok
+drop table alter_keeps_rows_t;
+
+system ok
+psql -c "INSERT INTO alter_keeps_rows VALUES (8, 'alone', 80);"
+
+query II retry 30 backoff 1s
+select * from alter_keeps_rows_t2 where id = 8;
+----
+8 80
+
+# Dropped and created again.
+statement ok
+drop table alter_keeps_rows_t2;
+
+system ok
+psql -c "INSERT INTO alter_keeps_rows VALUES (9, 'no table', 90);"
+
+statement ok
+create table alter_keeps_rows_t (id int primary key, a varchar) from alter_keeps_rows_s table 'public.alter_keeps_rows';
+
+system ok
+psql -c "INSERT INTO alter_keeps_rows VALUES (10, 'again', 100);"
+
+query II retry 30 backoff 1s
+select count(*), sum(id) from alter_keeps_rows_t;
+----
+9 52
+
+statement ok
+alter system set barrier_interval_ms to default;
+
+statement ok
+drop source alter_keeps_rows_s cascade;
+
+system ok
+psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'alter_keeps_rows_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'alter_keeps_rows_slot';
+    DROP TABLE alter_keeps_rows;
+    DROP TABLE alter_keeps_rows_other;
+"
