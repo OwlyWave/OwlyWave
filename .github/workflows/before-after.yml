@@ -1,0 +1,96 @@
+# Temporary: proof of a fix before and after it, for this branch only. Not meant to be merged.
+name: CDC changes when a backfill actor is replaced
+permissions:
+  contents: read
+  actions: read
+on:
+  push:
+    branches: ['validate/cdc-backfill-changes-when-replaced']
+concurrency:
+  group: before-after-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '3'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  SCCACHE_CACHE_SIZE: 6G
+  SCCACHE_IDLE_TIMEOUT: '0'
+  OUT: ${{ github.workspace }}/selbar-out
+  PGHOST: localhost
+  PGPORT: '5433'
+  PGUSER: postgres
+  PGDATABASE: postgres
+  OLD: 5eb09db68d
+  NEW: 18e994cc99df5f1c7ae6c4c14c207d73ebc0cbec
+jobs:
+  proof:
+    name: Before and after
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/fork-validation-setup
+        with:
+          compile: 'true'
+          maven-cache: 'true'
+          services: 'true'
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.19.0
+          disable_annotations: 'true'
+      - name: Restore the compiler cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp scripts/fork/before_after.sh "$RUNNER_TEMP/proof.sh"
+          cp -r .github/actions "$RUNNER_TEMP/actions"
+          git show "$NEW:e2e_test" > /dev/null
+          mkdir -p "$RUNNER_TEMP/new" && git archive "$NEW" e2e_test | tar -x -C "$RUNNER_TEMP/new"
+          mv "$RUNNER_TEMP/new/e2e_test" "$RUNNER_TEMP/e2e_test"
+          scripts/fork/sccache-artifact.sh setup
+          SCCACHE_DIR="$RUNNER_TEMP/sccache" \
+            scripts/fork/sccache-artifact.sh restore sccache-validation-dev-amd64
+      - name: Build the new version
+        id: build_new
+        run: bash "$RUNNER_TEMP/proof.sh" build-new
+      - name: Build the old version and start once
+        id: build_old
+        run: bash "$RUNNER_TEMP/proof.sh" build-old
+      - name: Old version loses changes, selective barriers off
+        id: old_off
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" old-off
+      - name: Old version loses changes, selective barriers on
+        id: old_on
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" old-on
+      - name: New version, selective barriers off
+        id: new_off
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" new-off
+      - name: New version, selective barriers on
+        id: new_on
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" new-on
+      - name: Unit tests of the backfill, new version
+        id: unit_new
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" unit-new
+      - name: Unit tests of the backfill, old code must fail
+        id: unit_old
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" unit-old
+      - name: Restore the actions for the post steps
+        if: ${{ always() }}
+        run: mkdir -p .github && cp -rn "$RUNNER_TEMP/actions" .github/ || true
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: before-after
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 14
