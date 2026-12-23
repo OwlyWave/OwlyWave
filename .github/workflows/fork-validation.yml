@@ -443,7 +443,8 @@ jobs:
 
   # The crash tests of in-place alterations (`recovery::alter_` of the deterministic simulation
   # tests, src/tests/simulation/tests/integration_tests/recovery/alter_*.rs): the meta node or a
-  # compute node is killed at each phase of a switch-over. Built and run as upstream CI does
+  # compute node is killed at each phase of a switch-over. The test of a coordinated sink with a
+  # singleton input (`sink::basic`) runs with them. Built and run as upstream CI does
   # (ci/scripts/build-simulation.sh, ci/scripts/deterministic-it-test.sh): the simulation crate
   # with `--cfg madsim`, cargo nextest with one process per test, the seed in MADSIM_TEST_SEED.
   # It compiles on its own runners (the build of the other jobs is not a simulation build), with a
