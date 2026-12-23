@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use parking_lot::RwLock;
 use risingwave_common::catalog::TableId;
 use risingwave_common::util::epoch::{Epoch, INVALID_EPOCH};
 use risingwave_hummock_sdk::version::HummockVersionStateTableInfo;
@@ -39,9 +40,11 @@ pub enum ReadSnapshot {
     /// A frontend-pinned snapshot.
     FrontendPinned { snapshot: PinnedSnapshotRef },
 
-    /// Reads the latest data, not committed yet. `snapshot` is the latest committed one when the
-    /// statement is planned: only used to refuse the tables that were dropped.
-    ReadUncommitted { snapshot: PinnedSnapshotRef },
+    /// Reads the latest data, not committed yet. `snapshots` is only used to refuse the tables
+    /// that were dropped since the statement was planned.
+    ReadUncommitted {
+        snapshots: HummockSnapshotManagerRef,
+    },
 
     /// Other arbitrary epoch, e.g. user specified.
     /// Availability and consistency of underlying data should be guaranteed accordingly.
@@ -64,10 +67,16 @@ impl ReadSnapshot {
                     },
                 )),
             },
-            ReadSnapshot::ReadUncommitted { snapshot } => {
+            ReadSnapshot::ReadUncommitted { snapshots } => {
                 // Fork: a read of a table that no longer exists (dropped, or replaced by an
-                // in-place alteration) would give an empty result.
-                snapshot.batch_query_epoch(read_storage_tables)?;
+                // in-place alteration) would give an empty result. A table that is not committed
+                // yet can be read.
+                if let Some(table_id) = read_storage_tables
+                    .iter()
+                    .find(|table_id| snapshots.is_table_dropped(**table_id))
+                {
+                    return Err(anyhow!("table id {table_id} has been dropped").into());
+                }
                 BatchQueryEpoch {
                     epoch: Some(batch_query_epoch::Epoch::Current(Epoch::now().0)),
                 }
@@ -227,6 +236,10 @@ pub struct HummockSnapshotManager {
     latest_snapshot: watch::Sender<PinnedSnapshotRef>,
 
     version_update_notification_sender: watch::Sender<()>,
+
+    /// Fork: the tables that a snapshot of this frontend had and a later one no longer has. Ids
+    /// are never reused.
+    dropped_tables: RwLock<HashSet<TableId>>,
 }
 
 pub type HummockSnapshotManagerRef = Arc<HummockSnapshotManager>;
@@ -244,7 +257,13 @@ impl HummockSnapshotManager {
         Self {
             latest_snapshot,
             version_update_notification_sender,
+            dropped_tables: Default::default(),
         }
+    }
+
+    /// Whether the table is known to be dropped. False for a table not committed yet.
+    fn is_table_dropped(&self, table_id: TableId) -> bool {
+        self.dropped_tables.read().contains(&table_id)
     }
 
     /// Acquire the latest snapshot by increasing its reference count.
@@ -255,7 +274,17 @@ impl HummockSnapshotManager {
     pub fn init(&self, version: FrontendHummockVersion) {
         self.version_update_notification_sender.send(()).ok();
 
-        self.update_inner(|_| Some(version));
+        self.update_inner(|old_snapshot| {
+            let new_tables = version.state_table_info.info();
+            self.dropped_tables.write().extend(
+                old_snapshot
+                    .state_table_info
+                    .info()
+                    .keys()
+                    .filter(|table_id| !new_tables.contains_key(*table_id)),
+            );
+            Some(version)
+        });
     }
 
     /// Update the latest snapshot.
@@ -268,7 +297,9 @@ impl HummockSnapshotManager {
             }
             let mut snapshot = old_snapshot.clone();
             for delta in deltas.version_deltas {
-                snapshot.apply_delta(FrontendHummockVersionDelta::from_protobuf(delta));
+                let delta = FrontendHummockVersionDelta::from_protobuf(delta);
+                self.dropped_tables.write().extend(&delta.removed_table_id);
+                snapshot.apply_delta(delta);
             }
             Some(snapshot)
         });
@@ -354,5 +385,50 @@ impl HummockSnapshotManager {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_pb::hummock::PbHummockVersionDelta;
+
+    use super::*;
+    use crate::test_utils::MockFrontendMetaClient;
+
+    /// Fork: a read of uncommitted data accepts a table that this frontend does not know yet
+    /// (created since the transaction began, or by a job without a checkpoint), and refuses a
+    /// dropped one, also when the snapshot was taken before the drop.
+    #[test]
+    fn test_read_uncommitted_refuses_dropped_tables_only() {
+        let snapshots = Arc::new(HummockSnapshotManager::new(Arc::new(
+            MockFrontendMetaClient::default(),
+        )));
+        let (kept, dropped, unknown) = (TableId::new(1), TableId::new(2), TableId::new(3));
+        snapshots.add_table_for_test(kept);
+        snapshots.add_table_for_test(dropped);
+        let uncommitted = ReadSnapshot::ReadUncommitted {
+            snapshots: snapshots.clone(),
+        };
+        let committed = ReadSnapshot::FrontendPinned {
+            snapshot: snapshots.acquire(),
+        };
+        let read = |snapshot: &ReadSnapshot, tables: &[TableId]| {
+            snapshot.batch_query_epoch(&tables.iter().copied().collect())
+        };
+        assert!(read(&uncommitted, &[kept, dropped, unknown]).is_ok());
+        assert!(read(&committed, &[unknown]).is_err());
+
+        let id = snapshots.acquire().version().id;
+        snapshots.update(HummockVersionDeltas {
+            version_deltas: vec![PbHummockVersionDelta {
+                id: id + 1,
+                prev_id: id,
+                removed_table_ids: vec![dropped],
+                ..Default::default()
+            }],
+        });
+        assert!(read(&uncommitted, &[kept, unknown]).is_ok());
+        let error = read(&uncommitted, &[kept, dropped]).unwrap_err();
+        assert!(error.to_string().contains("has been dropped"), "{error}");
     }
 }

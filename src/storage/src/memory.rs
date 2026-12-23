@@ -971,7 +971,7 @@ impl<R: RangeKv> StateStore for RangeKvStateStore<R> {
                 is_replicated: false,
                 vnodes: Arc::new(Bitmap::from_bool_slice(&[true])),
                 upload_on_flush: true,
-                converted_row_format_version: None,
+                row_format_version: None,
             },
         )
     }

@@ -1086,7 +1086,7 @@ async fn test_state_store_multiple_flush_no_upload() {
             is_replicated: false,
             vnodes: Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST)),
             upload_on_flush: false,
-            converted_row_format_version: None,
+            row_format_version: None,
         })
         .await;
 

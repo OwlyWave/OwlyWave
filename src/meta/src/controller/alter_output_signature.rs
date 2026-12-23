@@ -504,6 +504,23 @@ async fn load_replacement(
     })
 }
 
+/// The version of the row format of a converted table changes in Hummock, with its rows, and in
+/// the catalog: with one and not the other, every read of the table would be refused.
+fn check_converted_tables(
+    converted: &HashSet<TableId>,
+    in_catalog: &HashSet<TableId>,
+) -> MetaResult<()> {
+    if converted == in_catalog {
+        return Ok(());
+    }
+    let mut differing: Vec<_> = converted.symmetric_difference(in_catalog).collect();
+    differing.sort_unstable();
+    Err(refused(format!(
+        "the column types of the state tables {differing:?} of a converted consumer do not change \
+         both in the storage and in the catalog"
+    )))
+}
+
 /// Everything the transaction of a replacement prepared, notified once it is committed.
 struct StagedReplacement {
     release: ReplacementRelease,
@@ -1077,17 +1094,20 @@ impl CatalogController {
     /// Persists the intent of a replacement whose consumers are rewired on the table fragment of
     /// the altered view (the old one of the first pair), before the first barrier of the
     /// rewiring. The whole catalog commit is first checked against the bound catalogs of the
-    /// frontend, in a transaction rolled back. Refused if that check fails, if that fragment is
-    /// not a `Materialize` or if it already holds an intent.
+    /// frontend, in a transaction rolled back. Refused if that check fails, if it does not change
+    /// the version of the row format of exactly the tables `converted_tables` (those whose rows
+    /// the install barrier converts), if that fragment is not a `Materialize` or if it already
+    /// holds an intent.
     pub async fn begin_alter_in_place_replacement(
         &self,
         intent: &ReplacementIntent,
         bound_catalogs: &HashMap<ObjectId, PbBoundCatalogSnapshot>,
+        converted_tables: &HashSet<TableId>,
     ) -> MetaResult<()> {
         let inner = self.inner.write().await;
         let dry_run = inner.db.begin().await?;
         check_view_columns_as_planned(&dry_run, &intent.views).await?;
-        stage_replacement(
+        let staged = stage_replacement(
             &dry_run,
             &intent.replacements,
             bound_catalogs,
@@ -1097,6 +1117,7 @@ impl CatalogController {
         )
         .await?;
         dry_run.rollback().await?;
+        check_converted_tables(converted_tables, &staged.converted_table_ids)?;
         let txn = inner.db.begin().await?;
         let (fragment_id, mut node) = load_view_node(&txn, intent.view_id())
             .await?
@@ -1430,6 +1451,14 @@ mod tests {
     use risingwave_pb::plan_common::{PbColumnCatalog, PbColumnDesc};
 
     use super::*;
+
+    #[test]
+    fn test_check_converted_tables() {
+        let tables = |ids: &[u32]| ids.iter().map(|id| TableId::new(*id)).collect();
+        assert!(check_converted_tables(&tables(&[1, 2]), &tables(&[2, 1])).is_ok());
+        assert!(check_converted_tables(&tables(&[1, 2]), &tables(&[1])).is_err());
+        assert!(check_converted_tables(&tables(&[]), &tables(&[1])).is_err());
+    }
 
     #[test]
     fn test_renamed_internal_table() {

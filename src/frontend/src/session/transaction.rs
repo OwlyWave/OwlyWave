@@ -238,7 +238,7 @@ impl SessionImpl {
                     ReadSnapshot::Other(query_epoch)
                 } else if self.is_barrier_read() {
                     ReadSnapshot::ReadUncommitted {
-                        snapshot: self.env().hummock_snapshot_manager().acquire(),
+                        snapshots: self.env().hummock_snapshot_manager().clone(),
                     }
                 } else {
                     // Acquire hummock snapshot for execution.

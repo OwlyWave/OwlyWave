@@ -351,7 +351,11 @@ impl DdlController {
             .await
             .map_err(not_committed)?;
         catalog
-            .begin_alter_in_place_replacement(&intent, &bound_catalogs)
+            .begin_alter_in_place_replacement(
+                &intent,
+                &bound_catalogs,
+                &plan.row_format_versions().into_keys().collect(),
+            )
             .await
             .map_err(not_committed)?;
         tracing::info!(

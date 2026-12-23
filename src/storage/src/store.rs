@@ -667,10 +667,12 @@ pub struct NewLocalOptions {
 
     pub upload_on_flush: bool,
 
-    /// Fork (alter a view in place): set if this instance converts the rows of the table to
-    /// widened column types: the version of their row format, for the readers of uncommitted
-    /// data. The committed version of Hummock gets it with the converted rows.
-    pub converted_row_format_version: Option<u32>,
+    /// Fork (alter a view in place): a version of the row format of the table. Set if this
+    /// instance converts the rows to widened column types: their new version, for the readers of
+    /// uncommitted data (the committed version of Hummock gets it with the converted rows). In a
+    /// replicated instance, the version that its owner decodes, if known: checked when it is
+    /// initialized.
+    pub row_format_version: Option<u32>,
 }
 
 impl From<TracedNewLocalOptions> for NewLocalOptions {
@@ -692,7 +694,7 @@ impl From<TracedNewLocalOptions> for NewLocalOptions {
             is_replicated: value.is_replicated,
             vnodes: Arc::new(value.vnodes.into()),
             upload_on_flush: value.upload_on_flush,
-            converted_row_format_version: None,
+            row_format_version: None,
         }
     }
 }
@@ -733,7 +735,7 @@ impl NewLocalOptions {
             is_replicated: false,
             vnodes,
             upload_on_flush,
-            converted_row_format_version: None,
+            row_format_version: None,
         }
     }
 
@@ -752,7 +754,7 @@ impl NewLocalOptions {
             is_replicated: true,
             vnodes,
             upload_on_flush: false,
-            converted_row_format_version: None,
+            row_format_version: None,
         }
     }
 
@@ -767,7 +769,7 @@ impl NewLocalOptions {
             is_replicated: false,
             vnodes: Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST)),
             upload_on_flush: true,
-            converted_row_format_version: None,
+            row_format_version: None,
         }
     }
 }

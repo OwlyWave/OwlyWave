@@ -333,7 +333,7 @@ mod tests {
                         is_replicated: false,
                         vnodes: vnodes.clone(),
                         upload_on_flush: false,
-                        converted_row_format_version: None,
+                        row_format_version: None,
                     })
                     .await,
                 serde.clone(),

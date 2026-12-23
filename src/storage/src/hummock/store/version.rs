@@ -252,7 +252,7 @@ pub struct HummockReadVersion {
     vnodes: Arc<Bitmap>,
 
     /// Fork: the version of the row format of the rows that the instance converts (see
-    /// `NewLocalOptions::converted_row_format_version`), and the epoch in which it does.
+    /// `NewLocalOptions::row_format_version`), and the epoch in which it does.
     converted_row_format: Option<(u32, HummockEpoch)>,
 }
 

@@ -577,7 +577,7 @@ impl<S: StateStore> LogStoreFactory for KvLogStoreFactory<S> {
                 is_replicated: false,
                 vnodes: serde.vnodes().clone(),
                 upload_on_flush: false,
-                converted_row_format_version: None,
+                row_format_version: None,
             })
             .await;
 

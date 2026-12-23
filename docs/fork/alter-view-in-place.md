@@ -1200,8 +1200,9 @@ convertit avant leur commit. Le nœud d'installation porte la nouvelle version
 (`AlterInPlaceTableConversion.row_format_version`) ; l'état local la garde avec l'époque de
 conversion, et la vérification s'en sert à la place de la version committée.
 
-**Change log.** L'époque de conversion mélange les deux formats : une lecture du change log qui la
-contient est refusée ; avant ou après elle, la version doit correspondre.
+**Change log.** L'époque de conversion mélange les deux formats, et seule la dernière est connue :
+une lecture du change log qui commence à cette époque ou avant est refusée ; après elle, la version
+doit correspondre.
 
 **Nouveaux jobs.** Une MV, un index ou un sink planifié avec les anciens types et enregistré après la
 conversion aurait stocké des valeurs fausses pour toujours : la MV lue existe encore, sous le même
@@ -1221,7 +1222,7 @@ place …: retry the statement`). Les ombres d'une autre modification passent pa
 | Plusieurs frontends en avance ou en retard | erreur : la vérification est sur le nœud de calcul | erreur |
 | Tables internes (`__internal_…`) | erreur | erreur |
 | Souscription | sans objet : un lecteur qui a une souscription n'est pas converti si sa sortie s'élargit | sans objet |
-| Backfill, `Temporal Join`, `Delta Join` d'un job créé après | job refusé par le meta ; à défaut, erreur du nœud de calcul | sans objet |
+| Backfill, `Temporal Join`, `Delta Join` d'un job créé après | job refusé par le meta ; à défaut, erreur du nœud de calcul (lecture du snapshot, ou initialisation de la table répliquée) | sans objet |
 | Compacteur, filtres de Bloom | ne décodent pas les lignes ; l'indication de préfixe est déjà remise à 0 (section 8.1) | idem |
 | MV **remplacée** (nouvel identifiant) | erreur : la table a été supprimée (voir ci-dessous) | sans objet : nouvelle table |
 | MV **rebranchée** sans conversion, bascule à sortie inchangée | sans objet : mêmes types | sans objet |
@@ -1230,9 +1231,11 @@ place …: retry the statement`). Les ombres d'une autre modification passent pa
 committé, la lecture échouait déjà. Avec `visibility_mode = 'all'`, elle rendait un résultat **vide**
 sans erreur (comportement d'upstream, aussi après un simple `DROP`). Un nœud de calcul retient
 désormais les tables qu'une de ses versions de Hummock avait et que les suivantes n'ont plus, et le
-frontend refuse une lecture non committée d'une table absente de son dernier snapshot : la lecture
-échoue avec `table … was dropped, or replaced by an ALTER statement …`. C'est le seul changement
-visible quand `alter_in_place` est désactivé.
+frontend refuse la lecture non committée d'une table qu'il sait supprimée. Une table pas encore
+committée (créée depuis le début de la transaction, ou table interne d'un job sans checkpoint) reste
+lisible. L'erreur dit que la table a été supprimée. C'est le seul changement visible quand
+`alter_in_place` est désactivé. Cas restant : un nœud de calcul redémarré depuis la suppression, et
+un frontend qui n'en a pas encore reçu l'avis, rendent encore un résultat vide.
 
 **Où le compteur est stocké.** Dans le catalogue, à l'intérieur du champ `cardinality` déjà stocké en
 bloc (`Cardinality.fork_row_format_version`), comme les propriétés prouvées des MV : pas de migration
@@ -1242,6 +1245,14 @@ comparaisons de plans ignorent le compteur.
 
 **Reprise.** Avant le commit de `B`, tout revient en arrière et la version n'a pas changé. Après, la
 version de Hummock porte déjà le nouveau numéro et la reprise mène le catalogue au même.
+
+**Deux écritures, un seul jeu de tables.** L'essai à blanc du commit refuse l'opération si les tables
+dont Hummock change la version ne sont pas exactement celles dont le catalogue change les types.
+
+**Retour à une version antérieure.** Un meta plus ancien ne connaît pas ces champs et les efface de
+Hummock ou du catalogue. Après une nouvelle mise à niveau, les lectures d'une table convertie peuvent
+être refusées, les deux versions ne concordant plus : il faut recréer la MV. Un job déjà en place qui
+la lit n'est pas arrêté (la table répliquée ne refuse qu'un plan plus ancien que les lignes).
 
 **Pourquoi pas autrement.**
 

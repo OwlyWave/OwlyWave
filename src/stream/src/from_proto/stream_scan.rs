@@ -18,6 +18,7 @@ use anyhow::anyhow;
 use risingwave_common::catalog::ColumnId;
 use risingwave_common::util::value_encoding::BasicSerde;
 use risingwave_common::util::value_encoding::column_aware_row_encoding::ColumnAwareSerde;
+use risingwave_pb::catalog::Table;
 use risingwave_pb::plan_common::StorageTableDesc;
 use risingwave_pb::stream_plan::{StreamScanNode, StreamScanType};
 use risingwave_storage::table::batch_table::BatchTable;
@@ -119,7 +120,14 @@ impl ExecutorBuilder for StreamScanExecutorBuilder {
                         .build()
                         .await;
 
-                let upstream_table = node.get_arrangement_table().unwrap();
+                // Fork: the version of the row format that the plan decodes is in its table desc.
+                let upstream_table = &Table {
+                    row_format_version: node
+                        .table_desc
+                        .as_ref()
+                        .and_then(|desc| desc.row_format_version),
+                    ..node.get_arrangement_table().unwrap().clone()
+                };
                 let versioned = upstream_table.get_version().is_ok();
 
                 macro_rules! new_executor {

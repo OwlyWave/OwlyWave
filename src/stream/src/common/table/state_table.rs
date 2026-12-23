@@ -795,8 +795,8 @@ pub struct StateTableBuilder<S, SD, const IS_REPLICATED: bool, PreloadAllRow> {
     clean_watermark_index: Option<usize>,
     /// Fork (alter a view in place): the column types the rows were written with.
     conversion_old_types: Option<Vec<DataType>>,
-    /// Fork (alter a view in place): the version of the row format once converted.
-    converted_row_format_version: Option<u32>,
+    /// Fork (alter a view in place): see `NewLocalOptions::row_format_version`.
+    row_format_version: Option<u32>,
 
     // Builder configuration fields
     store: S,
@@ -836,7 +836,7 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
             fragment_id: self.fragment_id,
             clean_watermark_index: self.clean_watermark_index,
             conversion_old_types: self.conversion_old_types,
-            converted_row_format_version: self.converted_row_format_version,
+            row_format_version: self.row_format_version,
             store: self.store,
             vnodes: self.vnodes,
             op_consistency_level: self.op_consistency_level,
@@ -1040,10 +1040,11 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
                 .alter_in_place_conversion
                 .as_ref()
                 .map(|c| c.old_column_types.iter().map(DataType::from).collect()),
-            converted_row_format_version: table_catalog
+            row_format_version: table_catalog
                 .alter_in_place_conversion
                 .as_ref()
-                .map(|c| c.row_format_version),
+                .map(|c| c.row_format_version)
+                .or(table_catalog.row_format_version.filter(|_| IS_REPLICATED)),
             store,
             vnodes,
             op_consistency_level: None,
@@ -1203,7 +1204,7 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
                 true,
             )
         };
-        new_local_options.converted_row_format_version = self.converted_row_format_version;
+        new_local_options.row_format_version = self.row_format_version;
         let local_state_store = self.store.new_local(new_local_options).await;
 
         // If state table has versioning, that means it supports
@@ -1380,7 +1381,7 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
             fragment_id,
             clean_watermark_index: None,
             conversion_old_types: None,
-            converted_row_format_version: None,
+            row_format_version: table_desc.row_format_version.filter(|_| IS_REPLICATED),
             store,
             vnodes,
             op_consistency_level: None,

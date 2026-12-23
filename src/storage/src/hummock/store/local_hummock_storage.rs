@@ -105,8 +105,8 @@ pub struct LocalHummockStorage {
 
     mem_table_spill_threshold: usize,
 
-    /// See [`NewLocalOptions::converted_row_format_version`].
-    converted_row_format_version: Option<u32>,
+    /// See [`NewLocalOptions::row_format_version`].
+    row_format_version: Option<u32>,
 }
 
 impl LocalHummockFlushedSnapshotReader {
@@ -520,7 +520,24 @@ impl StateStoreWriteEpochControl for LocalHummockStorage {
 
     async fn init(&mut self, options: InitOptions) -> StorageResult<()> {
         let epoch = options.epoch;
-        wait_for_epoch(&self.version_update_notifier_tx, epoch.prev, self.table_id).await?;
+        let version =
+            wait_for_epoch(&self.version_update_notifier_tx, epoch.prev, self.table_id).await?;
+        // Fork: a job planned before a conversion in place of the rows of its upstream would
+        // decode them with the old column types. The meta service refuses its creation
+        // (`check_planned_row_format_versions`): this must not happen.
+        if self.is_replicated
+            && let Some(planned) = self.row_format_version
+            && let Some(info) = version.state_table_info.info().get(&self.table_id)
+            && planned < info.row_format_version
+        {
+            return Err(HummockError::row_format_mismatch(
+                self.table_id,
+                epoch.prev,
+                planned,
+                info.row_format_version,
+            )
+            .into());
+        }
         assert_eq!(
             self.epoch.replace(epoch),
             None,
@@ -529,7 +546,9 @@ impl StateStoreWriteEpochControl for LocalHummockStorage {
         );
         {
             let mut read_version = self.read_version.write();
-            if let Some(version) = self.converted_row_format_version {
+            if !self.is_replicated
+                && let Some(version) = self.row_format_version
+            {
                 read_version.set_converted_row_format(version, epoch.curr);
             }
             read_version.init();
@@ -788,7 +807,7 @@ impl LocalHummockStorage {
             version_update_notifier_tx,
             mem_table_spill_threshold,
             upload_on_flush: option.upload_on_flush,
-            converted_row_format_version: option.converted_row_format_version,
+            row_format_version: option.row_format_version,
         }
     }
 

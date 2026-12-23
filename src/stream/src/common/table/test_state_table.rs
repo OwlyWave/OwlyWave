@@ -30,7 +30,7 @@ use risingwave_common::util::value_encoding::BasicSerde;
 use risingwave_hummock_sdk::HummockReadEpoch;
 use risingwave_hummock_test::test_utils::prepare_hummock_test_env;
 use risingwave_storage::hummock::HummockStorage;
-use risingwave_storage::store::PrefetchOptions;
+use risingwave_storage::store::{PrefetchOptions, ReadLogOptions, StateStoreReadLog};
 use risingwave_storage::table::SINGLETON_VNODE;
 use risingwave_storage::table::batch_table::BatchTable;
 
@@ -2800,7 +2800,43 @@ async fn test_state_table_converts_widened_rows() {
         new_read(HummockReadEpoch::Committed(old_epoch)).await,
         "newer",
     );
+    // The older rows, looked up in the version that has the converted ones: the wording follows
+    // the plan.
+    let old_epoch_now = HummockReadEpoch::NoWait(old_epoch);
+    assert_refused(old_read(old_epoch_now).await, "older");
+    assert_refused(new_read(old_epoch_now).await, "newer");
+    // The change log is only read after the conversion.
+    for (planned, start, wording) in [(0, old_epoch, "older"), (1, new_epoch, "newer")] {
+        let result = test_env
+            .storage
+            .iter_log(
+                (start, start),
+                (Unbounded, Unbounded),
+                ReadLogOptions {
+                    table_id: TEST_TABLE_ID,
+                    row_format_version: Some(planned),
+                },
+            )
+            .await
+            .map(|_| HashSet::new())
+            .map_err(|e| thiserror_ext::AsReport::to_report_string(&e));
+        assert_refused(result, wording);
+    }
     drop((low, high));
+
+    // A replicated instance (arrangement backfill, temporal join) checks its plan too.
+    for (table, version, accepted) in [(&old_table, 0, false), (&new_table, 1, true)] {
+        let mut table = table.clone();
+        table.row_format_version = Some(version);
+        let mut replicated = ReplicatedStateTable::<_, BasicSerde>::new_replicated(
+            &table,
+            test_env.storage.clone(),
+            Some(bitmap_of(0..vnode_count)),
+            (0..3).map(ColumnId::from).collect(),
+        )
+        .await;
+        assert_eq!(replicated.init_epoch(epoch).await.is_ok(), accepted);
+    }
 
     // Read back with the new types: every row once, converted.
     let mut reader = StateTable::from_table_catalog_inconsistent_op(

@@ -389,20 +389,22 @@ impl HummockStorageReadSnapshot {
         let Some(planned) = self.row_format_version else {
             return Ok(());
         };
-        let stored = match (
+        let (latest, matches) = match (
             converted,
             version.state_table_info.info().get(&self.table_id),
         ) {
-            (Some(converted), _) => Some(converted),
+            (Some(converted), _) => (converted, planned == converted),
             // No row either.
             (None, None) => return Ok(()),
-            (None, Some(info)) if epoch >= info.row_format_epoch => Some(info.row_format_version),
-            // Older rows of the table, in the format of that time.
-            (None, Some(_)) => None,
+            // Before the conversion, the rows are in the format of that time.
+            (None, Some(info)) => (
+                info.row_format_version,
+                planned == info.row_format_version && epoch >= info.row_format_epoch,
+            ),
         };
-        if stored != Some(planned) {
+        if !matches {
             return Err(
-                HummockError::row_format_mismatch(self.table_id, epoch, planned, stored).into(),
+                HummockError::row_format_mismatch(self.table_id, epoch, planned, latest).into(),
             );
         }
         Ok(())
@@ -977,9 +979,9 @@ impl StateStoreReadLog for HummockStorage {
         key_range: TableKeyRange,
         options: ReadLogOptions,
     ) -> StorageResult<Self::ChangeLogIter> {
-        // Fork: the log mixes the rows written before and after a conversion in place of the
-        // table (whose own epoch holds both formats). The caller waited for the end of the range
-        // to be committed in the local version.
+        // Fork: the epoch of a conversion in place of the table holds both formats, and only the
+        // epoch of the last conversion is known: the log is read after it, or not at all. The
+        // caller waited for the end of the range to be committed in the local version.
         if let Some(planned) = options.row_format_version
             && let Some(info) = self
                 .recent_versions
@@ -989,20 +991,14 @@ impl StateStoreReadLog for HummockStorage {
                 .info()
                 .get(&options.table_id)
         {
-            let (start, end) = epoch_range;
-            let stored = if start > info.row_format_epoch || info.row_format_version == 0 {
-                Some(info.row_format_version)
-            } else if end < info.row_format_epoch && planned + 1 == info.row_format_version {
-                Some(planned)
-            } else {
-                None
-            };
-            if stored != Some(planned) {
+            let (start, _) = epoch_range;
+            let latest = info.row_format_version;
+            if planned != latest || (latest != 0 && start <= info.row_format_epoch) {
                 return Err(HummockError::row_format_mismatch(
                     options.table_id,
                     start,
                     planned,
-                    stored,
+                    latest,
                 )
                 .into());
             }
