@@ -1,0 +1,64 @@
+# Temporary: unit tests of the CDC backfill, for this branch only. Not meant to be merged.
+name: CDC backfill unit tests
+permissions:
+  contents: read
+  actions: read
+on:
+  push:
+    branches: ['validate/cdc-backfill-stop-before-first-row']
+concurrency:
+  group: cdc-backfill-unit-tests-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '3'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  SCCACHE_CACHE_SIZE: 6G
+  SCCACHE_IDLE_TIMEOUT: '0'
+jobs:
+  unit:
+    name: CDC backfill unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/fork-validation-setup
+        with:
+          compile: 'true'
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.19.0
+          disable_annotations: 'true'
+      - name: Restore the compiler cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/fork/sccache-artifact.sh setup
+          SCCACHE_DIR="$RUNNER_TEMP/sccache" \
+            scripts/fork/sccache-artifact.sh restore sccache-validation-dev-amd64
+      - name: Unit tests of the CDC backfill
+        id: tests
+        run: |
+          set -o pipefail
+          cargo test -p risingwave_stream --lib -- backfill::cdc 2>&1 | tee "$RUNNER_TEMP/new.log"
+          grep "test_stop_barrier_before_first_snapshot_row ... ok" "$RUNNER_TEMP/new.log"
+      # The new test must detect the empty table: without the two guards of state.rs it fails.
+      - name: The new test fails without the guards
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          p = "src/stream/src/executor/backfill/cdc/state.rs"
+          s = open(p).read()
+          for a, b in [
+              ("if !is_finished && current_pk_pos.is_none() {", "if false {"),
+              ("if current_pk_pos.iter().all(Option::is_none) {", "if false {"),
+          ]:
+              assert s.count(a) == 1, a
+              s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          git diff
+          cargo test -p risingwave_stream --lib -- backfill::cdc > "$RUNNER_TEMP/old.log" 2>&1 || true
+          grep -E "^test .*FAILED|test result|panicked at|^error|expected the rows" "$RUNNER_TEMP/old.log"
+          grep "test_stop_barrier_before_first_snapshot_row ... FAILED" "$RUNNER_TEMP/old.log"
