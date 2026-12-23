@@ -52,7 +52,7 @@ Décisions prises le 2026-12-09 :
 | Publication | **Atomique** : le différentiel et tout le travail qu'il déclenche en aval tiennent dans une seule époque. Aucun lecteur, sink transactionnel ni souscription ne voit d'état intermédiaire. **Pas de limite de taille** : l'époque déborde sur le stockage objet au lieu de s'accumuler en mémoire (section 7.3). | Atomique : fait, y compris après une panne (section 6.5). Sans limite de taille : partiel. Les opérateurs en aval qui gardent l'époque en mémoire sont refusés. Le test d'époque géante passe : un différentiel d'environ 3 Gio absorbé par un nœud de calcul de 1 Gio, mémoire stable, après correction d'un interblocage du shared buffer de Hummock trouvé par ce test (14.3.3, 2026-12-18). |
 | Nom et identifiant | Le nom d'une MV est toujours conservé. Son identifiant est conservé quand la signature de sa sortie ne change pas, et change sinon (section 8). | Fait pour l'identifiant conservé. Pour l'identifiant changé (lot 6) : la MV et toute sa descendance de MV sont reconstruites et remplacées ensemble, vues simples reliées, index reconstruits (2026-12-17) ; sinks, souscriptions et lecteurs d'une autre base refusés ; pas encore de rebranchement avec différentiel projeté. |
 | Ordre de réalisation | Recalcul partiel dans un seul job d'abord, puis propagation entre jobs (section 12). | Suivi : jalon 1, puis lot 5. |
-| V2 | Plusieurs modifications dans une **transaction DDL** (`BEGIN` / `COMMIT` / `ROLLBACK`), pour mettre en commun ombres, différentiels et bascule (section 11). | À faire (lot 7). |
+| V2 | Plusieurs modifications dans une **transaction DDL** (`BEGIN` / `COMMIT` / `ROLLBACK`), pour mettre en commun ombres, différentiels et bascule (section 11). | Fait le 2026-12-22 pour `ALTER VIEW`, `CREATE OR REPLACE VIEW` et `ALTER MATERIALIZED VIEW` (lot 7, section 11). La transaction en deux phases (11.6) est reportée. |
 | Upstream | Conception proposable upstream, même si on ne la propose probablement pas : pas de dépendance au code propre au fork, briques upstream réutilisées, point d'entrée `ALTER MATERIALIZED VIEW AS` d'upstream. | Tenu pour la conception. La branche, elle, est posée sur OwlyWave 1.0.1 depuis le 2026-12-15, avec quatre points de contact avec le code du fork (14.1). |
 
 Décisions prises le 2026-12-15 (questions ouvertes de la section 13) :
@@ -77,9 +77,9 @@ Décisions prises le 2026-12-22 :
 | Sinks qui lisent directement une vue simple modifiée | **Pris en charge.** Opérateur à état dans le job du sink : il absorbe le différentiel. Plan sans état : relecture de la table amont pendant l'époque de bascule, seuls les écarts sont émis (section 6.4). | À faire. |
 | Droits sur les MV reconstruites | La session doit être **propriétaire** de chaque MV reconstruite avec la MV remplacée. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »). Même contrôle que pour un `ALTER` de cette MV : le propriétaire de son schéma et un superutilisateur passent aussi. |
 | `SELECT *` dans une vue simple | **Accepté.** La liste des colonnes est fixée à la création de la vue, puis mise à jour quand un `ALTER` change les colonnes de la relation qu'elle lit. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »), pour `ALTER MATERIALIZED VIEW` et `ALTER VIEW`, à travers les vues simples imbriquées. Refusé : vue créée avec une liste de noms de colonnes. |
-| Identifiant d'une MV qui change (question 9) | **Accepté seulement si tous les consommateurs** de l'ancien identifiant passent au nouveau dans la même opération ou transaction. Refusé sinon. | À vérifier cas par cas. |
+| Identifiant d'une MV qui change (question 9) | **Accepté seulement si tous les consommateurs** de l'ancien identifiant passent au nouveau dans la même opération ou transaction. Refusé sinon. | Fait dans les transactions DDL (section 11) : si une sortie change, toute la descendance de MV est reconstruite avec de nouveaux identifiants ; un lecteur qui ne peut pas suivre fait refuser le `COMMIT`. |
 | Ombre après une reprise sans rapport (question 10) | **Supprimée** dans la 1.1.0. À revoir ensuite. | Comportement actuel. |
-| Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | Fait dans le moteur le 2026-12-22, et accessible par `ALTER VIEW` (11.3 et 14.3.3, « Chaînes de MV à basculer »). Reste une MV remplacée dans une chaîne : refusée. La syntaxe `BEGIN` / `COMMIT` est à faire (lot 7). |
+| Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | Fait dans le moteur le 2026-12-22, et accessible par `ALTER VIEW` (11.3 et 14.3.3, « Chaînes de MV à basculer »). Par `BEGIN` / `COMMIT` aussi (section 11), où une MV remplacée dans une chaîne est acceptée ; hors transaction, elle reste refusée. |
 | Verrou des DDL pendant la bascule (question 12) | **Global** dans la 1.1.0. | Comportement actuel. |
 | `search_path` | Celui de la **session** qui lance l'`ALTER`. **Refus** si une MV que l'instruction ne redéfinit pas désignerait alors d'autres relations que dans le catalogue. | Fait pour les MV en aval d'un remplacement et, depuis le 2026-12-22, pour `ALTER VIEW` (14.3.3, « Droits et `SELECT *` des lecteurs »). |
 | Plan qui s'écarte à chaque bascule (question 13) | **Nettoyage automatique après chaque bascule**, dans la 1.1.0 : les fragments reliés par un échange marqué sont fusionnés en un seul, avec les mêmes tables d'état, sans recalcul ni copie. Un échec du nettoyage laisse la MV juste, avec son échange en trop. Les fragments gardés en double ne sont pas concernés. | À faire, après les transactions et les sinks. Faisabilité établie par lecture du code seulement. |
@@ -1366,16 +1366,39 @@ l'instruction est refusée avant toute construction. Ce que lit `v` elle-même p
 
 ## 11. V2 : plusieurs modifications dans une transaction DDL
 
-Réalisation : la couche SQL (lots 7 et 8) n'est pas commencée. Le moteur qu'elle appellera
-existe depuis le 2026-12-22 : il prend un ensemble de vues simples et de MV avec leurs nouvelles
-définitions, et les bascule par une seule paire de barrières et une seule transaction de
-catalogue, chaînes comprises (14.3.3, « Chaînes de MV à basculer »). À connaître avant de s'y
-mettre :
+Réalisation : la couche SQL (`src/frontend/src/handler/ddl_transaction.rs`) suit les sections 11.1
+à 11.5. La section 11.6 (deux phases) est reportée. Ce que fait la version 1.1.0, là où le tableau
+de 11.4 laissait un choix ou n'est pas suivi :
 
-- La vue `rw_alter_progress` citée en 11.4 n'existe pas. La progression d'une ombre se lit
-  dans `rw_ddl_progress`.
-- Une MV de l'ensemble dont la **sortie** change (section 8) est refusée : une transaction ne peut
-  pas encore remplacer une MV.
+- **Prérequis.** Le `COMMIT` passe par le moteur en place : `alter_in_place = true` est exigé dès la
+  première modification, et vérifié à nouveau au `COMMIT`. `alter_in_place_keep_shadow` est refusé.
+- **`background_ddl` est refusé** : la vue `rw_alter_progress` citée en 11.4 n'existe pas, et rien ne
+  suivrait la bascule. La progression d'une ombre se lit dans `rw_ddl_progress`.
+- **`CREATE OR REPLACE VIEW`** ne remplace qu'une vue qui existe. Créer une vue dans la transaction
+  est refusé.
+- **Sortie d'une MV modifiée** (colonnes, types, clé). Dès que la signature d'une MV change, toute
+  l'opération passe par un remplacement : les MV modifiées et toutes les MV en aval sont
+  reconstruites et prennent de nouveaux identifiants, avec leurs index, dans une seule transaction de
+  catalogue. Les vues simples prennent leur nouvelle définition dans la même transaction. Aucun
+  lecteur n'est seulement rebranché, même s'il ne lit que des colonnes inchangées : le coût est celui
+  d'une reconstruction de tout l'aval. Un sink, une souscription ou un lecteur d'une autre base en
+  aval fait refuser le `COMMIT`, qui les liste tous.
+- **Même définition.** Un objet dont la dernière définition est celle en place est retiré de
+  l'ensemble. S'il ne reste rien, le `COMMIT` ne fait rien.
+- **`search_path`** ne peut plus changer après la première modification : le `COMMIT` planifie tout
+  à nouveau, avec un seul chemin. `SET database` est refusé.
+- **Variables de session.** Celles qui changent dans une transaction annulée ou dont le `COMMIT`
+  échoue reprennent leur valeur du `BEGIN`.
+- **Concurrence.** La transaction retient le nom, le propriétaire, la définition et les colonnes de
+  chaque objet modifié ou lu. L'erreur `40001` vient de cette comparaison, ou du meta s'il voit le
+  changement plus tard. Un `COMMIT` en échec termine la transaction.
+- **Transaction implicite.** Plusieurs modifications envoyées dans une seule requête simple, sans
+  `BEGIN`, forment une transaction. Si la requête contient aussi une instruction refusée, chacune
+  s'exécute seule, comme sans la variable, et une notice le dit.
+- **Protocole étendu.** Une instruction refusée met la transaction en échec dès son analyse. Sans
+  `BEGIN`, chaque `Execute` est validé seul.
+- **Cycle.** Une définition ne peut pas lire un objet qui la lit avec sa définition en place, même si
+  la transaction a déjà retiré cette lecture.
 
 ### 11.1 Idée
 
@@ -1779,7 +1802,8 @@ Dernière pointe validée : `46fbe7bfd7` (« Fork Validation » 51289594867, sec
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
 | Plusieurs coupes hautes | `work/alter-view-in-place-multi-cut`, puis `work/alter-view-in-place-cuts-singleton` | fait le 2026-12-17 ; plusieurs coupes dans un même fragment reconstruit le 2026-12-22 (14.3.3) | Deux coupes sur la même paire de fragments, deux coupes l'une sous l'autre dans un fragment reconstruit : refusées. |
-| 7 et 8 (V2), 9 | | à faire | |
+| 7. Transactions DDL (V2) | `work/alter-view-in-place-ddl-transactions` | fait le 2026-12-22 (section 11 ; 14.3.3, « Transactions DDL ») | `background_ddl` refusé. Un remplacement reconstruit tout l'aval, sans rebranchement. |
+| 8 (V2), 9 | | à faire | |
 
 **Ce qui marche**, avec `SET alter_in_place = true` :
 
@@ -1934,6 +1958,7 @@ est poussée telle quelle.
 | 2026-12-22 | lecteurs d'une colonne élargie convertis en place | `e8d840f0bc` (fusionné dans la branche sans autre changement que la doc) | 51079206986, vert ; premier essai 51042084193 rouge sur `settings.slt`, corrigé | sans objet |
 | 2026-12-22 | propriété des MV reconstruites, vues `SELECT *`, contrôle du `search_path` | `0df3eb994c` (fusionné dans la branche sans autre changement que la doc) | 51148779422, vert ; premier essai 51118655748 rouge sur « Upgrade in place » (fichiers de données locales ajoutés par erreur à un commit, retirés) | sans objet |
 | 2026-12-23 | chaînes de MV modifiées en une bascule, fragment dont la partie basse est reconstruite | `46fbe7bfd7` (fusionné dans la branche sans autre changement que la doc) | 51289594867, vert ; essais précédents 51135857992 et 51140529712 rouges sur les dix tests de crash des chaînes (seconde modification refusée, corrigé) | trois graines vertes |
+| 2026-12-23 | transactions DDL | `4d6a77d6a7` | 51295574460, vert ; essai précédent 51163459651 rouge sur les dix tests de panne des chaînes, corrigés dans le moteur | 88 tests de panne sur 88 avec chacune des graines 1, 2 et 3, dans le même run |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
@@ -4073,6 +4098,37 @@ commit du catalogue et entre les barrières) ; leur test permanent vient avec la
 compatibilité des bascules), 11 tests du frontend (dont le refus de deux vues qui se lisent l'une
 l'autre, qui faisait déborder la pile du frontend avant correction) ; `chains.slt` 437 s, `views.slt`
 113 s, `views_more.slt` 138 s, verts.
+
+##### Transactions DDL (2026-12-22)
+
+Branche `work/alter-view-in-place-ddl-transactions`. Le comportement est décrit en tête de la section
+11 ; ici, la réalisation.
+
+- **Session.** `BEGIN` crée un `DdlTransaction` (`src/frontend/src/handler/ddl_transaction.rs`) :
+  modifications en attente, catalogue en attente, empreinte de chaque objet lu, variables de session
+  au `BEGIN`. Le catalogue en attente est celui que le binder consulte déjà pour les colonnes des
+  vues `SELECT *` (`CatalogOverrides`).
+- **`COMMIT`.** L'ensemble passe par `alter_set_in_place`, le moteur des chaînes. Si la sortie d'une
+  MV change, `plan_set_replacement` (`alter_mv_output_signature/set.rs`) prépare le remplacement de
+  toute la descendance. Le changement de requête des vues simples voyage dans l'intention persistée
+  (`AlterInPlaceViewColumns.new_query` et `new_dependencies`).
+- **Erreurs.** `40001`, `25P02` et `25001` arrivent au client avec leur code SQLSTATE. `40001` traverse
+  aussi l'appel au meta.
+- **Protocole simple.** `pgwire` ouvre un bloc implicite pour une requête à plusieurs instructions.
+  L'état envoyé au client est `T`, `E` ou `I`.
+- **Annulation.** Un `CANCEL` pendant la construction d'une ombre annule tout le `COMMIT` et supprime
+  les ombres déjà construites.
+- **Connexion perdue.** Avant le `COMMIT`, rien n'a été exécuté : la transaction disparaît. Pendant le
+  `COMMIT`, l'opération va jusqu'au bout sur le serveur, en entier ou pas du tout, comme dans
+  PostgreSQL. Le client doit relire les définitions pour connaître l'issue.
+
+**Tests.** `e2e_test/streaming/alter_in_place/ddl_transaction.slt` (résultats comparés à des objets
+recréés, multiplicités comprises, avant et après de nouvelles écritures), `TestDdlTransaction` dans
+`e2e_test/python_client/main.py` (psycopg, protocole étendu), `ddl_transaction.yaml` (planner), huit
+tests de simulation des pannes pendant le `COMMIT` (`alter_in_place_transaction.rs`). « Fork
+Validation » 51163459651 : tout passe, dont ces huit tests avec trois graines, sauf les dix tests de
+panne des chaînes, refusés à tort avant la correction de la section suivante. À la main : invite de
+`psql`, annulation, et connexion coupée pendant un `COMMIT` en place ou par remplacement.
 
 ##### Plusieurs jointures dans un même fragment (2026-12-22)
 

@@ -1739,6 +1739,15 @@ pub struct SessionConfig {
     /// call when it builds no shadow. Defaults to empty: no failure.
     #[parameter(default = "", check_hook = check_alter_in_place_test_failure)]
     alter_in_place_test_failure: String,
+
+    /// DDL transactions: `BEGIN` opens a transaction that gathers `ALTER VIEW ... AS`, `CREATE OR
+    /// REPLACE VIEW` of an existing view and `ALTER MATERIALIZED VIEW ... AS`, and `COMMIT`
+    /// applies all of them in one in-place alteration, or none. Several of these statements sent
+    /// in one simple query, without `BEGIN`, are one transaction too. Requires `alter_in_place`.
+    /// Read when the transaction begins. Defaults to false, which keeps the upstream behavior:
+    /// `BEGIN` without `READ ONLY` has no effect.
+    #[parameter(default = false)]
+    ddl_transaction: bool,
 }
 
 /// Values of the session variable `alter_in_place_test_failure`, the empty string included.

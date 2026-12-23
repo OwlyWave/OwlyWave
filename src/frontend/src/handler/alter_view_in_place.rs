@@ -39,8 +39,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use itertools::Itertools;
 use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::TableId;
+use risingwave_common::error::code::PostgresErrorCode;
 use risingwave_common::id::ObjectId;
 use risingwave_common::util::alter_plan_diff::{ShadowOptions, ShadowPlan};
 use risingwave_common::util::iter_util::ZipEqFast;
@@ -51,11 +53,13 @@ use risingwave_pb::ddl_service::{
 };
 use risingwave_pb::stream_plan::PbAlterInPlaceViewColumns;
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
+use thiserror_ext::AsReport;
 
 use super::alter_mv_in_place::{
     AlterInPlacePlan, SHADOW_NAME_SUFFIX, check_no_alter_in_place_in_progress, find_shadow,
     gen_alter_in_place_plan, not_supported, shadow_name,
 };
+use super::alter_mv_output_signature::plan_set_replacement;
 use super::alter_view_columns::{
     CatalogOverrideGuard, CatalogOverrides, check_same_relations, describe_columns, refreshed_view,
     same_columns, view_columns_change,
@@ -71,12 +75,15 @@ use crate::binder::Binder;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::table_catalog::TableType;
 use crate::catalog::view_catalog::ViewCatalog;
-use crate::error::{ErrorCode, Result};
+use crate::error::{ErrorCode, Result, RwError};
 use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
 
 /// The simple view `name`, checked for alteration by the current user.
-fn fetch_view_for_alter(session: &SessionImpl, name: &ObjectName) -> Result<Arc<ViewCatalog>> {
+pub(super) fn fetch_view_for_alter(
+    session: &SessionImpl,
+    name: &ObjectName,
+) -> Result<Arc<ViewCatalog>> {
     let db_name = session.database();
     let (schema_name, view_name) = Binder::resolve_schema_qualified_name(&db_name, name)?;
     let search_path = session.config().search_path();
@@ -159,9 +166,18 @@ pub struct MaterializedViewAlteration {
 pub struct AlterationSet {
     pub views: Vec<ViewAlteration>,
     pub materialized_views: Vec<MaterializedViewAlteration>,
+    /// Whether the materialized views may be replaced, with new identifiers, when the output
+    /// signature of one of them changes (DDL transactions). Refused otherwise.
+    pub allow_replacement: bool,
+    /// What the new definition of each altered object reads. Only read with `allow_replacement`.
+    pub new_reads: HashMap<ObjectId, HashSet<ObjectId>>,
 }
 
 impl AlterationSet {
+    pub fn is_empty(&self) -> bool {
+        self.views.is_empty() && self.materialized_views.is_empty()
+    }
+
     /// The altered objects, for the messages: `the view "v"`.
     fn describe(&self) -> String {
         let names = |one: &str, many: &str, names: Vec<&str>| match names.as_slice() {
@@ -217,7 +233,7 @@ pub async fn handle_alter_view_in_place(
             columns,
             query,
         }],
-        materialized_views: vec![],
+        ..Default::default()
     };
     alter_set_in_place(handler_args, set, statement_type).await
 }
@@ -244,7 +260,7 @@ impl SetNames {
         }
     }
 
-    fn refuse(&self, detail: impl std::fmt::Display) -> crate::error::RwError {
+    fn refuse(&self, detail: impl std::fmt::Display) -> RwError {
         not_supported(
             if self.several {
                 "altering these views in place"
@@ -638,6 +654,88 @@ async fn plan_set(
     })
 }
 
+/// `error` with the message `detail`: [`not_supported`], but for a conflict with a concurrent DDL,
+/// which keeps its SQLSTATE (`40001`).
+pub(super) fn refused_by_meta(error: &RwError, what: &str, detail: String) -> RwError {
+    if error.is_serialization_failure() {
+        ErrorCode::Transaction(
+            PostgresErrorCode::SerializationFailure,
+            format!("Not supported: {what}\nHINT: {detail}"),
+        )
+        .into()
+    } else {
+        not_supported(what, detail)
+    }
+}
+
+/// What the alteration of `set` ([`alter_set_in_place`]) would do, or why it would be refused, as
+/// lines of `EXPLAIN`. Nothing is built nor changed.
+pub(super) async fn explain_set(
+    handler_args: HandlerArgs,
+    set: AlterationSet,
+) -> Result<Vec<String>> {
+    let session = handler_args.session.clone();
+    let names = SetNames::new(&set);
+    let refused = |reason: &str| {
+        std::iter::once("COMMIT would be refused:".to_owned())
+            .chain(reason.lines().map(|line| format!("  {line}")))
+            .collect_vec()
+    };
+    if set.allow_replacement {
+        match plan_set_replacement(&handler_args, &set).await? {
+            None => {}
+            Some(Ok(replacement)) => return Ok(replacement.explain_lines()),
+            Some(Err(problems)) => return Ok(refused(&problems.join("\n"))),
+        }
+    }
+    let planned = match plan_set(&handler_args, &set, &names).await {
+        Ok(planned) => planned,
+        Err(e) if e.is_serialization_failure() => return Err(e),
+        Err(e) => return Ok(refused(&e.to_report_string())),
+    };
+    let mut lines = vec![format!("In-place alteration of {}", names.subject)];
+    for DependentPlan { plan, .. } in &planned.dependents {
+        lines.push(format!("Materialized view \"{}\":", plan.original.name));
+        lines.extend(
+            plan.diff
+                .explain_lines()
+                .into_iter()
+                .map(|line| format!("  {line}")),
+        );
+    }
+    let refusals = planned.refusals();
+    if !refusals.is_empty() {
+        lines.extend(refused(&refusals.join("\n")));
+        return Ok(lines);
+    }
+    let shadows = match planned.shadows(&names.subject) {
+        Ok(shadows) => shadows,
+        Err(refusals) => {
+            lines.extend(refused(&refusals.join("\n")));
+            return Ok(lines);
+        }
+    };
+    for (plan, shadow) in &shadows {
+        lines.push(format!("Shadow of \"{}\":", plan.original.name));
+        lines.extend(
+            shadow
+                .explain_lines()
+                .into_iter()
+                .map(|line| format!("  {line}")),
+        );
+    }
+    let dry_run = session
+        .catalog_writer_for_dry_run()
+        .alter_view_in_place(planned.dry_run_request(String::new()))
+        .await;
+    match dry_run {
+        Ok(()) => {}
+        Err(e) if e.is_serialization_failure() => return Err(e),
+        Err(e) => lines.extend(refused(&e.to_report_string())),
+    }
+    Ok(lines)
+}
+
 /// Alters every object of `set` in place, and every materialized view that reads one of its
 /// simple views, in one atomic switch-over. Refused as a whole, with nothing changed, when one of
 /// them cannot be altered in place. The caller has checked that the current user may alter the
@@ -650,6 +748,14 @@ pub async fn alter_set_in_place(
     let session = handler_args.session.clone();
     let keep_shadow = session.config().alter_in_place_keep_shadow();
     let names = SetNames::new(&set);
+    if set.allow_replacement
+        && let Some(replacement) = plan_set_replacement(&handler_args, &set).await?
+    {
+        return replacement
+            .map_err(|problems| names.refuse(problems.join("\n")))?
+            .run(&session, &names.subject, statement_type)
+            .await;
+    }
     let planned = plan_set(&handler_args, &set, &names).await?;
     let refusals = planned.refusals();
     if !refusals.is_empty() {
@@ -674,7 +780,8 @@ pub async fn alter_set_in_place(
         && !shadows.is_empty()
         && let Err(e) = catalog_writer.alter_view_in_place(request.clone()).await
     {
-        return Err(not_supported(
+        return Err(refused_by_meta(
+            &e,
             "switching to the new definition of the view in place",
             format!(
                 "{e}\nNothing was built; {subject} and {readers} are unchanged.\n{}",
@@ -748,7 +855,8 @@ pub async fn alter_set_in_place(
             // A failure or a cancel (Ctrl-C cancels the creating shadow job) of this build.
             Err(e) => {
                 let dropped = drop_shadows(session.as_ref(), &built).await;
-                return Err(not_supported(
+                return Err(refused_by_meta(
+                    &e,
                     "building the shadows of the in-place alteration of the view",
                     format!(
                         "shadow \"{shadow_name}\": {e}\n{}",
@@ -802,7 +910,8 @@ pub async fn alter_set_in_place(
     .await;
     if let Err(e) = switched {
         let dropped = drop_shadows(session.as_ref(), &built).await;
-        return Err(not_supported(
+        return Err(refused_by_meta(
+            &e,
             "switching to the new definition of the view in place",
             format!(
                 "{e}\n{}",
@@ -985,7 +1094,7 @@ mod tests {
                 alteration("v", "SELECT k, a FROM w"),
                 alteration("w", "SELECT k, a + 1 AS a FROM v"),
             ],
-            materialized_views: vec![],
+            ..Default::default()
         };
         let error = alter_set_in_place(handler_args, set, StatementType::ALTER_VIEW)
             .await

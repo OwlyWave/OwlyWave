@@ -66,6 +66,11 @@ pub enum MetaErrorInner {
     #[error("{0}")]
     PermissionDenied(String),
 
+    // Fork: an in-place alteration planned against a catalog that changed since. The client may
+    // retry it as is (SQLSTATE 40001).
+    #[error("{0}")]
+    ConcurrentDdl(String),
+
     #[error("Invalid worker: {0}, {1}")]
     InvalidWorker(WorkerId, String),
 
@@ -159,6 +164,9 @@ impl MetaError {
             MetaErrorInner::Duplicated { .. } => {
                 request.provide_value(PostgresErrorCode::DuplicateObject);
             }
+            MetaErrorInner::ConcurrentDdl(_) => {
+                request.provide_value(PostgresErrorCode::SerializationFailure);
+            }
             _ => {}
         };
     }
@@ -203,7 +211,9 @@ impl From<MetaError> for tonic::Status {
         use tonic::Code;
 
         let code = match err.inner() {
-            MetaErrorInner::PermissionDenied(_) => Code::PermissionDenied,
+            MetaErrorInner::PermissionDenied(_) | MetaErrorInner::ConcurrentDdl(_) => {
+                Code::PermissionDenied
+            }
             MetaErrorInner::CatalogIdNotFound(_, _) => Code::NotFound,
             MetaErrorInner::Duplicated(_, _, _) => Code::AlreadyExists,
             MetaErrorInner::Unavailable(_) => Code::Unavailable,

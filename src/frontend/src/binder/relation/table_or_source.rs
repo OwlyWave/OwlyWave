@@ -552,7 +552,7 @@ impl Binder {
         )?;
         self.included_relations.insert(table_id.as_object_id());
 
-        let table_indexes = self.resolve_table_indexes(db_name, schema_name, table_id)?;
+        let table_indexes = self.resolve_table_indexes(db_name, schema_name, &table_catalog)?;
 
         let table = BoundBaseTable {
             table_id,
@@ -704,13 +704,24 @@ impl Binder {
         &self,
         db_name: &str,
         schema_name: &str,
-        table_id: TableId,
+        table: &TableCatalog,
     ) -> Result<Vec<Arc<IndexCatalog>>> {
+        let table_id = table.id();
         let schema = self.catalog.get_schema_by_name(db_name, schema_name)?;
         assert!(
             schema.get_table_by_id(table_id).is_some() || table_id.is_placeholder(),
             "table {table_id} not found in {db_name}.{schema_name}"
         );
+
+        // Fork: the indexes refer to the columns in place, which the new catalog of an altered
+        // view may not have.
+        if self.table_overrides.contains_key(&table_id)
+            && schema
+                .get_table_by_id(table_id)
+                .is_some_and(|in_place| in_place.columns != table.columns)
+        {
+            return Ok(vec![]);
+        }
 
         Ok(schema.get_created_indexes_by_table_id(table_id))
     }
@@ -733,7 +744,7 @@ impl Binder {
             .unwrap_or_else(|| table_catalog.clone());
 
         let table_id = table_catalog.id();
-        let table_indexes = self.resolve_table_indexes(db_name, schema_name, table_id)?;
+        let table_indexes = self.resolve_table_indexes(db_name, schema_name, &table_catalog)?;
 
         let columns = table_catalog.columns.clone();
 

@@ -528,9 +528,11 @@ impl CatalogWriter for MockCatalogWriter {
 
     async fn alter_view_in_place(
         &self,
-        _request: risingwave_pb::ddl_service::AlterViewInPlaceRequest,
+        request: risingwave_pb::ddl_service::AlterViewInPlaceRequest,
     ) -> Result<()> {
-        unreachable!()
+        // `EXPLAIN` in a DDL transaction asks the meta service to check the switch-over.
+        assert!(request.dry_run);
+        Ok(())
     }
 
     async fn replace_materialized_view(
