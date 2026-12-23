@@ -31,7 +31,14 @@ The secrets stay references there: only the running actors receive their values.
 ## Limits
 
 The actors of a job created with a snapshot backfill do not receive the change before the end of
-its backfill (upstream behaviour, unchanged).
+its backfill (upstream behaviour, unchanged): until then, its sink keeps writing to the previous
+target. The new actors, at the end of the backfill, use the new properties.
+
+## Workaround
+
+`RECOVER` after the `ALTER` rebuilds every actor from the catalog, with the new properties. It
+applies during a snapshot backfill, and, on the versions without this fix, after an `ALTER` or after
+the rescheduling that follows it. Rows already written to the previous target stay there.
 
 ## Tests
 
