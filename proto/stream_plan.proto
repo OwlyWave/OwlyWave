@@ -432,7 +432,7 @@ message SinkNode {
   // Set by `ALTER SINK ... SET SINK_RATE_LIMIT = n UNTIL '<timestamptz>'`, cleared by any
   // other change of the rate limit. Only read by the meta node, which restores the rate limit
   // of before at the deadline.
-  optional SinkRateLimitDeadline rate_limit_deadline = 5;
+  optional SinkRateLimitDeadline rate_limit_deadline = 1001;
 }
 
 // A temporary rate limit of a sink, e.g. the pause of a sink during the cut of an environment
