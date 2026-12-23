@@ -74,7 +74,7 @@ Décisions prises le 2026-12-22 :
 
 | Sujet | Décision | Réalisation au 2026-12-22 |
 |---|---|---|
-| Sinks qui lisent directement une vue simple modifiée | **Pris en charge.** Opérateur à état dans le job du sink : il absorbe le différentiel. Plan sans état : relecture de la table amont pendant l'époque de bascule, seuls les écarts sont émis (section 6.4). | À faire. |
+| Sinks qui lisent directement une vue simple modifiée | **Pris en charge.** Opérateur à état dans le job du sink : il absorbe le différentiel. Plan sans état : relecture de la table amont pendant l'époque de bascule, seuls les écarts sont émis (section 6.4). | Fait le 2026-12-22 (`work/alter-view-in-place-direct-sinks`, 14.3.3, « Sinks qui lisent une vue simple : réalisation »). Une petite ombre technique, dont la table reste vide, porte l'intention et la reprise du cas sans état. |
 | Droits sur les MV reconstruites | La session doit être **propriétaire** de chaque MV reconstruite avec la MV remplacée. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »). Même contrôle que pour un `ALTER` de cette MV : le propriétaire de son schéma et un superutilisateur passent aussi. |
 | `SELECT *` dans une vue simple | **Accepté.** La liste des colonnes est fixée à la création de la vue, puis mise à jour quand un `ALTER` change les colonnes de la relation qu'elle lit. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »), pour `ALTER MATERIALIZED VIEW` et `ALTER VIEW`, à travers les vues simples imbriquées. Refusé : vue créée avec une liste de noms de colonnes. |
 | Identifiant d'une MV qui change (question 9) | **Accepté seulement si tous les consommateurs** de l'ancien identifiant passent au nouveau dans la même opération ou transaction. Refusé sinon. | À vérifier cas par cas. |
@@ -350,7 +350,7 @@ Réalisation :
 - **`SELECT *`** : le `*` reste dans la définition, mais la liste des colonnes d'une vue simple
   est fixée à sa création. Depuis le 2026-12-22, une modification qui change les colonnes de ce
   que la vue lit la met à jour, dans la même transaction de catalogue (sections 8 et 10).
-- **`EXPLAIN ALTER`** : existe pour `ALTER MATERIALIZED VIEW` seulement, sans estimation de
+- **`EXPLAIN ALTER`** : existe pour `ALTER MATERIALIZED VIEW` et `ALTER VIEW`, sans estimation de
   volume (section 9.5).
 
 ### 5.3 Exemple entre deux MV
@@ -632,7 +632,12 @@ l'époque de bascule, et donc le gel de la base (section 7.3), dure aussi le tem
 recalcul. Cette variante ne vaut que pour un recalcul de quelques secondes. Le choix peut
 être automatique, selon le volume estimé de la zone recalculée.
 
-Réalisation : variante non réalisée. Toute modification qui recalcule passe par une ombre.
+Réalisation : faite pour un seul cas, le sink sans état qui lit directement une vue simple
+(14.3.3, « Sinks qui lisent une vue simple : réalisation »). Pendant l'époque
+de bascule, la table amont est relue au snapshot committé, et seuls les écarts entre les deux
+définitions sont émis. Une ombre existe quand même, réduite au scan des nouveaux fragments et à
+une table de staging **vide** : elle porte l'intention et la preuve de la reprise (section 6.5).
+Toute autre modification qui recalcule passe par une ombre ordinaire.
 
 ### 6.5 Reprise après une panne pendant la bascule
 
@@ -1187,7 +1192,7 @@ d'après la bascule.
 | Fragment recalculé qui nettoie son état par watermark, TTL ou filtre temporel | Le recalcul ne retrouve pas le même historique que l'ancien fragment. Le différentiel émettrait des corrections sur des clés que l'aval a déjà oubliées. | Refusé au plan d'impact : filtre de watermark, EOWC, `Sort`, état nettoyé par watermark ou TTL, `Now` en `generate_series`. **Accepté depuis le 2026-12-17** : filtre temporel (`ts > now() - X`, `ts + X < now()`) et le `Now` de l'heure de barrière qui le pilote, recalculés ensemble (décision du 2026-12-16, 14.3.3). |
 | Coupe haute append-only dont le différentiel contient des suppressions ou des mises à jour | Le consommateur utilise des opérateurs append-only. Il faut remonter la coupe, ou refuser. | La zone remonte. Si elle atteint la table de la MV, c'est un remplacement (section 8). Un opérateur qui absorberait un différentiel et produit un flux append-only est refusé. |
 | Consommateur qui nettoie son état par watermark sur une colonne touchée par le différentiel | Les corrections sous son watermark seraient ignorées : résultat faux. Il faut détecter ce cas et étendre la zone recalculée. | Refusé, dans le job comme en aval, que la colonne soit touchée ou non. La zone n'est pas étendue. |
-| Sink, index ou souscription dont le **plan** doit changer | Pas d'état à comparer pour un sink. Une version ultérieure pourra traiter une simple projection ou un filtre. | Refusé : une vue simple lue directement par un sink ne peut pas être modifiée (options en 14.3.3, « Sinks qui lisent une vue simple »). Un index ne lit jamais une vue simple : `CREATE INDEX` n'accepte qu'une table ou une MV. |
+| Sink, index ou souscription dont le **plan** doit changer | Pas d'état à comparer pour un sink. Une version ultérieure pourra traiter une simple projection ou un filtre. | Un sink qui lit directement la vue modifiée est basculé avec elle, sauf les refus listés en 14.3.3, « Sinks qui lisent une vue simple : réalisation ». Un index ne lit jamais une vue simple : `CREATE INDEX` n'accepte qu'une table ou une MV. |
 | Fonctions non déterministes (`now()`, `proctime()`, `random()`) dans la zone recalculée | Le différentiel contiendra des écarts dus au seul recalcul. On les accepte avec un avertissement. | `proctime()`, `random()`, `gen_random_uuid()` et `pg_sleep()` : acceptées, avec un avertissement visible dans `EXPLAIN ALTER` seulement. `now()` donne un opérateur `Now` : accepté quand il ne sert que de borne à des filtres temporels, sans avertissement (même heure de barrière dans l'ombre et en place), avec une ligne « Temporal filters recomputed with the barrier time » dans `EXPLAIN ALTER` ; refusé sinon (`generate_series(…, now(), …)`, `now()` comparé par égalité). Les UDF ne sont pas détectées. |
 | MV en rafraîchissement batch (`refresh_interval_sec`) | Déjà refusé par `ALTER MATERIALIZED VIEW`. | Refusé. |
 | Objet touché dans une autre base | Une bascule ne couvre qu'une base. | `ALTER VIEW` : une MV lectrice dans une autre base est refusée. Une MV d'une autre base qui lit la table de la MV modifiée, ou d'un job en aval, est trouvée par le parcours de l'aval (son scan de change log) : acceptée si ses opérateurs passent les contrôles de l'aval, refusée sinon ; un remplacement (section 8) la nomme dans son refus. |
@@ -1348,7 +1353,7 @@ Réalisation (14.3.3, lot 5) :
 
 | Étape | Ce qui est fait |
 |---|---|
-| 1. Lecteurs | Seuls les lecteurs qui sont des MV ou des vues simples sont pris en charge. Un sink qui lit la vue directement fait refuser l'instruction (14.3.3, « Sinks qui lisent une vue simple »). Aucun index ne lit une vue simple : `CREATE INDEX` n'accepte qu'une table ou une MV, et un index sur une MV lectrice suit sa MV. Les MV doivent être dans la base de la vue. |
+| 1. Lecteurs | Les lecteurs pris en charge sont les MV, les sinks (14.3.3, « Sinks qui lisent une vue simple : réalisation ») et les vues simples. Aucun index ne lit une vue simple : `CREATE INDEX` n'accepte qu'une table ou une MV, et un index sur une MV lectrice suit sa MV. Les MV et les sinks doivent être dans la base de la vue. |
 | 2. Replanification | Ordinaire, sans gabarit (section 5.1). La définition textuelle des MV ne change pas : elle nomme `v`. |
 | 3. Un seul `ALTER` | Une ombre par MV dont le plan change, construites l'une après l'autre, puis **une seule bascule** pour toutes, par la même paire de barrières. Une MV dont le plan ne change pas ne reçoit que ses nouvelles dépendances. Les MV à basculer peuvent se lire entre elles (**chaîne**, 11.3 ; depuis le 2026-12-22). Un essai à blanc de la bascule de l'ensemble précède la construction des ombres. |
 | 4. Définition de `v` | Committée dans la transaction de catalogue de la bascule. Sans lecteur à basculer, elle est committée seule, sans barrière. |
@@ -1773,7 +1778,7 @@ Dernière pointe validée : `0df3eb994c` (« Fork Validation » 51148779422, sec
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs`, puis `work/alter-view-in-place-giant-epoch` | partiel, fait le 2026-12-14 (14.5) ; test d'époque géante sous mémoire contrainte fait le 2026-12-18 | Débordement du sink non activé par la bascule : ces sinks sont refusés. Corrections de `TemporalJoin` et `Changelog` (refusés). Audit des connecteurs de sink. |
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery`, puis `work/alter-view-in-place-madsim` | fait le 2026-12-15 ; tests de simulation (madsim) qui tuent le meta ou un nœud de calcul faits le 2026-12-17 | Issue forcée sur un état inattendu : testée seulement par les tests unitaires. |
 | Jalon 1 | `work/alter-view-in-place-milestone-one` | atteint le 2026-12-15 : essai à blanc avant l'ombre, ombre supprimée par le meta après tout échec, fragments reconstruits sous une coupe basse adoptés | Les restes des lots 1 et 4 ci-dessus. |
-| 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes ; chaînes de MV et ensembles de modifications le 2026-12-22 (`work/alter-view-in-place-chains`) | Sinks qui lisent la vue directement : décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
+| 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes ; chaînes de MV et ensembles de modifications le 2026-12-22 (`work/alter-view-in-place-chains`) | Sinks qui lisent la vue directement : faits le 2026-12-22 (14.3.3, « Sinks qui lisent une vue simple : réalisation »). (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
 | 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) ; `EXPLAIN ALTER` dit qui est rebranché ou reconstruit le 2026-12-19 (`work/alter-view-in-place-rewire-more`) ; lecteurs d'une colonne élargie convertis en place le 2026-12-22 (`work/alter-view-in-place-widening`, section 8.1) | Scan `NoShuffle` ou sans backfill réparti (anciens jobs seulement) : reconstruit, décision à prendre ; type changé autrement qu'un élargissement sans perte converti en place : reconstruit (14.3.3, « Lot 6 : suites du rebranchement »). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
@@ -1832,7 +1837,7 @@ Voici ce qui en diffère aujourd'hui :
 | 5.1 | Replanification avec l'ancien plan comme gabarit. | Replanification ordinaire, avec les réglages de la session. Un plan réordonné donne un recalcul plus large. |
 | 5.2, 6.3 | Coupe basse lue dans un état interne (côté de jointure, résultat d'agrégat). | Le producteur inchangé est reconstruit dans l'ombre depuis ses scans, puis adopté. Plus de calcul, même résultat. |
 | 5.2, 10 | `SELECT *` figé à la création. | Le `*` reste dans le texte ; la liste des colonnes est fixée à la création et mise à jour par les modifications en place (2026-12-22). |
-| 5.2 | `EXPLAIN ALTER` donne une estimation du volume. | Pas d'estimation. Pas d'`EXPLAIN` pour `ALTER VIEW`. `EXPLAIN` ne fait pas l'essai à blanc. |
+| 5.2 | `EXPLAIN ALTER` donne une estimation du volume. | Pas d'estimation. `EXPLAIN ALTER VIEW` existe depuis le 2026-12-22 (plan d'impact de chaque MV et sink lecteur). `EXPLAIN` ne fait pas l'essai à blanc. |
 | 6.1 | Un staging par coupe haute. Tables réutilisables copiées dans l'ombre. | Un staging par coupe haute (2026-12-17), sauf les formes refusées de 14.3.3. Les tables réutilisables sont reconstruites. |
 | 6.4 | Variante sans ombre pour les petites zones. | Non réalisée. |
 | 7.2 | Différentiel projeté sur les colonnes lues. | Utilisé par le rebranchement des MV lectrices d'une MV remplacée, pas par la bascule. |
@@ -1843,7 +1848,7 @@ Voici ce qui en diffère aujourd'hui :
 | 1, 8 | L'objet modifié garde ses réglages (rien n'est dit de plus). | Réglages du job repris de l'objet remplacé par tous les jobs que construit une modification (2026-12-21) : parallélisme, stratégie adaptative, groupe de ressources, configuration de streaming, limite de débit de backfill. Non repris : parallélisme d'un fragment fixé par `ALTER FRAGMENT`, limites de débit différentes d'un fragment à l'autre, parallélisme maximal d'une MV remplacée (celui de la session). Détail en 14.3.3, « Réglages des jobs ». |
 | 9.2 | Fonctions non déterministes : avertissement. | L'avertissement n'apparaît que dans `EXPLAIN ALTER`, pas à l'exécution de l'`ALTER`. |
 | 9.4 | `DROP` et `ALTER` refusés sur tous les objets touchés. Nouveaux consommateurs refusés ou mis en attente. | Nouveaux consommateurs et renommages refusés ; les autres `ALTER` de l'aval passent (section 9.4). Pas de mise en attente. |
-| 10 | Sinks et index qui lisent la vue replanifiés avec elle. | Sinks refusés, décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). Aucun index ne peut lire une vue simple. |
+| 10 | Sinks et index qui lisent la vue replanifiés avec elle. | Fait pour les sinks, avec les refus de 14.3.3, « Sinks qui lisent une vue simple : réalisation ». Aucun index ne peut lire une vue simple. |
 | 12 | Tests de récupération madsim. | Faits (2026-12-17, étendus le 2026-12-18 à `ALTER VIEW`, aux deux coupes hautes, aux remplacements et aux formes avec index ; exécutés par « Fork Validation » sur les graines 1 à 3 depuis le 2026-12-18) : meta ou nœud de calcul tué à chaque étape, à l'aide de points d'arrêt de test (`fail`) qui mettent la bascule en pause. Le rattrapage de l'ombre n'est pas interrompu au milieu d'un vrai gros backfill, mais sous `backfill_rate_limit`. |
 
 **Points relevés à la relecture du 2026-12-16**, par lecture du code, à confirmer par un test :
@@ -1878,8 +1883,7 @@ Voici ce qui en diffère aujourd'hui :
    simulation des pannes : faits le 2026-12-17).
 4. Lot 5 : ~~chaînes de MV~~ (fait le 2026-12-22), ~~fenêtre résiduelle à la création d'un
    lecteur~~ (fermée le 2026-12-17).
-   Sinks qui lisent une vue simple : décision à prendre entre les options de 14.3.3
-   (« Sinks qui lisent une vue simple »).
+   ~~Sinks qui lisent une vue simple~~ (fait le 2026-12-22, 14.3.3).
 5. ~~Plusieurs coupes hautes par modification~~ (fait le 2026-12-17 ; plusieurs coupes dans un
    même fragment reconstruit faites le 2026-12-22).
 6. Lots 7 à 9.
@@ -4075,7 +4079,8 @@ l'autre, qui faisait déborder la pile du frontend avant correction) ; `chains.s
 
 Branche de travail `work/alter-view-in-place-view-sinks`. Objectif : lever le refus d'un sink qui
 lit directement la vue modifiée par un `ALTER VIEW`. Résultat : rien n'est levé, une décision est
-nécessaire. Le refus reste en place, inchangé.
+nécessaire. Le refus reste en place, inchangé. (Décision prise et réalisée le 2026-12-22 :
+les sinks avec état et sans état, entrée « réalisation » ci-dessous.)
 
 - **Index : sans objet.** `CREATE INDEX` résout son objet parmi les tables et les MV
   (`get_created_table_by_name`) ; une vue simple n'y est pas, l'instruction échoue (« table not
@@ -4117,6 +4122,66 @@ Options pour la forme B :
   le différentiel de la MV, « Sinks en aval d'une bascule »). La règle de livraison après commit
   et la reprise (une seule tentative, retour en arrière ou avancée) s'appliqueraient telles
   quelles au sink lecteur : sa livraison de l'époque de bascule est retenue jusqu'au commit.
+
+##### Sinks qui lisent une vue simple : réalisation (2026-12-22)
+
+Branche de travail `work/alter-view-in-place-direct-sinks`. Code :
+[recompute.rs](../../src/common/src/util/alter_plan_diff/recompute.rs),
+[switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs) (`direct_sink_refusal`),
+[reconcile.rs](../../src/stream/src/executor/reconcile.rs) (`recompute_changelog`),
+[alter_view_in_place_sink.rs](../../src/frontend/src/handler/alter_view_in_place_sink.rs).
+
+- **Un seul chemin.** Le sink est un job de plus dans l'ensemble modifié par l'`ALTER VIEW`
+  (`AlterInPlaceJob.is_sink`), replanifié depuis sa définition enregistrée avec la nouvelle
+  requête de la vue. Il bascule avec les MV lectrices, par la même paire de barrières. Il garde son
+  identifiant, ses réglages, sa définition (elle nomme la vue) et son log store.
+- **Sink avec état.** Un agrégat ou une jointure au-dessus du changement absorbe le différentiel :
+  coupe haute ordinaire, rien de nouveau dans le moteur.
+- **Sink sans état.** La coupe haute est l'entrée du `Sink`. Les nouveaux fragments se construisent
+  en ligne dans une ombre, dont la table de staging reste vide (un filtre `false`). À `B`, le
+  fragment de réconciliation lit la table amont au snapshot `B.prev`, exactement ce que les anciens
+  fragments ont consommé, calcule les deux versions de chaque ligne et émet leurs seuls écarts.
+  Puis il laisse passer l'entrée vive, qui contient les changements postérieurs à ce snapshot :
+  rien n'est perdu ni compté deux fois. Mémoire : un chunk de lignes et ses deux versions.
+  **Coût** : un parcours complet de la table amont pendant que la base est gelée, plus une lecture
+  en ligne auparavant. `EXPLAIN ALTER VIEW` l'annonce.
+- **Livraison.** Règle de « Sinks en aval d'une bascule » : l'époque de bascule est retenue jusqu'à
+  son commit. Un sink dont les acteurs sont reconstruits commence à `B` : la retenue s'applique
+  aussi à sa première barrière.
+- **Reprise.** Un sink n'a pas de table de MV : l'époque de référence est celle d'une table d'état
+  adoptée de l'ombre, comparée à celle du staging. Sans table adoptée, la bascule est refusée avant
+  de commencer.
+- **`snapshot = false`.** La définition enregistrée garde les options du `WITH` ; le scan déployé le
+  montre aussi (`UpstreamOnly`). Les deux sont vérifiés, et une valeur non comprise est refusée.
+- **Plan inchangé.** Si les nouvelles définitions donnent le même plan, rien n'est envoyé : tout
+  sink est accepté.
+
+Refusés, avant toute construction :
+
+| Cas | Raison |
+|---|---|
+| Sink append-only, `force_append_only`, `ignore_delete` | Les lignes déjà livrées ne peuvent pas être corrigées chez la cible. |
+| Sink créé avec `snapshot = false` ou `since_timestamp` | La cible ne contient pas tout le résultat de l'ancienne définition : le différentiel serait faux. |
+| Sink sans état dont la vue change **au-dessus** d'une jointure ou d'un agrégat (par exemple une expression du `SELECT` d'une vue avec jointure) | Aucune copie stockée, et le résultat n'est pas une fonction d'une seule ligne d'une table. |
+| Sink sans état dont la nouvelle requête lit une autre table, ou ajoute une jointure | Même raison. |
+| Fonction non déterministe, `now()`, UDF d'un service externe entre la table et le sink | Ce que la cible a reçu ne peut pas être recalculé sûrement. |
+| Table amont avec TTL ou watermark | Des lignes livrées n'y sont plus. |
+| Clé de flux qui ne vient pas des mêmes colonnes, clé de distribution de la table amont absente de l'entrée du sink, nombres de vnodes différents | Une ligne et ses changements vifs ne passeraient pas par le même acteur, ou changeraient de clé. |
+| Clé primaire ou colonnes du sink qui changent ; clé primaire qui ne couvre pas la clé de flux | La sortie du job change ; le sink garderait l'époque en mémoire. |
+| Acteurs du sink à reconstruire : connecteurs à coordinateur (`iceberg`, `deltalake`, `snowflake_v2`, `redshift`), et sinks non découplés vers l'extérieur | Remplacer des acteurs qui committent ensemble n'est pas pris en charge ; sans log store, rien ne retient l'époque. |
+
+- **Limite de l'exactitude.** Le différentiel est exact si la cible contient ce que le sink a livré.
+  Une cible modifiée par ailleurs le reste.
+- **Droits.** La session doit pouvoir modifier la vue, chaque sink et chaque MV qui la lisent
+  (propriétaire, propriétaire du schéma ou superutilisateur).
+
+Tests : [view_sinks.slt](../../e2e_test/streaming/alter_in_place/view_sinks.slt) (sinks vers des
+tables et une MV basculés ensemble, comparés à des objets fraîchement créés, écritures pendant la
+bascule, arrêts avant la bascule, entre les deux barrières et après le commit, refus, droits) et
+[alter_in_place_view_sinks_postgres.slt](../../e2e_test/sink/alter_in_place_view_sinks_postgres.slt)
+(cibles Postgres avec un journal des changements reçus : seulement l'écart, une fois, après le
+commit). Tests de panne `test_alter_view_in_place_sinks_*` en simulation.
+
 
 ##### Réglages des jobs (2026-12-21)
 
