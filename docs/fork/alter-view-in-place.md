@@ -3995,7 +3995,18 @@ Branche de travail `work/alter-view-in-place-read-window` ;
   simulation de la conversion verts (graine 1), la boucle a reçu des refus dans trois d'entre eux et
   aucune valeur fausse.
 - **Validation.** « Fork Validation » 51164334350 sur `4ad7538f84` (base `edfd498e74`) : tous les
-  travaux verts, tests de simulation des pannes compris (graines 1 à 3) ; la suite n'ajoute que la doc.
+  travaux verts, tests de simulation des pannes compris (graines 1 à 3). Après la fusion de
+  `fork/alter-view-in-place` (`ae5503c3dc`), 51289573250 : tout vert sauf « Batch SLT (5/5) », dont
+  l'archive des binaires a été téléchargée tronquée (infrastructure, tests non joués).
+- **Relecture (2026-12-23, `be2e4df1b6`).** Une lecture non committée ne refuse plus que les tables
+  connues comme supprimées (une table créée depuis le début de la transaction était refusée à tort,
+  même sans `alter_in_place`) ; message d'erreur selon la version du plan ; vérification des tables
+  d'état répliquées ; journal des changements lu seulement après la dernière conversion ;
+  comparaison, dans l'essai à blanc, des tables converties par le stockage et par le catalogue.
+  Tests : `test_read_uncommitted_refuses_dropped_tables_only`, `test_check_converted_tables`,
+  `test_state_table_converts_widened_rows` complété,
+  [read_uncommitted_new_table.slt](../../e2e_test/batch/transaction/read_uncommitted_new_table.slt).
+  Validation : « Fork Validation » 51308080654.
 
 ##### Tests de simulation des pannes : `ALTER VIEW`, coupes multiples et remplacements (2026-12-18)
 
