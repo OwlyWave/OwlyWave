@@ -71,3 +71,4 @@ without conflicts. Each file gives:
 | [star-view-after-table-change.md](star-view-after-table-change.md) | a view with a `SELECT *` was no longer readable once the columns of its table or source changed | upstream |
 | [changelog-singleton-input.md](changelog-singleton-input.md) | `changelog from` a singleton input (a materialized view over `count(*)`) made the compute node panic (backport of the upstream fix) | upstream |
 | [selective-barriers-rows-lost-by-table-change.md](selective-barriers-rows-lost-by-table-change.md) | with selective barriers, rows written around an `ALTER TABLE`, an automatic schema change or a rescale of their table were silently lost | fork |
+| [cdc-backfill-changes-lost-when-replaced.md](cdc-backfill-changes-lost-when-replaced.md) | an `ALTER TABLE` or a rescale during the initial snapshot of a CDC table lost the updates and deletes received since the last barrier (backport of the upstream fix) | upstream |
