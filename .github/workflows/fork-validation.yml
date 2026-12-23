@@ -642,7 +642,7 @@ jobs:
   # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
   report:
     name: Summary
-    needs: [build, connectors, suite, giant-epoch, streaming, batch, alter-crash-tests]
+    needs: [build, connectors, suite, giant-epoch, streaming, batch, alter-crash-tests, clone-storage, clone-env, clone-meta-backends]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -657,7 +657,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: fv-{build,connectors,suite,giant-epoch,alter-crash-tests-*,batch-*}
+          pattern: fv-{build,connectors,suite,giant-epoch,alter-crash-tests-*,batch-*,clone-storage,clone-env,clone-meta-backends}
           path: selbar-out
           merge-multiple: true
 
@@ -697,6 +697,9 @@ jobs:
           SNAPSHOT_BACKFILL_RECOVERY: ${{ needs.connectors.outputs.snapshot_backfill_recovery || 'skipped' }}
           # Success when every seed is.
           ALTER_CRASH_TESTS: ${{ needs.alter-crash-tests.result }}
+          CLONE_STORAGE: ${{ needs.clone-storage.result }}
+          CLONE_ENV: ${{ needs.clone-env.result }}
+          CLONE_META_BACKENDS: ${{ needs.clone-meta-backends.result }}
         run: |
           # A suite is a success when all its shards and the checks of the whole run are.
           joined() {
@@ -727,6 +730,9 @@ jobs:
             echo "| User-defined functions (SLT) | $UDF |"
             echo "| Recovery of a caught-up snapshot backfill job | $SNAPSHOT_BACKFILL_RECOVERY |"
             echo "| Crash tests of in-place alterations (madsim, seeds 1 to 3) | $ALTER_CRASH_TESTS |"
+            echo "| Clone with copy-on-write storage | $CLONE_STORAGE |"
+            echo "| Clone of a Postgres + RisingWave environment | $CLONE_ENV |"
+            echo "| Clone bootstrap on Postgres and MySQL meta stores | $CLONE_META_BACKENDS |"
             for f in "$OUT"/matrix-*.log "$OUT"/snapshot-backfill-recovery/summary.txt "$OUT"/rw_giant_epoch_report.txt; do
               [ -f "$f" ] || continue
               echo ""
