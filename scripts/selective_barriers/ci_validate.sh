@@ -452,6 +452,7 @@ CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_validate.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_primary_key_include.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_alter_table_keeps_rows.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_alter_table_during_backfill.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_auto_schema_change_keeps_rows.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_auto_schema_change_type_compat.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_corner_schema_change.slt
