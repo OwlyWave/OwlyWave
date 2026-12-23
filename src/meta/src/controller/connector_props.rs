@@ -19,10 +19,13 @@
 
 use std::collections::BTreeMap;
 
+use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_meta_model::{SinkId, SourceId};
 use risingwave_pb::secret::PbSecretRef;
-use risingwave_pb::stream_plan::PbSinkDesc;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+use risingwave_pb::stream_plan::{PbSinkDesc, PbStreamNode};
+
+use crate::stream::ConnectorPropsChange;
 
 /// The source or the sink whose properties a node embeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,6 +107,34 @@ pub(crate) fn connector_props_mut(body: &mut PbNodeBody) -> Option<ConnectorProp
         }
         PbNodeBody::CompactionResolver(node) => of_sink(&mut node.sink_desc, None),
         _ => None,
+    }
+}
+
+impl ConnectorPropsChange {
+    /// Applies the change to the copies of the properties in `nodes`, as the catalog does to its
+    /// own nodes.
+    pub(crate) fn apply_to_nodes(&self, nodes: &mut PbStreamNode) {
+        visit_stream_node_mut(nodes, |body| {
+            let Some(node) = connector_props_mut(body) else {
+                return;
+            };
+            if node.is_cdc_table {
+                return;
+            }
+            match node.owner {
+                ConnectorOwner::Source(source_id) => {
+                    if let Some(options) = self.sources.get(&source_id) {
+                        *node.properties = options.as_plaintext().clone();
+                        *node.secret_refs = options.as_secret().clone();
+                    }
+                }
+                ConnectorOwner::Sink(sink_id) => {
+                    if let Some(props) = self.props.get(&sink_id.as_object_id()) {
+                        node.properties.extend(props.clone());
+                    }
+                }
+            }
+        });
     }
 }
 

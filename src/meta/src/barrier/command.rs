@@ -1686,7 +1686,7 @@ impl Command {
         {
             {
                 let mut connector_props_infos = HashMap::default();
-                for (k, v) in config {
+                for (k, v) in &config.props {
                     connector_props_infos.insert(
                         k.as_raw_id(),
                         ConnectorPropsInfo {

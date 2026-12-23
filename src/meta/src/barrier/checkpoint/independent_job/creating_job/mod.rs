@@ -63,7 +63,9 @@ use crate::controller::fragment::InflightFragmentInfo;
 use crate::model::{FragmentDownstreamRelation, StreamActor, StreamJobActorsToCreate};
 use crate::rpc::metrics::GLOBAL_META_METRICS;
 use crate::stream::source_manager::SplitAssignment;
-use crate::stream::{ExtendedFragmentBackfillOrder, build_actor_connector_splits};
+use crate::stream::{
+    ConnectorPropsChange, ExtendedFragmentBackfillOrder, build_actor_connector_splits,
+};
 
 /// The maximum number of upstream barriers a snapshot backfill partial graph may queue before
 /// the upstream is back-pressured.
@@ -937,6 +939,10 @@ impl CreatingStreamingJobControl {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn pre_apply_connector_props_change(&mut self, change: &ConnectorPropsChange) {
+        self.status.pre_apply_connector_props_change(change);
     }
 
     pub(crate) fn pre_apply_throttle(
