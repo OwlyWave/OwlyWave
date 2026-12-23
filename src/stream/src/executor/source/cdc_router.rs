@@ -369,6 +369,7 @@ mod tests {
     use risingwave_common::catalog::{ColumnDesc, ColumnId, TableId};
     use risingwave_common::util::epoch::{EpochPair, test_epoch};
     use risingwave_common::util::sort_util::OrderType;
+    use risingwave_pb::stream_plan::PbSelectiveBarrierInfo;
     use risingwave_storage::memory::MemoryStateStore;
 
     use super::*;
@@ -410,6 +411,15 @@ mod tests {
     ) -> Barrier {
         let mut barrier = Barrier::new_test_barrier(test_epoch(epoch));
         let cdc_routes = routes.map_or_else(Vec::new, |routes| {
+            if routes.is_empty() {
+                // What meta sends when no route is left (`GraphView::cdc_routes_to_send`): an
+                // empty list means that the routes did not change.
+                return SelectiveBarrierInfo::from_protobuf(&PbSelectiveBarrierInfo {
+                    cdc_routes: vec![Default::default()],
+                    ..Default::default()
+                })
+                .cdc_routes;
+            }
             routes
                 .iter()
                 .map(|(name, fragment)| CdcRoute {

@@ -1365,6 +1365,41 @@ mod tests {
         assert!(woken(&plan, &CDC_ALL).is_superset(&ids(&[10, 11, 12])));
     }
 
+    /// The only route disappears with a command (a second table now reads the same upstream table):
+    /// the barrier that follows the command says so, as an empty list means that the routes did not
+    /// change. Otherwise the source would hold rows for a fragment that nothing releases.
+    #[test]
+    fn test_last_cdc_route_removed_by_command() {
+        let mut graph = cdc_graph();
+        let set_table = |graph: &mut [InflightFragmentInfo], fragment: usize, name| {
+            let NodeBody::CdcFilter(filter) = graph[fragment].nodes.node_body.as_mut().unwrap()
+            else {
+                unreachable!()
+            };
+            filter.search_condition = Some(table_name_condition(name));
+        };
+        // 12 has a three-part name: not routed.
+        set_table(&mut graph, 1, "public.a");
+        set_table(&mut graph, 2, "db.dbo.b");
+        let mut state = SelectiveBarrierState::default();
+        let fragments: Vec<_> = graph.iter().collect();
+        let plan = state.plan(&fragments, true, true, 0);
+        assert_eq!(plan.info.cdc_routes.len(), 1);
+        assert_eq!(plan.info.cdc_routes[0].fragment_id, 11);
+        state.plan(&fragments, true, true, 0);
+
+        let info = state.plan_command(fragments.iter().copied(), true, false);
+        assert!(info.cdc_routes.is_empty());
+        set_table(&mut graph, 2, "public.a");
+        let fragments: Vec<_> = graph.iter().collect();
+        let plan = state.plan(&fragments, true, true, 0);
+        assert!(plan.full);
+        assert_eq!(plan.info.cdc_routes, vec![PbCdcRoute::default()]);
+        // Sent once.
+        let plan = state.plan(&fragments, true, true, 0);
+        assert!(plan.info.cdc_routes.is_empty());
+    }
+
     /// A fragment with an operator that acts on its own never sleeps, and neither do its
     /// descendants; the rest of the graph still sleeps.
     #[test]
