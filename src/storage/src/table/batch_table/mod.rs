@@ -311,6 +311,10 @@ pub struct BatchTableInner<S: StateStore, SD: ValueRowSerde> {
 
     read_prefix_len_hint: usize,
 
+    /// Fork: the version of the row format that the serdes decode, checked by the storage against
+    /// that of the rows at the epoch of each read, see `NewReadSnapshotOptions`.
+    row_format_version: Option<u32>,
+
     /// The snapshot of the batch query that reads this table, with its epoch. It is created by
     /// the first read, or by [`BatchTableInner::pin_batch_query_snapshot`], and kept by the table
     /// and its clones: it holds the storage version that the query reads, which the node would
@@ -384,7 +388,7 @@ impl<S: StateStore> BatchTableInner<S, EitherSerde> {
         let versioned = table_desc.versioned;
         let distribution = TableDistribution::new_from_storage_table_desc(vnodes, table_desc);
 
-        Self::new_inner(
+        let mut table = Self::new_inner(
             store,
             table_id,
             column_descs,
@@ -396,7 +400,9 @@ impl<S: StateStore> BatchTableInner<S, EitherSerde> {
             value_indices,
             prefix_hint_len,
             versioned,
-        )
+        );
+        table.row_format_version = table_desc.row_format_version;
+        table
     }
 
     pub fn for_test_with_partial_columns(
@@ -540,6 +546,7 @@ impl<S: StateStore> BatchTableInner<S, EitherSerde> {
             distribution,
             table_option,
             read_prefix_len_hint,
+            row_format_version: None,
             batch_query_snapshot: Default::default(),
             scan_memory: None,
         }
@@ -611,6 +618,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                 NewReadSnapshotOptions {
                     table_id: self.table_id,
                     table_option: self.table_option,
+                    row_format_version: self.row_format_version,
                 },
             )
             .await?;
@@ -1478,6 +1486,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         let table_key_range = prefixed_range_with_vnode::<&Bytes>(encoded_key_range, vnode);
         let read_options = ReadLogOptions {
             table_id: self.table_id,
+            row_format_version: self.row_format_version,
         };
         let iter = BatchTableInnerIterLogInner::<S, SD>::new(
             &self.store,

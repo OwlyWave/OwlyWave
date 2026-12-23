@@ -261,6 +261,7 @@ impl HummockTestEnv {
                 )]),
                 tables_to_commit: HashMap::from_iter([(table_id, init_epoch)]),
                 truncate_tables: HashSet::new(),
+                new_row_format_versions: Default::default(),
             })
             .await
             .unwrap();

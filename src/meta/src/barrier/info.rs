@@ -452,6 +452,10 @@ pub struct InflightDatabaseInfo {
     /// only if their jobs never had an evaluation error, drained by the completion of the
     /// checkpoint that commits that epoch.
     pub(super) alter_in_place_no_eval_error_gates: Vec<(u64, Vec<JobId>)>,
+    /// Fork: `(epoch opened by the install barrier, new row format versions)` of the in-place
+    /// conversions of state tables, drained by the checkpoint that commits that epoch: the
+    /// version is published with the converted rows.
+    pub(super) alter_in_place_row_format_changes: Vec<(u64, HashMap<TableId, u32>)>,
 }
 
 impl InflightDatabaseInfo {
@@ -878,6 +882,7 @@ impl InflightDatabaseInfo {
             fragment_location: Default::default(),
             shared_actor_infos,
             alter_in_place_no_eval_error_gates: vec![],
+            alter_in_place_row_format_changes: vec![],
         }
     }
 

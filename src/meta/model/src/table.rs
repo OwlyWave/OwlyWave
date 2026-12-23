@@ -17,6 +17,7 @@ use risingwave_common::hash::VnodeCountCompat;
 use risingwave_common::id::JobId;
 use risingwave_pb::catalog::table::{CdcTableType as PbCdcTableType, PbEngine, PbTableType};
 use risingwave_pb::catalog::{PbHandleConflictBehavior, PbTable, PbVectorIndexInfo};
+use risingwave_pb::plan_common::PbCardinality;
 use sea_orm::ActiveValue::Set;
 use sea_orm::NotSet;
 use sea_orm::entity::prelude::*;
@@ -296,6 +297,32 @@ impl Model {
     }
 }
 
+/// Fork: the stored cardinality of a table, which also holds its `row_format_version` (no schema
+/// migration, see `PbCardinality::fork_row_format_version`).
+pub fn cardinality_with_row_format_version(
+    cardinality: Option<PbCardinality>,
+    row_format_version: u32,
+) -> Option<Cardinality> {
+    let cardinality = match cardinality {
+        None if row_format_version == 0 => return None,
+        cardinality => PbCardinality {
+            fork_row_format_version: row_format_version,
+            // The default is the unknown cardinality.
+            ..cardinality.unwrap_or_default()
+        },
+    };
+    Some(Cardinality::from(&cardinality))
+}
+
+impl Model {
+    /// Fork: see `PbTable::row_format_version`.
+    pub fn row_format_version(&self) -> u32 {
+        self.cardinality
+            .as_ref()
+            .map_or(0, |c| c.to_protobuf().fork_row_format_version)
+    }
+}
+
 impl From<PbTable> for ActiveModel {
     fn from(pb_table: PbTable) -> Self {
         let table_type = pb_table.table_type();
@@ -354,7 +381,10 @@ impl From<PbTable> for ActiveModel {
             watermark_indices: Set(pb_table.watermark_indices.into()),
             dist_key_in_pk: Set(pb_table.dist_key_in_pk.into()),
             dml_fragment_id,
-            cardinality: Set(pb_table.cardinality.as_ref().map(|x| x.into())),
+            cardinality: Set(cardinality_with_row_format_version(
+                pb_table.cardinality,
+                pb_table.row_format_version.unwrap_or_default(),
+            )),
             #[expect(deprecated)]
             cleaned_by_watermark: Set(pb_table.cleaned_by_watermark),
             description: Set(pb_table.description),
@@ -396,5 +426,37 @@ impl From<PbTable> for ActiveModel {
                 }
             })),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fork: the version of the row format is stored with the cardinality, without changing it.
+    #[test]
+    fn test_row_format_version_in_cardinality() {
+        let version = |cardinality: &Option<Cardinality>| {
+            cardinality
+                .as_ref()
+                .map_or(0, |c| c.to_protobuf().fork_row_format_version)
+        };
+        // Never converted: nothing is stored.
+        assert!(cardinality_with_row_format_version(None, 0).is_none());
+        // A converted table whose cardinality is unknown.
+        let stored = cardinality_with_row_format_version(None, 1);
+        assert_eq!(version(&stored), 1);
+        let known = PbCardinality {
+            lo: 1,
+            hi: Some(3),
+            ..Default::default()
+        };
+        let stored = cardinality_with_row_format_version(Some(known.clone()), 2);
+        assert_eq!(version(&stored), 2);
+        let restored = PbCardinality {
+            fork_row_format_version: 0,
+            ..stored.unwrap().to_protobuf()
+        };
+        assert_eq!(restored, known);
     }
 }

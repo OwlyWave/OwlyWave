@@ -637,6 +637,7 @@ async fn open_hummock_iters(
                 NewReadSnapshotOptions {
                     table_id,
                     table_option: TableOption::default(),
+                    row_format_version: None,
                 },
             )
             .await?;

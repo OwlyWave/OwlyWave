@@ -133,6 +133,7 @@ fn gen_version(
                     StateTableInfoDelta {
                         committed_epoch,
                         compaction_group_id: StaticCompactionGroupId::StateDefault,
+                        ..Default::default()
                     },
                 )
             })

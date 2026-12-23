@@ -230,6 +230,12 @@ message StateTableInfo {
   reserved 2;
   reserved 'safe_epoch';
   uint64 compaction_group_id = 3;
+  // Fork (alter a view in place): how many times the rows of the table were converted in place to
+  // widened column types. A reader planned with another number (`Table.row_format_version`) would
+  // decode them with the wrong types: it is refused.
+  uint32 row_format_version = 1001;
+  // The committed epoch that holds the last conversion. 0 if there was none.
+  uint64 row_format_epoch = 1002;
 }
 
 message StateTableInfoDelta {
@@ -237,6 +243,9 @@ message StateTableInfoDelta {
   reserved 2;
   reserved 'safe_epoch';
   uint64 compaction_group_id = 3;
+  // Fork (alter a view in place): set by the commit of the epoch that converts the rows of the
+  // table. Absent otherwise: `StateTableInfo.row_format_version` does not change.
+  optional uint32 row_format_version = 1001;
 }
 
 enum VectorIndexObjectType {

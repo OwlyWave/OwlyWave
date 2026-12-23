@@ -971,6 +971,7 @@ impl<R: RangeKv> StateStore for RangeKvStateStore<R> {
                 is_replicated: false,
                 vnodes: Arc::new(Bitmap::from_bool_slice(&[true])),
                 upload_on_flush: true,
+                row_format_version: None,
             },
         )
     }
@@ -1735,7 +1736,10 @@ mod tests {
                 .iter_log(
                     (epoch1, epoch1),
                     (Unbounded, Unbounded),
-                    ReadLogOptions { table_id },
+                    ReadLogOptions {
+                        table_id,
+                        row_format_version: None,
+                    },
                 )
                 .await
                 .unwrap();
@@ -1778,7 +1782,10 @@ mod tests {
                 .iter_log(
                     (epoch2, epoch2),
                     (Unbounded, Unbounded),
-                    ReadLogOptions { table_id },
+                    ReadLogOptions {
+                        table_id,
+                        row_format_version: None,
+                    },
                 )
                 .await
                 .unwrap();
@@ -1801,7 +1808,10 @@ mod tests {
                 .iter_log(
                     (epoch1, epoch1),
                     (Unbounded, Unbounded),
-                    ReadLogOptions { table_id },
+                    ReadLogOptions {
+                        table_id,
+                        row_format_version: None,
+                    },
                 )
                 .await
                 .unwrap();
@@ -1818,7 +1828,10 @@ mod tests {
                 .iter_log(
                     (epoch1, epoch2),
                     (Unbounded, Unbounded),
-                    ReadLogOptions { table_id },
+                    ReadLogOptions {
+                        table_id,
+                        row_format_version: None,
+                    },
                 )
                 .await
                 .unwrap();

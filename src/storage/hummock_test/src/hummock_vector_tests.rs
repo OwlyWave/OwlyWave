@@ -146,6 +146,7 @@ async fn test_flat_vector() {
                 NewReadSnapshotOptions {
                     table_id: TEST_TABLE_ID,
                     table_option: TableOption::default(),
+                    row_format_version: None,
                 },
             )
             .await
@@ -327,6 +328,7 @@ async fn test_hnsw_vector() {
                 NewReadSnapshotOptions {
                     table_id: TEST_TABLE_ID,
                     table_option: TableOption::default(),
+                    row_format_version: None,
                 },
             )
             .await

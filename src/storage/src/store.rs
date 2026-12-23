@@ -244,6 +244,8 @@ pub struct NextEpochOptions {
 #[derive(Clone)]
 pub struct ReadLogOptions {
     pub table_id: TableId,
+    /// Fork: see [`NewReadSnapshotOptions::row_format_version`].
+    pub row_format_version: Option<u32>,
 }
 
 pub trait StateStoreReadChangeLogIter = StateStoreIter<StateStoreReadLogItem> + Send + 'static;
@@ -328,6 +330,11 @@ impl From<TryWaitEpochOptions> for TracedTryWaitEpochOptions {
 pub struct NewReadSnapshotOptions {
     pub table_id: TableId,
     pub table_option: TableOption,
+    /// Fork (alter a view in place): the version of the row format (`PbTable::row_format_version`)
+    /// with which the reader decodes the rows. A read fails if the rows of the table have another
+    /// version at its epoch: they do not describe their types, and would silently give wrong
+    /// values. `None`: not checked.
+    pub row_format_version: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -659,6 +666,13 @@ pub struct NewLocalOptions {
     pub vnodes: Arc<Bitmap>,
 
     pub upload_on_flush: bool,
+
+    /// Fork (alter a view in place): a version of the row format of the table. Set if this
+    /// instance converts the rows to widened column types: their new version, for the readers of
+    /// uncommitted data (the committed version of Hummock gets it with the converted rows). In a
+    /// replicated instance, the version that its owner decodes, if known: checked when it is
+    /// initialized.
+    pub row_format_version: Option<u32>,
 }
 
 impl From<TracedNewLocalOptions> for NewLocalOptions {
@@ -680,6 +694,7 @@ impl From<TracedNewLocalOptions> for NewLocalOptions {
             is_replicated: value.is_replicated,
             vnodes: Arc::new(value.vnodes.into()),
             upload_on_flush: value.upload_on_flush,
+            row_format_version: None,
         }
     }
 }
@@ -720,6 +735,7 @@ impl NewLocalOptions {
             is_replicated: false,
             vnodes,
             upload_on_flush,
+            row_format_version: None,
         }
     }
 
@@ -738,6 +754,7 @@ impl NewLocalOptions {
             is_replicated: true,
             vnodes,
             upload_on_flush: false,
+            row_format_version: None,
         }
     }
 
@@ -752,6 +769,7 @@ impl NewLocalOptions {
             is_replicated: false,
             vnodes: Arc::new(Bitmap::ones(VirtualNode::COUNT_FOR_TEST)),
             upload_on_flush: true,
+            row_format_version: None,
         }
     }
 }

@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use risingwave_common::id::JobId;
+use risingwave_common::id::{JobId, TableId};
 use risingwave_common::util::alter_plan_diff::{
     check_conversion, conversion_install_node, downstream_refusal, plan_rewire, rewire_refusal,
     rewire_widening,
@@ -351,7 +351,11 @@ impl DdlController {
             .await
             .map_err(not_committed)?;
         catalog
-            .begin_alter_in_place_replacement(&intent, &bound_catalogs)
+            .begin_alter_in_place_replacement(
+                &intent,
+                &bound_catalogs,
+                &plan.row_format_versions().into_keys().collect(),
+            )
             .await
             .map_err(not_committed)?;
         tracing::info!(
@@ -430,6 +434,10 @@ impl DdlController {
                     TestFailure::HangBeforeCatalogCommit => {
                         tracing::warn!("simulated hang before the catalog commit of a rewiring");
                         return std::future::pending().await;
+                    }
+                    TestFailure::DelayBeforeCatalogCommit => {
+                        tracing::warn!("simulated delay before the catalog commit of a rewiring");
+                        tokio::time::sleep(TestFailure::DELAY).await;
                     }
                     _ => {}
                 }
@@ -745,6 +753,14 @@ impl DdlController {
             };
             // The converted consumer: each fragment, its nodes, state tables and edges.
             let job_fragments: HashSet<FragmentId> = fragments.fragments.keys().copied().collect();
+            // The converted state tables, with the next version of their row format: committed
+            // with their converted rows, then written to the catalog (`stage_replacement`).
+            let mut row_format_versions = HashMap::new();
+            for &table_id in &check.converted_tables {
+                let table = catalog.get_table_by_id(TableId::new(table_id)).await?;
+                row_format_versions
+                    .insert(table.id, table.row_format_version.unwrap_or_default() + 1);
+            }
             let mut converted_fragments = vec![];
             let mut final_nodes = vec![];
             for (fragment_id, fragment) in &fragments.fragments {
@@ -758,7 +774,9 @@ impl DdlController {
                 };
                 // The install node reads the old table fragment, which the install barrier
                 // replaces with the reconcile fragment.
-                let mut install_node = conversion_install_node(&final_node, old_node);
+                let mut install_node =
+                    conversion_install_node(&final_node, old_node, &row_format_versions)
+                        .map_err(rewire_refused)?;
                 if cut.is_some() {
                     visit_stream_node_mut(&mut install_node, |body| {
                         if let PbNodeBody::Merge(m) = body
@@ -826,6 +844,7 @@ impl DdlController {
                 job_id,
                 ctx: fragments.ctx.clone(),
                 needs_no_eval_error: check.needs_no_eval_error.is_some(),
+                row_format_versions,
                 fragments: converted_fragments,
             });
             intent_conversions.push(ReplacementConversion {

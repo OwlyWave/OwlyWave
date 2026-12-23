@@ -250,6 +250,10 @@ pub struct HummockReadVersion {
     // Vnode bitmap corresponding to the read version
     // It will be initialized after local state store init
     vnodes: Arc<Bitmap>,
+
+    /// Fork: the version of the row format of the rows that the instance converts (see
+    /// `NewLocalOptions::row_format_version`), and the epoch in which it does.
+    converted_row_format: Option<(u32, HummockEpoch)>,
 }
 
 impl HummockReadVersion {
@@ -294,7 +298,21 @@ impl HummockReadVersion {
             is_replicated,
             vnodes,
             is_initialized: false,
+            converted_row_format: None,
         }
+    }
+
+    /// Fork: the version of the row format of the rows read at `epoch`, if the instance converts
+    /// them. The older rows are in the previous format.
+    pub fn converted_row_format_version(&self, epoch: HummockEpoch) -> Option<u32> {
+        self.converted_row_format
+            .map(|(version, converted_epoch)| version - u32::from(epoch < converted_epoch))
+    }
+
+    /// Fork: to be called before the initialization of the instance, whose first epoch is
+    /// `epoch`. `version` is at least 1.
+    pub fn set_converted_row_format(&mut self, version: u32, epoch: HummockEpoch) {
+        self.converted_row_format = Some((version, epoch));
     }
 
     pub fn new(
@@ -1460,6 +1478,7 @@ mod tests {
                 StateTableInfoDelta {
                     committed_epoch: epoch,
                     compaction_group_id,
+                    ..Default::default()
                 },
             )]),
             &HashSet::new(),
@@ -1580,6 +1599,7 @@ mod tests {
                 PbStateTableInfo {
                     committed_epoch: 0,
                     compaction_group_id: StaticCompactionGroupId::NewCompactionGroup,
+                    ..Default::default()
                 },
             )]),
             vector_indexes: HashMap::new(),
@@ -1650,6 +1670,7 @@ mod tests {
                 PbStateTableInfo {
                     committed_epoch: 0,
                     compaction_group_id: StaticCompactionGroupId::NewCompactionGroup,
+                    ..Default::default()
                 },
             )]),
             vector_indexes: HashMap::new(),

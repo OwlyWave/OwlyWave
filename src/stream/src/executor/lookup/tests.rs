@@ -212,6 +212,7 @@ fn create_storage_table_desc(table_id: TableId) -> risingwave_pb::plan_common::S
         vnode_col_idx_in_pk: None,
         retention_seconds: None,
         maybe_vnode_count: None,
+        row_format_version: None,
     }
 }
 

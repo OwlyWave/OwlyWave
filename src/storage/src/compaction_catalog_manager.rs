@@ -849,6 +849,7 @@ mod tests {
             vector_index_info: None,
             cdc_table_type: None,
             alter_in_place_conversion: None,
+            row_format_version: None,
         }
     }
 

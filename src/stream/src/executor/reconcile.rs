@@ -140,7 +140,12 @@ impl<S: StateStore> ReconcileSide<S> {
             .into_vec()
             .into_iter()
             .zip(types)
-            .map(|(datum, to)| {
+            .zip(&self.output_indices)
+            .map(|((datum, to), &i)| {
+                // Only the widened columns are converted: the others have any type.
+                if self.table.schema().fields()[i].data_type == *to {
+                    return Ok(datum);
+                }
                 risingwave_common::util::widening::widen_datum(datum, to).ok_or_else(|| {
                     StreamExecutorError::from(anyhow!(
                         "reconcile: a value of table {} does not convert to {to}",

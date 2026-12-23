@@ -72,6 +72,7 @@ use tokio::time::sleep;
 use tracing::Instrument;
 
 use crate::barrier::{BarrierManagerRef, Command};
+use crate::controller::alter_in_place_guard::planned_row_format_versions;
 use crate::controller::catalog::{DropTableConnectorContext, ReleaseContext};
 use crate::controller::streaming_job::{FinishAutoRefreshSchemaSinkContext, SinkIntoTableContext};
 use crate::controller::utils::build_select_node_list;
@@ -1344,6 +1345,7 @@ impl DdlController {
                 replace_sink_info.as_ref(),
                 refresh_interval_sec,
                 bound_catalog.as_ref(),
+                &planned_row_format_versions(&fragment_graph),
                 parallelism_override,
             )
             .await
@@ -1814,6 +1816,8 @@ impl DdlController {
             ..fragment_graph
         };
 
+        let planned_row_formats = planned_row_format_versions(&fragment_graph);
+
         // 1. build fragment graph.
         let fragment_graph = StreamFragmentGraph::new(&self.env, fragment_graph, &streaming_job)?;
         streaming_job.set_info_from_graph(&fragment_graph);
@@ -1903,7 +1907,13 @@ impl DdlController {
                     let tmp_sink_model = self
                         .metadata_manager
                         .catalog_controller
-                        .create_job_catalog_for_replace(&streaming_job, None, None, None)
+                        .create_job_catalog_for_replace(
+                            &streaming_job,
+                            None,
+                            None,
+                            None,
+                            &HashMap::new(),
+                        )
                         .await?;
                     let tmp_sink_id = tmp_sink_model.job_id.as_sink_id();
                     let StreamingJob::Sink(sink, _) = streaming_job else {
@@ -1944,6 +1954,7 @@ impl DdlController {
                 Some(&ctx),
                 fragment_graph.specified_parallelism().as_ref(),
                 Some(fragment_graph.max_parallelism()),
+                &planned_row_formats,
             )
             .await?;
         let tmp_id = streaming_job_model.job_id;

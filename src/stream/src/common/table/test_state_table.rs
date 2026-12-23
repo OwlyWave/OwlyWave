@@ -19,7 +19,7 @@ use std::sync::Arc;
 use futures::{StreamExt, pin_mut};
 use risingwave_common::array::{Op, StreamChunk};
 use risingwave_common::bitmap::{Bitmap, BitmapBuilder};
-use risingwave_common::catalog::{ColumnDesc, ColumnId, TableId};
+use risingwave_common::catalog::{ColumnDesc, ColumnId, TableDesc, TableId};
 use risingwave_common::config::StreamingConfig;
 use risingwave_common::hash::VirtualNode;
 use risingwave_common::row::{self, OwnedRow, Row};
@@ -27,10 +27,12 @@ use risingwave_common::types::{DataType, ScalarImpl, ToOwnedDatum};
 use risingwave_common::util::epoch::{EpochExt, EpochPair, test_epoch};
 use risingwave_common::util::sort_util::OrderType;
 use risingwave_common::util::value_encoding::BasicSerde;
+use risingwave_hummock_sdk::HummockReadEpoch;
 use risingwave_hummock_test::test_utils::prepare_hummock_test_env;
 use risingwave_storage::hummock::HummockStorage;
-use risingwave_storage::store::PrefetchOptions;
+use risingwave_storage::store::{PrefetchOptions, ReadLogOptions, StateStoreReadLog};
 use risingwave_storage::table::SINGLETON_VNODE;
+use risingwave_storage::table::batch_table::BatchTable;
 
 use crate::common::table::state_table::{ReplicatedStateTable, StateTable};
 use crate::common::table::test_utils::{
@@ -2653,6 +2655,7 @@ async fn test_state_table_converts_widened_rows() {
                 DataType::Int16.to_protobuf(),
                 DataType::Varchar.to_protobuf(),
             ],
+            row_format_version: 1,
         });
 
     let test_env = prepare_hummock_test_env().await;
@@ -2665,6 +2668,60 @@ async fn test_state_table_converts_widened_rows() {
         Arc::new(b.finish())
     };
     const ROWS: i32 = 200;
+
+    // Batch reads planned before and after the conversion: `Ok` with the third column of the rows,
+    // which is read at a wrong offset with other types than those of the rows, or the error.
+    let batch_read = |table: &risingwave_pb::catalog::PbTable, version: u32| {
+        let desc = TableDesc {
+            row_format_version: Some(version),
+            ..TableDesc::from_pb_table(table)
+        }
+        .try_to_protobuf()
+        .unwrap();
+        let store = test_env.storage.clone();
+        let all = bitmap_of(0..vnode_count);
+        move |epoch: HummockReadEpoch| {
+            // One table per read: a table keeps the snapshot of its query.
+            let table = BatchTable::new_partial(
+                store.clone(),
+                (0..3).map(ColumnId::from).collect(),
+                Some(all.clone()),
+                &desc,
+            );
+            async move {
+                let result = async {
+                    let rows = table
+                        .batch_iter(epoch, false, PrefetchOptions::default())
+                        .await?;
+                    futures::pin_mut!(rows);
+                    let mut names = HashSet::new();
+                    while let Some(row) = rows.next().await {
+                        names.insert(row?.datum_at(2).to_owned_datum());
+                    }
+                    Ok::<_, risingwave_storage::error::StorageError>(names)
+                }
+                .await;
+                result.map_err(|e| thiserror_ext::AsReport::to_report_string(&e))
+            }
+        }
+    };
+    let old_read = batch_read(&old_table, 0);
+    let new_read = batch_read(&new_table, 1);
+    let expected_names: HashSet<_> = (0..ROWS)
+        .map(|i| Some(ScalarImpl::Utf8(format!("r{i}").into())))
+        .collect();
+    let assert_read = |result: Result<HashSet<_>, String>| {
+        assert_eq!(result.expect("the types match"), expected_names);
+    };
+    let assert_refused = |result: Result<HashSet<_>, String>, planned: &str| {
+        let error = result.expect_err("the types do not match");
+        assert!(
+            error.contains(&format!(
+                "this statement was planned with {planned} column types"
+            )),
+            "{error}"
+        );
+    };
 
     // The rows written with the old types.
     let mut epoch = EpochPair::new_test_epoch(test_epoch(1));
@@ -2693,6 +2750,8 @@ async fn test_state_table_converts_widened_rows() {
         state_table.commit_for_test(epoch).await.unwrap();
         test_env.commit_epoch(epoch.prev).await;
     }
+    let old_epoch = epoch.prev;
+    assert_read(old_read(HummockReadEpoch::Committed(old_epoch)).await);
 
     // Two actors convert them, each on half of the vnodes, in the epoch after the committed one.
     let mut low = StateTable::from_table_catalog_inconsistent_op(
@@ -2715,8 +2774,69 @@ async fn test_state_table_converts_widened_rows() {
         .start_epoch(epoch.curr, HashSet::from_iter([TEST_TABLE_ID]));
     low.commit_for_test(epoch).await.unwrap();
     high.commit_for_test(epoch).await.unwrap();
-    test_env.commit_epoch(epoch.prev).await;
+    let new_epoch = epoch.prev;
+
+    // The converted rows are not committed: visible to the uncommitted reads only.
+    assert_read(old_read(HummockReadEpoch::Committed(old_epoch)).await);
+    assert_read(old_read(HummockReadEpoch::NoWait(old_epoch)).await);
+    assert_refused(old_read(HummockReadEpoch::NoWait(new_epoch)).await, "older");
+    assert_read(new_read(HummockReadEpoch::NoWait(new_epoch)).await);
+
+    test_env
+        .meta_client
+        .set_new_row_format_version(TEST_TABLE_ID, 1);
+    test_env.commit_epoch(new_epoch).await;
+
+    // Committed. The older rows can only be read with the old types.
+    for epoch in [
+        HummockReadEpoch::Committed(new_epoch),
+        HummockReadEpoch::NoWait(new_epoch),
+    ] {
+        assert_refused(old_read(epoch).await, "older");
+        assert_read(new_read(epoch).await);
+    }
+    assert_read(old_read(HummockReadEpoch::Committed(old_epoch)).await);
+    assert_refused(
+        new_read(HummockReadEpoch::Committed(old_epoch)).await,
+        "newer",
+    );
+    // The older rows, looked up in the version that has the converted ones: the wording follows
+    // the plan.
+    let old_epoch_now = HummockReadEpoch::NoWait(old_epoch);
+    assert_refused(old_read(old_epoch_now).await, "older");
+    assert_refused(new_read(old_epoch_now).await, "newer");
+    // The change log is only read after the conversion.
+    for (planned, start, wording) in [(0, old_epoch, "older"), (1, new_epoch, "newer")] {
+        let result = test_env
+            .storage
+            .iter_log(
+                (start, start),
+                (Unbounded, Unbounded),
+                ReadLogOptions {
+                    table_id: TEST_TABLE_ID,
+                    row_format_version: Some(planned),
+                },
+            )
+            .await
+            .map(|_| HashSet::new())
+            .map_err(|e| thiserror_ext::AsReport::to_report_string(&e));
+        assert_refused(result, wording);
+    }
     drop((low, high));
+
+    // A replicated instance (arrangement backfill, temporal join) checks its plan too.
+    for (table, version, accepted) in [(&old_table, 0, false), (&new_table, 1, true)] {
+        let mut table = table.clone();
+        table.row_format_version = Some(version);
+        let mut replicated = ReplicatedStateTable::<_, BasicSerde>::new_replicated(
+            &table,
+            test_env.storage.clone(),
+            Some(bitmap_of(0..vnode_count)),
+            (0..3).map(ColumnId::from).collect(),
+        )
+        .await;
+        assert_eq!(replicated.init_epoch(epoch).await.is_ok(), accepted);
+    }
 
     // Read back with the new types: every row once, converted.
     let mut reader = StateTable::from_table_catalog_inconsistent_op(

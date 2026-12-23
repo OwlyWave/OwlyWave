@@ -1727,7 +1727,8 @@ pub struct SessionConfig {
     /// point, then the switch-over goes on after 20 seconds), `between_barriers` (the second barrier fails),
     /// `before_catalog_commit` (both barriers are committed, the catalog is not), or
     /// `hang_before_catalog_commit` (same point, then the statement never returns). A change of
-    /// the output signature also accepts `after_catalog_commit` (the catalog is committed, the old
+    /// the output signature also accepts `delay_before_catalog_commit` (same point, then the
+    /// alteration goes on after 20 seconds), `after_catalog_commit` (the catalog is committed, the old
     /// jobs are not dropped yet) and `error_after_catalog_commit` (the catalog is committed, but
     /// the statement gets an error and the frontends see the new catalog 5 seconds later, as
     /// after a lost connection to the meta service). Honored by debug builds of the meta service
@@ -1742,7 +1743,7 @@ pub struct SessionConfig {
 }
 
 /// Values of the session variable `alter_in_place_test_failure`, the empty string included.
-pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 12] = [
+pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 13] = [
     "",
     "before_install",
     "hang_before_install",
@@ -1751,6 +1752,7 @@ pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 12] = [
     "between_barriers",
     "before_catalog_commit",
     "hang_before_catalog_commit",
+    "delay_before_catalog_commit",
     "after_catalog_commit",
     "error_after_catalog_commit",
     "delay_create_after_planning",

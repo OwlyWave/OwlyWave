@@ -1158,9 +1158,123 @@ errors were recorded`).
 - Colonne élargie dans la clé primaire ou la distribution de la MV remplacée : pas de rebranchement
   (règle du rebranchement, section 8).
 - Jobs créés avant le marqueur : reconstruits tant que le seul argument est le marqueur.
-- Entre le commit de l'époque `B` et la notification du catalogue, une lecture batch d'une MV
-  convertie peut lire les nouvelles lignes avec l'ancien schéma (fenêtre courte, la notification
-  suit le commit). Elle peut alors rendre des valeurs fausses sans erreur : **à corriger avant la 1.1.0**.
+- Une donnée d'avant la conversion ne se lit plus avec le catalogue d'après : voyage dans le temps
+  (`FOR SYSTEM_TIME AS OF`) à une date antérieure à l'`ALTER`, transaction `READ ONLY` ouverte avant,
+  lecture d'une sauvegarde. Erreur explicite, jamais une valeur fausse (section 8.2).
+
+### 8.2 Lectures d'une table convertie avec un autre type que celui des lignes
+
+**Le problème.** Une MV convertie garde son identifiant, mais ses lignes changent de format dans
+l'époque `B`. L'encodage d'une ligne ne décrit pas ses types (`deserialize_value`,
+[value_encoding](../../src/common/src/util/value_encoding/mod.rs)) : une instruction planifiée avec
+`v INT` qui lit une ligne où `v` est un `BIGINT` prend les quatre premiers octets de `v`, puis lit
+les colonnes suivantes au mauvais endroit. Le résultat est faux (des `NULL` le plus souvent), sans
+erreur. Entre le commit de `B` dans Hummock et la notification du catalogue, toute lecture était
+dans ce cas ; en dehors de cette fenêtre aussi, dès que le plan et les données ne sont pas du même
+côté de la conversion.
+
+**La solution : une version du format des lignes, publiée avec les données.** Chaque table a un
+compteur `row_format_version` : 0 à la création, + 1 à chaque conversion en place. Il existe à trois
+endroits :
+
+| Endroit | Valeur | Écrite par |
+|---|---|---|
+| Hummock, `StateTableInfo.row_format_version` et `row_format_epoch` | format des lignes de cette version de Hummock | le même delta de version que les lignes converties de `B` : l'un n'est jamais visible sans l'autre |
+| Catalogue, `Table.row_format_version` | format que décrivent les types de colonnes du catalogue | la transaction qui change ces types |
+| Plan, `StorageTableDesc.row_format_version` | format que le plan sait décoder | le frontend, depuis son catalogue |
+
+À chaque lecture, le nœud de calcul résout la version de Hummock qui sert l'époque demandée, puis
+compare la version du plan à celle **de cette version de Hummock**. Si elles diffèrent, la lecture
+échoue avant de lire une ligne :
+
+- plan plus ancien que les données : `… planned with older column types than the data it reads …:
+  retry the statement (a prepared statement must be prepared again)` ;
+- plan plus récent que les données : `… data older than that ALTER statement can no longer be read;
+  retry the statement, in a new transaction, with a snapshot taken after it`.
+
+La vérification se fait sur la version même que la lecture utilise ensuite : il n'y a pas de fenêtre,
+même courte. Elle coûte une recherche dans une table de hachage par ouverture de lecture, déjà faite
+pour l'époque committée, et rien par ligne. Les lectures d'un snapshot d'avant `B` avec un plan
+d'avant `B` donnent le bon résultat : cette version de Hummock porte l'ancien numéro.
+
+**Lectures non committées** (`visibility_mode = 'all'`). Elles voient les lignes de l'acteur qui
+convertit avant leur commit. Le nœud d'installation porte la nouvelle version
+(`AlterInPlaceTableConversion.row_format_version`) ; l'état local la garde avec l'époque de
+conversion, et la vérification s'en sert à la place de la version committée.
+
+**Change log.** L'époque de conversion mélange les deux formats, et seule la dernière est connue :
+une lecture du change log qui commence à cette époque ou avant est refusée ; après elle, la version
+doit correspondre.
+
+**Nouveaux jobs.** Une MV, un index ou un sink planifié avec les anciens types et enregistré après la
+conversion aurait stocké des valeurs fausses pour toujours : la MV lue existe encore, sous le même
+identifiant, et les contrôles de la section 9.4 ne portaient que sur l'existence des objets et le
+texte des vues. Le meta compare maintenant, dans la transaction qui enregistre le job, la version des
+tables que son plan lit à celle du catalogue, et refuse (`the column types of "…" … were widened in
+place …: retry the statement`). Les ombres d'une autre modification passent par le même contrôle.
+
+**Chemins de lecture examinés.**
+
+| Lecture | Plan ancien, données nouvelles | Plan nouveau, données anciennes |
+|---|---|---|
+| `SELECT` distribué ou local, lecture ponctuelle, `Lookup Join` | erreur, à relancer | erreur |
+| Curseur, longue requête, transaction `READ ONLY` : snapshot épinglé avant `B` | sans objet : plan et données anciens, résultat juste | erreur si une nouvelle instruction est planifiée après l'`ALTER` dans la même transaction |
+| Voyage dans le temps, sauvegarde | selon l'époque lue : juste avant `B`, erreur à partir de `B` | erreur avant `B`, juste à partir de `B` |
+| Instruction préparée avant l'`ALTER` | erreur jusqu'à une nouvelle préparation | sans objet |
+| Plusieurs frontends en avance ou en retard | erreur : la vérification est sur le nœud de calcul | erreur |
+| Tables internes (`__internal_…`) | erreur | erreur |
+| Souscription | sans objet : un lecteur qui a une souscription n'est pas converti si sa sortie s'élargit | sans objet |
+| Backfill, `Temporal Join`, `Delta Join` d'un job créé après | job refusé par le meta ; à défaut, erreur du nœud de calcul (lecture du snapshot, ou initialisation de la table répliquée) | sans objet |
+| Compacteur, filtres de Bloom | ne décodent pas les lignes ; l'indication de préfixe est déjà remise à 0 (section 8.1) | idem |
+| MV **remplacée** (nouvel identifiant) | erreur : la table a été supprimée (voir ci-dessous) | sans objet : nouvelle table |
+| MV **rebranchée** sans conversion, bascule à sortie inchangée | sans objet : mêmes types | sans objet |
+
+**MV remplacée, lecture non committée.** Un plan ancien lit une table qui n'existe plus. En mode
+committé, la lecture échouait déjà. Avec `visibility_mode = 'all'`, elle rendait un résultat **vide**
+sans erreur (comportement d'upstream, aussi après un simple `DROP`). Un nœud de calcul retient
+désormais les tables qu'une de ses versions de Hummock avait et que les suivantes n'ont plus, et le
+frontend refuse la lecture non committée d'une table qu'il sait supprimée. Une table pas encore
+committée (créée depuis le début de la transaction, ou table interne d'un job sans checkpoint) reste
+lisible. L'erreur dit que la table a été supprimée. C'est le seul changement visible quand
+`alter_in_place` est désactivé. Cas restant : un nœud de calcul redémarré depuis la suppression, et
+un frontend qui n'en a pas encore reçu l'avis, rendent encore un résultat vide.
+
+**Où le compteur est stocké.** Dans le catalogue, à l'intérieur du champ `cardinality` déjà stocké en
+bloc (`Cardinality.fork_row_format_version`), comme les propriétés prouvées des MV : pas de migration
+propre au fork. Dans Hummock, dans les versions et deltas existants. Une table d'avant cette version
+a 0 des deux côtés ; un plan sans version (nœud de fragment d'un ancien job) n'est pas vérifié. Les
+comparaisons de plans ignorent le compteur.
+
+**Reprise.** Avant le commit de `B`, tout revient en arrière et la version n'a pas changé. Après, la
+version de Hummock porte déjà le nouveau numéro et la reprise mène le catalogue au même.
+
+**Deux écritures, un seul jeu de tables.** L'essai à blanc du commit refuse l'opération si les tables
+dont Hummock change la version ne sont pas exactement celles dont le catalogue change les types.
+
+**Retour à une version antérieure.** Un meta plus ancien ne connaît pas ces champs et les efface de
+Hummock ou du catalogue. Après une nouvelle mise à niveau, les lectures d'une table convertie peuvent
+être refusées, les deux versions ne concordant plus : il faut recréer la MV. Un job déjà en place qui
+la lit n'est pas arrêté (la table répliquée ne refuse qu'un plan plus ancien que les lignes).
+
+**Pourquoi pas autrement.**
+
+- *Notifier le catalogue avec la publication du snapshot.* Ne couvre que la fenêtre elle-même : une
+  requête déjà planifiée, une instruction préparée, un autre frontend et le voyage dans le temps
+  liraient encore avec un autre type.
+- *Attendre la fin des requêtes en cours.* Une seule longue requête bloquerait la base pendant la
+  bascule, et un frontend injoignable n'est pas une preuve.
+- *Lignes qui décrivent leurs types* (encodage par colonne). Coût sur chaque ligne de chaque MV, et
+  changement de format de stockage.
+- *Donner un nouvel identifiant à la MV convertie.* Perd ce que la conversion apporte : garder
+  l'identifiant et l'état.
+
+**Possible plus tard, non fait.** Garder dans le catalogue les anciens types de chaque version, pour
+décoder les lignes anciennes puis les élargir : le voyage dans le temps marcherait à travers une
+conversion. Relance automatique par le frontend d'une instruction refusée hors transaction.
+
+**Reste visible.** Une vue simple créée dans la fenêtre sur une MV convertie enregistre les anciens
+types : sa lecture échoue ensuite avec une erreur explicite (`The SQL's schema is different from
+catalog's schema`), et il faut la recréer.
 
 ## 9. Garanties et limites
 
@@ -1818,7 +1932,7 @@ haut est un singleton (2026-12-22).
 | Bascule (meta) : l'ombre est construite, puis supprimée | Tout ce que l'essai à blanc vérifie, revérifié sous le verrou. En plus : flux en pause, ombre avec abonnés ou dépendants, catalogue changé pendant le rattrapage (l'ombre n'est plus celle du plan), job qui n'est plus `Created`. Pour `ALTER VIEW`, ce qui concerne plusieurs MV à la fois (plans disjoints). |
 | Création de l'ombre (meta) : rien n'est construit | Job en aval de la MV encore en création. MV renommée depuis la planification. |
 | Pendant l'opération, pour les autres sessions (meta) | Nouveau job de streaming, vue simple ou souscription qui lit la MV modifiée, directement ou à travers l'aval. Renommage (`RENAME TO`, `SWAP WITH`) de la MV, de son ombre, d'un objet lu par la nouvelle définition, ou de la vue d'un `ALTER VIEW`. L'opération continue. |
-| Après l'opération, pour les autres sessions (meta, dans la transaction qui enregistre l'objet) | MV, sink ou vue simple planifiés avant le commit d'une modification et enregistrés après : vue liée dont la définition a changé (`ALTER VIEW`, `CREATE OR REPLACE VIEW`, renommage d'un objet qu'elle nomme), ou objet lu qui n'existe plus (MV remplacée, avec un nouvel identifiant). Rien n'est créé ; le message invite à relancer l'instruction. |
+| Après l'opération, pour les autres sessions (meta, dans la transaction qui enregistre l'objet) | MV, sink ou vue simple planifiés avant le commit d'une modification et enregistrés après : vue liée dont la définition a changé (`ALTER VIEW`, `CREATE OR REPLACE VIEW`, renommage d'un objet qu'elle nomme), ou objet lu qui n'existe plus (MV remplacée, avec un nouvel identifiant). MV, index ou sink qui lit une MV convertie en place depuis (section 8.2). Rien n'est créé ; le message invite à relancer l'instruction. |
 | `ALTER VIEW` (frontend puis meta) | Lecteur qui n'est ni une MV ni une vue simple. Colonnes de la vue changées alors qu'une vue simple lectrice nomme les siennes et qu'elles changeraient, ou qu'une MV lectrice ne se planifie plus ou changerait de sortie. MV lectrice dont la définition désignerait d'autres relations dans la session (chemin de recherche). Nouvelle requête qui lit la vue ou un de ses lecteurs. MV lectrice en création, ou déjà en cours de modification. MV lectrice dont la sortie serait recalculée (pas de remplacement par cette voie). MV dans une autre base que la vue. MV créée sur la vue pendant la construction des ombres. Pendant la bascule, c'est la **création** d'un nouveau lecteur qui est refusée. |
 | Remplacement (sortie modifiée) : rien n'est construit | En aval, directement ou non : sink, table, souscription, lecteur d'une autre base, job ou index en création, ombre d'une autre modification en place. MV en aval qui ne se planifie plus sur les nouvelles MV (colonne supprimée qu'elle lit, type qu'elle n'absorbe pas), ou dont la définition désigne d'autres objets dans la session (chemin de recherche). MV à reconstruire que la session n'a pas le droit de modifier. Vue simple lectrice, de la MV ou d'une MV en aval, dont les colonnes changeraient alors qu'elle les nomme, ou qui a été créée avec une liste de noms de colonnes. Index impossible sur la nouvelle définition. `alter_in_place_keep_shadow`. MV en rafraîchissement batch, en aval comprise. |
 | Rebranchement (meta, sous le verrou) : la nouvelle MV et les ombres sont construites, puis supprimées | Tout ce que le frontend a vérifié pour choisir les MV rebranchées, revérifié sur les fragments en place : scan qui n'est pas à backfill réparti ou qui a une plage de clé, arête qui n'est ni hash ni simple, colonne lue absente de la nouvelle table ou de type différent, clé primaire, distribution ou nombre de vnodes différents, MV append-only, colonnes de watermark. Aval d'une MV rebranchée (MV reconstruites comprises) : job en création, lecteur d'une autre base, opérateur qui n'absorbe pas un différentiel dans l'époque (comme pour la bascule), sink. Transaction de catalogue qui serait refusée (essai dans une transaction annulée avant d'écrire l'intention). |
@@ -3885,6 +3999,64 @@ Tests : [widening.slt](../../e2e_test/streaming/alter_in_place/widening.slt).
 - **Validation.** « Fork Validation » 51079206986 sur `e8d840f0bc` (fusionnée avec
   `fork/alter-view-in-place` à `cfda915f5d`) : tous les travaux verts, tests de simulation des
   pannes compris (graines 1 à 3).
+
+##### Lot 6 : lectures autour d'une conversion en place (2026-12-22)
+
+Branche de travail `work/alter-view-in-place-read-window` ;
+[hummock_storage.rs](../../src/storage/src/hummock/store/hummock_storage.rs) (`check_row_format`),
+[version.rs](../../src/storage/hummock_sdk/src/version.rs),
+[recent_versions.rs](../../src/storage/src/hummock/local_version/recent_versions.rs),
+[batch_table](../../src/storage/src/table/batch_table/mod.rs),
+[alter_in_place_guard.rs](../../src/meta/src/controller/alter_in_place_guard.rs),
+[table.rs (modèle)](../../src/meta/model/src/table.rs),
+[snapshot.rs](../../src/frontend/src/scheduler/snapshot.rs).
+
+- **Choix retenu** : section 8.2, version du format des lignes publiée avec les données et vérifiée
+  par le nœud de calcul.
+- **Protobuf (ajouts seulement).** `StateTableInfo.row_format_version = 1001` et
+  `row_format_epoch = 1002`, `StateTableInfoDelta.row_format_version = 1001`,
+  `StorageTableDesc.row_format_version = 1001`, `Cardinality.fork_row_format_version = 1005`,
+  `Table.row_format_version = 1002`, `AlterInPlaceTableConversion.row_format_version = 2`.
+- **Point d'arrêt de test.** `alter_in_place_test_failure = delay_before_catalog_commit` tient
+  l'opération 20 secondes entre le commit des deux barrières et celui du catalogue.
+- **Défaut de la conversion trouvé en chemin, corrigé.** Le fragment de réconciliation convertissait
+  toutes les colonnes de l'ancienne copie, et échouait sur une colonne non numérique : une MV avec un
+  `VARCHAR` à côté de la colonne élargie faisait tomber les acteurs, et l'opération était ramenée en
+  arrière par une reprise. Seules les colonnes dont le type change sont converties.
+- **Tests.** Unitaires : `row_format_version_follows_the_converted_rows` (deltas de version),
+  `test_dropped_tables`, `test_row_format_version_in_cardinality`,
+  `test_fingerprint_ignores_row_format_version`, `test_conversion_install_node_carries_old_types`,
+  et `test_state_table_converts_widened_rows`, qui lit la table avec un plan ancien et un plan
+  nouveau, avant et après le commit, en mode committé, non committé et à l'ancienne époque. SLT
+  [widening_reads.slt](../../e2e_test/streaming/alter_in_place/widening_reads.slt) : lectures en
+  boucle pendant toute la conversion (distribuées, locales, ponctuelles, `Lookup Join`, non
+  committées), chaque résultat juste ou refusé ; lectures dans la fenêtre tenue ouverte, table
+  interne, transaction `READ ONLY` ouverte avant, voyage dans le temps avant et après ; MV, index et
+  sink planifiés avant et enregistrés après, refusés ; seconde conversion vers `NUMERIC`. Simulation
+  des pannes : une boucle lit `mc`, committé et non committé, pendant chaque panne de
+  [alter_in_place_replacement.rs](../../src/tests/simulation/tests/integration_tests/recovery/alter_in_place_replacement.rs).
+- **Sans la correction** (vérifications désactivées à la main, même build). Dans la fenêtre,
+  `count(k)` de `wr_p` vaut 0 au lieu de 312, `max(name)` est `NULL`, une lecture ponctuelle par la
+  clé élargie ne trouve rien, le tout sans erreur (plus de 1 000 lectures fausses sur les 20 secondes).
+  Une MV planifiée avant la conversion et enregistrée après contient `k` à `NULL` sur ses 312 lignes,
+  définitivement.
+- **Résultats locaux (2026-12-22, build debug, un nœud).** `widening_reads.slt` 48 s,
+  `widening.slt` 103 s, `create_race.slt` 177 s, verts ; tests unitaires ciblés verts ; 8 tests de
+  simulation de la conversion verts (graine 1), la boucle a reçu des refus dans trois d'entre eux et
+  aucune valeur fausse.
+- **Validation.** « Fork Validation » 51164334350 sur `4ad7538f84` (base `edfd498e74`) : tous les
+  travaux verts, tests de simulation des pannes compris (graines 1 à 3). Après la fusion de
+  `fork/alter-view-in-place` (`ae5503c3dc`), 51289573250 : tout vert sauf « Batch SLT (5/5) », dont
+  l'archive des binaires a été téléchargée tronquée (infrastructure, tests non joués).
+- **Relecture (2026-12-23, `be2e4df1b6`).** Une lecture non committée ne refuse plus que les tables
+  connues comme supprimées (une table créée depuis le début de la transaction était refusée à tort,
+  même sans `alter_in_place`) ; message d'erreur selon la version du plan ; vérification des tables
+  d'état répliquées ; journal des changements lu seulement après la dernière conversion ;
+  comparaison, dans l'essai à blanc, des tables converties par le stockage et par le catalogue.
+  Tests : `test_read_uncommitted_refuses_dropped_tables_only`, `test_check_converted_tables`,
+  `test_state_table_converts_widened_rows` complété,
+  [read_uncommitted_new_table.slt](../../e2e_test/batch/transaction/read_uncommitted_new_table.slt).
+  Validation : « Fork Validation » 51308080654.
 
 ##### Tests de simulation des pannes : `ALTER VIEW`, coupes multiples et remplacements (2026-12-18)
 

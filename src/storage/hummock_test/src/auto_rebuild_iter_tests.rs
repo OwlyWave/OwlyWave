@@ -99,6 +99,7 @@ async fn test_auto_rebuild_iter() {
                 NewReadSnapshotOptions {
                     table_id: TEST_TABLE_ID,
                     table_option: TableOption::default(),
+                    row_format_version: None,
                 },
             )
             .await

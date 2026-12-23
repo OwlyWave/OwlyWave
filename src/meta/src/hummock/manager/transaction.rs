@@ -176,6 +176,7 @@ impl<'a> HummockVersionTransaction<'a> {
         change_log_delta: HashMap<TableId, ChangeLogDelta>,
         vector_index_delta: HashMap<TableId, VectorIndexDelta>,
         group_id_to_truncate_tables: HashMap<CompactionGroupId, HashSet<TableId>>,
+        new_row_format_versions: &HashMap<TableId, u32>,
     ) -> HummockVersionDelta {
         let mut new_version_delta = self.new_delta();
         new_version_delta.new_table_watermarks = new_table_watermarks;
@@ -240,6 +241,7 @@ impl<'a> HummockVersionTransaction<'a> {
                     StateTableInfoDelta {
                         committed_epoch,
                         compaction_group_id: *cg_id,
+                        row_format_version: None,
                     },
                 );
             }
@@ -258,6 +260,7 @@ impl<'a> HummockVersionTransaction<'a> {
                         StateTableInfoDelta {
                             committed_epoch: *committed_epoch,
                             compaction_group_id: info.compaction_group_id,
+                            row_format_version: new_row_format_versions.get(table_id).copied(),
                         }
                     )
                     .is_none());
@@ -563,6 +566,7 @@ mod tests {
             StateTableInfoDelta {
                 committed_epoch: 2,
                 compaction_group_id: 1.into(),
+                ..Default::default()
             },
         )]);
         let changed_table_info = HashMap::from([(
@@ -570,6 +574,7 @@ mod tests {
             Some(StateTableInfo {
                 committed_epoch: 1,
                 compaction_group_id: 1.into(),
+                ..Default::default()
             }),
         )]);
 

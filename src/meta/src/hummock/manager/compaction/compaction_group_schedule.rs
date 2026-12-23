@@ -414,6 +414,7 @@ impl HummockManager {
                             PbStateTableInfoDelta {
                                 committed_epoch: info.committed_epoch,
                                 compaction_group_id: target_compaction_group_id,
+                                row_format_version: None,
                             }
                         )
                         .is_none()
@@ -765,6 +766,7 @@ impl HummockManager {
                             PbStateTableInfoDelta {
                                 committed_epoch: info.committed_epoch,
                                 compaction_group_id: new_compaction_group_id,
+                                row_format_version: None,
                             }
                         )
                         .is_none()
@@ -1084,6 +1086,7 @@ impl HummockManager {
                                 PbStateTableInfoDelta {
                                     committed_epoch: info.committed_epoch,
                                     compaction_group_id: new_compaction_group_id,
+                                    row_format_version: None,
                                 }
                             )
                             .is_none()

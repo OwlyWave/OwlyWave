@@ -231,6 +231,7 @@ impl TableCatalogBuilder {
             refreshable: false, // Internal tables are not refreshable
             vector_index_info: None,
             cdc_table_type: None,
+            row_format_version: 0,
         }
     }
 

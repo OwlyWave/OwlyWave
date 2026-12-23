@@ -1524,6 +1524,13 @@ impl DatabaseCheckpointControl {
                             .alter_in_place_no_eval_error_gates
                             .push((barrier_info.prev_epoch(), jobs));
                     }
+                    let versions = plan.row_format_versions();
+                    if !versions.is_empty() {
+                        // The rows are converted in the epoch that the install barrier opens.
+                        self.database_info
+                            .alter_in_place_row_format_changes
+                            .push((barrier_info.curr_epoch(), versions));
+                    }
                 }
                 self.apply_alter_in_place_switch(step, partial_graph_manager)?
             }

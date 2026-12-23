@@ -53,6 +53,7 @@ use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{PbStreamFragmentGraph, StreamNode};
 
 use super::canonical::canonical_table;
+use crate::catalog::TableId;
 use crate::types::DataType;
 use crate::util::stream_graph_visitor::visit_stream_node_tables_inner;
 use crate::util::value_encoding::{deserialize_datum, serialize_datum};
@@ -965,18 +966,28 @@ impl NodeBuilder<'_> {
 
 /// The node of a converted fragment for the actors that the install barrier creates: each state
 /// table whose column types differ from the same table in `old` carries the old types, so that
-/// its state table converts its rows at the first epoch.
-pub fn conversion_install_node(new: &StreamNode, old: &StreamNode) -> StreamNode {
+/// its state table converts its rows at the first epoch, and the version of the converted rows
+/// (`row_format_versions`, by table id).
+pub fn conversion_install_node(
+    new: &StreamNode,
+    old: &StreamNode,
+    row_format_versions: &HashMap<TableId, u32>,
+) -> Result<StreamNode, String> {
     let mut old_tables: HashMap<u32, PbTable> = HashMap::new();
     let mut o = old.clone();
     visit_stream_node_tables_inner(&mut o, false, true, |t, _| {
         old_tables.insert(t.id.as_raw_id(), t.clone());
     });
     let mut node = new.clone();
+    let mut missing = None;
     visit_stream_node_tables_inner(&mut node, false, true, |t, _| {
         if let Some(old_t) = old_tables.get(&t.id.as_raw_id()) {
             let old_types = column_types(old_t);
             if old_types != column_types(t) {
+                let row_format_version = row_format_versions.get(&t.id).copied();
+                if row_format_version.is_none() {
+                    missing = Some(t.id);
+                }
                 t.alter_in_place_conversion =
                     Some(risingwave_pb::catalog::PbAlterInPlaceTableConversion {
                         old_column_types: old_t
@@ -989,11 +1000,17 @@ pub fn conversion_install_node(new: &StreamNode, old: &StreamNode) -> StreamNode
                                     .unwrap_or_default()
                             })
                             .collect(),
+                        row_format_version: row_format_version.unwrap_or_default(),
                     });
             }
         }
     });
-    node
+    match missing {
+        Some(id) => Err(format!(
+            "its state table {id} is converted without a new row format version"
+        )),
+        None => Ok(node),
+    }
 }
 
 /// The state tables of the converted fragments whose catalog changes (new column types), from
@@ -1262,16 +1279,27 @@ mod tests {
     #[test]
     fn test_conversion_install_node_carries_old_types() {
         let (old, new) = (group_by(TypeName::Int32), group_by(TypeName::Int64));
-        let install = conversion_install_node(&new, &old);
+        let install =
+            conversion_install_node(&new, &old, &HashMap::from([(2.into(), 1), (3.into(), 4)]))
+                .unwrap();
         let mut marked = vec![];
         let mut n = install.clone();
         visit_stream_node_tables_inner(&mut n, false, true, |t, _| {
             if let Some(c) = &t.alter_in_place_conversion {
-                marked.push((t.id.as_raw_id(), c.old_column_types[0].type_name()));
+                marked.push((
+                    t.id.as_raw_id(),
+                    c.old_column_types[0].type_name(),
+                    c.row_format_version,
+                ));
             }
         });
         marked.sort();
-        assert_eq!(marked, vec![(2, TypeName::Int32), (3, TypeName::Int32)]);
+        assert_eq!(
+            marked,
+            vec![(2, TypeName::Int32, 1), (3, TypeName::Int32, 4)]
+        );
+        // A converted table without a version would leave the reads unchecked.
+        assert!(conversion_install_node(&new, &old, &HashMap::from([(2.into(), 1)])).is_err());
         let tables = converted_table_catalogs([&new], &[2]);
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].id.as_raw_id(), 2);
