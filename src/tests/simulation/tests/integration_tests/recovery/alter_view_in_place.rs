@@ -25,7 +25,11 @@
 //! barrier like a materialized view downstream, and must equal the fresh view after a rollback
 //! or a roll forward.
 //!
-//! A third shape adds a column to `v` with the alteration, and a simple view `vs` that reads `v`
+//! A third shape is a chain: `v3` and `v4` read `v` and also read materialized views that are
+//! switched with them, `v2` directly and `v1` through a materialized view that is not switched.
+//! All of them roll back or forward together.
+//!
+//! A fourth shape adds a column to `v` with the alteration, and a simple view `vs` that reads `v`
 //! with a `SELECT *`: its stored columns must follow the outcome.
 
 use anyhow::{Result, anyhow, bail};
@@ -64,34 +68,93 @@ impl Def {
     }
 }
 
+/// The materialized views around `v`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Independent materialized views read `v`.
+    Independent,
+    /// The same, with an index on each of them.
+    Indexes,
+    /// More of them read `v` and other materialized views that read `v`.
+    Chain,
+    /// The alteration adds a column to `v`, which a simple view reads with a `SELECT *`.
+    Columns,
+}
+
+/// A materialized view: name, query and columns. In the query, `{v}` is the simple view and
+/// `{p}` the prefix of the materialized views read.
+type Reader = (&'static str, &'static str, &'static [&'static str]);
+
 /// The materialized views that read `v` (switched together), and one downstream of `v1` that
-/// does not read `v` (it only absorbs the diff). `{}` is the relation read.
-const READERS: [(&str, &str, &[&str]); 3] = [
-    ("v1", "SELECT k, b2, b FROM {}", &["k", "b2", "b"]),
+/// does not read `v` (it only absorbs the diff).
+const READERS: [Reader; 3] = [
+    (
+        "v1",
+        "SELECT r.k, r.b2, r.b FROM {v} AS r",
+        &["k", "b2", "b"],
+    ),
     (
         "v2",
-        "SELECT k, count(*) AS n, sum(b2) AS s2, sum(b) AS sb FROM {} GROUP BY k",
+        "SELECT r.k, count(*) AS n, sum(r.b2) AS s2, sum(r.b) AS sb FROM {v} AS r GROUP BY r.k",
         &["k", "n", "s2", "sb"],
     ),
     (
         "v1_total",
-        "SELECT count(*) AS c, sum(b2) AS s FROM {}",
+        "SELECT count(*) AS c, sum(b2) AS s FROM {p}v1",
         &["c", "s"],
     ),
 ];
 
+/// The materialized views that the shape with a chain adds. `v1_by_k` and `v4_total` do not read
+/// `v`.
+const CHAIN_READERS: [Reader; 4] = [
+    (
+        "v3",
+        "SELECT r.k, r.b2, m.n, m.s2 FROM {v} AS r JOIN {p}v2 AS m ON r.k = m.k",
+        &["k", "b2", "n", "s2"],
+    ),
+    (
+        "v1_by_k",
+        "SELECT k, sum(b2) AS s FROM {p}v1 GROUP BY k",
+        &["k", "s"],
+    ),
+    (
+        "v4",
+        "SELECT r.k, count(*) AS n, sum(r.b2 + m.s) AS x FROM {v} AS r \
+         JOIN {p}v1_by_k AS m ON r.k = m.k GROUP BY r.k",
+        &["k", "n", "x"],
+    ),
+    (
+        "v4_total",
+        "SELECT count(*) AS c, sum(a.x) AS x, sum(b.n) AS n FROM {p}v4 AS a \
+         JOIN {p}v3 AS b ON a.k = b.k",
+        &["c", "x", "n"],
+    ),
+];
+
+impl Shape {
+    /// Every materialized view, those read by others first.
+    fn readers(self) -> Vec<Reader> {
+        let mut readers = READERS.to_vec();
+        if self == Self::Chain {
+            readers.extend(CHAIN_READERS);
+        }
+        readers
+    }
+
+    fn indexes(self) -> &'static [(&'static str, &'static str, &'static str)] {
+        if self == Self::Indexes { &INDEXES } else { &[] }
+    }
+}
+
+/// The query of a materialized view that reads `view` and the ones prefixed by `prefix`.
+fn reader_query(query: &str, view: &str, prefix: &str) -> String {
+    query.replace("{v}", view).replace("{p}", prefix)
+}
+
 /// The indexes of the shape with indexes: name, indexed view, indexed column. The comparison
 /// uses the columns of the view (all included by default).
 const INDEXES: [(&str, &str, &str); 2] = [("v1_idx", "v1", "b2"), ("v2_idx", "v2", "s2")];
-
-/// The relation `v1_total` reads.
-fn reader_input(name: &str, view: &str, prefix: &str) -> String {
-    if name == "v1_total" {
-        format!("{prefix}v1")
-    } else {
-        view.to_owned()
-    }
-}
 
 /// The phase outcome, as for one materialized view: the statement plans the switch-overs once
 /// the pause ends if only a compute node was killed.
@@ -105,36 +168,34 @@ fn expected(phase: Phase, crash: Crash) -> Option<Outcome> {
     }
 }
 
-async fn setup(session: &mut Session, def: Def, writer: &mut Writer, indexes: bool) -> Result<()> {
+async fn setup(session: &mut Session, def: Def, writer: &mut Writer, shape: Shape) -> Result<()> {
     session.run("CREATE TABLE t (k INT, a INT)").await?;
     session.run("CREATE TABLE u (k INT, b INT)").await?;
     writer.write(session, 400).await?;
     session
         .run(format!("CREATE VIEW v AS {}", def.query()))
         .await?;
-    for (name, query, _) in READERS {
+    for (name, query, _) in shape.readers() {
         session
             .run(format!(
                 "CREATE MATERIALIZED VIEW {name} AS {}",
-                query.replace("{}", &reader_input(name, "v", ""))
+                reader_query(query, "v", "")
             ))
             .await?;
     }
-    if indexes {
-        for (name, view, column) in INDEXES {
-            session
-                .run(format!("CREATE INDEX {name} ON {view}({column})"))
-                .await?;
-        }
+    for (name, view, column) in shape.indexes() {
+        session
+            .run(format!("CREATE INDEX {name} ON {view}({column})"))
+            .await?;
     }
     Ok(())
 }
 
-/// The identifiers of the readers and of the indexes, if `indexes`: an in-place switch-over
-/// changes none of them.
-async fn ids(session: &mut Session, indexes: bool) -> Result<Vec<String>> {
+/// The identifiers of the readers and of the indexes: an in-place switch-over changes none of
+/// them.
+async fn ids(session: &mut Session, shape: Shape) -> Result<Vec<String>> {
     let mut ids = vec![];
-    for (name, ..) in READERS {
+    for (name, ..) in shape.readers() {
         ids.push(
             session
                 .run(format!(
@@ -143,16 +204,14 @@ async fn ids(session: &mut Session, indexes: bool) -> Result<Vec<String>> {
                 .await?,
         );
     }
-    if indexes {
-        for (name, ..) in INDEXES {
-            ids.push(
-                session
-                    .run(format!(
-                        "SELECT id FROM rw_catalog.rw_indexes WHERE name = '{name}'"
-                    ))
-                    .await?,
-            );
-        }
+    for (name, ..) in shape.indexes() {
+        ids.push(
+            session
+                .run(format!(
+                    "SELECT id FROM rw_catalog.rw_indexes WHERE name = '{name}'"
+                ))
+                .await?,
+        );
     }
     if ids.iter().any(|id| id.trim().is_empty()) {
         bail!("a reader or an index is missing: {ids:?}");
@@ -170,20 +229,20 @@ async fn current_def(session: &mut Session, candidates: &[Def]) -> Result<Def> {
         .ok_or_else(|| anyhow!("unexpected definition of v: {shown}"))
 }
 
-/// Every reader (and index, if `indexes`, read directly as a table) equals a fresh one created
+/// Every reader (and index, read directly as a table) equals a fresh one created
 /// on the query `def`, before and after new writes.
 async fn check_contents(
     session: &mut Session,
     def: Def,
     writer: &mut Writer,
-    indexes: bool,
+    shape: Shape,
 ) -> Result<()> {
-    let fresh_view = format!("({}) AS fv", def.query());
-    for (name, query, _) in READERS {
+    let fresh_view = format!("({})", def.query());
+    for (name, query, _) in shape.readers() {
         session
             .run(format!(
                 "CREATE MATERIALIZED VIEW r_{name} AS {}",
-                query.replace("{}", &reader_input(name, &fresh_view, "r_"))
+                reader_query(query, &fresh_view, "r_")
             ))
             .await?;
     }
@@ -194,30 +253,28 @@ async fn check_contents(
         if session.run("SELECT count(*) FROM v1").await? == "0" {
             bail!("v1 is empty");
         }
-        for (name, _, cols) in READERS {
+        for (name, _, cols) in shape.readers() {
             let diff = diff_rows(session, name, &format!("r_{name}"), cols).await?;
             if diff != 0 {
                 bail!("{name} differs from a fresh view of {def:?} on {diff} rows (round {round})");
             }
         }
-        if indexes {
-            for (name, view, _) in INDEXES {
-                let cols = READERS
-                    .iter()
-                    .find(|(reader, ..)| *reader == view)
-                    .map(|(_, _, cols)| *cols)
-                    .unwrap();
-                let diff = diff_rows(session, name, &format!("r_{view}"), cols).await?;
-                if diff != 0 {
-                    bail!(
-                        "the index {name} differs from a fresh {view} of {def:?} on {diff} rows \
-                         (round {round})"
-                    );
-                }
+        for (name, view, _) in shape.indexes() {
+            let cols = READERS
+                .iter()
+                .find(|(reader, ..)| reader == view)
+                .map(|(_, _, cols)| *cols)
+                .unwrap();
+            let diff = diff_rows(session, name, &format!("r_{view}"), cols).await?;
+            if diff != 0 {
+                bail!(
+                    "the index {name} differs from a fresh {view} of {def:?} on {diff} rows \
+                     (round {round})"
+                );
             }
         }
     }
-    for (name, _, _) in READERS.iter().rev() {
+    for (name, _, _) in shape.readers().iter().rev() {
         session
             .run(format!("DROP MATERIALIZED VIEW r_{name}"))
             .await?;
@@ -244,34 +301,40 @@ async fn check_star_view(session: &mut Session, def: Def) -> Result<()> {
 
 /// An `ALTER VIEW` of two materialized views interrupted at `phase`, then a further one.
 async fn view_switch(phase: Phase, crash: Crash) -> Result<()> {
-    view_switch_shape(phase, crash, false, false).await
+    view_switch_shape(phase, crash, Shape::Independent).await
 }
 
 /// The same, with an index on each materialized view that reads `v`.
 async fn view_switch_indexes(phase: Phase, crash: Crash) -> Result<()> {
-    view_switch_shape(phase, crash, true, false).await
+    view_switch_shape(phase, crash, Shape::Indexes).await
+}
+
+/// The same, with materialized views that read `v` and each other.
+async fn view_switch_chain(phase: Phase, crash: Crash) -> Result<()> {
+    view_switch_shape(phase, crash, Shape::Chain).await
 }
 
 /// The same, with one more column of `v`, that the view `vs` reads with a `SELECT *`.
 async fn view_switch_columns(phase: Phase, crash: Crash) -> Result<()> {
-    view_switch_shape(phase, crash, false, true).await
+    view_switch_shape(phase, crash, Shape::Columns).await
 }
 
-async fn view_switch_shape(phase: Phase, crash: Crash, indexes: bool, star: bool) -> Result<()> {
+async fn view_switch_shape(phase: Phase, crash: Crash, shape: Shape) -> Result<()> {
     let mut cluster = Cluster::start(cluster_config()).await?;
     let mut session = cluster.start_session();
     let mut writer = Writer { next: 1 };
+    let star = shape == Shape::Columns;
     let base = Def {
         mul: 2,
         min_a: 100,
         extra: false,
     };
-    setup(&mut session, base, &mut writer, indexes).await?;
+    setup(&mut session, base, &mut writer, shape).await?;
     if star {
         session.run("CREATE VIEW vs AS SELECT * FROM v").await?;
         check_star_view(&mut session, base).await?;
     }
-    let before = ids(&mut session, indexes).await?;
+    let before = ids(&mut session, shape).await?;
 
     let to = Def {
         mul: 2,
@@ -299,10 +362,10 @@ async fn view_switch_shape(phase: Phase, crash: Crash, indexes: bool, star: bool
         bail!("{phase:?} with a crash of {crash:?}: {outcome:?}, expected {expected:?}");
     }
     check_answer(&answer, outcome)?;
-    if ids(&mut session, indexes).await? != before {
+    if ids(&mut session, shape).await? != before {
         bail!("{phase:?} with a crash of {crash:?}: a reader or an index changed identifier");
     }
-    check_contents(&mut session, def, &mut writer, indexes).await?;
+    check_contents(&mut session, def, &mut writer, shape).await?;
     if star {
         check_star_view(&mut session, def).await?;
     }
@@ -320,13 +383,13 @@ async fn view_switch_shape(phase: Phase, crash: Crash, indexes: bool, star: bool
         bail!("the alteration to {next:?} did not apply");
     }
     check_no_leftovers(&mut session).await?;
-    if ids(&mut session, indexes).await? != before {
+    if ids(&mut session, shape).await? != before {
         bail!("further alteration: a reader or an index changed identifier");
     }
     if star {
         check_star_view(&mut session, next).await?;
     }
-    check_contents(&mut session, next, &mut writer, indexes).await
+    check_contents(&mut session, next, &mut writer, shape).await
 }
 
 macro_rules! crash_tests {
@@ -355,6 +418,16 @@ crash_tests! {
     test_alter_view_in_place_indexes_meta_crash_between_barriers: view_switch_indexes(BetweenBarriers, Meta);
     test_alter_view_in_place_indexes_compute_crash_between_barriers: view_switch_indexes(BetweenBarriers, Compute);
     test_alter_view_in_place_indexes_meta_crash_before_catalog_commit: view_switch_indexes(BeforeCatalogCommit, Meta);
+    test_alter_view_in_place_chain_meta_crash_before_switch: view_switch_chain(BeforeSwitch, Meta);
+    test_alter_view_in_place_chain_compute_crash_before_switch: view_switch_chain(BeforeSwitch, Compute);
+    test_alter_view_in_place_chain_meta_crash_before_install: view_switch_chain(BeforeInstall, Meta);
+    test_alter_view_in_place_chain_compute_crash_before_install: view_switch_chain(BeforeInstall, Compute);
+    test_alter_view_in_place_chain_meta_crash_between_barriers: view_switch_chain(BetweenBarriers, Meta);
+    test_alter_view_in_place_chain_compute_crash_between_barriers: view_switch_chain(BetweenBarriers, Compute);
+    test_alter_view_in_place_chain_meta_crash_before_catalog_commit: view_switch_chain(BeforeCatalogCommit, Meta);
+    test_alter_view_in_place_chain_compute_crash_before_catalog_commit: view_switch_chain(BeforeCatalogCommit, Compute);
+    test_alter_view_in_place_chain_meta_crash_after_catalog_commit: view_switch_chain(AfterCatalogCommit, Meta);
+    test_alter_view_in_place_chain_compute_crash_after_catalog_commit: view_switch_chain(AfterCatalogCommit, Compute);
     test_alter_view_in_place_columns_meta_crash_between_barriers: view_switch_columns(BetweenBarriers, Meta);
     test_alter_view_in_place_columns_meta_crash_before_catalog_commit: view_switch_columns(BeforeCatalogCommit, Meta);
 }

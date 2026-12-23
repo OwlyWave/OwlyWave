@@ -32,7 +32,7 @@ use risingwave_pb::ddl_service::replace_job_plan::{
     ReplaceJob, ReplaceMaterializedView, ReplaceSink, ReplaceSource, ReplaceTable,
 };
 use risingwave_pb::ddl_service::{
-    AlterMaterializedViewInPlace, PbAlterInPlaceJob, PbAlterInPlaceReplacement,
+    AlterMaterializedViewInPlace, AlterViewInPlaceRequest, PbAlterInPlaceReplacement,
     PbBoundCatalogSnapshot, PbTableJobType, StreamingJobResourceType, TableJobType, WaitVersion,
     alter_name_request, alter_owner_request, alter_set_schema_request, alter_swap_rename_request,
     create_connection_request, streaming_job_resource_type,
@@ -178,20 +178,11 @@ pub trait CatalogWriter: Send + Sync {
     /// found, when nothing is dropped.
     async fn drop_replacement_shadow(&self, table: PbTable, shadow: ObjectId) -> Result<()>;
 
-    /// Fork: gives the simple view `view` its new query and columns, and switches every
-    /// materialized view that reads it to its new plan (`jobs`) in one atomic switch-over.
-    /// Refused with nothing changed when that cannot be done safely. `bound_catalog` is what the
-    /// planning of the new query bound, checked by the meta service. `dependent_views` are the
-    /// simple views that read the view, with their new columns, when its columns change.
-    async fn alter_view_in_place(
-        &self,
-        view: PbView,
-        view_dependencies: HashSet<ObjectId>,
-        jobs: Vec<PbAlterInPlaceJob>,
-        test_failure: String,
-        bound_catalog: Option<PbBoundCatalogSnapshot>,
-        dependent_views: Vec<PbAlterInPlaceViewColumns>,
-    ) -> Result<()>;
+    /// Fork: gives a set of simple views their new query and columns, and switches a set of
+    /// materialized views (those that read them, and those with a new definition) to their new
+    /// plans in one atomic switch-over. Refused with nothing changed when that cannot be done
+    /// safely. With `dry_run`, only checks it.
+    async fn alter_view_in_place(&self, request: AlterViewInPlaceRequest) -> Result<()>;
 
     async fn create_table(
         &self,
@@ -626,26 +617,8 @@ impl CatalogWriter for CatalogWriterImpl {
         self.wait_version(version).await
     }
 
-    async fn alter_view_in_place(
-        &self,
-        view: PbView,
-        view_dependencies: HashSet<ObjectId>,
-        jobs: Vec<PbAlterInPlaceJob>,
-        test_failure: String,
-        bound_catalog: Option<PbBoundCatalogSnapshot>,
-        dependent_views: Vec<PbAlterInPlaceViewColumns>,
-    ) -> Result<()> {
-        let version = self
-            .meta_client
-            .alter_view_in_place(
-                view,
-                view_dependencies,
-                jobs,
-                test_failure,
-                bound_catalog,
-                dependent_views,
-            )
-            .await?;
+    async fn alter_view_in_place(&self, request: AlterViewInPlaceRequest) -> Result<()> {
+        let version = self.meta_client.alter_view_in_place(request).await?;
         self.wait_version(version).await
     }
 

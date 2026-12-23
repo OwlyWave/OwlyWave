@@ -448,7 +448,7 @@ jobs:
   # with `--cfg madsim`, cargo nextest with one process per test, the seed in MADSIM_TEST_SEED.
   # It compiles on its own runners (the build of the other jobs is not a simulation build), with a
   # compiler cache of its own, in parallel with the build job. One runner per seed: a seed takes
-  # about 15 minutes (59 tests, 4 at once), the compilation 13 minutes without cache.
+  # about 15 minutes (69 tests, 4 at once), the compilation 13 minutes without cache.
   alter-crash-tests:
     name: Crash tests of in-place alterations (madsim, seed ${{ matrix.seed }})
     runs-on: ubuntu-24.04

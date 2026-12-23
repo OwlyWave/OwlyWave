@@ -18,17 +18,19 @@
 //! A simple view has no fragment and no state: it is inlined into the materialized views that
 //! read it. Changing it replans each of them with the new query of the view (the binder reads
 //! the new definition instead of the catalog, [`CatalogOverrides`]),
-//! and alters each of them in place:
+//! and alters each of them in place. The materialized views may read each other. The same goes
+//! for a set of simple views and materialized views altered at once ([`AlterationSet`]).
 //!
 //! The columns of the view may change: the simple views that read it with a `SELECT *` get their
 //! new columns in the same commit ([`super::alter_view_columns`]); a materialized view whose own
 //! columns would change makes the statement refused.
 //!
 //! 1. every materialized view is planned and its impact plan computed first: if any of them
-//!    would be refused, the whole statement is refused before anything is built;
+//!    would be refused, by the frontend or by the dry run of the meta service, the whole
+//!    statement is refused before anything is built;
 //! 2. one shadow is built per materialized view whose plan changes, one after the other;
 //! 3. the meta service switches all of them in one atomic switch-over and commits the new
-//!    definition of the view with them. A refusal there drops every shadow and leaves
+//!    definitions of the views with them. A refusal there drops every shadow and leaves
 //!    everything unchanged.
 //!
 //! Without the variable, `ALTER VIEW ... AS` and `CREATE OR REPLACE VIEW` keep the upstream
@@ -41,8 +43,13 @@ use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::TableId;
 use risingwave_common::id::ObjectId;
 use risingwave_common::util::alter_plan_diff::{ShadowOptions, ShadowPlan};
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::catalog::{PbCreateType, PbView};
-use risingwave_pb::ddl_service::{PbAlterInPlaceJob, streaming_job_resource_type};
+use risingwave_pb::ddl_service::{
+    AlterViewInPlaceRequest, PbAlterInPlaceJob, PbAlterInPlaceView, PbBoundCatalogSnapshot,
+    streaming_job_resource_type,
+};
+use risingwave_pb::stream_plan::PbAlterInPlaceViewColumns;
 use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
 
 use super::alter_mv_in_place::{
@@ -61,7 +68,6 @@ use super::util::{
 use super::{HandlerArgs, RwPgResponse};
 use crate::TableCatalog;
 use crate::binder::Binder;
-use crate::catalog::catalog_service::AlterInPlaceStep;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::table_catalog::TableType;
 use crate::catalog::view_catalog::ViewCatalog;
@@ -123,11 +129,75 @@ pub async fn handle_create_or_replace_view(
     .await
 }
 
-/// A materialized view that reads the altered view, replanned with its new definition.
+/// A materialized view that reads an altered view or has a new definition, replanned.
 struct DependentPlan {
     plan: AlterInPlacePlan,
-    /// The query of the materialized view, as in its definition.
+    /// The query of the materialized view, as in its (new) definition.
     query: Box<Query>,
+}
+
+/// A simple view to alter: its new columns and query, as in the statement.
+pub struct ViewAlteration {
+    pub view: Arc<ViewCatalog>,
+    pub columns: Vec<Ident>,
+    pub query: Box<Query>,
+}
+
+/// A materialized view to alter: its name, qualified by its schema, and its new query.
+pub struct MaterializedViewAlteration {
+    pub mv: Arc<TableCatalog>,
+    pub name: ObjectName,
+    pub query: Box<Query>,
+}
+
+/// Simple views and materialized views altered together, which take their new definitions in one
+/// atomic switch-over ([`alter_set_in_place`]). The definitions may read each other: each one is
+/// planned with the new definitions of the simple views. The materialized views that read an
+/// altered simple view need not be listed. A simple view listed after another one that it reads
+/// takes its new columns.
+#[derive(Default)]
+pub struct AlterationSet {
+    pub views: Vec<ViewAlteration>,
+    pub materialized_views: Vec<MaterializedViewAlteration>,
+}
+
+impl AlterationSet {
+    /// The altered objects, for the messages: `the view "v"`.
+    fn describe(&self) -> String {
+        let names = |one: &str, many: &str, names: Vec<&str>| match names.as_slice() {
+            [] => None,
+            [name] => Some(format!("the {one} \"{name}\"")),
+            names => Some(format!(
+                "the {many} {}",
+                names
+                    .iter()
+                    .map(|n| format!("\"{n}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        };
+        let views = self.views.iter().map(|v| v.view.name.as_str()).collect();
+        let mvs = self
+            .materialized_views
+            .iter()
+            .map(|m| m.mv.name.as_str())
+            .collect();
+        [
+            names("view", "views", views),
+            names("materialized view", "materialized views", mvs),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" and ")
+    }
+}
+
+/// A simple view of the set, planned with its new query.
+struct PlannedView {
+    view: PbView,
+    dependencies: HashSet<ObjectId>,
+    bound_catalog: PbBoundCatalogSnapshot,
 }
 
 /// `ALTER VIEW name AS query` (and `CREATE OR REPLACE VIEW` of an existing view) with
@@ -140,324 +210,485 @@ pub async fn handle_alter_view_in_place(
     query: Box<Query>,
     statement_type: StatementType,
 ) -> Result<RwPgResponse> {
-    let session = handler_args.session.clone();
-    let keep_shadow = session.config().alter_in_place_keep_shadow();
-    let view = fetch_view_for_alter(session.as_ref(), &name)?;
-    let (view_dependencies, fields, view_bound_catalog) =
-        plan_view_query(handler_args.clone(), columns, &query)?;
-    let new_view = PbView {
-        id: view.id,
-        schema_id: view.schema_id,
-        database_id: view.database_id,
-        name: view.name.clone(),
-        properties: Default::default(),
-        owner: view.owner,
-        sql: query.to_string(),
-        columns: fields.iter().map(|f| f.to_prost()).collect(),
-        created_at_epoch: None,
-        created_at_cluster_version: None,
+    let view = fetch_view_for_alter(handler_args.session.as_ref(), &name)?;
+    let set = AlterationSet {
+        views: vec![ViewAlteration {
+            view,
+            columns,
+            query,
+        }],
+        materialized_views: vec![],
     };
+    alter_set_in_place(handler_args, set, statement_type).await
+}
 
-    // The objects that read the view. A materialized view that reads it through other simple
-    // views depends on it directly: binding a view records every view it goes through.
-    let view_oid = view.id.as_object_id();
-    let mut materialized_views: Vec<(Arc<TableCatalog>, String)> = vec![];
-    let mut dependent_views: Vec<Arc<ViewCatalog>> = vec![];
-    let mut others = vec![];
-    let (readers_of_view, references) = {
+/// The refusals of the alteration of a set, and how they name it.
+struct SetNames {
+    /// The altered objects.
+    subject: String,
+    several: bool,
+    readers: &'static str,
+}
+
+impl SetNames {
+    fn new(set: &AlterationSet) -> Self {
+        let several = set.views.len() + set.materialized_views.len() > 1;
+        Self {
+            subject: set.describe(),
+            several,
+            readers: if several {
+                "the materialized views that read them"
+            } else {
+                "the materialized views that read it"
+            },
+        }
+    }
+
+    fn refuse(&self, detail: impl std::fmt::Display) -> crate::error::RwError {
+        not_supported(
+            if self.several {
+                "altering these views in place"
+            } else {
+                "altering this view in place"
+            },
+            format!(
+                "{detail}\n{} {} unchanged.",
+                capitalize(&self.subject),
+                if self.several { "are" } else { "is" }
+            ),
+        )
+    }
+}
+
+/// The new definitions of a set, planned together against the catalog in place ([`plan_set`]).
+struct PlannedSet {
+    /// The altered simple views, in the order of the set.
+    views: Vec<PlannedView>,
+    /// The simple views that read one of them whose columns change, with their new columns.
+    dependent_views: Vec<PbAlterInPlaceViewColumns>,
+    /// The materialized views of the set, and those that read an altered simple view.
+    dependents: Vec<DependentPlan>,
+}
+
+fn plan_text(plan: &AlterInPlacePlan) -> String {
+    plan.diff.explain_lines().join("\n")
+}
+
+impl PlannedSet {
+    /// The materialized views whose plan changes.
+    ///
+    /// They may read each other: the shadow of the downstream one is built on what the upstream
+    /// one contains now, and the change of the upstream one reaches it during the switch-over.
+    fn changed(&self) -> impl Iterator<Item = &DependentPlan> {
+        self.dependents
+            .iter()
+            .filter(|d| !d.plan.diff.is_unchanged())
+    }
+
+    /// Why materialized views cannot be altered in place, according to their impact plans.
+    fn refusals(&self) -> Vec<String> {
+        self.dependents
+            .iter()
+            .filter(|d| !d.plan.diff.is_supported())
+            .map(|d| {
+                format!(
+                    "materialized view \"{}\" cannot be altered in place:\n{}",
+                    d.plan.original.name,
+                    plan_text(&d.plan)
+                )
+            })
+            .collect()
+    }
+
+    /// The shadow of each materialized view whose plan changes, or why some have none.
+    fn shadows(
+        &self,
+        subject: &str,
+    ) -> std::result::Result<Vec<(&AlterInPlacePlan, ShadowPlan)>, Vec<String>> {
+        let mut shadows = vec![];
+        let mut refusals = vec![];
+        for dependent in self.changed() {
+            let plan = &dependent.plan;
+            let shadow_name = shadow_name(&plan.original.name);
+            let options = ShadowOptions {
+                job_table: &plan.table,
+                name: shadow_name.clone(),
+                definition: format!(
+                    "CREATE MATERIALIZED VIEW {} AS {}",
+                    Ident::from_real_value(&shadow_name),
+                    dependent.query
+                ),
+                vnode_count: plan.vnode_count,
+            };
+            match plan.diff.build_shadow(plan.graph.clone(), &options) {
+                Ok(shadow) => {
+                    tracing::info!(
+                        altered = %subject,
+                        mv = %plan.original.name,
+                        "planned the shadow of an in-place alteration:\n{}\n{}",
+                        plan_text(plan),
+                        shadow.explain_lines().join("\n")
+                    );
+                    shadows.push((plan, shadow));
+                }
+                Err(e) => refusals.push(format!(
+                    "materialized view \"{}\": {e}\n{}",
+                    plan.original.name,
+                    plan_text(plan)
+                )),
+            }
+        }
+        if refusals.is_empty() {
+            Ok(shadows)
+        } else {
+            Err(refusals)
+        }
+    }
+
+    /// The request of the switch-over, without the shadows, which do not exist yet.
+    fn dry_run_request(&self, test_failure: String) -> AlterViewInPlaceRequest {
+        let mut views = self.views.iter().map(|v| PbAlterInPlaceView {
+            view: Some(v.view.clone()),
+            dependencies: v.dependencies.iter().map(|id| id.as_raw_id()).collect(),
+            bound_catalog: Some(v.bound_catalog.clone()),
+        });
+        let first_view = views.next().unwrap_or_default();
+        AlterViewInPlaceRequest {
+            view: first_view.view,
+            view_dependencies: first_view.dependencies,
+            bound_catalog: first_view.bound_catalog,
+            more_views: views.collect(),
+            dependent_views: self.dependent_views.clone(),
+            jobs: self
+                .dependents
+                .iter()
+                .map(|DependentPlan { plan, .. }| PbAlterInPlaceJob {
+                    table: Some(plan.table.clone()),
+                    fragment_graph: Some(plan.graph.clone()),
+                    shadow_job_id: None,
+                    dependencies: plan.dependencies.iter().map(|id| id.as_raw_id()).collect(),
+                    bound_catalog: Some(plan.bound_catalog.clone()),
+                })
+                .collect(),
+            test_failure,
+            dry_run: true,
+        }
+    }
+}
+
+/// Plans the new definitions of `set`, and every materialized view that reads one of its simple
+/// views, against the catalog and the fragments in place. Refused when one of the definitions no
+/// longer binds, naming all of these; the impact plans of the materialized views may still refuse
+/// the alteration ([`PlannedSet::refusals`], [`PlannedSet::shadows`]).
+async fn plan_set(
+    handler_args: &HandlerArgs,
+    set: &AlterationSet,
+    names: &SetNames,
+) -> Result<PlannedSet> {
+    let session = handler_args.session.clone();
+    let mut references: HashMap<ObjectId, HashSet<ObjectId>> = HashMap::new();
+    {
         let reader = session.env().catalog_reader().read_guard();
-        let db_name = session.database();
-        let mut references: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
         for dependency in reader.iter_object_dependencies() {
             references
                 .entry(dependency.object_id)
                 .or_default()
-                .push(dependency.referenced_object_id);
+                .insert(dependency.referenced_object_id);
         }
-        let mut direct: Vec<ObjectId> = references
-            .iter()
-            .filter(|(_, referenced)| referenced.contains(&view_oid))
-            .map(|(oid, _)| *oid)
-            .collect();
-        direct.sort_unstable();
-        for oid in &direct {
-            if let Ok(table) = reader.get_any_table_by_id(TableId::from(oid.as_raw_id())) {
-                if table.table_type() == TableType::MaterializedView {
-                    let schema = reader.get_schema_by_id(table.database_id, table.schema_id)?;
-                    materialized_views.push((table.clone(), schema.name()));
-                } else {
-                    others.push(format!("{:?} \"{}\"", table.table_type(), table.name));
-                }
-            } else if let Ok(dependent) = reader.get_view_by_id(&db_name, oid.as_raw_id()) {
-                dependent_views.push(dependent.clone());
-            } else {
-                others.push(format!("object {oid}"));
-            }
-        }
-        // Every object that reads the view, directly or not.
-        let mut readers: HashSet<ObjectId> = HashSet::new();
-        let mut queue = vec![view_oid];
-        while let Some(oid) = queue.pop() {
-            for (reader_oid, referenced) in &references {
-                if referenced.contains(&oid) && readers.insert(*reader_oid) {
-                    queue.push(*reader_oid);
-                }
-            }
-        }
-        (readers, references)
-    };
-
-    let refuse = |detail: String| -> crate::error::RwError {
-        not_supported(
-            "altering this view in place",
-            format!("{detail}\nThe view \"{}\" is unchanged.", view.name),
-        )
-    };
-    if !others.is_empty() {
-        return Err(refuse(format!(
-            "only materialized views and simple views may read the view; it is read by {}",
-            others.join(", ")
-        )));
     }
-    if view_dependencies.contains(&view_oid)
-        || view_dependencies
-            .iter()
-            .any(|oid| readers_of_view.contains(oid))
-    {
-        return Err(refuse(
-            "the new query reads the view, or an object that reads the view".to_owned(),
-        ));
-    }
-    // When the columns of the view change, the simple views that read it are bound again: those
-    // with a `SELECT *` over it get new columns, the others must keep theirs. Every reader of the
-    // view depends on it directly, so each simple view is bound after those it reads.
-    let mut overrides = CatalogOverrides {
-        tables: HashMap::new(),
-        views: HashMap::from([(view.id, ViewCatalog::from(&new_view))]),
-    };
-    let columns_change = !same_columns(&view.columns, &fields);
-    let mut dependent_changes = vec![];
-    let reads: HashMap<ObjectId, HashSet<ObjectId>> = references
+    let altered: Vec<&ViewCatalog> = set.views.iter().map(|v| v.view.as_ref()).collect();
+    // The materialized views to replan, with their schema, and their new query if it changes; the
+    // simple views that read an altered one and are not altered themselves.
+    let mut materialized_views: Vec<ToReplan> = set
+        .materialized_views
         .iter()
-        .map(|(oid, referenced)| (*oid, referenced.iter().copied().collect()))
+        .map(|m| (m.mv.clone(), m.name.clone(), Some(m.query.clone())))
         .collect();
-    if columns_change {
-        let mut pending = dependent_views;
-        while !pending.is_empty() {
-            let pending_ids: HashSet<ObjectId> =
-                pending.iter().map(|v| v.id.as_object_id()).collect();
-            let (ready, blocked): (Vec<_>, Vec<_>) = pending.into_iter().partition(|v| {
-                reads
+    let mut reader_views: Vec<Arc<ViewCatalog>> = vec![];
+    for view in &altered {
+        collect_readers(
+            session.as_ref(),
+            view,
+            &references,
+            &mut materialized_views,
+            &mut reader_views,
+        )?
+        .map_err(|e| names.refuse(e))?;
+    }
+    reader_views.retain(|v| altered.iter().all(|a| a.id != v.id));
+
+    // The simple views, each one planned with the new definitions of the previous ones. When the
+    // columns of one of them change, the simple views that read it are bound again: those with a
+    // `SELECT *` over it get new columns, the others must keep theirs. Every reader of a view
+    // depends on it directly, so each simple view is bound after those it reads.
+    let mut all_references = references.clone();
+    let mut planned_views: Vec<PlannedView> = vec![];
+    let mut overrides = CatalogOverrides::default();
+    let mut dependent_views = vec![];
+    let mut problems: Vec<String> = vec![];
+    let mut not_planned: HashSet<ObjectId> = altered.iter().map(|v| v.id.as_object_id()).collect();
+    // The altered views whose columns change, and how.
+    let mut column_changes: Vec<(ObjectId, String)> = vec![];
+    for ViewAlteration {
+        view,
+        columns,
+        query,
+    } in &set.views
+    {
+        let (dependencies, fields, bound_catalog) = {
+            let _overrides = CatalogOverrideGuard::new(session.as_ref(), &overrides);
+            plan_view_query(handler_args.clone(), columns.clone(), query)?
+        };
+        let new_view = PbView {
+            id: view.id,
+            schema_id: view.schema_id,
+            database_id: view.database_id,
+            name: view.name.clone(),
+            properties: Default::default(),
+            owner: view.owner,
+            sql: query.to_string(),
+            columns: fields.iter().map(|f| f.to_prost()).collect(),
+            created_at_epoch: None,
+            created_at_cluster_version: None,
+        };
+        // A cycle, through the definitions in place or the new ones: a new definition may not read
+        // an object that reads it in place either, even if this one no longer does in the end.
+        // Checked before anything else is bound: binding a cycle would never end.
+        let view_oid = view.id.as_object_id();
+        all_references
+            .entry(view_oid)
+            .or_default()
+            .extend(&dependencies);
+        if reads(&all_references, view_oid, view_oid) {
+            return Err(names.refuse(if names.several {
+                format!(
+                    "the new query of the view \"{}\" reads the view, or an object that reads \
+                     the view",
+                    view.name
+                )
+            } else {
+                "the new query reads the view, or an object that reads the view".to_owned()
+            }));
+        }
+        overrides
+            .views
+            .insert(view.id, ViewCatalog::from(&new_view));
+        planned_views.push(PlannedView {
+            view: new_view,
+            dependencies,
+            bound_catalog,
+        });
+        not_planned.remove(&view_oid);
+        if !same_columns(&view.columns, &fields) {
+            column_changes.push((
+                view_oid,
+                format!(
+                    "the columns of the view{}, from ({}) to ({})",
+                    if names.several {
+                        format!(" \"{}\"", view.name)
+                    } else {
+                        String::new()
+                    },
+                    describe_columns(&view.columns),
+                    describe_columns(&fields)
+                ),
+            ));
+        }
+
+        loop {
+            let waiting: HashSet<ObjectId> = reader_views
+                .iter()
+                .map(|v| v.id.as_object_id())
+                .chain(not_planned.iter().copied())
+                .collect();
+            let (ready, blocked): (Vec<_>, Vec<_>) = reader_views.into_iter().partition(|v| {
+                references
                     .get(&v.id.as_object_id())
-                    .is_none_or(|read| read.is_disjoint(&pending_ids))
+                    .is_none_or(|read| read.is_disjoint(&waiting))
             });
+            reader_views = blocked;
             if ready.is_empty() {
-                return Err(refuse("the views that read it read each other".to_owned()));
+                break;
             }
             for dependent in ready {
-                let new = refreshed_view(&session, &dependent, &reads, &overrides, Some(&view))
-                    .map_err(|e| {
-                        refuse(format!(
-                            "the new query changes the columns of the view, from ({}) to ({}), and \
-                         the view \"{}\" that reads it cannot follow: {e}",
-                            describe_columns(&view.columns),
-                            describe_columns(&fields),
-                            dependent.name
-                        ))
-                    })?;
-                // Sent even if its columns do not change: the meta service checks that no view
-                // that reads the altered view is missing.
-                dependent_changes.push(view_columns_change(
-                    &dependent,
-                    new.as_ref().unwrap_or(&dependent),
-                    &reads,
-                ));
-                if let Some(new) = new {
-                    overrides.views.insert(dependent.id, new);
+                let read = references.get(&dependent.id.as_object_id());
+                let changes = column_changes
+                    .iter()
+                    .filter(|(oid, _)| read.is_some_and(|read| read.contains(oid)))
+                    .map(|(_, change)| change.as_str())
+                    .collect::<Vec<_>>();
+                if changes.is_empty() {
+                    continue;
+                }
+                match refreshed_view(&session, &dependent, &references, &overrides, &altered) {
+                    // Sent even if its columns do not change: the meta service checks that no
+                    // view that reads the altered view is missing.
+                    Ok(new) => {
+                        dependent_views.push(view_columns_change(
+                            &dependent,
+                            new.as_ref().unwrap_or(&dependent),
+                            &references,
+                        ));
+                        if let Some(new) = new {
+                            overrides.views.insert(dependent.id, new);
+                        }
+                    }
+                    Err(e) => problems.push(format!(
+                        "the new query changes {}, and the view \"{}\" that reads it cannot \
+                         follow: {e}",
+                        changes.join(", and "),
+                        dependent.name
+                    )),
                 }
             }
-            pending = blocked;
+        }
+    }
+    if let Some(view) = reader_views.first() {
+        return Err(names.refuse(format!(
+            "the view \"{}\" and the views that it reads read each other",
+            view.name
+        )));
+    }
+
+    if !problems.is_empty() && !names.several {
+        return Err(names.refuse(problems.join("\n")));
+    }
+
+    // The materialized views whose definition does not change are planned in this session: they
+    // must read the same relations as when they were created.
+    for (mv, _, new_query) in &materialized_views {
+        if new_query.is_none()
+            && let Statement::CreateView { query, .. } = mv.create_sql_ast()?
+        {
+            check_same_relations(&session, mv, &query, &altered, &references)
+                .map_err(|e| names.refuse(e))?;
         }
     }
 
-    // The definitions of the materialized views do not change, and are planned in this session:
-    // they must read the same relations as when they were created.
-    for (mv, _) in &materialized_views {
-        if let Statement::CreateView { query, .. } = mv.create_sql_ast()? {
-            check_same_relations(&session, mv, &query, &view, &reads).map_err(&refuse)?;
-        }
-    }
-
-    // Replan every materialized view with the new definition of the view, against its
+    // Replan every materialized view with the new definitions of the views, against its
     // fragments in place. Nothing is built before all of them are accepted.
     let mut dependents: Vec<DependentPlan> = vec![];
-    {
-        let _overrides = CatalogOverrideGuard::new(session.as_ref(), &overrides);
-        for (mv, schema_name) in &materialized_views {
-            if mv.name.ends_with(SHADOW_NAME_SUFFIX) {
-                return Err(refuse(format!(
-                    "an in-place alteration of a materialized view that reads the view is in \
-                     progress: its shadow \"{}\" exists",
-                    mv.name
-                )));
-            }
-            if !mv.is_created() {
-                return Err(refuse(format!(
-                    "the materialized view \"{}\" that reads the view is being created",
-                    mv.name
-                )));
-            }
-            check_no_alter_in_place_in_progress(session.as_ref(), mv)?;
-            let Statement::CreateView { query, .. } = mv.create_sql_ast()? else {
-                return Err(ErrorCode::InternalError(format!(
-                    "unexpected definition of the materialized view \"{}\"",
-                    mv.name
-                ))
-                .into());
-            };
-            let mv_name = ObjectName(vec![
-                Ident::from_real_value(schema_name),
-                Ident::from_real_value(&mv.name),
-            ]);
-            let plan = gen_alter_in_place_plan(handler_args.clone(), mv_name, query.clone())
-                .await
-                .map_err(|e| {
-                    if columns_change {
-                        refuse(format!(
-                            "the new query changes the columns of the view, and the materialized \
-                             view \"{}\" that reads it cannot be planned again: {e}",
-                            mv.name
-                        ))
-                    } else {
-                        e
-                    }
-                })?;
-            dependents.push(DependentPlan { plan, query });
+    let _overrides = CatalogOverrideGuard::new(session.as_ref(), &overrides);
+    for (mv, mv_name, new_query) in materialized_views {
+        if mv.name.ends_with(SHADOW_NAME_SUFFIX) {
+            return Err(names.refuse(format!(
+                "an in-place alteration of a materialized view that reads the view is in \
+                 progress: its shadow \"{}\" exists",
+                mv.name
+            )));
         }
-    }
-    let plan_text = |p: &AlterInPlacePlan| p.diff.explain_lines().join("\n");
-    let refusals: Vec<String> = dependents
-        .iter()
-        .filter(|d| !d.plan.diff.is_supported())
-        .map(|d| {
-            format!(
-                "materialized view \"{}\" cannot be altered in place:\n{}",
-                d.plan.original.name,
-                plan_text(&d.plan)
-            )
-        })
-        .collect();
-    if !refusals.is_empty() {
-        return Err(refuse(refusals.join("\n")));
-    }
-
-    // A chain cannot be switched at once: the shadow of the downstream materialized view would
-    // read the old version of the upstream one.
-    let changed: Vec<&DependentPlan> = dependents
-        .iter()
-        .filter(|d| !d.plan.diff.is_unchanged())
-        .collect();
-    let reaches = |from: ObjectId, to: ObjectId| {
-        let mut seen = HashSet::from([from]);
-        let mut queue = vec![from];
-        while let Some(oid) = queue.pop() {
-            for &referenced in references.get(&oid).into_iter().flatten() {
-                if referenced == to {
-                    return true;
+        if !mv.is_created() {
+            return Err(names.refuse(format!(
+                "the materialized view \"{}\" that reads the view is being created",
+                mv.name
+            )));
+        }
+        check_no_alter_in_place_in_progress(session.as_ref(), &mv)?;
+        let new_definition = new_query.is_some();
+        let query = match new_query {
+            Some(query) => query,
+            None => match mv.create_sql_ast()? {
+                Statement::CreateView { query, .. } => query,
+                _ => {
+                    return Err(ErrorCode::InternalError(format!(
+                        "unexpected definition of the materialized view \"{}\"",
+                        mv.name
+                    ))
+                    .into());
                 }
-                if seen.insert(referenced) {
-                    queue.push(referenced);
-                }
-            }
-        }
-        false
-    };
-    for upstream in &changed {
-        for downstream in &changed {
-            let (up, down) = (&upstream.plan.original, &downstream.plan.original);
-            if up.id != down.id && reaches(down.id.as_object_id(), up.id.as_object_id()) {
-                return Err(refuse(format!(
-                    "the materialized view \"{}\" reads the materialized view \"{}\" and both \
-                     change: a chain of materialized views to switch is not supported yet",
-                    down.name, up.name
-                )));
-            }
-        }
-    }
-
-    // The shadows, planned before any is built.
-    let mut shadows = vec![];
-    let mut refusals = vec![];
-    for dependent in &changed {
-        let plan = &dependent.plan;
-        let shadow_name = shadow_name(&plan.original.name);
-        let options = ShadowOptions {
-            job_table: &plan.table,
-            name: shadow_name.clone(),
-            definition: format!(
-                "CREATE MATERIALIZED VIEW {} AS {}",
-                Ident::from_real_value(&shadow_name),
-                dependent.query
-            ),
-            vnode_count: plan.vnode_count,
+            },
         };
-        match plan.diff.build_shadow(plan.graph.clone(), &options) {
-            Ok(shadow) => {
-                tracing::info!(
-                    view = %view.name,
-                    mv = %plan.original.name,
-                    "building the shadow of an in-place alteration of a view:\n{}\n{}",
-                    plan_text(plan),
-                    shadow.explain_lines().join("\n")
-                );
-                shadows.push((plan, shadow));
+        match gen_alter_in_place_plan(handler_args.clone(), mv_name, query.clone()).await {
+            Ok(mut plan) => {
+                if !new_definition {
+                    // The definition of the materialized view does not change: it names the view.
+                    plan.table.definition = plan.original.definition.clone();
+                }
+                dependents.push(DependentPlan { plan, query });
             }
-            Err(e) => refusals.push(format!(
-                "materialized view \"{}\": {e}\n{}",
-                plan.original.name,
-                plan_text(plan)
-            )),
-        }
-    }
-    if !refusals.is_empty() {
-        return Err(refuse(refusals.join("\n")));
-    }
-
-    // Refuse before building any shadow: for each materialized view that switches, the meta
-    // service plans its switch-over against its shadow as it would be deployed, and checks the
-    // fragments downstream (the dry run of `ALTER MATERIALIZED VIEW`). Building the shadows can
-    // take hours, only to be refused at the end. The switch-over checks everything again, with
-    // what concerns several materialized views at once. Kept shadows are never switched to.
-    if !keep_shadow {
-        let catalog_writer = session.catalog_writer()?;
-        for (plan, _) in &shadows {
-            if let Err(e) = catalog_writer
-                .alter_materialized_view_in_place(
-                    plan.table.clone(),
-                    plan.graph.clone(),
-                    plan.dependencies.clone(),
-                    AlterInPlaceStep::DryRun,
-                    None,
+            Err(e) if names.several => problems.push(if new_definition {
+                format!(
+                    "the new definition of the materialized view \"{}\" cannot be planned: {e}",
+                    mv.name
                 )
-                .await
-            {
-                return Err(not_supported(
-                    "switching to the new definition of the view in place",
-                    format!(
-                        "materialized view \"{}\": {e}\nNothing was built; the view \"{}\" and \
-                         the materialized views that read it are unchanged.\n{}",
-                        plan.original.name,
-                        view.name,
-                        plan_text(plan)
-                    ),
-                ));
+            } else {
+                format!(
+                    "the materialized view \"{}\", which reads an altered view, cannot be \
+                     planned again: {e}",
+                    mv.name
+                )
+            }),
+            Err(e) if !column_changes.is_empty() => {
+                return Err(names.refuse(format!(
+                    "the new query changes the columns of the view, and the materialized view \
+                     \"{}\" that reads it cannot be planned again: {e}",
+                    mv.name
+                )));
             }
+            Err(e) => return Err(e),
         }
+    }
+    if !problems.is_empty() {
+        return Err(names.refuse(problems.join("\n")));
+    }
+    Ok(PlannedSet {
+        views: planned_views,
+        dependent_views,
+        dependents,
+    })
+}
+
+/// Alters every object of `set` in place, and every materialized view that reads one of its
+/// simple views, in one atomic switch-over. Refused as a whole, with nothing changed, when one of
+/// them cannot be altered in place. The caller has checked that the current user may alter the
+/// simple views of the set; the materialized views are checked here.
+pub async fn alter_set_in_place(
+    handler_args: HandlerArgs,
+    set: AlterationSet,
+    statement_type: StatementType,
+) -> Result<RwPgResponse> {
+    let session = handler_args.session.clone();
+    let keep_shadow = session.config().alter_in_place_keep_shadow();
+    let names = SetNames::new(&set);
+    let planned = plan_set(&handler_args, &set, &names).await?;
+    let refusals = planned.refusals();
+    if !refusals.is_empty() {
+        return Err(names.refuse(refusals.join("\n")));
+    }
+    let shadows = planned
+        .shadows(&names.subject)
+        .map_err(|refusals| names.refuse(refusals.join("\n")))?;
+    let mut request = planned.dry_run_request(session.config().alter_in_place_test_failure());
+    let SetNames {
+        subject,
+        several,
+        readers,
+    } = names;
+
+    // Refuse before building any shadow: the meta service plans the switch-over of the whole set
+    // against the shadows as they would be deployed, and checks the fragments downstream.
+    // Building the shadows can take hours, only to be refused at the end. The switch-over checks
+    // everything again. Kept shadows are never switched to.
+    let catalog_writer = session.catalog_writer()?;
+    if !keep_shadow
+        && !shadows.is_empty()
+        && let Err(e) = catalog_writer.alter_view_in_place(request.clone()).await
+    {
+        return Err(not_supported(
+            "switching to the new definition of the view in place",
+            format!(
+                "{e}\nNothing was built; {subject} and {readers} are unchanged.\n{}",
+                shadows
+                    .iter()
+                    .map(|(plan, _)| plan_text(plan))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        ));
     }
 
     // Build the shadows, one after the other. A failure drops the ones already built.
     delay_alteration_after_planning_for_test(&session).await?;
-    let catalog_writer = session.catalog_writer()?;
     let mut built: Vec<(Arc<TableCatalog>, Arc<TableCatalog>)> = vec![];
     for (plan, shadow) in shadows {
         let ShadowPlan {
@@ -522,11 +753,7 @@ pub async fn handle_alter_view_in_place(
                     format!(
                         "shadow \"{shadow_name}\": {e}\n{}",
                         if dropped {
-                            format!(
-                                "No shadow is left; the view \"{}\" and the materialized views \
-                                 that read it are unchanged.",
-                                view.name
-                            )
+                            format!("No shadow is left; {subject} and {readers} are unchanged.")
                         } else {
                             "Some shadows already built could not be dropped: drop them with \
                              DROP MATERIALIZED VIEW."
@@ -541,14 +768,13 @@ pub async fn handle_alter_view_in_place(
     if keep_shadow && !built.is_empty() {
         return Ok(PgResponse::builder(statement_type)
             .notice(format!(
-                "the shadows {:?} of the in-place alteration of \"{}\" are kept \
+                "the shadows {:?} of the in-place alteration of {subject} are kept \
                  (alter_in_place_keep_shadow); nothing else changed. Drop them with DROP \
                  MATERIALIZED VIEW.",
                 built
                     .iter()
                     .map(|(_, s)| s.name.clone())
                     .collect::<Vec<_>>(),
-                view.name
             ))
             .into());
     }
@@ -560,32 +786,15 @@ pub async fn handle_alter_view_in_place(
         .map(|(mv, shadow)| (mv.id, shadow.id.as_job_id()))
         .collect();
     let switched_count = shadow_of.len();
-    let jobs: Vec<PbAlterInPlaceJob> = dependents
-        .into_iter()
-        .map(|DependentPlan { plan, .. }| {
-            let mut table = plan.table;
-            // The definition of the materialized view does not change: it names the view.
-            table.definition = plan.original.definition.clone();
-            PbAlterInPlaceJob {
-                table: Some(table),
-                fragment_graph: Some(plan.graph),
-                shadow_job_id: shadow_of.get(&plan.original.id).map(|id| id.as_raw_id()),
-                dependencies: plan.dependencies.iter().map(|id| id.as_raw_id()).collect(),
-                bound_catalog: Some(plan.bound_catalog),
-            }
-        })
-        .collect();
-    let jobs_count = jobs.len();
-    let test_failure = session.config().alter_in_place_test_failure();
+    let jobs_count = request.jobs.len();
+    for (job, dependent) in request.jobs.iter_mut().zip_eq_fast(&planned.dependents) {
+        job.shadow_job_id = shadow_of
+            .get(&dependent.plan.original.id)
+            .map(|id| id.as_raw_id());
+    }
+    request.dry_run = false;
     let switched = execute_with_long_running_notification(
-        catalog_writer.alter_view_in_place(
-            new_view,
-            view_dependencies,
-            jobs,
-            test_failure,
-            Some(view_bound_catalog),
-            dependent_changes,
-        ),
+        catalog_writer.alter_view_in_place(request),
         &session,
         "ALTER VIEW (in place, switch-over)",
         LongRunningNotificationAction::DiagnoseBarrierLatency,
@@ -598,16 +807,12 @@ pub async fn handle_alter_view_in_place(
             format!(
                 "{e}\n{}",
                 if dropped {
-                    format!(
-                        "The shadows were dropped; the view \"{}\" and the materialized views \
-                         that read it are unchanged.",
-                        view.name
-                    )
+                    format!("The shadows were dropped; {subject} and {readers} are unchanged.")
                 } else {
                     format!(
                         "Some shadows could not be dropped. If they no longer exist, the \
-                         switch-over was finished by a recovery: check the definition of \"{}\".",
-                        view.name
+                         switch-over was finished by a recovery: check the definition of \
+                         {subject}."
                     )
                 }
             ),
@@ -619,12 +824,96 @@ pub async fn handle_alter_view_in_place(
     } else {
         response
             .notice(format!(
-                "{jobs_count} materialized views read \"{}\": {switched_count} switched to their \
-                 new plan, {} with an unchanged plan",
-                view.name,
+                "{jobs_count} materialized views {}: {switched_count} switched to their new \
+                 plan, {} with an unchanged plan",
+                match set.views.as_slice() {
+                    [v] if !several => format!("read \"{}\"", v.view.name),
+                    _ => format!("altered with {subject}"),
+                },
                 jobs_count - switched_count
             ))
             .into()
+    })
+}
+
+/// `text` with its first letter in upper case.
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Whether `from` reads `to`, directly or not.
+fn reads(references: &HashMap<ObjectId, HashSet<ObjectId>>, from: ObjectId, to: ObjectId) -> bool {
+    let mut seen = HashSet::new();
+    let mut queue = vec![from];
+    while let Some(oid) = queue.pop() {
+        for &referenced in references.get(&oid).into_iter().flatten() {
+            if referenced == to {
+                return true;
+            }
+            if seen.insert(referenced) {
+                queue.push(referenced);
+            }
+        }
+    }
+    false
+}
+
+/// A materialized view to replan, its name qualified by its schema, and its new query if it
+/// changes.
+type ToReplan = (Arc<TableCatalog>, ObjectName, Option<Box<Query>>);
+
+/// Adds to `materialized_views` the materialized views that read `view` and are not there yet,
+/// and to `simple_views` the simple views that do. A materialized view that reads it through
+/// other simple views depends on it directly: binding a view records every view it goes through.
+/// The inner error is why the view cannot be altered.
+fn collect_readers(
+    session: &SessionImpl,
+    view: &ViewCatalog,
+    references: &HashMap<ObjectId, HashSet<ObjectId>>,
+    materialized_views: &mut Vec<ToReplan>,
+    simple_views: &mut Vec<Arc<ViewCatalog>>,
+) -> Result<std::result::Result<(), String>> {
+    let view_oid = view.id.as_object_id();
+    let mut direct: Vec<ObjectId> = references
+        .iter()
+        .filter(|(_, referenced)| referenced.contains(&view_oid))
+        .map(|(oid, _)| *oid)
+        .collect();
+    direct.sort_unstable();
+    let db_name = session.database();
+    let reader = session.env().catalog_reader().read_guard();
+    let mut others = vec![];
+    for oid in &direct {
+        if let Ok(table) = reader.get_any_table_by_id(TableId::from(oid.as_raw_id())) {
+            if table.table_type() != TableType::MaterializedView {
+                others.push(format!("{:?} \"{}\"", table.table_type(), table.name));
+            } else if !materialized_views.iter().any(|(mv, ..)| mv.id == table.id) {
+                let schema = reader.get_schema_by_id(table.database_id, table.schema_id)?;
+                let name = ObjectName(vec![
+                    Ident::from_real_value(&schema.name()),
+                    Ident::from_real_value(&table.name),
+                ]);
+                materialized_views.push((table.clone(), name, None));
+            }
+        } else if let Ok(reader_view) = reader.get_view_by_id(&db_name, oid.as_raw_id()) {
+            if simple_views.iter().all(|v| v.id != reader_view.id) {
+                simple_views.push(reader_view);
+            }
+        } else {
+            others.push(format!("object {oid}"));
+        }
+    }
+    Ok(if others.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "only materialized views and simple views may read the view; it is read by {}",
+            others.join(", ")
+        ))
     })
 }
 
@@ -652,4 +941,56 @@ async fn drop_shadows(
         }
     }
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_sqlparser::parser::Parser;
+
+    use super::*;
+    use crate::test_utils::LocalFrontend;
+
+    /// Two views altered so that they read each other are refused, instead of being bound
+    /// forever.
+    #[tokio::test]
+    async fn test_refuse_cycle_between_altered_views() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        for sql in [
+            "CREATE TABLE t (k INT, a INT)",
+            "CREATE VIEW v AS SELECT k, a FROM t",
+            "CREATE VIEW w AS SELECT k, a FROM v",
+        ] {
+            frontend.run_sql(sql).await.unwrap();
+        }
+        let session = frontend.session_ref();
+        let sql = "ALTER VIEW v AS SELECT k, a FROM w";
+        let statement = Parser::parse_exactly_one(sql).unwrap();
+        let handler_args = HandlerArgs::new(session.clone(), &statement, Arc::from(sql)).unwrap();
+        let alteration = |name: &str, sql: &str| {
+            let Statement::Query(query) = Parser::parse_exactly_one(sql).unwrap() else {
+                unreachable!()
+            };
+            ViewAlteration {
+                view: fetch_view_for_alter(
+                    &session,
+                    &ObjectName(vec![Ident::from_real_value(name)]),
+                )
+                .unwrap(),
+                columns: vec![],
+                query,
+            }
+        };
+        let set = AlterationSet {
+            views: vec![
+                alteration("v", "SELECT k, a FROM w"),
+                alteration("w", "SELECT k, a + 1 AS a FROM v"),
+            ],
+            materialized_views: vec![],
+        };
+        let error = alter_set_in_place(handler_args, set, StatementType::ALTER_VIEW)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("altering these views in place"), "{error}");
+    }
 }

@@ -16,7 +16,7 @@
 //! `docs/fork/alter-view-in-place.md`), and its crash safety.
 //!
 //! Before the first barrier of a switch-over, its catalog commit is persisted as an *intent* on
-//! the staging fragment of the shadow job ([`CatalogController::begin_alter_in_place_switch`]).
+//! the staging fragment of the shadow job ([`CatalogController::begin_alter_in_place_switches`]).
 //! The intent is removed either by the catalog commit itself, which drops the staging fragment,
 //! or by a rollback. A recovery that finds an intent decides from the committed epochs in
 //! Hummock ([`decide_alter_in_place_switch`]): once the epoch opened by the first barrier is
@@ -59,7 +59,7 @@ use crate::controller::ObjectModel;
 use crate::controller::alter_in_place_settings::{
     job_backfill_rate_limit_in_txn, set_job_backfill_rate_limit_in_txn,
 };
-use crate::controller::alter_view_in_place::apply_view_update_in_txn;
+use crate::controller::alter_view_in_place::{ViewUpdateNotification, apply_view_update_in_txn};
 use crate::controller::catalog::CatalogController;
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::{
@@ -168,9 +168,12 @@ pub struct AlterInPlaceCatalogSwitch {
     /// The high cuts, never empty. The staging fragment of the first one holds the table of the
     /// shadow job, and the intent.
     pub cuts: Vec<AlterInPlaceCatalogCut>,
-    /// The catalog changes of the simple view of an `ALTER VIEW`, committed with this
+    /// The catalog changes of the simple views altered by the statement, committed with this
     /// switch-over (set on one switch-over of the statement).
-    pub view_update: Option<PbAlterInPlaceViewUpdate>,
+    pub view_updates: Vec<PbAlterInPlaceViewUpdate>,
+    /// The shadow jobs of all the switch-overs of the statement, this one included, when it has
+    /// several: they are resolved together.
+    pub statement_shadow_jobs: Vec<JobId>,
 }
 
 impl AlterInPlaceCatalogSwitch {
@@ -207,7 +210,13 @@ impl AlterInPlaceCatalogSwitch {
             old_producer_fragment: first.old_producer_fragment.map(|id| id.as_raw_id()),
             rebuilt_consumer: first.rebuilt_to_intent(),
             high_cut_strategy: Some(first.high_cut_strategy.clone()),
-            view_update: self.view_update.clone(),
+            view_update: self.view_updates.first().cloned(),
+            more_view_updates: self.view_updates.iter().skip(1).cloned().collect(),
+            statement_shadow_job_ids: self
+                .statement_shadow_jobs
+                .iter()
+                .map(|id| id.as_raw_id())
+                .collect(),
             extra_cuts: self.cuts[1..]
                 .iter()
                 .map(|cut| PbIntentCut {
@@ -262,7 +271,18 @@ impl AlterInPlaceCatalogSwitch {
             replaced_fragments: fragments(&intent.replaced_fragments),
             dropped_table_ids: tables(&intent.dropped_table_ids),
             cuts,
-            view_update: intent.view_update.clone(),
+            view_updates: intent
+                .view_update
+                .iter()
+                .chain(&intent.more_view_updates)
+                .cloned()
+                .collect(),
+            statement_shadow_jobs: intent
+                .statement_shadow_job_ids
+                .iter()
+                .copied()
+                .map(JobId::from)
+                .collect(),
         })
     }
 }
@@ -541,271 +561,431 @@ async fn has_dependents<C: ConnectionTrait>(db: &C, oid: ObjectId) -> MetaResult
         > 0)
 }
 
+/// Removes the intent of a switch-over from its staging fragment. Returns false, with nothing
+/// changed, when there is none.
+async fn remove_intent_in_txn(
+    txn: &sea_orm::DatabaseTransaction,
+    shadow_job_id: JobId,
+    staging_fragment: FragmentId,
+) -> MetaResult<bool> {
+    let Some(mut node) = load_staging_node(txn, shadow_job_id, staging_fragment).await? else {
+        return Ok(false);
+    };
+    match node.node_body.as_mut() {
+        Some(PbNodeBody::Materialize(m)) if m.alter_in_place_switch_intent.is_some() => {
+            m.alter_in_place_switch_intent = None;
+        }
+        _ => return Ok(false),
+    }
+    store_staging_node(txn, staging_fragment, &node).await?;
+    Ok(true)
+}
+
+/// What the catalog commit of one switch-over changed, to notify once the transaction of the
+/// statement is committed.
+struct AppliedSwitch {
+    view_job_id: JobId,
+    adopted_table_ids: Vec<TableId>,
+    /// The replaced fragments and the staging fragments.
+    stopped_fragments: Vec<FragmentId>,
+    /// The adopted fragments and the consumers of the high cuts.
+    updated_fragments: Vec<FragmentId>,
+    dropped_table_ids: Vec<TableId>,
+    dropped_objects: Vec<PartialObject>,
+    dropped_catalogs: Vec<risingwave_pb::catalog::PbTable>,
+    updated_user_ids: Vec<UserId>,
+    view_updates: Vec<ViewUpdateNotification>,
+}
+
+/// The catalog commit of one switch-over, described by the intent on the staging fragment of its
+/// shadow job: the view adopts the recomputed fragments and their tables, the replaced
+/// fragments, their tables and the shadow job are dropped, the consumers read the producers, and
+/// the view gets its new definition and dependencies.
+///
+/// The switch-overs of a chain commute: each changes the fragments, the relations and the tables
+/// of its own view and shadow only. The edge from the table fragment of the upstream view to an
+/// adopted fragment of the downstream one is already that of its shadow job, and the edge to a
+/// replaced one goes with that fragment.
+///
+/// Returns `None`, with nothing changed, when there is no intent.
+async fn apply_switch_in_txn(
+    txn: &sea_orm::DatabaseTransaction,
+    shadow_job_id: JobId,
+    staging_fragment: FragmentId,
+) -> MetaResult<Option<AppliedSwitch>> {
+    let Some(intent) = load_staging_node(txn, shadow_job_id, staging_fragment)
+        .await?
+        .as_ref()
+        .and_then(intent_of)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let switch = AlterInPlaceCatalogSwitch::from_intent(shadow_job_id, &intent)?;
+    let AlterInPlaceCatalogSwitch {
+        view_job_id,
+        shadow_job_id,
+        definition,
+        dependencies,
+        adopted_fragments,
+        adopted_table_ids,
+        replaced_fragments,
+        dropped_table_ids,
+        cuts,
+        view_updates,
+        statement_shadow_jobs: _,
+    } = switch;
+    let staging_fragments: Vec<FragmentId> = cuts.iter().map(|c| c.staging_fragment).collect();
+    let view_oid = view_job_id.as_object_id();
+    let shadow_oid = shadow_job_id.as_object_id();
+
+    // Objects dropped: the internal tables of the replaced fragments, the internal staging
+    // tables, and the shadow job, whose table is the staging table of the first high cut.
+    let dropped_objects: Vec<PartialObject> = Object::find()
+        .filter(
+            object::Column::Oid.is_in(
+                dropped_table_ids
+                    .iter()
+                    .map(|id| id.as_object_id())
+                    .chain([shadow_oid]),
+            ),
+        )
+        .into_partial_model()
+        .all(txn)
+        .await?;
+    let dropped_catalogs: Vec<_> = Table::find()
+        .find_also_related(Object)
+        .filter(table::Column::TableId.is_in(dropped_table_ids.iter().copied()))
+        .all(txn)
+        .await?
+        .into_iter()
+        .map(|(table, obj)| {
+            risingwave_pb::catalog::PbTable::from(ObjectModel(table, obj.unwrap(), None))
+        })
+        .collect();
+    let updated_user_ids: Vec<UserId> = UserPrivilege::find()
+        .select_only()
+        .distinct()
+        .column(user_privilege::Column::UserId)
+        .filter(user_privilege::Column::Oid.is_in(dropped_objects.iter().map(|o| o.oid)))
+        .into_tuple()
+        .all(txn)
+        .await?;
+
+    // Fork: the evaluation error record of the view before the switch-over, merged into
+    // that of its table fragment afterwards.
+    let eval_error_record_before =
+        crate::controller::eval_error_record::read_eval_error_record(txn, view_job_id).await?;
+
+    // The backfill rate limit of the view, read before it adopts the recomputed fragments,
+    // which were built with the one of the session (see `alter_in_place_settings`).
+    let backfill_rate_limit = job_backfill_rate_limit_in_txn(txn, view_job_id).await?;
+
+    // 1. The view adopts the recomputed fragments and their state tables.
+    Fragment::update_many()
+        .col_expr(fragment::Column::JobId, SimpleExpr::from(view_job_id))
+        .filter(fragment::Column::FragmentId.is_in(adopted_fragments.iter().copied()))
+        .filter(fragment::Column::JobId.eq(shadow_job_id))
+        .exec(txn)
+        .await?;
+    if !adopted_table_ids.is_empty() {
+        Table::update_many()
+            .col_expr(table::Column::BelongsToJobId, SimpleExpr::from(view_job_id))
+            .filter(table::Column::TableId.is_in(adopted_table_ids.iter().copied()))
+            .exec(txn)
+            .await?;
+        Object::update_many()
+            .col_expr(object::Column::BelongToOid, SimpleExpr::from(view_oid))
+            .filter(object::Column::Oid.is_in(adopted_table_ids.iter().map(|id| id.as_object_id())))
+            .exec(txn)
+            .await?;
+    }
+
+    // 2. Drop the tables before their fragments (the table references its fragment), then
+    //    the fragments, then the shadow job (its streaming job and dependencies cascade).
+    Table::delete_many()
+        .filter(table::Column::TableId.is_in(dropped_table_ids.iter().copied()))
+        .exec(txn)
+        .await?;
+    Object::delete_many()
+        .filter(
+            object::Column::Oid
+                .is_in(dropped_table_ids.iter().map(|id| id.as_object_id()))
+                .and(object::Column::Oid.ne(shadow_oid)),
+        )
+        .exec(txn)
+        .await?;
+    Fragment::delete_many()
+        .filter(
+            fragment::Column::FragmentId.is_in(
+                replaced_fragments
+                    .iter()
+                    .copied()
+                    .chain(staging_fragments.iter().copied()),
+            ),
+        )
+        .exec(txn)
+        .await?;
+    let res = Object::delete_by_id(shadow_oid).exec(txn).await?;
+    if res.rows_affected == 0 {
+        return Err(MetaError::catalog_id_not_found("shadow job", shadow_job_id));
+    }
+    let remaining_shadow_fragments = Fragment::find()
+        .filter(fragment::Column::JobId.eq(shadow_job_id))
+        .count(txn)
+        .await?;
+    if remaining_shadow_fragments != 0 {
+        return Err(MetaError::from(anyhow::anyhow!(
+            "the shadow job {shadow_job_id} still has {remaining_shadow_fragments} fragments"
+        )));
+    }
+
+    // 3. Each consumer reads its producer: a kept consumer gets its `Merge` rewritten (once
+    //    per high cut it consumes), a rebuilt consumer gets its new node, without the subtree
+    //    below the cut.
+    let mut relations = FragmentDownstreamRelation::new();
+    for cut in &cuts {
+        let consumer_fragment = cut.consumer_fragment;
+        match &cut.rebuilt_consumer {
+            Some((node, state_table_ids, fragment_type_mask, removed_upstreams)) => {
+                FragmentRelation::delete_many()
+                    .filter(
+                        fragment_relation::Column::TargetFragmentId
+                            .eq(consumer_fragment)
+                            .and(
+                                fragment_relation::Column::SourceFragmentId
+                                    .is_in(removed_upstreams.iter().copied()),
+                            ),
+                    )
+                    .exec(txn)
+                    .await?;
+                Fragment::update(fragment::ActiveModel {
+                    fragment_id: Set(consumer_fragment),
+                    stream_node: Set(StreamNode::from(node)),
+                    state_table_ids: Set(state_table_ids.clone().into()),
+                    fragment_type_mask: Set(*fragment_type_mask),
+                    ..Default::default()
+                })
+                .exec(txn)
+                .await?;
+            }
+            None => {
+                let old_producer_fragment = cut.old_producer_fragment.ok_or_else(|| {
+                    MetaError::from(anyhow::anyhow!(
+                        "the kept consumer {consumer_fragment} has no old producer"
+                    ))
+                })?;
+                let consumer_node: StreamNode = Fragment::find_by_id(consumer_fragment)
+                    .select_only()
+                    .column(fragment::Column::StreamNode)
+                    .into_tuple()
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| {
+                        MetaError::catalog_id_not_found("fragment", consumer_fragment)
+                    })?;
+                let mut consumer_node = consumer_node.to_protobuf();
+                let mut replaced_merges = 0;
+                visit_stream_node_mut(&mut consumer_node, |body| {
+                    if let PbNodeBody::Merge(m) = body
+                        && m.upstream_fragment_id == old_producer_fragment
+                    {
+                        m.upstream_fragment_id = cut.producer_fragment;
+                        replaced_merges += 1;
+                    }
+                });
+                if replaced_merges != 1 {
+                    return Err(MetaError::from(anyhow::anyhow!(
+                        "fragment {consumer_fragment} has {replaced_merges} inputs from \
+                         fragment {old_producer_fragment}, expected 1"
+                    )));
+                }
+                Fragment::update(fragment::ActiveModel {
+                    fragment_id: Set(consumer_fragment),
+                    stream_node: Set(StreamNode::from(&consumer_node)),
+                    ..Default::default()
+                })
+                .exec(txn)
+                .await?;
+            }
+        }
+        relations
+            .entry(cut.producer_fragment)
+            .or_default()
+            .push(DownstreamFragmentRelation::from((
+                consumer_fragment,
+                cut.high_cut_strategy.clone(),
+            )));
+    }
+    insert_fragment_relations(txn, &relations).await?;
+
+    // The fragments adopted by the view, and a rebuilt consumer, take its backfill rate
+    // limit.
+    if let Some(rate_limit) = backfill_rate_limit {
+        set_job_backfill_rate_limit_in_txn(txn, view_job_id, rate_limit).await?;
+    }
+
+    // 4. The new definition and dependencies of the view.
+    update_definition_in_txn(txn, view_job_id, definition, dependencies, shadow_oid).await?;
+    crate::controller::eval_error_record::merge_eval_error_record(
+        txn,
+        view_job_id,
+        eval_error_record_before,
+    )
+    .await?;
+
+    // 5. The simple views altered by the statement, if this switch-over carries them.
+    let mut view_notifications = vec![];
+    for update in &view_updates {
+        view_notifications
+            .push(apply_view_update_in_txn(txn, update, &HashSet::from([shadow_oid])).await?);
+    }
+
+    let stopped_fragments = replaced_fragments
+        .into_iter()
+        .chain(staging_fragments)
+        .collect();
+    let updated_fragments = adopted_fragments
+        .into_iter()
+        .chain(cuts.iter().map(|c| c.consumer_fragment))
+        .collect();
+    Ok(Some(AppliedSwitch {
+        view_job_id,
+        adopted_table_ids,
+        stopped_fragments,
+        updated_fragments,
+        dropped_table_ids,
+        dropped_objects,
+        dropped_catalogs,
+        updated_user_ids,
+        view_updates: view_notifications,
+    }))
+}
+
 /// A switch-over in progress: the shadow job and its staging fragment, which holds the intent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterInPlaceSwitchInProgress {
     pub view_job_id: JobId,
     pub shadow_job_id: JobId,
     pub staging_fragment: FragmentId,
+    /// See [`AlterInPlaceCatalogSwitch::statement_shadow_jobs`].
+    pub statement_shadow_jobs: Vec<JobId>,
+}
+
+/// Groups the switch-overs in progress by statement.
+fn group_by_statement(
+    switches: Vec<AlterInPlaceSwitchInProgress>,
+) -> Vec<Vec<AlterInPlaceSwitchInProgress>> {
+    let mut groups: Vec<Vec<AlterInPlaceSwitchInProgress>> = vec![];
+    for switch in switches {
+        match groups.iter_mut().find(|group| {
+            group[0]
+                .statement_shadow_jobs
+                .contains(&switch.shadow_job_id)
+        }) {
+            Some(group) => group.push(switch),
+            None => groups.push(vec![switch]),
+        }
+    }
+    groups
+}
+
+/// The decision on the switch-overs of one statement, from the decision on each of them: they
+/// were switched by the same barriers of one database, whose epochs are committed together, so
+/// all the expected decisions are the same. A chain with one view of the new shape and another of
+/// the old one would be inconsistent: anything else is a rollback of all of them if the state of
+/// none proves that the switch epoch was committed, and unresolvable otherwise.
+fn combine_decisions(decisions: Vec<AlterInPlaceSwitchDecision>) -> AlterInPlaceSwitchDecision {
+    use AlterInPlaceSwitchDecision::*;
+    use AlterInPlaceSwitchOutcome::*;
+    let forward = decisions
+        .iter()
+        .filter(|d| matches!(d, Proven(RollForward)))
+        .count();
+    let total = decisions.len();
+    let mut result = Proven(if forward > 0 { RollForward } else { RollBack });
+    for decision in decisions {
+        match decision {
+            Proven(RollForward) => {}
+            Proven(RollBack) if forward == 0 => {}
+            Unresolvable { reason } => return Unresolvable { reason },
+            Proven(RollBack) => {
+                return Unresolvable {
+                    reason: format!(
+                        "the switch epoch is committed for {forward} of the {total} switch-overs \
+                         of the statement only"
+                    ),
+                };
+            }
+            RollBackAnyway { reason, .. } if forward > 0 => {
+                return Unresolvable {
+                    reason: format!(
+                        "the switch epoch is committed for {forward} of the {total} switch-overs \
+                         of the statement, but for another one: {reason}"
+                    ),
+                };
+            }
+            RollBackAnyway { reason, forced } => match &mut result {
+                RollBackAnyway { forced: f, .. } => *f |= forced,
+                result => *result = RollBackAnyway { reason, forced },
+            },
+        }
+    }
+    result
 }
 
 impl CatalogController {
-    /// Commits the switch-over in one transaction, once both barriers are collected: the view
-    /// adopts the recomputed fragments and their tables, the replaced fragments, their tables
-    /// and the shadow job are dropped, the consumer reads the producer, and the view gets its
-    /// new definition and dependencies.
+    /// Commits the switch-overs of one statement in one transaction, once both barriers are
+    /// collected (see [`apply_switch_in_txn`]). `switches` are their shadow jobs with the staging
+    /// fragment that holds their intent.
     ///
-    /// The commit applies the intent persisted on the staging fragment of `shadow_job_id`, and
-    /// removes it with the staging fragment. Returns `None`, with nothing changed, when there is
-    /// no intent: the switch-over was already resolved, by a recovery. Otherwise returns the
-    /// notification version and the dropped tables, to unregister from Hummock.
-    pub async fn finish_alter_in_place_switch(
+    /// The commit applies the persisted intents, and removes them with the staging fragments.
+    /// Returns `None`, with nothing changed, when there is no intent: the switch-overs were
+    /// already resolved, by a recovery. Otherwise returns the notification version and the
+    /// dropped tables, to unregister from Hummock.
+    pub async fn finish_alter_in_place_switches(
         &self,
-        shadow_job_id: JobId,
-        staging_fragment: FragmentId,
+        switches: &[(JobId, FragmentId)],
     ) -> MetaResult<Option<(NotificationVersion, Vec<TableId>)>> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        let Some(intent) = load_staging_node(&txn, shadow_job_id, staging_fragment)
-            .await?
-            .as_ref()
-            .and_then(intent_of)
-            .cloned()
-        else {
+        let mut applied = vec![];
+        for &(shadow_job_id, staging_fragment) in switches {
+            applied.extend(apply_switch_in_txn(&txn, shadow_job_id, staging_fragment).await?);
+        }
+        if applied.is_empty() {
             return Ok(None);
-        };
-        let switch = AlterInPlaceCatalogSwitch::from_intent(shadow_job_id, &intent)?;
-        let AlterInPlaceCatalogSwitch {
-            view_job_id,
-            shadow_job_id,
-            definition,
-            dependencies,
-            adopted_fragments,
-            adopted_table_ids,
-            replaced_fragments,
-            dropped_table_ids,
-            cuts,
-            view_update,
-        } = switch;
-        let staging_fragments: Vec<FragmentId> = cuts.iter().map(|c| c.staging_fragment).collect();
-        let view_table_id = view_job_id.as_mv_table_id();
-        let view_oid = view_job_id.as_object_id();
-        let shadow_oid = shadow_job_id.as_object_id();
-
-        // Objects dropped: the internal tables of the replaced fragments, the internal staging
-        // tables, and the shadow job, whose table is the staging table of the first high cut.
-        let dropped_objects: Vec<PartialObject> = Object::find()
-            .filter(
-                object::Column::Oid.is_in(
-                    dropped_table_ids
-                        .iter()
-                        .map(|id| id.as_object_id())
-                        .chain([shadow_oid]),
-                ),
-            )
-            .into_partial_model()
-            .all(&txn)
-            .await?;
-        let dropped_catalogs: Vec<_> = Table::find()
-            .find_also_related(Object)
-            .filter(table::Column::TableId.is_in(dropped_table_ids.iter().copied()))
-            .all(&txn)
-            .await?
-            .into_iter()
-            .map(|(table, obj)| {
-                risingwave_pb::catalog::PbTable::from(ObjectModel(table, obj.unwrap(), None))
-            })
-            .collect();
-        let updated_user_ids: Vec<UserId> = UserPrivilege::find()
-            .select_only()
-            .distinct()
-            .column(user_privilege::Column::UserId)
-            .filter(user_privilege::Column::Oid.is_in(dropped_objects.iter().map(|o| o.oid)))
-            .into_tuple()
-            .all(&txn)
-            .await?;
-
-        // Fork: the evaluation error record of the view before the switch-over, merged into
-        // that of its table fragment afterwards.
-        let eval_error_record_before =
-            crate::controller::eval_error_record::read_eval_error_record(&txn, view_job_id).await?;
-
-        // The backfill rate limit of the view, read before it adopts the recomputed fragments,
-        // which were built with the one of the session (see `alter_in_place_settings`).
-        let backfill_rate_limit = job_backfill_rate_limit_in_txn(&txn, view_job_id).await?;
-
-        // 1. The view adopts the recomputed fragments and their state tables.
-        Fragment::update_many()
-            .col_expr(fragment::Column::JobId, SimpleExpr::from(view_job_id))
-            .filter(fragment::Column::FragmentId.is_in(adopted_fragments.iter().copied()))
-            .filter(fragment::Column::JobId.eq(shadow_job_id))
-            .exec(&txn)
-            .await?;
-        if !adopted_table_ids.is_empty() {
-            Table::update_many()
-                .col_expr(table::Column::BelongsToJobId, SimpleExpr::from(view_job_id))
-                .filter(table::Column::TableId.is_in(adopted_table_ids.iter().copied()))
-                .exec(&txn)
-                .await?;
-            Object::update_many()
-                .col_expr(object::Column::BelongToOid, SimpleExpr::from(view_oid))
-                .filter(
-                    object::Column::Oid.is_in(adopted_table_ids.iter().map(|id| id.as_object_id())),
-                )
-                .exec(&txn)
-                .await?;
         }
-
-        // 2. Drop the tables before their fragments (the table references its fragment), then
-        //    the fragments, then the shadow job (its streaming job and dependencies cascade).
-        Table::delete_many()
-            .filter(table::Column::TableId.is_in(dropped_table_ids.iter().copied()))
-            .exec(&txn)
-            .await?;
-        Object::delete_many()
-            .filter(
-                object::Column::Oid
-                    .is_in(dropped_table_ids.iter().map(|id| id.as_object_id()))
-                    .and(object::Column::Oid.ne(shadow_oid)),
-            )
-            .exec(&txn)
-            .await?;
-        Fragment::delete_many()
-            .filter(
-                fragment::Column::FragmentId.is_in(
-                    replaced_fragments
-                        .iter()
-                        .copied()
-                        .chain(staging_fragments.iter().copied()),
-                ),
-            )
-            .exec(&txn)
-            .await?;
-        let res = Object::delete_by_id(shadow_oid).exec(&txn).await?;
-        if res.rows_affected == 0 {
-            return Err(MetaError::catalog_id_not_found("shadow job", shadow_job_id));
-        }
-        let remaining_shadow_fragments = Fragment::find()
-            .filter(fragment::Column::JobId.eq(shadow_job_id))
-            .count(&txn)
-            .await?;
-        if remaining_shadow_fragments != 0 {
+        if applied.len() != switches.len() {
+            // They are committed and rolled back together: never expected.
             return Err(MetaError::from(anyhow::anyhow!(
-                "the shadow job {shadow_job_id} still has {remaining_shadow_fragments} fragments"
+                "only {} of the {} switch-overs of the statement are still in progress",
+                applied.len(),
+                switches.len()
             )));
         }
 
-        // 3. Each consumer reads its producer: a kept consumer gets its `Merge` rewritten (once
-        //    per high cut it consumes), a rebuilt consumer gets its new node, without the subtree
-        //    below the cut.
-        let mut relations = FragmentDownstreamRelation::new();
-        for cut in &cuts {
-            let consumer_fragment = cut.consumer_fragment;
-            match &cut.rebuilt_consumer {
-                Some((node, state_table_ids, fragment_type_mask, removed_upstreams)) => {
-                    FragmentRelation::delete_many()
-                        .filter(
-                            fragment_relation::Column::TargetFragmentId
-                                .eq(consumer_fragment)
-                                .and(
-                                    fragment_relation::Column::SourceFragmentId
-                                        .is_in(removed_upstreams.iter().copied()),
-                                ),
-                        )
-                        .exec(&txn)
-                        .await?;
-                    Fragment::update(fragment::ActiveModel {
-                        fragment_id: Set(consumer_fragment),
-                        stream_node: Set(StreamNode::from(node)),
-                        state_table_ids: Set(state_table_ids.clone().into()),
-                        fragment_type_mask: Set(*fragment_type_mask),
-                        ..Default::default()
-                    })
-                    .exec(&txn)
-                    .await?;
-                }
-                None => {
-                    let old_producer_fragment = cut.old_producer_fragment.ok_or_else(|| {
-                        MetaError::from(anyhow::anyhow!(
-                            "the kept consumer {consumer_fragment} has no old producer"
-                        ))
-                    })?;
-                    let consumer_node: StreamNode = Fragment::find_by_id(consumer_fragment)
-                        .select_only()
-                        .column(fragment::Column::StreamNode)
-                        .into_tuple()
-                        .one(&txn)
-                        .await?
-                        .ok_or_else(|| {
-                            MetaError::catalog_id_not_found("fragment", consumer_fragment)
-                        })?;
-                    let mut consumer_node = consumer_node.to_protobuf();
-                    let mut replaced_merges = 0;
-                    visit_stream_node_mut(&mut consumer_node, |body| {
-                        if let PbNodeBody::Merge(m) = body
-                            && m.upstream_fragment_id == old_producer_fragment
-                        {
-                            m.upstream_fragment_id = cut.producer_fragment;
-                            replaced_merges += 1;
-                        }
-                    });
-                    if replaced_merges != 1 {
-                        return Err(MetaError::from(anyhow::anyhow!(
-                            "fragment {consumer_fragment} has {replaced_merges} inputs from \
-                             fragment {old_producer_fragment}, expected 1"
-                        )));
-                    }
-                    Fragment::update(fragment::ActiveModel {
-                        fragment_id: Set(consumer_fragment),
-                        stream_node: Set(StreamNode::from(&consumer_node)),
-                        ..Default::default()
-                    })
-                    .exec(&txn)
-                    .await?;
-                }
+        // Catalogs to notify: the simple views, the switched views and the adopted tables, in one
+        // group, so that a frontend never sees some of them only.
+        let mut updated_objects: Vec<PbObject> = vec![];
+        let mut dependencies = vec![];
+        let mut updated_user_ids: HashSet<UserId> = HashSet::new();
+        let mut updated_tables: Vec<TableId> = vec![];
+        for a in &mut applied {
+            for view_update in a.view_updates.drain(..) {
+                updated_objects.extend(view_update.objects);
+                dependencies.extend(view_update.dependencies);
             }
-            relations.entry(cut.producer_fragment).or_default().push(
-                DownstreamFragmentRelation::from((
-                    consumer_fragment,
-                    cut.high_cut_strategy.clone(),
-                )),
+            updated_user_ids.extend(a.updated_user_ids.iter().copied());
+            updated_tables.extend(a.adopted_table_ids.iter().copied());
+            updated_tables.push(a.view_job_id.as_mv_table_id());
+            dependencies.extend(
+                list_object_dependencies_by_object_id(&txn, a.view_job_id.as_object_id()).await?,
             );
         }
-        insert_fragment_relations(&txn, &relations).await?;
-
-        // The fragments adopted by the view, and a rebuilt consumer, take its backfill rate
-        // limit.
-        if let Some(rate_limit) = backfill_rate_limit {
-            set_job_backfill_rate_limit_in_txn(&txn, view_job_id, rate_limit).await?;
-        }
-
-        // 4. The new definition and dependencies of the view.
-        update_definition_in_txn(&txn, view_job_id, definition, dependencies, shadow_oid).await?;
-        crate::controller::eval_error_record::merge_eval_error_record(
-            &txn,
-            view_job_id,
-            eval_error_record_before,
-        )
-        .await?;
-
-        // 5. The simple view of an `ALTER VIEW`, if this switch-over carries it.
-        let view_update = match &view_update {
-            Some(update) => {
-                Some(apply_view_update_in_txn(&txn, update, &HashSet::from([shadow_oid])).await?)
-            }
-            None => None,
-        };
-
-        // Catalogs to notify: the view and the adopted tables.
-        let updated_ids: Vec<TableId> = adopted_table_ids
-            .iter()
-            .copied()
-            .chain([view_table_id])
-            .collect();
-        let mut updated_objects: Vec<PbObject> = vec![];
         for (table, obj) in Table::find()
             .find_also_related(Object)
-            .filter(table::Column::TableId.is_in(updated_ids))
+            .filter(table::Column::TableId.is_in(updated_tables))
             .all(&txn)
             .await?
         {
@@ -818,42 +998,44 @@ impl CatalogController {
                 )),
             });
         }
-        let user_infos = list_user_info_by_ids(updated_user_ids, &txn).await?;
-        let updated_dependencies =
-            list_object_dependencies_by_object_id(&txn, view_job_id.as_object_id()).await?;
+        let user_infos =
+            list_user_info_by_ids(updated_user_ids.into_iter().collect::<Vec<_>>(), &txn).await?;
 
         txn.commit().await?;
         drop(inner);
 
         let notification_manager = self.env.notification_manager();
         notification_manager.notify_serving_fragment_mapping_delete(
-            replaced_fragments
+            applied
                 .iter()
-                .copied()
-                .chain(staging_fragments.iter().copied())
+                .flat_map(|a| a.stopped_fragments.iter().copied())
                 .collect(),
         );
-        let mut updated_fragments: Vec<FragmentId> = adopted_fragments
+        let mut updated_fragments: Vec<FragmentId> = applied
             .iter()
-            .copied()
-            .chain(cuts.iter().map(|c| c.consumer_fragment))
+            .flat_map(|a| a.updated_fragments.iter().copied())
             .collect();
         updated_fragments.sort_unstable();
         updated_fragments.dedup();
         notification_manager.notify_serving_fragment_mapping_update(updated_fragments);
 
         self.notify_users_update(user_infos).await;
-        if let Some(view_update) = view_update {
-            self.notify_view_update(view_update).await;
-        }
         self.notify_frontend(
             NotificationOperation::Update,
             NotificationInfo::ObjectGroup(PbObjectGroup {
                 objects: updated_objects,
-                dependencies: updated_dependencies,
+                dependencies,
             }),
         )
         .await;
+        let mut dropped_objects = vec![];
+        let mut dropped_catalogs = vec![];
+        let mut dropped_table_ids = vec![];
+        for a in applied {
+            dropped_objects.extend(a.dropped_objects);
+            dropped_catalogs.extend(a.dropped_catalogs);
+            dropped_table_ids.extend(a.dropped_table_ids);
+        }
         let version = self
             .notify_frontend(
                 NotificationOperation::Delete,
@@ -869,107 +1051,99 @@ impl CatalogController {
         Ok(Some((version, dropped_table_ids)))
     }
 
-    /// Persists the intent of a switch-over on its staging fragment, before its first barrier.
-    /// Refused if the staging fragment is not a `Materialize` of the shadow job, or already holds
-    /// an intent.
-    pub async fn begin_alter_in_place_switch(
+    /// Persists the intents of the switch-overs of one statement on their staging fragments, in
+    /// one transaction, before the first barrier. Refused, with nothing changed, if a staging
+    /// fragment is not a `Materialize` of its shadow job, or already holds an intent.
+    pub async fn begin_alter_in_place_switches(
         &self,
-        switch: &AlterInPlaceCatalogSwitch,
+        switches: impl IntoIterator<Item = &AlterInPlaceCatalogSwitch>,
     ) -> MetaResult<()> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        let staging_fragment = switch.staging_fragment();
-        let mut node = load_staging_node(&txn, switch.shadow_job_id, staging_fragment)
-            .await?
-            .ok_or_else(|| {
-                MetaError::from(anyhow::anyhow!(
-                    "fragment {} is not a fragment of the shadow job {}",
-                    staging_fragment,
-                    switch.shadow_job_id
-                ))
-            })?;
-        match node.node_body.as_mut() {
-            Some(PbNodeBody::Materialize(m)) if m.alter_in_place_switch_intent.is_none() => {
-                m.alter_in_place_switch_intent = Some(switch.to_intent());
+        for switch in switches {
+            let staging_fragment = switch.staging_fragment();
+            let mut node = load_staging_node(&txn, switch.shadow_job_id, staging_fragment)
+                .await?
+                .ok_or_else(|| {
+                    MetaError::from(anyhow::anyhow!(
+                        "fragment {} is not a fragment of the shadow job {}",
+                        staging_fragment,
+                        switch.shadow_job_id
+                    ))
+                })?;
+            match node.node_body.as_mut() {
+                Some(PbNodeBody::Materialize(m)) if m.alter_in_place_switch_intent.is_none() => {
+                    m.alter_in_place_switch_intent = Some(switch.to_intent());
+                }
+                Some(PbNodeBody::Materialize(_)) => {
+                    return Err(MetaError::from(anyhow::anyhow!(
+                        "a switch-over of the shadow job {} is already in progress",
+                        switch.shadow_job_id
+                    )));
+                }
+                _ => {
+                    return Err(MetaError::from(anyhow::anyhow!(
+                        "the staging fragment {staging_fragment} is not a materialize fragment"
+                    )));
+                }
             }
-            Some(PbNodeBody::Materialize(_)) => {
-                return Err(MetaError::from(anyhow::anyhow!(
-                    "a switch-over of the shadow job {} is already in progress",
-                    switch.shadow_job_id
-                )));
-            }
-            _ => {
-                return Err(MetaError::from(anyhow::anyhow!(
-                    "the staging fragment {staging_fragment} is not a materialize fragment"
-                )));
-            }
+            store_staging_node(&txn, staging_fragment, &node).await?;
         }
-        store_staging_node(&txn, staging_fragment, &node).await?;
         txn.commit().await?;
         Ok(())
     }
 
-    /// Rolls back a switch-over: removes its intent, the catalog keeps the old shape. Returns
-    /// false, with nothing changed, when there is no intent (already resolved).
-    pub async fn abort_alter_in_place_switch(
+    /// Rolls back the switch-overs of one statement, in one transaction: removes their intents,
+    /// the catalog keeps the old shapes. Returns false when one of them had no intent (already
+    /// resolved).
+    pub async fn abort_alter_in_place_switches(
         &self,
-        shadow_job_id: JobId,
-        staging_fragment: FragmentId,
+        switches: &[(JobId, FragmentId)],
     ) -> MetaResult<bool> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        let Some(mut node) = load_staging_node(&txn, shadow_job_id, staging_fragment).await? else {
-            return Ok(false);
-        };
-        match node.node_body.as_mut() {
-            Some(PbNodeBody::Materialize(m)) if m.alter_in_place_switch_intent.is_some() => {
-                m.alter_in_place_switch_intent = None;
-            }
-            _ => return Ok(false),
+        let mut all = true;
+        for &(shadow_job_id, staging_fragment) in switches {
+            all &= remove_intent_in_txn(&txn, shadow_job_id, staging_fragment).await?;
         }
-        store_staging_node(&txn, staging_fragment, &node).await?;
         txn.commit().await?;
-        Ok(true)
+        Ok(all)
     }
 
-    /// Rolls back, during a recovery, a switch-over found in progress: removes its intent and
-    /// marks its shadow job as `Initial`, in one transaction, so that the cleaning of dirty jobs
-    /// that follows in the same recovery drops it, with its tables in Hummock, before the
-    /// recovery loads the catalog. The rollback loses what the shadow had caught up anyway, and
-    /// a leftover shadow would block the next alteration of the view.
+    /// Rolls back, during a recovery, the switch-overs of one statement found in progress:
+    /// removes their intents and marks their shadow jobs as `Initial`, in one transaction, so
+    /// that the cleaning of dirty jobs that follows in the same recovery drops them, with their
+    /// tables in Hummock, before the recovery loads the catalog. The rollback loses what the
+    /// shadows had caught up anyway, and a leftover shadow would block the next alteration of
+    /// its view.
     ///
     /// A shadow job that other objects depend on is kept (the switch-over refuses such a shadow,
     /// so this does not happen unless they were created after the intent).
-    async fn roll_back_alter_in_place_switch_in_recovery(
+    async fn roll_back_alter_in_place_switches_in_recovery(
         &self,
-        shadow_job_id: JobId,
-        staging_fragment: FragmentId,
+        switches: &[AlterInPlaceSwitchInProgress],
     ) -> MetaResult<()> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        let Some(mut node) = load_staging_node(&txn, shadow_job_id, staging_fragment).await? else {
-            return Ok(());
-        };
-        match node.node_body.as_mut() {
-            Some(PbNodeBody::Materialize(m)) if m.alter_in_place_switch_intent.is_some() => {
-                m.alter_in_place_switch_intent = None;
+        for switch in switches {
+            let shadow_job_id = switch.shadow_job_id;
+            if !remove_intent_in_txn(&txn, shadow_job_id, switch.staging_fragment).await? {
+                continue;
             }
-            _ => return Ok(()),
-        }
-        store_staging_node(&txn, staging_fragment, &node).await?;
-        if has_dependents(&txn, shadow_job_id.as_object_id()).await? {
-            tracing::warn!(
-                %shadow_job_id,
-                "the shadow of a rolled back in-place alteration has dependents: it is kept"
-            );
-        } else {
-            StreamingJob::update(streaming_job::ActiveModel {
-                job_id: Set(shadow_job_id),
-                job_status: Set(JobStatus::Initial),
-                ..Default::default()
-            })
-            .exec(&txn)
-            .await?;
+            if has_dependents(&txn, shadow_job_id.as_object_id()).await? {
+                tracing::warn!(
+                    %shadow_job_id,
+                    "the shadow of a rolled back in-place alteration has dependents: it is kept"
+                );
+            } else {
+                StreamingJob::update(streaming_job::ActiveModel {
+                    job_id: Set(shadow_job_id),
+                    job_status: Set(JobStatus::Initial),
+                    ..Default::default()
+                })
+                .exec(&txn)
+                .await?;
+            }
         }
         txn.commit().await?;
         Ok(())
@@ -1128,6 +1302,12 @@ impl CatalogController {
                     view_job_id: JobId::from(intent.view_job_id),
                     shadow_job_id,
                     staging_fragment,
+                    statement_shadow_jobs: intent
+                        .statement_shadow_job_ids
+                        .iter()
+                        .copied()
+                        .map(JobId::from)
+                        .collect(),
                 });
             }
         }
@@ -1148,53 +1328,69 @@ impl CatalogController {
         self.resolve_alter_in_place_replacements(hummock_manager, database_id)
             .await?;
         let force_rollback = force_rollback_from_env();
-        for switch in self.list_alter_in_place_switches(database_id).await? {
-            let epochs = self
-                .alter_in_place_switch_epochs(hummock_manager, &switch)
-                .await?;
-            let decision = decide_alter_in_place_switch(&epochs, force_rollback);
-            match &decision {
-                AlterInPlaceSwitchDecision::Proven(_) => tracing::warn!(
-                    ?switch,
-                    ?epochs,
-                    ?decision,
-                    "resolve the switch-over of an in-place alteration interrupted by a recovery"
-                ),
-                _ => tracing::error!(
-                    ?switch,
-                    ?epochs,
-                    ?decision,
-                    "unexpected state of the switch-over of an in-place alteration interrupted \
-                     by a recovery"
-                ),
+        for switches in group_by_statement(self.list_alter_in_place_switches(database_id).await?) {
+            let mut decisions = vec![];
+            let mut old_issue = None;
+            for switch in &switches {
+                let epochs = self
+                    .alter_in_place_switch_epochs(hummock_manager, switch)
+                    .await?;
+                let decision = decide_alter_in_place_switch(&epochs, force_rollback);
+                match &decision {
+                    AlterInPlaceSwitchDecision::Proven(_) => tracing::warn!(
+                        ?switch,
+                        ?epochs,
+                        ?decision,
+                        "resolve the switch-over of an in-place alteration interrupted by a \
+                         recovery"
+                    ),
+                    _ => tracing::error!(
+                        ?switch,
+                        ?epochs,
+                        ?decision,
+                        "unexpected state of the switch-over of an in-place alteration \
+                         interrupted by a recovery"
+                    ),
+                }
+                old_issue = old_issue.or_else(|| epochs.old_shape_issue());
+                decisions.push(decision);
+            }
+            let view_job_ids: Vec<JobId> = switches.iter().map(|s| s.view_job_id).collect();
+            let shadow_job_ids: Vec<JobId> = switches.iter().map(|s| s.shadow_job_id).collect();
+            let mut decision = combine_decisions(decisions);
+            if let AlterInPlaceSwitchDecision::Unresolvable { reason } = &decision
+                && force_rollback
+                && old_issue.is_none()
+            {
+                // Each old shape can be restarted: the escape hatch of the operator applies to
+                // the statement as a whole.
+                decision = AlterInPlaceSwitchDecision::RollBackAnyway {
+                    reason: reason.clone(),
+                    forced: true,
+                };
             }
             match decision {
                 AlterInPlaceSwitchDecision::Proven(AlterInPlaceSwitchOutcome::RollForward) => {
-                    if let Err(e) = commit_alter_in_place_switch(
-                        self,
-                        hummock_manager,
-                        switch.shadow_job_id,
-                        switch.staging_fragment,
-                    )
-                    .await
+                    let to_commit: Vec<(JobId, FragmentId)> = switches
+                        .iter()
+                        .map(|s| (s.shadow_job_id, s.staging_fragment))
+                        .collect();
+                    if let Err(e) =
+                        commit_alter_in_place_switches(self, hummock_manager, &to_commit).await
                     {
                         // The catalog commit is one transaction: nothing changed. The old shape
                         // lost the switch epoch, unless it can still be restarted and the
                         // operator forces the rollback.
-                        let old_issue = epochs.old_shape_issue();
                         if force_rollback && old_issue.is_none() {
                             tracing::error!(
-                                ?switch,
+                                ?switches,
                                 error = %e.as_report(),
                                 "the catalog commit of a switch-over failed: rolled back as \
                                  forced by {FORCE_ROLLBACK_ENV}; the view may hold rows of the \
                                  new definition, recreate it"
                             );
-                            self.roll_back_alter_in_place_switch_in_recovery(
-                                switch.shadow_job_id,
-                                switch.staging_fragment,
-                            )
-                            .await?;
+                            self.roll_back_alter_in_place_switches_in_recovery(&switches)
+                                .await?;
                             continue;
                         }
                         let hint = match old_issue {
@@ -1208,28 +1404,22 @@ impl CatalogController {
                         };
                         return Err(MetaError::from(anyhow::anyhow!(
                             "cannot roll forward the switch-over of the in-place alteration of \
-                             the materialized view {} (shadow {}): its catalog commit failed: \
-                             {}. {hint}",
-                            switch.view_job_id,
-                            switch.shadow_job_id,
+                             the materialized views {view_job_ids:?} (shadows \
+                             {shadow_job_ids:?}): its catalog commit failed: {}. {hint}",
                             e.as_report()
                         )));
                     }
                 }
                 AlterInPlaceSwitchDecision::Proven(AlterInPlaceSwitchOutcome::RollBack)
                 | AlterInPlaceSwitchDecision::RollBackAnyway { .. } => {
-                    self.roll_back_alter_in_place_switch_in_recovery(
-                        switch.shadow_job_id,
-                        switch.staging_fragment,
-                    )
-                    .await?;
+                    self.roll_back_alter_in_place_switches_in_recovery(&switches)
+                        .await?;
                 }
                 AlterInPlaceSwitchDecision::Unresolvable { reason } => {
                     return Err(MetaError::from(anyhow::anyhow!(
                         "cannot decide the switch-over in progress of the in-place alteration \
-                         of the materialized view {} (shadow {}): {reason}",
-                        switch.view_job_id,
-                        switch.shadow_job_id
+                         of the materialized views {view_job_ids:?} (shadows \
+                         {shadow_job_ids:?}): {reason}"
                     )));
                 }
             }
@@ -1549,18 +1739,17 @@ impl CatalogController {
     }
 }
 
-/// Commits the catalog of a switch-over whose epoch opened by the first barrier is committed in
-/// Hummock, then unregisters the dropped tables. Returns `None` when the switch-over was already
-/// resolved.
-pub async fn commit_alter_in_place_switch(
+/// Commits the catalog of the switch-overs of one statement, whose epoch opened by the first
+/// barrier is committed in Hummock, in one transaction, then unregisters the dropped tables.
+/// `switches` are the shadow jobs with the staging fragment that holds their intent. Returns
+/// `None` when the switch-overs were already resolved.
+pub async fn commit_alter_in_place_switches(
     catalog: &CatalogController,
     hummock_manager: &HummockManager,
-    shadow_job_id: JobId,
-    staging_fragment: FragmentId,
+    switches: &[(JobId, FragmentId)],
 ) -> MetaResult<Option<NotificationVersion>> {
-    let Some((version, dropped_table_ids)) = catalog
-        .finish_alter_in_place_switch(shadow_job_id, staging_fragment)
-        .await?
+    let Some((version, dropped_table_ids)) =
+        catalog.finish_alter_in_place_switches(switches).await?
     else {
         return Ok(None);
     };
@@ -1614,6 +1803,72 @@ mod tests {
             let e = epochs(Some(42), Some(7), Some(42), Some(7), Some(42));
             assert_eq!(decide_alter_in_place_switch(&e, force), Proven(RollForward));
         }
+    }
+
+    #[test]
+    fn test_decision_of_a_statement() {
+        use AlterInPlaceSwitchDecision::*;
+        use AlterInPlaceSwitchOutcome::*;
+        let anyway = |forced| RollBackAnyway {
+            reason: "unexpected".to_owned(),
+            forced,
+        };
+        assert_eq!(
+            combine_decisions(vec![Proven(RollForward), Proven(RollForward)]),
+            Proven(RollForward)
+        );
+        assert_eq!(
+            combine_decisions(vec![Proven(RollBack), Proven(RollBack)]),
+            Proven(RollBack)
+        );
+        // One unexpected state: all of them are rolled back, and forced if one needs it.
+        assert_eq!(
+            combine_decisions(vec![Proven(RollBack), anyway(false)]),
+            anyway(false)
+        );
+        assert_eq!(
+            combine_decisions(vec![anyway(false), Proven(RollBack), anyway(true)]),
+            anyway(true)
+        );
+        // Never one forward and another back.
+        for other in [Proven(RollBack), anyway(false), anyway(true)] {
+            for decisions in [
+                vec![Proven(RollForward), other.clone()],
+                vec![other.clone(), Proven(RollForward)],
+            ] {
+                assert!(matches!(combine_decisions(decisions), Unresolvable { .. }));
+            }
+        }
+        let unresolvable = Unresolvable {
+            reason: "lost".to_owned(),
+        };
+        assert_eq!(
+            combine_decisions(vec![Proven(RollBack), unresolvable.clone()]),
+            unresolvable
+        );
+    }
+
+    #[test]
+    fn test_group_switches_by_statement() {
+        let switch = |shadow: u32, statement: &[u32]| AlterInPlaceSwitchInProgress {
+            view_job_id: (shadow - 1).into(),
+            shadow_job_id: shadow.into(),
+            staging_fragment: (shadow + 100).into(),
+            statement_shadow_jobs: statement.iter().map(|id| JobId::from(*id)).collect(),
+        };
+        // Two statements, and a switch-over recorded without its statement (a single one).
+        let groups = group_by_statement(vec![
+            switch(11, &[11, 21]),
+            switch(31, &[]),
+            switch(41, &[41, 51]),
+            switch(21, &[11, 21]),
+            switch(51, &[41, 51]),
+        ]);
+        let ids: Vec<Vec<u32>> = groups
+            .iter()
+            .map(|g| g.iter().map(|s| s.shadow_job_id.as_raw_id()).collect())
+            .collect();
+        assert_eq!(ids, vec![vec![11, 21], vec![31], vec![41, 51]]);
     }
 
     #[test]
@@ -1749,16 +2004,26 @@ mod tests {
             replaced_fragments: vec![FragmentId::from(11)],
             dropped_table_ids: vec![TableId::from(12), TableId::from(20)],
             cuts: vec![cut(rebuilt, 20)],
-            view_update: rebuilt.then(|| PbAlterInPlaceViewUpdate {
-                view: Some(risingwave_pb::catalog::PbView {
-                    id: 30.into(),
-                    sql: "SELECT 2".to_owned(),
-                    ..Default::default()
-                }),
-                view_dependencies: vec![1, 3],
-                unchanged_jobs: vec![],
-                dependent_views: vec![],
-            }),
+            view_updates: if rebuilt {
+                [30, 31]
+                    .map(|id: u32| PbAlterInPlaceViewUpdate {
+                        view: Some(risingwave_pb::catalog::PbView {
+                            id: id.into(),
+                            sql: "SELECT 2".to_owned(),
+                            ..Default::default()
+                        }),
+                        view_dependencies: vec![1, 3],
+                        ..Default::default()
+                    })
+                    .to_vec()
+            } else {
+                vec![]
+            },
+            statement_shadow_jobs: if rebuilt {
+                vec![JobId::from(20), JobId::from(60)]
+            } else {
+                vec![]
+            },
         }
     }
 

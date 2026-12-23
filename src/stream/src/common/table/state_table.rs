@@ -378,10 +378,7 @@ where
         let mut deleted = 0usize;
         for vnode in own_vnodes.iter_vnodes() {
             let mut iter = snapshot
-                .iter(
-                    prefixed_range_with_vnode::<Bytes>(.., vnode),
-                    read_options(),
-                )
+                .iter(prefixed_range_with_vnode::<Bytes>(.., vnode), read_options())
                 .await?;
             while let Some((key, value)) = iter.try_next().await? {
                 let key = TableKey(Bytes::copy_from_slice(key.user_key.table_key.0));
@@ -408,10 +405,7 @@ where
         let mut inserted = 0usize;
         for vnode in read_vnodes {
             let mut iter = snapshot
-                .iter(
-                    prefixed_range_with_vnode::<Bytes>(.., vnode),
-                    read_options(),
-                )
+                .iter(prefixed_range_with_vnode::<Bytes>(.., vnode), read_options())
                 .await?;
             while let Some((key, value)) = iter.try_next().await? {
                 let (_, pk_bytes) = key.user_key.table_key.split_vnode();
@@ -1032,10 +1026,9 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
             versioned: table_catalog.version.is_some(),
             fragment_id: table_catalog.fragment_id,
             clean_watermark_index,
-            conversion_old_types: table_catalog
-                .alter_in_place_conversion
-                .as_ref()
-                .map(|c| c.old_column_types.iter().map(DataType::from).collect()),
+            conversion_old_types: table_catalog.alter_in_place_conversion.as_ref().map(|c| {
+                c.old_column_types.iter().map(DataType::from).collect()
+            }),
             store,
             vnodes,
             op_consistency_level: None,

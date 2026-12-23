@@ -79,7 +79,7 @@ Décisions prises le 2026-12-22 :
 | `SELECT *` dans une vue simple | **Accepté.** La liste des colonnes est fixée à la création de la vue, puis mise à jour quand un `ALTER` change les colonnes de la relation qu'elle lit. | Fait le 2026-12-22 (14.3.3, « Droits et `SELECT *` des lecteurs »), pour `ALTER MATERIALIZED VIEW` et `ALTER VIEW`, à travers les vues simples imbriquées. Refusé : vue créée avec une liste de noms de colonnes. |
 | Identifiant d'une MV qui change (question 9) | **Accepté seulement si tous les consommateurs** de l'ancien identifiant passent au nouveau dans la même opération ou transaction. Refusé sinon. | À vérifier cas par cas. |
 | Ombre après une reprise sans rapport (question 10) | **Supprimée** dans la 1.1.0. À revoir ensuite. | Comportement actuel. |
-| Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | À faire (lot 7). |
+| Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | Fait dans le moteur le 2026-12-22, et accessible par `ALTER VIEW` (11.3 et 14.3.3, « Chaînes de MV à basculer »). Reste une MV remplacée dans une chaîne : refusée. La syntaxe `BEGIN` / `COMMIT` est à faire (lot 7). |
 | Verrou des DDL pendant la bascule (question 12) | **Global** dans la 1.1.0. | Comportement actuel. |
 | `search_path` | Celui de la **session** qui lance l'`ALTER`. **Refus** si une MV que l'instruction ne redéfinit pas désignerait alors d'autres relations que dans le catalogue. | Fait pour les MV en aval d'un remplacement et, depuis le 2026-12-22, pour `ALTER VIEW` (14.3.3, « Droits et `SELECT *` des lecteurs »). |
 | Plan qui s'écarte à chaque bascule (question 13) | **Nettoyage automatique après chaque bascule**, dans la 1.1.0 : les fragments reliés par un échange marqué sont fusionnés en un seul, avec les mêmes tables d'état, sans recalcul ni copie. Un échec du nettoyage laisse la MV juste, avec son échange en trop. Les fragments gardés en double ne sont pas concernés. | À faire, après les transactions et les sinks. Faisabilité établie par lecture du code seulement. |
@@ -753,10 +753,12 @@ remplacée. Elles sont abandonnées ensemble (ombres de MV et d'index) ; seuls s
 dont dépend un objet qui n'est pas lui-même une ombre abandonnée, et les ombres qu'elle lit
 (depuis le 2026-12-18).
 
-**Plusieurs MV (`ALTER VIEW`).** Chaque MV a son intention, tranchée seule. Comme toutes les
-bascules passent par les mêmes barrières de la même base, leurs tables sont committées
-ensemble : toutes avancent ou toutes reviennent en arrière. La nouvelle définition de la vue
-simple voyage dans la première intention.
+**Plusieurs MV (`ALTER VIEW`, ensemble de modifications).** Chaque MV a son intention, qui nomme
+les ombres de toutes les bascules de l'instruction (`statement_shadow_job_ids`, depuis le
+2026-12-22). Comme toutes passent par les mêmes barrières de la même base, leurs tables sont
+committées ensemble. La reprise les tranche donc **ensemble** : toutes avancent ou toutes
+reviennent en arrière, dans une seule transaction de catalogue. Les nouvelles définitions des
+vues simples voyagent dans la première intention.
 
 **Rebranchement d'une MV remplacée (section 8).** Même principe, avec une intention
 `alter_in_place_replacement_intent = 301` posée sur le `Materialize` de l'ancienne MV : les paires
@@ -1254,13 +1256,14 @@ rien modifier, variable activée ou non. Il n'existe pas pour `ALTER VIEW`.
 | `In-place alteration: refused`, puis `Refused because:` | Les raisons du refus, par opérateur. |
 | `Output signature changes: …` | La sortie est dans la zone : l'`ALTER` remplacera la MV (section 8). Cette ligne s'affiche avec `refused`, bien que l'`ALTER` ne soit pas refusé. |
 | `Fragments:` | Pour chaque fragment du nouveau plan : `kept as fragment N`, `recomputed`, ou `split … part recomputed, part kept`. `absorbs the diff` marque le consommateur de la coupe haute. |
-| `Recomputed zone:`, `Low cuts:`, `High cuts:`, `NoShuffle insertions:`, `Reused state tables:` | Le détail de la zone, des coupes et des tables gardées. |
+| `Recomputed zone:`, `Low cuts:`, `High cuts:`, `NoShuffle insertions:`, `State tables of unchanged operators:` | Le détail de la zone, des coupes et des tables des opérateurs inchangés. Chaque table est gardée, recopiée, ou reconstruite dans l'ombre (`replaced, rebuilt in the shadow` ; `kept in place, with a copy rebuilt in the shadow` si autre chose lit encore l'ancienne). |
+| `ALTER MATERIALIZED VIEW would be refused, with nothing built: …` | Le plan d'impact passe, mais la forme de la bascule est refusée (14.3.1). |
 | `Warnings:` | Fonctions non déterministes dans la zone. |
 | `Replacement: "mv" gets a new identifier`, puis `Downstream:` | Seulement quand la sortie change (section 8). Pour chaque objet en aval : MV `rewired onto the new view, keeps its identifier`, `rewired onto the new view and converted in place, keeps its identifier and state` avec la colonne élargie et la preuve (section 8.1), `rebuilt with a new identifier` avec la raison (colonne lue supprimée ou de type changé, scan sans backfill réparti, arête `NoShuffle`, lecture d'une MV reconstruite, opérateur en aval qui n'absorbe pas le différentiel…), ou `untouched` ; vue simple liée à nouveau ou intouchée ; index reconstruit ou gardé. |
 | `Replacement refused:` | Le refus que donnerait l'`ALTER`, trouvé de la même façon avant toute construction : lecteur refusé (sink, souscription, table, autre base, objet en création), MV reconstruite qui ne se planifie plus ou qui lirait d'autres relations dans cette session, vue simple qui ne se lie plus, index qui ne se planifie plus. |
 
-`EXPLAIN` ne fait pas l'essai à blanc : une modification `supported` peut encore être refusée
-par le meta, pour la forme de la bascule ou pour l'aval. De même, le meta revérifie le
+`EXPLAIN` contrôle la forme de la bascule, mais ne fait pas l'essai à blanc du meta : une
+modification `supported` peut encore être refusée pour l'aval. De même, le meta revérifie le
 rebranchement sur les fragments en place (nombre de vnodes de la nouvelle MV, aval réel). `ALTER MATERIALIZED VIEW` et
 `ALTER VIEW` font cet essai avant de construire quoi que ce soit. `EXPLAIN (VERBOSE)` ajoute le nouveau
 graphe de fragments.
@@ -1348,7 +1351,7 @@ Réalisation (14.3.3, lot 5) :
 |---|---|
 | 1. Lecteurs | Seuls les lecteurs qui sont des MV ou des vues simples sont pris en charge. Un sink qui lit la vue directement fait refuser l'instruction (14.3.3, « Sinks qui lisent une vue simple »). Aucun index ne lit une vue simple : `CREATE INDEX` n'accepte qu'une table ou une MV, et un index sur une MV lectrice suit sa MV. Les MV doivent être dans la base de la vue. |
 | 2. Replanification | Ordinaire, sans gabarit (section 5.1). La définition textuelle des MV ne change pas : elle nomme `v`. |
-| 3. Un seul `ALTER` | Une ombre par MV dont le plan change, construites l'une après l'autre, puis **une seule bascule** pour toutes, par la même paire de barrières. Une MV dont le plan ne change pas ne reçoit que ses nouvelles dépendances. Une **chaîne** (une MV à basculer qui lit une autre MV à basculer) est refusée. L'essai à blanc n'est pas fait avant les ombres : un refus de la bascule arrive après leur construction. |
+| 3. Un seul `ALTER` | Une ombre par MV dont le plan change, construites l'une après l'autre, puis **une seule bascule** pour toutes, par la même paire de barrières. Une MV dont le plan ne change pas ne reçoit que ses nouvelles dépendances. Les MV à basculer peuvent se lire entre elles (**chaîne**, 11.3 ; depuis le 2026-12-22). Un essai à blanc de la bascule de l'ensemble précède la construction des ombres. |
 | 4. Définition de `v` | Committée dans la transaction de catalogue de la bascule. Sans lecteur à basculer, elle est committée seule, sans barrière. |
 
 Les colonnes de `v` peuvent changer (depuis le 2026-12-22). Les vues simples qui la lisent avec
@@ -1363,16 +1366,16 @@ l'instruction est refusée avant toute construction. Ce que lit `v` elle-même p
 
 ## 11. V2 : plusieurs modifications dans une transaction DDL
 
-Réalisation : rien de cette section n'est commencé (lots 7 et 8). Trois points à connaître
-avant de s'y mettre :
+Réalisation : la couche SQL (lots 7 et 8) n'est pas commencée. Le moteur qu'elle appellera
+existe depuis le 2026-12-22 : il prend un ensemble de vues simples et de MV avec leurs nouvelles
+définitions, et les bascule par une seule paire de barrières et une seule transaction de
+catalogue, chaînes comprises (14.3.3, « Chaînes de MV à basculer »). À connaître avant de s'y
+mettre :
 
 - La vue `rw_alter_progress` citée en 11.4 n'existe pas. La progression d'une ombre se lit
   dans `rw_ddl_progress`.
-- Le moteur multi-jobs du lot 5 bascule plusieurs MV en une paire de barrières, mais seulement
-  des MV **indépendantes**, lectrices d'une même vue simple.
-- L'exemple 11.3 est une chaîne : `mv_c`, modifiée, lit `mv_b`, qui absorbe le différentiel de
-  `mv_a`, modifiée aussi. Le lot 5 refuse aujourd'hui les chaînes (14.3.3), alors que 11.3 décrit
-  ce cas comme sûr. Les deux textes sont à réconcilier (section 13, question 11).
+- Une MV de l'ensemble dont la **sortie** change (section 8) est refusée : une transaction ne peut
+  pas encore remplacer une MV.
 
 ### 11.1 Idée
 
@@ -1443,6 +1446,47 @@ transaction. `mv_b` n'est pas modifiée.
      par les nouveaux fragments de `mv_c`.
 - L'aval de `mv_c` reçoit la somme des deux effets dans la même époque. Un sink
   transactionnel les livre en une seule transaction.
+
+**Pourquoi c'est exact.** Le lot 5 refusait ce cas, en supposant que l'ombre de `mv_c` lirait
+l'ancien contenu de l'amont puis recevrait son différentiel *en plus*. C'est bien ce qui se
+passe, et c'est ce qu'il faut : les deux effets ne sont pas le même. On note `a` l'amont ancien,
+`a'` l'amont nouveau, `C` et `C'` l'ancienne et la nouvelle définition de `mv_c`.
+
+- *Ce que voit l'ombre.* La bascule ne commence que lorsque toutes les ombres sont à l'état
+  `Created`. Leur backfill (snapshot puis change log) est donc terminé, et leur scan de l'amont
+  est une arête de flux ordinaire. À `B.prev`, dernière époque avant l'installation, le staging
+  de `mv_c` et les états de ses opérateurs contiennent exactement `C'(a)`. Le différentiel de
+  l'amont naît après `B` : il ne peut arriver que par cette arête, jamais par le snapshot.
+- *Une fois et une seule.* Pendant l'époque ouverte par `B`, la réconciliation de `mv_c` compare
+  la copie en place et le staging à `B.prev` et émet `C'(a) - C(a)`. Les nouveaux fragments de
+  `mv_c` reçoivent `a' - a`, une fois, et produisent `C'(a') - C'(a)`. La somme est
+  `C'(a') - C(a)` : rien n'est compté deux fois, rien ne manque. Les anciens fragments de `mv_c`
+  s'arrêtent à `B`, avant le premier changement : ils ne le voient pas.
+- *Fragments gardés de `mv_c` qui lisent l'amont directement* (l'autre côté d'une jointure). Ils
+  reçoivent `a' - a` sans passer par une réconciliation. L'opérateur au-dessus reçoit le
+  différentiel d'un côté et les changements de l'autre dans un ordre quelconque ; une jointure ou
+  une agrégation donne le même résultat en fin d'époque quel que soit cet ordre.
+- *Ordre par clé.* La réconciliation a la distribution de la table de staging, et ne lit son
+  entrée vivante qu'après la fusion. Le différentiel d'une clé et les changements vivants de la
+  même clé passent donc par le même acteur, dans cet ordre.
+- *Pas d'interblocage.* Chaque réconciliation transmet `B` avant de lire quoi que ce soit : `B`
+  traverse tout le graphe et `B.prev` peut être committée. Sa fusion ne dépend ensuite que du
+  stockage et de l'aval qui consomme, jamais de son entrée. Le graphe est acyclique : la
+  réconciliation la plus en aval se termine, lit son entrée et débloque la précédente, et ainsi de
+  suite. La contre-pression retarde l'amont, elle ne le bloque pas. Une jointure ne bloque une
+  entrée qu'après avoir reçu d'elle la barrière suivante, donc après la fusion de son côté.
+- *Actualisation des acteurs.* Un fragment de `mv_c` reconstruit avec de nouveaux acteurs peut lire
+  un fragment de l'amont reconstruit par la même barrière. Les arêtes de toutes les bascules sont
+  donc calculées ensemble, entre les acteurs **finaux** : calculées bascule par bascule, l'une
+  aurait relié les anciens acteurs de l'autre, qui s'arrêtent.
+- *Une époque.* Les bascules partagent la base, les deux barrières et le commit Hummock. L'aval
+  voit une seule époque ; une panne ramène ou avance toutes les MV ensemble (section 6.5).
+
+**Fenêtre à connaître.** Entre le commit Hummock de l'époque de bascule et le commit du catalogue
+(quelques barrières au plus, ou le temps d'une reprise si le meta tombe entre les deux), les MV
+contiennent déjà le résultat de la nouvelle définition, alors que `SHOW CREATE` et une requête
+directe sur la **vue simple** donnent encore l'ancienne. Les MV restent cohérentes entre elles.
+Cette fenêtre existait déjà pour un `ALTER VIEW` sans chaîne.
 
 Si les deux modifications touchent la même MV (par exemple une vue simple et une MV qui
 l'utilise), leurs zones recalculées se recouvrent. Les fragments communs n'ont alors qu'une
@@ -1572,7 +1616,7 @@ Le lot 2 ne dépend que du format des tables : il a avancé en parallèle des lo
 | 3. Bascule par fragments | Fait | Pas de réaffectation de tables : les tables gardées restent dans leurs fragments. Le catalogue est committé après `B+1`, depuis une intention persistée. |
 | 4. Époques géantes et reprise | **Partiel** | Fait : audit, compaction du sink avec débordement (non activée par la bascule), reprise pendant la bascule (lot 4b), livraison après commit pour les sinks (2026-12-16), tests de simulation des pannes (2026-12-17), test d'époque géante sous mémoire contrainte (2026-12-18). |
 | Jalon 1 | Atteint le 2026-12-15 | « Aval quelconque » n'est pas encore vrai : certains opérateurs et sinks en aval font refuser la modification (14.3.1). |
-| 5. Entre jobs et vues simples | Fait | Pour une vue simple lue par des MV indépendantes. Refusés : chaînes de MV à basculer, sinks qui lisent la vue (décision à prendre). |
+| 5. Entre jobs et vues simples | Fait | Chaînes de MV comprises (2026-12-22). Refusés : sinks qui lisent la vue, MV lectrice dont la sortie change. |
 | 6. Signature de sortie d'une MV | **Première tranche** | Fait : remplacement d'une MV sans job en aval, vues simples reliées, index reconstruits, droits et commentaires repris. À faire : consommateurs rebranchés, différentiel projeté. |
 | 7, 8 (V2) et 9 | À faire | |
 
@@ -1650,6 +1694,9 @@ tranchée :
 11. **Chaînes de MV à basculer.** La section 11.3 décrit la bascule simultanée d'une MV et
     d'une MV en aval comme sûre. Le lot 5 la refuse. Quel est le cas exact qui pose problème,
     et le lot 7 doit-il le lever ?
+    *Tranchée le 2026-12-22* : aucun, 11.3 a raison et le refus du lot 5 venait d'une analyse trop
+    prudente (démonstration en 11.3). Les chaînes sont acceptées dès `ALTER VIEW`. Reste ouverte la
+    chaîne qui contient une MV **remplacée** (options en 14.3.3, « Chaînes de MV à basculer »).
 12. **Verrou global pendant la bascule.** Les DDL de streaming de toutes les bases attendent
     pendant toute l'époque de bascule (section 9.6). Acceptable pour une bascule courte ;
     pour une époque géante, faut-il réduire la portée du verrou ?
@@ -1727,7 +1774,7 @@ Dernière pointe validée : `0df3eb994c` (« Fork Validation » 51148779422, sec
 | 4. Époques géantes, moitié mémoire | `work/alter-view-in-place-giant-epochs`, puis `work/alter-view-in-place-giant-epoch` | partiel, fait le 2026-12-14 (14.5) ; test d'époque géante sous mémoire contrainte fait le 2026-12-18 | Débordement du sink non activé par la bascule : ces sinks sont refusés. Corrections de `TemporalJoin` et `Changelog` (refusés). Audit des connecteurs de sink. |
 | 4b. Reprise pendant la bascule | `work/alter-view-in-place-switch-recovery`, puis `work/alter-view-in-place-madsim` | fait le 2026-12-15 ; tests de simulation (madsim) qui tuent le meta ou un nœud de calcul faits le 2026-12-17 | Issue forcée sur un état inattendu : testée seulement par les tests unitaires. |
 | Jalon 1 | `work/alter-view-in-place-milestone-one` | atteint le 2026-12-15 : essai à blanc avant l'ombre, ombre supprimée par le meta après tout échec, fragments reconstruits sous une coupe basse adoptés | Les restes des lots 1 et 4 ci-dessus. |
-| 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes | Chaînes de MV à basculer. Sinks qui lisent la vue directement : décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
+| 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes ; chaînes de MV et ensembles de modifications le 2026-12-22 (`work/alter-view-in-place-chains`) | Sinks qui lisent la vue directement : décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
 | 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) ; `EXPLAIN ALTER` dit qui est rebranché ou reconstruit le 2026-12-19 (`work/alter-view-in-place-rewire-more`) ; lecteurs d'une colonne élargie convertis en place le 2026-12-22 (`work/alter-view-in-place-widening`, section 8.1) | Scan `NoShuffle` ou sans backfill réparti (anciens jobs seulement) : reconstruit, décision à prendre ; type changé autrement qu'un élargissement sans perte converti en place : reconstruit (14.3.3, « Lot 6 : suites du rebranchement »). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
@@ -1767,12 +1814,12 @@ haut est un singleton (2026-12-22).
 |---|---|
 | Plan d'impact (frontend, visible dans `EXPLAIN ALTER`) : rien n'est construit | Source, backfill de source, CDC ou fichier dans la zone. Scan sans backfill. Opérateur de la zone, ou opérateur qui absorbe le différentiel, dépendant du temps (filtre de watermark, EOWC, `Sort`, `Now` en `generate_series` ou qui alimente autre chose que la borne d'un filtre temporel, filtre dynamique nettoyé par un watermark qui ne vient pas de `now()`) ou à état nettoyé par watermark ou TTL. Un filtre temporel piloté par `now()` est accepté dans la zone, jamais comme opérateur qui absorbe. Opérateur qui absorbe un différentiel et produit un flux append-only. Entrée de la zone qui ne peut pas être lue en entier. Opérateurs gardés répartis autrement qu'un fragment partiel au plus (« not laid out as one fragment in place », « come from several fragments in place »). |
 | Construction de l'ombre (frontend) : rien n'est construit | Deux coupes hautes entre le même producteur et le même consommateur. Copie stockée distribuée par colonne de vnode. Sortie du producteur qui ne correspond pas colonne à colonne à la copie stockée. Opérateur à reconstruire sous une coupe basse qui est lui-même refusé (source, watermark…). `ALTER` d'une ombre. Modification en place déjà en cours sur la MV (son ombre existe). |
-| Essai à blanc (meta, pour chaque MV qui bascule, `ALTER VIEW` compris) : rien n'est construit | Forme de la bascule : deux coupes hautes l'une sous l'autre dans un fragment reconstruit, coupe dans un fragment sans échange `NoShuffle` inséré dans le nouveau plan, deux coupes sur la même arête en place, fragment scindé ailleurs qu'à la coupe haute, consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus, y compris les MV d'une autre base qui lisent par change log une table de l'aval : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
+| Essai à blanc (meta, pour chaque MV qui bascule, `ALTER VIEW` compris) : rien n'est construit | Forme de la bascule : deux coupes hautes l'une sous l'autre dans un fragment reconstruit, coupe dans un fragment sans échange `NoShuffle` inséré dans le nouveau plan, deux coupes sur la même arête en place, fragment dont une partie gardée se trouve sous la zone et reste lue par une autre partie gardée (partie gardée au-dessus et en dessous de la zone), consommateur qui n'est ni gardé ni la partie gardée d'un fragment, fragment gardé qui alimente un fragment remplacé, fragment remplacé qui alimente autre chose que le consommateur, arête vers le staging `NoShuffle` ou avec projection, copie stockée et staging non fusionnables. Consommateur à reconstruire qui contient un opérateur hors liste (14.3.3, lot 3 suite). Aval, tous jobs confondus, y compris les MV d'une autre base qui lisent par change log une table de l'aval : job en création, opérateur dépendant du temps ou à état nettoyé, `TemporalJoin`, `Changelog`, sink qui réordonne l'époque (clé du sink qui ne couvre pas la clé de flux, ou `force_compaction`). |
 | Bascule (meta) : l'ombre est construite, puis supprimée | Tout ce que l'essai à blanc vérifie, revérifié sous le verrou. En plus : flux en pause, ombre avec abonnés ou dépendants, catalogue changé pendant le rattrapage (l'ombre n'est plus celle du plan), job qui n'est plus `Created`. Pour `ALTER VIEW`, ce qui concerne plusieurs MV à la fois (plans disjoints). |
 | Création de l'ombre (meta) : rien n'est construit | Job en aval de la MV encore en création. MV renommée depuis la planification. |
 | Pendant l'opération, pour les autres sessions (meta) | Nouveau job de streaming, vue simple ou souscription qui lit la MV modifiée, directement ou à travers l'aval. Renommage (`RENAME TO`, `SWAP WITH`) de la MV, de son ombre, d'un objet lu par la nouvelle définition, ou de la vue d'un `ALTER VIEW`. L'opération continue. |
 | Après l'opération, pour les autres sessions (meta, dans la transaction qui enregistre l'objet) | MV, sink ou vue simple planifiés avant le commit d'une modification et enregistrés après : vue liée dont la définition a changé (`ALTER VIEW`, `CREATE OR REPLACE VIEW`, renommage d'un objet qu'elle nomme), ou objet lu qui n'existe plus (MV remplacée, avec un nouvel identifiant). Rien n'est créé ; le message invite à relancer l'instruction. |
-| `ALTER VIEW` (frontend puis meta) | Lecteur qui n'est ni une MV ni une vue simple. Colonnes de la vue changées alors qu'une vue simple lectrice nomme les siennes et qu'elles changeraient, ou qu'une MV lectrice ne se planifie plus ou changerait de sortie. MV lectrice dont la définition désignerait d'autres relations dans la session (chemin de recherche). Nouvelle requête qui lit la vue ou un de ses lecteurs. MV lectrice en création, ou déjà en cours de modification. Chaîne de MV à basculer. MV lectrice dont la sortie serait recalculée (pas de remplacement par cette voie). MV dans une autre base que la vue. MV créée sur la vue pendant la construction des ombres. Pendant la bascule, c'est la **création** d'un nouveau lecteur qui est refusée. |
+| `ALTER VIEW` (frontend puis meta) | Lecteur qui n'est ni une MV ni une vue simple. Colonnes de la vue changées alors qu'une vue simple lectrice nomme les siennes et qu'elles changeraient, ou qu'une MV lectrice ne se planifie plus ou changerait de sortie. MV lectrice dont la définition désignerait d'autres relations dans la session (chemin de recherche). Nouvelle requête qui lit la vue ou un de ses lecteurs. MV lectrice en création, ou déjà en cours de modification. MV lectrice dont la sortie serait recalculée (pas de remplacement par cette voie). MV dans une autre base que la vue. MV créée sur la vue pendant la construction des ombres. Pendant la bascule, c'est la **création** d'un nouveau lecteur qui est refusée. |
 | Remplacement (sortie modifiée) : rien n'est construit | En aval, directement ou non : sink, table, souscription, lecteur d'une autre base, job ou index en création, ombre d'une autre modification en place. MV en aval qui ne se planifie plus sur les nouvelles MV (colonne supprimée qu'elle lit, type qu'elle n'absorbe pas), ou dont la définition désigne d'autres objets dans la session (chemin de recherche). MV à reconstruire que la session n'a pas le droit de modifier. Vue simple lectrice, de la MV ou d'une MV en aval, dont les colonnes changeraient alors qu'elle les nomme, ou qui a été créée avec une liste de noms de colonnes. Index impossible sur la nouvelle définition. `alter_in_place_keep_shadow`. MV en rafraîchissement batch, en aval comprise. |
 | Rebranchement (meta, sous le verrou) : la nouvelle MV et les ombres sont construites, puis supprimées | Tout ce que le frontend a vérifié pour choisir les MV rebranchées, revérifié sur les fragments en place : scan qui n'est pas à backfill réparti ou qui a une plage de clé, arête qui n'est ni hash ni simple, colonne lue absente de la nouvelle table ou de type différent, clé primaire, distribution ou nombre de vnodes différents, MV append-only, colonnes de watermark. Aval d'une MV rebranchée (MV reconstruites comprises) : job en création, lecteur d'une autre base, opérateur qui n'absorbe pas un différentiel dans l'époque (comme pour la bascule), sink. Transaction de catalogue qui serait refusée (essai dans une transaction annulée avant d'écrire l'intention). |
 
@@ -1784,7 +1831,7 @@ Voici ce qui en diffère aujourd'hui :
 | 4.1 | TopN et GroupTopN comptent comme arêtes stockées. | Non reconnus : la zone les traverse. |
 | 4.2 | Compatibilité jugée selon l'usage du consommateur (colonne ajoutée ou supprimée absorbée par `output_indices`). | Dans une bascule, toute différence de signature recalcule le consommateur. Un changement de la sortie d'une MV passe par le remplacement, qui rebranche les MV lectrices compatibles (section 8). Un type changé n'est jamais absorbé : la MV qui lit la colonne est reconstruite. |
 | 5.1 | Replanification avec l'ancien plan comme gabarit. | Replanification ordinaire, avec les réglages de la session. Un plan réordonné donne un recalcul plus large. |
-| 5.2, 6.3 | Coupe basse lue dans un état interne (côté de jointure, résultat d'agrégat). | Le producteur inchangé est reconstruit dans l'ombre depuis ses scans, puis adopté. Plus de calcul, même résultat. |
+| 5.2, 6.3 | Coupe basse lue dans un état interne (côté de jointure, résultat d'agrégat). | Le producteur inchangé est reconstruit dans l'ombre depuis ses scans, puis adopté, y compris quand il partage un fragment avec la zone et la coupe haute. Plus de calcul, même résultat. |
 | 5.2, 10 | `SELECT *` figé à la création. | Le `*` reste dans le texte ; la liste des colonnes est fixée à la création et mise à jour par les modifications en place (2026-12-22). |
 | 5.2 | `EXPLAIN ALTER` donne une estimation du volume. | Pas d'estimation. Pas d'`EXPLAIN` pour `ALTER VIEW`. `EXPLAIN` ne fait pas l'essai à blanc. |
 | 6.1 | Un staging par coupe haute. Tables réutilisables copiées dans l'ombre. | Un staging par coupe haute (2026-12-17), sauf les formes refusées de 14.3.3. Les tables réutilisables sont reconstruites. |
@@ -1830,8 +1877,8 @@ Voici ce qui en diffère aujourd'hui :
    2026-12-18 pour les lecteurs directs compatibles).
 3. ~~Lot 4 : test d'époque géante sous mémoire contrainte~~ (fait le 2026-12-18 ; tests de
    simulation des pannes : faits le 2026-12-17).
-4. Lot 5 : chaînes de MV (~~fenêtre résiduelle à la création d'un lecteur~~ : fermée le
-   2026-12-17).
+4. Lot 5 : ~~chaînes de MV~~ (fait le 2026-12-22), ~~fenêtre résiduelle à la création d'un
+   lecteur~~ (fermée le 2026-12-17).
    Sinks qui lisent une vue simple : décision à prendre entre les options de 14.3.3
    (« Sinks qui lisent une vue simple »).
 5. ~~Plusieurs coupes hautes par modification~~ (fait le 2026-12-17 ; plusieurs coupes dans un
@@ -2188,8 +2235,9 @@ Code : [switch.rs](../../src/common/src/util/alter_plan_diff/switch.rs), `Rebuil
   `Materialize`, `Project`, `Filter`, `HashAgg`, `SimpleAgg`, `HashJoin`, `Merge`, TopN (toutes
   variantes), `Union`, `Expand`, `HopWindow`, `ProjectSet`, `DynamicFilter`, `OverWindow` (un
   scan, une source, `Now`, `Values`, un `Changelog`… ont besoin d'informations du meta ou d'un
-  état hors des tables), ou dépendant du temps ; fragment scindé ailleurs qu'à la coupe haute
-  (par exemple partie gardée au-dessus et en dessous de la zone) ; fragment gardé qui alimente le
+  état hors des tables), ou dépendant du temps ; fragment avec une partie gardée au-dessus et une
+  autre en dessous de la zone (une coupe basse interne sous la coupe haute, elle, est acceptée
+  depuis le 2026-12-22 : 14.3.3, « Plusieurs jointures dans un même fragment ») ; fragment gardé qui alimente le
   sous-arbre retiré ; fragment voisin dans un job en création ; plusieurs fragments scindés.
 - **Tests.** Unitaires : 29 tests `alter_plan_diff`, dont plan basculé apparié au plan chaîné, jointure sur filtre chaîné (5.4 avec le
   filtre dans le fragment de la jointure), filtre directement sous le `Materialize`, projection
@@ -2526,7 +2574,8 @@ Code : [alter_view_in_place.rs (frontend)](../../src/frontend/src/handler/alter_
     ombre lirait l'ancienne version de la MV amont, et le différentiel de celle-ci arriverait en
     plus pendant la bascule. Une suite de bascules dans l'ordre des dépendances n'est pas sûre
     non plus (état intermédiaire incohérent, voir plus haut). Une MV aval dont le plan ne change
-    pas n'est pas une chaîne : elle absorbe le différentiel ;
+    pas n'est pas une chaîne : elle absorbe le différentiel. **Refus levé le 2026-12-22** : ce
+    raisonnement était trop prudent (11.3) ;
   - lecteur de `v` qui n'est ni une MV ni une vue simple ;
   - changement des colonnes de `v` (noms ou types) quand elle a des lecteurs (le lot 6 traitera
     les changements de signature) ; sans lecteur, la nouvelle requête est libre ;
@@ -2563,7 +2612,7 @@ en vigueur, avant et après de nouvelles écritures :
   `vm_m3` (jointure) basculent par les mêmes barrières. Une chaîne de deux MV sur `vm_m2` et une MV
   sur `vm_m3`, qui ne lisent pas la vue, absorbent le différentiel sans redémarrer.
 - **Chaîne de MV qui lisent toutes deux la vue : refusée** avant toute construction (inchangé),
-  désormais avec vérification du contenu après le refus.
+  désormais avec vérification du contenu après le refus. (Prise en charge depuis le 2026-12-22.)
 - **Index et sink sur une MV qui lit la vue : pris en charge.** Un index et un sink vers une table
   (clé primaire égale à la clé de flux) sur la MV basculée absorbent le différentiel ; la requête
   qui passe par l'index et la table cible égalent la référence. Un sink upsert dont la clé ne
@@ -2601,8 +2650,8 @@ en vigueur, avant et après de nouvelles écritures :
 
 Limites et suites du lot 5 :
 
-- Chaînes de MV à basculer : refusées. Pistes : ombre aval qui lit le staging de l'ombre amont
-  et ne reçoit pas le différentiel amont pendant la bascule, ou lot 7 (transactions DDL).
+- ~~Chaînes de MV à basculer~~ : **prises en charge depuis le 2026-12-22** (« Chaînes de MV à
+  basculer » ci-dessous).
 - Sinks qui lisent `v` directement : refusés, décision à prendre (« Sinks qui lisent une vue
   simple » ci-dessous). Index : sans objet, `CREATE INDEX` refuse une vue simple (« table not
   found »).
@@ -3959,6 +4008,98 @@ Job : « Crash tests of in-place alterations (madsim) » de
   matrice. 50367618052 (`6aeabb020b`, un runner par graine) : 59 tests verts sur chaque graine,
   jobs de 17 à 20 min (cache restauré, 100 % de succès, compilation en 3 min ; tests de 10 à
   13,5 min par graine).
+
+##### Chaînes de MV à basculer (2026-12-22)
+
+Branche de travail `work/alter-view-in-place-chains`. La démonstration est en 11.3 ; ce qui suit
+est la réalisation.
+
+- **Ce qui est pris en charge.** Un `ALTER VIEW` dont les MV lectrices se lisent entre elles,
+  directement ou à travers des MV non modifiées (qui absorbent la somme des différentiels sans
+  redémarrer), en losange compris ; et, par l'API, un ensemble quelconque de vues simples et de
+  MV modifiées à la fois.
+- **API pour les transactions DDL.** Au frontend,
+  `alter_set_in_place(handler_args, AlterationSet { views, materialized_views }, …)`
+  ([alter_view_in_place.rs](../../src/frontend/src/handler/alter_view_in_place.rs)) : planifie
+  chaque vue avec les nouvelles définitions des précédentes, ajoute les MV lectrices, replanifie
+  toutes les MV, fait l'essai à blanc de l'ensemble, construit les ombres et bascule. `ALTER VIEW`
+  l'appelle avec une seule vue. Au meta, `DdlController::alter_set_in_place(AlterInPlaceSet)`,
+  derrière `AlterViewInPlaceRequest` (champs `more_views`, `dry_run`).
+- **Essai à blanc de l'ensemble.** Il remplace les essais par MV : il voit l'ordre des modifications
+  et les fragments partagés. Un nouveau fragment de `mv_c` qui recevra le différentiel d'une
+  autre MV est contrôlé avec les mêmes règles qu'un fragment en aval (opérateur qui garde l'époque
+  en mémoire, filtre temporel…), dans le plan de l'ombre.
+- **Installation.** Les arêtes de toutes les bascules sont calculées en une fois
+  (`pre_apply_alter_in_place_plans`), entre acteurs finaux : un fragment reconstruit par une bascule
+  peut avoir pour amont ou pour aval un fragment reconstruit par une autre. Seul un amont que
+  l'autre bascule arrête ou adopte est refusé.
+- **Catalogue et reprise.** Une seule transaction et une seule notification pour toutes les MV et
+  vues. Chaque intention nomme les ombres de l'instruction ; la reprise les tranche ensemble
+  (section 6.5). Si leurs tables se contredisaient, elle ne ferait jamais avancer l'une et reculer
+  l'autre : elle s'arrête comme pour un état sans issue.
+- **Correction faite au passage.** Les nouvelles dépendances d'une MV basculée n'étaient pas
+  notifiées aux frontends.
+
+Refusé :
+
+- une MV de l'ensemble dont la **sortie** change (nouvelle clé de flux comprise : ajouter une
+  jointure à la vue suffit). Elle devrait être remplacée (section 8). Options :
+
+  | Option | Contenu | Pour | Contre |
+  |---|---|---|---|
+  | A. Étendre le remplacement (conseillée) | Les MV modifiées en aval d'une MV remplacée sont **reconstruites** avec leur nouvelle définition, par le chemin de remplacement existant. | Un seul mécanisme de plus à prouver ; reprise existante. | Reconstruction entière et nouveaux identifiants pour ces MV. Une seule racine aujourd'hui : à étendre à plusieurs. |
+  | B. Bascule et rebranchement dans la même paire de barrières | `mv_c` garde son identifiant : rebranchée sur la nouvelle MV et basculée à la fois. | Le moins de recalcul. | Deux sortes d'intentions à trancher ensemble, deux jeux d'arêtes à composer ; le plus risqué. |
+  | C. Garder le refus | `ALTER` successifs. | Rien à faire. | États intermédiaires visibles. |
+
+- une nouvelle définition qui lit un objet qui la lit déjà, même si l'ensemble n'a plus de cycle à la
+  fin (sens d'une dépendance inversé) : l'ordre des bascules n'existerait pas ;
+- des MV de bases différentes, un sink qui lit directement une vue modifiée, un changement de
+  colonnes d'une vue lue, et les refus habituels de chaque MV.
+
+**Tests.** [chains.slt](../../e2e_test/streaming/alter_in_place/chains.slt) : huit MV autour d'une vue
+(chaîne directe, à travers une MV non modifiée, losange, union), un sink vers une table et une
+souscription en bout de chaîne. La souscription voit **un seul** changement, de l'ancienne ligne à la
+nouvelle. Sept modifications successives, deux refus sans effet, écritures continues pendant deux
+bascules ; après chacune, contenus égaux, multiplicités comprises, à la même chaîne recréée, avant et
+après insertions, mises à jour et suppressions. Unitaires : arêtes d'une chaîne reconstruite, bascules
+compatibles, ordre de l'ensemble (cycle, inversion), décision commune et groupement par instruction.
+Simulation des pannes : dix tests `test_alter_view_in_place_chain_*` (meta ou nœud de calcul tué à cinq
+étapes). Les MV citées dans l'ensemble et plusieurs vues à la fois n'ont pas encore de syntaxe : elles
+ont été vérifiées à la main par un crochet temporaire non committé (contenus égaux, panne avant le
+commit du catalogue et entre les barrières) ; leur test permanent vient avec la couche SQL.
+
+**Résultats locaux (2026-12-22, build debug, un nœud).** 20 tests du meta (`alter_`, arêtes et
+compatibilité des bascules), 11 tests du frontend (dont le refus de deux vues qui se lisent l'une
+l'autre, qui faisait déborder la pile du frontend avant correction) ; `chains.slt` 437 s, `views.slt`
+113 s, `views_more.slt` 138 s, verts.
+
+##### Plusieurs jointures dans un même fragment (2026-12-22)
+
+Deux jointures sur la même clé, une projection et le `Materialize` tiennent souvent dans un seul
+fragment. Modifier la projection demande alors une coupe haute **et** une coupe basse dans ce
+fragment. L'essai à blanc le refusait (« splits a fragment in place elsewhere than at a high
+cut »), pour un `ALTER MATERIALIZED VIEW` seul comme pour une chaîne. Les tests de panne des chaînes
+l'ont trouvé, à la deuxième modification de la même vue.
+
+- **Ce que fait la bascule.** Rien n'est lu dans l'état interne : tout ce qui est sous la coupe
+  haute, jointures inchangées comprises, est reconstruit dans l'ombre depuis les scans. Le
+  consommateur (ici le `Materialize`) garde son état et reçoit le différentiel une fois. Les
+  anciennes tables des jointures sont supprimées à la bascule, celles de l'ombre au retour arrière.
+- **Pourquoi l'ancien refus ne s'applique plus.** Il protégeait des opérateurs inchangés que la
+  bascule ne savait pas adopter. Elle sait le faire depuis le jalon 1 ; il restait à reconnaître
+  leurs homologues, y compris quand une bascule précédente les a mis dans des fragments à part.
+- **Encore refusé** : une partie gardée **sous** la zone et lue par une autre partie gardée.
+- **Optimisation possible** : lire l'état interne de la jointure du bas au lieu de la reconstruire.
+  Non faite : elle toucherait au protocole de bascule. Le coût est du calcul et du stockage
+  temporaire, pas un résultat différent.
+- **`EXPLAIN`** annonce la même décision que l'`ALTER` : opérateurs reconstruits, fragments remplacés,
+  et refus de forme éventuel.
+
+**Tests.** [two_joins_one_fragment.slt](../../e2e_test/streaming/alter_in_place/two_joins_one_fragment.slt) :
+quatre `ALTER MATERIALIZED VIEW`, quatre `ALTER VIEW`, un retour arrière entre les barrières ; contenus
+égaux à une MV neuve et nombre de tables internes inchangé. Unitaire : cinq modifications successives,
+avec et sans agrégat (`test_successive_alterations_above_two_joins_of_one_fragment`), refusées par
+l'ancien contrôle.
 
 ##### Sinks qui lisent une vue simple : analyse (2026-12-18)
 

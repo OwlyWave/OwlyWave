@@ -653,12 +653,7 @@ fn plan_consumer_conversion(
         let reader = descendance
             .views
             .iter()
-            .map(|v| {
-                (
-                    v.id.as_object_id(),
-                    format!("materialized view \"{}\"", v.name),
-                )
-            })
+            .map(|v| (v.id.as_object_id(), format!("materialized view \"{}\"", v.name)))
             .chain(
                 descendance
                     .simple_views
@@ -759,7 +754,7 @@ async fn classify_consumers(
         if reads_of(&oid).any(|o| *o == root || views_on_root.contains(o)) {
             views_on_root.insert(oid);
             if let Ok(Some(new)) =
-                refreshed_view(session, view, &descendance.reads, &overrides, None)
+                refreshed_view(session, view, &descendance.reads, &overrides, &[])
             {
                 overrides.views.insert(view.id, new);
             }
@@ -1282,7 +1277,7 @@ fn check_replacement(
                 .iter()
                 .find(|v| v.id.as_object_id() == *oid)
                 .expect("a simple view of the descendance");
-            let new = refreshed_view(session, view, &descendance.reads, &overrides, None)
+            let new = refreshed_view(session, view, &descendance.reads, &overrides, &[])
                 .map_err(|e| view_columns_error(view, &overrides, &descendance.reads, &e))?;
             if let Some(new) = new {
                 overrides.views.insert(view.id, new.clone());

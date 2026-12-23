@@ -697,19 +697,28 @@ message AlterInPlaceSwitchIntent {
     DispatchStrategy high_cut_strategy = 6;
   }
   repeated Cut extra_cuts = 15;
+  // The shadow jobs of every switch-over of the statement, this one included, when it switches
+  // several materialized views: they are switched by the same barriers, and a recovery rolls all
+  // of them forward or all of them back, in one catalog transaction.
+  repeated uint32 statement_shadow_job_ids = 1002;
+  // The catalog changes of the other simple views of the statement (see `view_update`).
+  repeated AlterInPlaceViewUpdate more_view_updates = 1003;
 }
 
 // Fork (alter a view in place): the catalog changes of an `ALTER VIEW` of a simple view.
 message AlterInPlaceViewUpdate {
-  // The new catalog of the simple view (new query and columns).
+  // The new catalog of the simple view (new query and columns). Unset when the statement alters
+  // no simple view (`unchanged_jobs` only).
   catalog.View view = 1;
   // The objects that the new query depends on.
   repeated uint32 view_dependencies = 2;
   message DependencyUpdate {
     uint32 job_id = 1;
     repeated uint32 dependencies = 2;
+    // Its new definition. Unset: unchanged.
+    optional string definition = 1001;
   }
-  // The materialized views that read the view and whose plan does not change: their new
+  // The materialized views of the statement whose plan does not change: their new definition and
   // dependencies.
   repeated DependencyUpdate unchanged_jobs = 3;
   // The simple views that read the view, when its columns change: their new columns.

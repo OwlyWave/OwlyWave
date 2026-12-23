@@ -139,6 +139,13 @@ fn opaque_view(view: &ViewCatalog) -> ViewCatalog {
     }
 }
 
+fn opaque_views(altered: &[&ViewCatalog]) -> HashMap<ViewId, ViewCatalog> {
+    altered
+        .iter()
+        .map(|view| (view.id, opaque_view(view)))
+        .collect()
+}
+
 /// The refusal of an alteration because the definition of `name`, that reads `altered`, is not
 /// redefined by the statement and would read `now` instead of `before` in this session.
 pub(super) fn other_relations_message(
@@ -156,14 +163,14 @@ pub(super) fn other_relations_message(
 
 /// Checks that the query of the materialized view `mv` reads the same relations in this session as
 /// when it was created: another search path could resolve its names to other objects. The simple
-/// view `altered`, that the statement gives a new query, and what it reads are left out: they may
-/// change. `reads` is what each object reads according to the catalog. The error is why the
+/// views `altered`, that the statement gives a new query, and what they read are left out: they
+/// may change. `reads` is what each object reads according to the catalog. The error is why the
 /// alteration must be refused.
 pub(super) fn check_same_relations(
     session: &SessionImpl,
     mv: &TableCatalog,
     query: &Query,
-    altered: &ViewCatalog,
+    altered: &[&ViewCatalog],
     reads: &HashMap<ObjectId, HashSet<ObjectId>>,
 ) -> std::result::Result<(), String> {
     let now = {
@@ -171,7 +178,7 @@ pub(super) fn check_same_relations(
             session,
             &CatalogOverrides {
                 tables: HashMap::new(),
-                views: HashMap::from([(altered.id, opaque_view(altered))]),
+                views: opaque_views(altered),
             },
         );
         let mut binder = Binder::new_for_stream(session);
@@ -192,7 +199,10 @@ pub(super) fn check_same_relations(
         .get(&mv.id.as_object_id())
         .cloned()
         .unwrap_or_default();
-    let of_altered = reads_through_views(altered.id.as_object_id(), reads, is_view);
+    let of_altered: HashSet<ObjectId> = altered
+        .iter()
+        .flat_map(|view| reads_through_views(view.id.as_object_id(), reads, is_view))
+        .collect();
     // The dependencies of a materialized view also have functions, secrets and connections.
     let is_relation = |oid: ObjectId| {
         is_view(oid)
@@ -204,7 +214,7 @@ pub(super) fn check_same_relations(
         None => Ok(()),
         Some((now, before)) => Err(other_relations_message(
             &mv.name,
-            &altered.name,
+            &altered.iter().map(|view| &view.name).join("\", \""),
             &now,
             &before,
         )),
@@ -235,14 +245,14 @@ fn is_system(oid: ObjectId) -> bool {
 
 /// The simple view `view` with the columns its query gives once the binder resolves
 /// `overrides`, or `None` if they do not change. `reads` is what each object reads. The error is
-/// why the columns cannot change, or why the query no longer binds. `altered` is the simple view
-/// that the statement gives a new query, if any: its query in place does not matter.
+/// why the columns cannot change, or why the query no longer binds. `altered` are the simple
+/// views that the statement gives a new query: their query in place does not matter.
 pub(super) fn refreshed_view(
     session: &SessionImpl,
     view: &ViewCatalog,
     reads: &HashMap<ObjectId, HashSet<ObjectId>>,
     overrides: &CatalogOverrides,
-    altered: Option<&ViewCatalog>,
+    altered: &[&ViewCatalog],
 ) -> std::result::Result<Option<ViewCatalog>, String> {
     let Statement::Query(query) = view.sql_ast().map_err(|e| e.to_string())? else {
         return Err("its definition is not a query".to_owned());
@@ -252,10 +262,7 @@ pub(super) fn refreshed_view(
             session,
             &CatalogOverrides {
                 tables: HashMap::new(),
-                views: altered
-                    .map(|view| (view.id, opaque_view(view)))
-                    .into_iter()
-                    .collect(),
+                views: opaque_views(altered),
             },
         );
         bind_view_query(session, &query).map_err(|e| e.to_string())?

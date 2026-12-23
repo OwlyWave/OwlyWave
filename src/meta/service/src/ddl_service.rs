@@ -62,7 +62,8 @@ use crate::manager::iceberg_pk_index_sink::IcebergPkIndexSinkManager;
 use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{MetaSrvEnv, StreamingJob};
 use crate::rpc::ddl_controller::{
-    AlterViewInPlaceJob, DdlCommand, DdlController, DropMode, ReplaceStreamJobInfo, StreamingJobId,
+    AlterInPlaceSet, AlterInPlaceSetView, AlterViewInPlaceJob, DdlCommand, DdlController, DropMode,
+    ReplaceStreamJobInfo, StreamingJobId,
 };
 use crate::stream::{GlobalStreamManagerRef, SourceManagerRef};
 
@@ -962,9 +963,23 @@ impl DdlService for DdlServiceImpl {
         request: Request<AlterViewInPlaceRequest>,
     ) -> Result<Response<AlterViewInPlaceResponse>, Status> {
         let req = request.into_inner();
-        let view = req
-            .view
-            .ok_or_else(|| Status::invalid_argument("missing view"))?;
+        let mut views: Vec<AlterInPlaceSetView> = vec![];
+        if let Some(view) = req.view {
+            views.push(AlterInPlaceSetView {
+                view,
+                dependencies: req.view_dependencies.into_iter().map(Into::into).collect(),
+                bound_catalog: req.bound_catalog,
+            });
+        }
+        for v in req.more_views {
+            views.push(AlterInPlaceSetView {
+                view: v
+                    .view
+                    .ok_or_else(|| Status::invalid_argument("missing view"))?,
+                dependencies: v.dependencies.into_iter().map(Into::into).collect(),
+                bound_catalog: v.bound_catalog,
+            });
+        }
         let mut jobs = vec![];
         for job in req.jobs {
             jobs.push(AlterViewInPlaceJob {
@@ -981,14 +996,13 @@ impl DdlService for DdlServiceImpl {
         }
         let version = self
             .ddl_controller
-            .run_command(DdlCommand::AlterViewInPlace {
-                view,
-                view_dependencies: req.view_dependencies.into_iter().map(Into::into).collect(),
+            .run_command(DdlCommand::AlterSetInPlace(AlterInPlaceSet {
+                views,
                 jobs,
-                test_failure: req.test_failure,
-                bound_catalog: req.bound_catalog,
                 dependent_views: req.dependent_views,
-            })
+                dry_run: req.dry_run,
+                test_failure: req.test_failure,
+            }))
             .await?;
         Ok(Response::new(AlterViewInPlaceResponse {
             status: None,

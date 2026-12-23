@@ -39,7 +39,7 @@
       StreamScan@f3/0 backfills table 5
     High cuts:
       HashJoin@f1 input 1 from Filter@f3: diff against consumer state table 6502 (HashJoinRight)
-    Reused state tables:
+    State tables of unchanged operators:
       StreamScan@f2 StreamScan: table 6505 kept in place
       HashAgg@f1/0/0 HashAggState: table 6504 kept in place
       HashJoin@f1 HashJoinLeft: table 6500 kept in place
@@ -72,7 +72,7 @@
       Project@f1/0 input 0 from HashAgg@f1/0/0: diff against producer state table 6504 (HashAggState)
     NoShuffle insertions:
       below f1/0 input 0
-    Reused state tables:
+    State tables of unchanged operators:
       StreamScan@f3 StreamScan: table 6506 kept in place
       HashJoin@f1 HashJoinLeft: table 6500 kept in place
       HashJoin@f1 HashJoinDegreeLeft: table 6501 kept in place
@@ -99,7 +99,7 @@
       Project@f0/0 input 0 from HashAgg@f0/0/0: diff against producer state table 5500 (HashAggState)
     NoShuffle insertions:
       below f0/0 input 0
-    Reused state tables:
+    State tables of unchanged operators:
       Materialize@f0 Materialize: table 5 kept in place
 - name: left side of a join changes, the aggregation on the right side is kept
   sql: |
@@ -131,7 +131,7 @@
       StreamScan@f2/0/0 backfills table 4
     High cuts:
       HashJoin@f1 input 0 from Project@f2: diff against consumer state table 6501 (HashJoinLeft)
-    Reused state tables:
+    State tables of unchanged operators:
       StreamScan@f3 StreamScan: table 6507 kept in place
       HashAgg@f1/1/0 HashAggState: table 6506 kept in place
       HashJoin@f1 HashJoinLeft: table 6501 kept in place
@@ -168,7 +168,7 @@
       Materialize@f0 input 0 from Project@f0/0: diff against consumer state table 6 (Materialize)
     NoShuffle insertions:
       below f0 input 0
-    Reused state tables:
+    State tables of unchanged operators:
       Materialize@f0 Materialize: table 6 kept in place
     New fragment graph after NoShuffle insertions:
     Fragment 0
@@ -274,7 +274,7 @@
       Materialize@f0 input 0 from HashAgg@f0/0: diff against consumer state table 5 (Materialize)
     NoShuffle insertions:
       below f0 input 0
-    Reused state tables:
+    State tables of unchanged operators:
       Materialize@f0 Materialize: table 5 kept in place
     Temporal filters recomputed with the barrier time:
       DynamicFilter@f1/0: now() is the time of the barriers, shared by the shadow and the job in place
@@ -289,8 +289,8 @@
     In-place alteration: supported
     Fragments:
       f0: split from fragment 5000: part recomputed, part kept, absorbs the diff
-      f1: kept as fragment 5001
-    Fragments in place replaced: 5000
+      f1: unchanged, rebuilt in the shadow for the recomputed zone, replaces fragment 5001
+    Fragments in place replaced: 5000, 5001
     Recomputed zone:
       StreamScan@f0/0/0/0/0/0: unchanged, rebuilt for Filter@f0/0/0/0/0 (output not stored)
       Filter@f0/0/0/0/0: operator changed
@@ -299,14 +299,14 @@
       Project@f0/0: input 0: stream not stored
     Low cuts:
       StreamScan@f0/0/0/0/0/0 backfills table 4
-      DynamicFilter@f0/0/0 input 1 reads old consumer state table 5501 (DynamicFilterRight)
+      DynamicFilter@f0/0/0 input 1 rebuilds its input from the scans (stored in old consumer state table 5501, DynamicFilterRight)
     High cuts:
       Materialize@f0 input 0 from Project@f0/0: diff against consumer state table 5 (Materialize)
     NoShuffle insertions:
       below f0 input 0
-    Reused state tables:
-      Now@f1 Now: table 5503 kept in place
-      DynamicFilter@f0/0/0 DynamicFilterRight: table 5501 copied into the shadow
+    State tables of unchanged operators:
+      Now@f1 Now: table 5503 replaced, rebuilt in the shadow
+      DynamicFilter@f0/0/0 DynamicFilterRight: table 5501 replaced, recomputed in the shadow
       Materialize@f0 Materialize: table 5 kept in place
     Temporal filters recomputed with the barrier time:
       DynamicFilter@f0/0/0: now() is the time of the barriers, shared by the shadow and the job in place
@@ -333,7 +333,7 @@
       Materialize@f0 input 0 from SimpleAgg@f0/0: diff against consumer state table 4 (Materialize)
     NoShuffle insertions:
       below f0 input 0
-    Reused state tables:
+    State tables of unchanged operators:
       Materialize@f0 Materialize: table 4 kept in place
 - name: not a materialized view
   sql: |
@@ -369,7 +369,7 @@
     High cuts:
       HashJoin@f1 input 0 from Filter@f2: diff against consumer state table 6500 (HashJoinLeft)
       HashJoin@f1 input 1 from Filter@f3: diff against consumer state table 6502 (HashJoinRight)
-    Reused state tables:
+    State tables of unchanged operators:
       HashJoin@f1 HashJoinLeft: table 6500 kept in place
       HashJoin@f1 HashJoinDegreeLeft: table 6501 kept in place
       HashJoin@f1 HashJoinRight: table 6502 kept in place
@@ -414,7 +414,7 @@
     High cuts:
       HashJoin@f2 input 0 from NoOp@f3: diff against consumer state table 7504 (HashJoinLeft)
       HashJoin@f6 input 0 from NoOp@f7: diff against consumer state table 7510 (HashJoinLeft)
-    Reused state tables:
+    State tables of unchanged operators:
       StreamScan@f5 StreamScan: table 7509 kept in place
       HashJoin@f2 HashJoinLeft: table 7504 kept in place
       HashJoin@f2 HashJoinDegreeLeft: table 7505 kept in place

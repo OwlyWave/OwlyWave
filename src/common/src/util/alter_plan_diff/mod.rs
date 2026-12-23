@@ -45,9 +45,11 @@ mod propagate;
 mod rewire;
 mod shadow;
 mod switch;
+mod widening;
 #[cfg(test)]
 mod tests;
-mod widening;
+
+use std::collections::BTreeMap;
 
 pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment};
 pub use rewire::{RewireCut, plan_rewire, rewire_refusal, rewire_widening};
@@ -55,13 +57,13 @@ pub use shadow::{
     LowCutRead, ShadowCut, ShadowFragment, ShadowFragmentRole, ShadowOptions, ShadowPlan,
     ShadowRefusal, job_vnode_count, relocate, staging_table_catalog,
 };
-pub use switch::{
-    CutSwitch, RebuiltConsumer, SinkDelivery, SwitchPlan, cross_db_downstream_refusal,
-    downstream_refusal, reachable_in_job, sink_delivery, sinks_held_until_committed,
-};
 pub use widening::{
     ConversionCheck, check_conversion, conversion_install_node, converted_table_catalogs,
     plan_conversion, read_column_refusal,
+};
+pub use switch::{
+    CutSwitch, RebuiltConsumer, SinkDelivery, SwitchPlan, cross_db_downstream_refusal,
+    downstream_refusal, reachable_in_job, sink_delivery, sinks_held_until_committed,
 };
 
 /// Position of an operator in a fragment graph: the fragment, then the path of input indices
@@ -244,6 +246,11 @@ pub struct AlterPlanDiff {
     pub(crate) high_cuts: Vec<HighCut>,
     pub(crate) no_shuffle_insertions: Vec<NoShuffleInsertion>,
     pub(crate) reused_tables: Vec<ReusedTable>,
+    /// The unchanged operators below the zone inside the job. The shadow rebuilds them from
+    /// their scans ([`LowCutRead::RebuiltBelow`]): their state in place is not reused. `true`
+    /// when a kept operator still reads the one in place, which then keeps running next to its
+    /// copy.
+    pub(crate) rebuilt_below: BTreeMap<OperatorPos, bool>,
     pub(crate) refusals: Vec<Refusal>,
     pub(crate) warnings: Vec<String>,
     /// Temporal filters of the recomputed zone (decision of 2026-12-16): their bound is

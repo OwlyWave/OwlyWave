@@ -325,16 +325,6 @@ create or replace view vw_f as select k, a::bigint as a from vw_t where a > 350;
 statement error reads the view, or an object that reads the view
 alter view vw_f as select k, sa::int as a from vw_x;
 
-# A chain: `vw_chain` reads the view and `vw_x`, which reads the view too.
-statement ok
-create materialized view vw_chain as select f.k, f.a, x.n from vw_f f join vw_x x on f.k = x.k;
-
-statement error a chain of materialized views to switch is not supported yet
-alter view vw_f as select k, a from vw_t where a > 400;
-
-statement ok
-drop materialized view vw_chain;
-
 # A sink reads the view.
 statement ok
 create sink vw_sink as select k, a from vw_f with (connector = 'blackhole');
