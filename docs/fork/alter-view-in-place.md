@@ -4802,6 +4802,13 @@ transaction dans [ownership.slt](../../e2e_test/streaming/alter_in_place/ownersh
   relations qu'elle lit (`BoundCatalogSnapshot.relation_columns`). Le meta refuse si elles ont
   changé, en invitant à relancer : à l'essai à blanc, à la bascule, au remplacement, et pour un
   simple `CREATE VIEW` (avec ou sans `alter_in_place`).
+- **Relation changée avant la construction d'un remplacement.** Un remplacement (la sortie d'une MV
+  change) lie de nouveau chaque définition juste avant de construire son ombre. Si cette liaison
+  échoue et qu'une table, une source ou une vue lue a changé ou disparu depuis la planification,
+  l'erreur invite à relancer (`40001`) et nomme cette relation, au lieu de donner l'erreur du lieur.
+  Sans changement, l'erreur du lieur est gardée. Vaut pour une transaction DDL et pour
+  `ALTER MATERIALIZED VIEW` seul, qui garde aussi le code `40001` des refus du meta. `ALTER VIEW` et
+  les bascules en place ne lient rien après la planification.
 - **Colonne ajoutée sans effet.** Si ni la requête ni les vues qu'elle lit n'ont de `*`, une colonne
   ajoutée ne change rien : acceptée. L'étoile est cherchée dans le texte ; un `count(*)` ou une
   multiplication rend le contrôle plus strict, jamais moins.

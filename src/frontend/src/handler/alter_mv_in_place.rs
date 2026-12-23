@@ -56,6 +56,7 @@ use risingwave_pb::stream_plan::PbStreamFragmentGraph;
 use risingwave_sqlparser::ast::{ExplainOptions, Ident, ObjectName, Query};
 
 use super::alter_mv::{fetch_mv_catalog_for_alter, gen_alter_mv_plan};
+use super::alter_view_in_place::refused_by_meta;
 use super::explain::ExplainRow;
 use super::util::{
     LongRunningNotificationAction, delay_alteration_after_planning_for_test,
@@ -321,7 +322,8 @@ pub async fn handle_alter_mv_in_place(
             )
             .await
             .map_err(|e| {
-                not_supported(
+                refused_by_meta(
+                    &e,
                     "updating the definition in place",
                     format!("{e}\nThe view \"{}\" is unchanged.", original.name),
                 )
@@ -351,7 +353,8 @@ pub async fn handle_alter_mv_in_place(
             )
             .await
             .map_err(|e| {
-                not_supported(
+                refused_by_meta(
+                    &e,
                     "switching to the new definition in place",
                     format!(
                         "{e}\nNothing was built; the view \"{}\" is unchanged.\n{}",
@@ -495,7 +498,8 @@ pub async fn handle_alter_mv_in_place(
                 "the shadow of a failed switch-over was not dropped by the frontend"
             );
         }
-        return Err(not_supported(
+        return Err(refused_by_meta(
+            &e,
             "switching to the new definition in place",
             format!(
                 "{e}\nIf the meta service restarted during the statement, a recovery may have \
