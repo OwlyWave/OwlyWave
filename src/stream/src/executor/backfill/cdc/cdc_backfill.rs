@@ -771,25 +771,19 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                                     needs_rebuild_snapshot = true;
                                                 }
                                             }
-                                            mutation if mutation.is_stop(self.actor_ctx.id) => {
-                                                // the actor has been dropped, exit the backfill loop
-                                                tracing::info!(
-                                                    %table_id,
-                                                    upstream_table_name,
-                                                    "CdcBackfill has been dropped due to config change"
-                                                );
-                                                yield Message::Barrier(barrier);
-                                                break 'backfill_loop;
-                                            }
                                             _ => (),
                                         }
                                     }
 
                                     next_selective_hold = hold_snapshot(&barrier);
 
-                                    // when processing a barrier, check whether can start a new snapshot
-                                    // if the number of barriers reaches the snapshot interval
-                                    if can_start_new_snapshot || needs_rebuild_snapshot {
+                                    // On reschedule, the source checkpoints the preceding changes. Flush
+                                    // changes for the scanned prefix and persist the cursor before stopping.
+                                    // The replacement actor will snapshot the remaining keys.
+                                    let stopping = barrier.is_stop(self.actor_ctx.id);
+                                    if !stopping
+                                        && (can_start_new_snapshot || needs_rebuild_snapshot)
+                                    {
                                         // staging the barrier
                                         pending_barrier = Some(barrier);
                                         pending_barrier_wakes_up = wakes_up;
@@ -867,6 +861,9 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
 
                                         // emit barrier and continue consume the backfill stream
                                         yield Message::Barrier(barrier);
+                                        if stopping {
+                                            break 'backfill_loop;
+                                        }
                                     }
                                 }
                                 Message::Chunk(chunk) => {
@@ -1311,7 +1308,7 @@ mod tests {
         CdcKeyComparison, ColumnDesc, ColumnId, Field, Schema, TableId,
     };
     use risingwave_common::row::{OwnedRow, Row};
-    use risingwave_common::types::{DataType, Datum, JsonbVal, ScalarImpl};
+    use risingwave_common::types::{DataType, Datum, JsonbVal, ScalarImpl, ScalarRefImpl};
     use risingwave_common::util::epoch::test_epoch;
     use risingwave_common::util::iter_util::ZipEqFast;
     use risingwave_common::util::sort_util::OrderType;
@@ -1335,8 +1332,8 @@ mod tests {
     use crate::executor::source::default_source_internal_table;
     use crate::executor::test_utils::{MessageSender, MockSource};
     use crate::executor::{
-        ActorContext, Barrier, CdcBackfillExecutor, ExternalStorageTable, Message,
-        SelectiveBarrierInfo, StreamExecutorResult,
+        ActorContext, Barrier, CdcBackfillExecutor, ExternalStorageTable, Message, Mutation,
+        SelectiveBarrierInfo, StopMutation, StreamExecutorResult,
     };
     use crate::task::{FragmentId, LocalBarrierManager};
 
@@ -2899,5 +2896,73 @@ mod tests {
         assert!(!state.is_finished);
         assert_eq!(state.row_count, 6);
         assert_eq!(state.last_cdc_offset, binlog_offset(2));
+    }
+
+    /// The barrier of `epoch` that replaces the actor of the tests (`ALTER TABLE`, rescale).
+    fn stop_barrier(epoch: u64) -> Barrier {
+        Barrier::new_test_barrier(test_epoch(epoch)).with_mutation(Mutation::Stop(StopMutation {
+            dropped_actors: HashSet::from([0x1a.into()]),
+            dropped_sink_fragments: Default::default(),
+        }))
+    }
+
+    /// The actor is replaced during the backfill: the change of a row that the snapshot already
+    /// read, received since the previous barrier, is emitted before the actor stops. The actor
+    /// that takes over neither receives it nor reads the row again. Also when the barrier is one
+    /// that would restart the snapshot.
+    #[tokio::test]
+    async fn test_stop_barrier_emits_buffered_changes() {
+        for snapshot_barrier_interval in [1, 10] {
+            let (mut tx, mut executor, memory_state_store) = create_recovering_cdc_backfill().await;
+            executor.options.snapshot_barrier_interval = snapshot_barrier_interval;
+            executor.rate_limit_rps = Some(0);
+            let executor = executor.execute_inner();
+            pin_mut!(executor);
+
+            for epoch in 3..=4 {
+                tx.send_barrier(Barrier::new_test_barrier(test_epoch(epoch)));
+                assert!(rows_until_barrier(&mut executor, epoch).await.is_empty());
+            }
+            tx.push_chunk(insert_event(1, 3));
+            // Beyond the position of the snapshot: the next actor reads it from the table.
+            tx.push_chunk(insert_event(100, 4));
+            tx.send_barrier(stop_barrier(5));
+            let rows = rows_until_barrier(&mut executor, 5).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.datum_at(0), Some(ScalarRefImpl::Int64(1)));
+
+            let state = persisted_state(memory_state_store, 5).await;
+            assert!(!state.is_finished);
+            assert_eq!(state.last_cdc_offset, binlog_offset(3));
+        }
+    }
+
+    /// The actor is replaced in the epoch in which it read snapshot rows: its position is
+    /// persisted. Otherwise a row read then deleted in this epoch would stay in the table for
+    /// good, as the next snapshot read does not return it.
+    #[tokio::test]
+    async fn test_stop_barrier_persists_snapshot_position() {
+        let (tx, executor, memory_state_store) = create_recovering_cdc_backfill().await;
+        let executor = executor.execute_inner();
+        pin_mut!(executor);
+
+        for epoch in 3..=4 {
+            tx.send_barrier(Barrier::new_test_barrier(test_epoch(epoch)));
+            assert!(rows_until_barrier(&mut executor, epoch).await.is_empty());
+        }
+        let Message::Chunk(chunk) = executor.next().await.unwrap().unwrap() else {
+            panic!("expected the rows of the snapshot");
+        };
+        assert_eq!(chunk.cardinality(), 6);
+        tx.send_barrier(stop_barrier(5));
+        assert!(rows_until_barrier(&mut executor, 5).await.is_empty());
+
+        let state = persisted_state(memory_state_store, 5).await;
+        assert!(!state.is_finished);
+        assert_eq!(
+            state.current_pk_pos,
+            Some(OwnedRow::new(vec![Some(ScalarImpl::Int64(8))]))
+        );
+        assert_eq!(state.row_count, 11);
     }
 }
