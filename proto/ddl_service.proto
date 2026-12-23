@@ -597,6 +597,9 @@ message AlterMaterializedViewInPlace {
   // With `replacements`: the simple views whose columns change with the replacement (`SELECT *`
   // over a replaced view), updated in the same catalog transaction.
   repeated stream_plan.AlterInPlaceViewColumns views = 1003;
+  // Leave the exchanges that the switch-over adds between fragments, instead of fusing these
+  // fragments afterwards (session variable `alter_in_place_cleanup`).
+  bool skip_cleanup = 1005;
 }
 
 // Fork (alter a view in place): a rewired materialized view whose state is converted to widened
@@ -684,6 +687,9 @@ message AlterViewInPlaceRequest {
   // directly or not, and is not altered itself, with its columns after the alteration (`SELECT *`
   // over an altered view), updated in the same catalog commit. Refused if one is missing.
   repeated stream_plan.AlterInPlaceViewColumns dependent_views = 1002;
+  // Leave the exchanges that the switch-over adds between fragments, instead of fusing these
+  // fragments afterwards (session variable `alter_in_place_cleanup`).
+  bool skip_cleanup = 1005;
 }
 
 message AlterViewInPlaceResponse {

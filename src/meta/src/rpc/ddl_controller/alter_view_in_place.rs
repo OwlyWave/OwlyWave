@@ -81,6 +81,8 @@ pub struct AlterInPlaceSet {
     pub dry_run: bool,
     /// See `TestFailure`.
     pub test_failure: String,
+    /// Leave the exchanges that the switch-over adds (session variable `alter_in_place_cleanup`).
+    pub skip_cleanup: bool,
 }
 
 /// One simple view of an [`AlterInPlaceSet`].
@@ -123,6 +125,7 @@ impl DdlController {
             dependent_views,
             dry_run,
             test_failure,
+            skip_cleanup,
         } = set;
         let test_failure = TestFailure::parse(&test_failure)?;
         let catalog = &self.metadata_manager.catalog_controller;
@@ -313,12 +316,19 @@ impl DdlController {
             return catalog.alter_in_place_update_views(&view_updates).await;
         };
         first.catalog_switch.view_updates = view_updates;
+        let switched_jobs: Vec<JobId> = planned.iter().map(|p| p.switch.view_job_id).collect();
         tracing::info!(
-            jobs = ?planned.iter().map(|p| p.switch.view_job_id).collect::<Vec<_>>(),
+            jobs = ?switched_jobs,
             "atomic switch-over of a set of materialized views"
         );
-        self.run_alter_in_place_switches(database_id, planned, test_failure)
-            .await
+        let version = self
+            .run_alter_in_place_switches(database_id, planned, test_failure)
+            .await?;
+        if !skip_cleanup {
+            self.clean_up_after_alter_in_place(database_id, &switched_jobs)
+                .await;
+        }
+        Ok(version)
     }
 
     /// Checks the set against the catalog, and returns its database: every altered simple view is

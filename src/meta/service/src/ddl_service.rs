@@ -929,6 +929,7 @@ impl DdlService for DdlServiceImpl {
                     .then_some(alter_in_place.shadow_job_id),
                 dependencies: alter_in_place.dependencies.into_iter().collect(),
                 test_failure: alter_in_place.test_failure,
+                skip_cleanup: alter_in_place.skip_cleanup,
                 dry_run: alter_in_place.dry_run,
                 replacements: alter_in_place
                     .replacements
@@ -1002,6 +1003,7 @@ impl DdlService for DdlServiceImpl {
                 dependent_views: req.dependent_views,
                 dry_run: req.dry_run,
                 test_failure: req.test_failure,
+                skip_cleanup: req.skip_cleanup,
             }))
             .await?;
         Ok(Response::new(AlterViewInPlaceResponse {

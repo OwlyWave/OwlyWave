@@ -464,6 +464,7 @@ pub async fn handle_alter_mv_in_place(
             AlterInPlaceStep::Switch {
                 shadow_job_id: shadow.id.as_job_id(),
                 test_failure,
+                skip_cleanup: !session.config().alter_in_place_cleanup(),
             },
             Some(bound_catalog),
         ),

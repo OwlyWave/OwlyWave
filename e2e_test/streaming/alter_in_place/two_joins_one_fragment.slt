@@ -15,6 +15,10 @@ SET RW_IMPLICIT_FLUSH TO true;
 statement ok
 set alter_in_place = true;
 
+# As in `successive.slt`: keep the added exchanges.
+statement ok
+set alter_in_place_cleanup = false;
+
 statement ok
 create table tj_t (k int, a int);
 

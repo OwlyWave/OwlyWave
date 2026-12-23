@@ -216,6 +216,8 @@ pub enum DdlCommand {
         dependencies: HashSet<ObjectId>,
         /// For tests: a simulated crash during the switch-over, empty for none.
         test_failure: String,
+        /// Leave the exchanges that the switch-over adds (session variable `alter_in_place_cleanup`).
+        skip_cleanup: bool,
         /// Only check, before the shadow job is built, that the switch-over would be accepted.
         dry_run: bool,
         /// When not empty, the output signature of the view changes: each object (the view
@@ -619,6 +621,7 @@ impl DdlController {
                     shadow_job_id,
                     dependencies,
                     test_failure,
+                    skip_cleanup,
                     dry_run,
                     replacements,
                     drop_shadow,
@@ -646,6 +649,7 @@ impl DdlController {
                             shadow_job_id,
                             dependencies,
                             test_failure,
+                            skip_cleanup,
                             bound_catalog,
                         ))
                         .await
@@ -2840,6 +2844,7 @@ mod tests {
 
 /// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW`.
 mod alter_in_place;
+mod alter_in_place_cleanup;
 mod alter_output_signature;
 mod alter_view_in_place;
 pub use alter_view_in_place::{AlterInPlaceSet, AlterInPlaceSetView, AlterViewInPlaceJob};

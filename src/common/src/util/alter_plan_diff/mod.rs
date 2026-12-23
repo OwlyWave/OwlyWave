@@ -39,6 +39,7 @@
 
 mod canonical;
 mod display;
+mod fuse;
 mod graph;
 mod no_shuffle;
 mod propagate;
@@ -51,6 +52,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 
+pub use fuse::{FragmentFusion, FusionEdge, FusionPlan};
 pub use graph::{DeployedFragment, PlanGraph, PlanGraphError, simulate_deployment};
 pub use rewire::{RewireCut, plan_rewire, rewire_refusal, rewire_widening};
 pub use shadow::{

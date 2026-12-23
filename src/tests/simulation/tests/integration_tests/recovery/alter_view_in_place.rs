@@ -42,15 +42,15 @@ use super::alter_in_place::{
 
 /// The query of the simple view `v` (same shape as the view of `alter_in_place.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Def {
-    mul: i32,
-    min_a: i32,
+pub(super) struct Def {
+    pub(super) mul: i32,
+    pub(super) min_a: i32,
     /// One more column, which only `vs` reads.
-    extra: bool,
+    pub(super) extra: bool,
 }
 
 impl Def {
-    fn query(self) -> String {
+    pub(super) fn query(self) -> String {
         format!(
             "SELECT t.k, t.a * {} AS b2, u.b{} FROM t JOIN u ON t.k = u.k WHERE t.a > {}",
             self.mul,
@@ -70,7 +70,7 @@ impl Def {
 
 /// The materialized views around `v`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shape {
+pub(super) enum Shape {
     /// Independent materialized views read `v`.
     Independent,
     /// The same, with an index on each of them.
@@ -83,7 +83,7 @@ enum Shape {
 
 /// A materialized view: name, query and columns. In the query, `{v}` is the simple view and
 /// `{p}` the prefix of the materialized views read.
-type Reader = (&'static str, &'static str, &'static [&'static str]);
+pub(super) type Reader = (&'static str, &'static str, &'static [&'static str]);
 
 /// The materialized views that read `v` (switched together), and one downstream of `v1` that
 /// does not read `v` (it only absorbs the diff).
@@ -134,7 +134,7 @@ const CHAIN_READERS: [Reader; 4] = [
 
 impl Shape {
     /// Every materialized view, those read by others first.
-    fn readers(self) -> Vec<Reader> {
+    pub(super) fn readers(self) -> Vec<Reader> {
         let mut readers = READERS.to_vec();
         if self == Self::Chain {
             readers.extend(CHAIN_READERS);
@@ -164,11 +164,23 @@ fn expected(phase: Phase, crash: Crash) -> Option<Outcome> {
         (Phase::BeforeSwitch, Crash::Meta) => Some(Outcome::RolledBack),
         (Phase::BeforeSwitch, Crash::Compute) => Some(Outcome::RolledForward),
         (Phase::BeforeInstall | Phase::BetweenBarriers, _) => Some(Outcome::RolledBack),
-        (Phase::BeforeCatalogCommit | Phase::AfterCatalogCommit, _) => Some(Outcome::RolledForward),
+        (
+            Phase::BeforeCatalogCommit
+            | Phase::AfterCatalogCommit
+            | Phase::BeforeCleanup
+            | Phase::BeforeCleanupCommit
+            | Phase::AfterCleanup,
+            _,
+        ) => Some(Outcome::RolledForward),
     }
 }
 
-async fn setup(session: &mut Session, def: Def, writer: &mut Writer, shape: Shape) -> Result<()> {
+pub(super) async fn setup(
+    session: &mut Session,
+    def: Def,
+    writer: &mut Writer,
+    shape: Shape,
+) -> Result<()> {
     session.run("CREATE TABLE t (k INT, a INT)").await?;
     session.run("CREATE TABLE u (k INT, b INT)").await?;
     writer.write(session, 400).await?;
@@ -193,7 +205,7 @@ async fn setup(session: &mut Session, def: Def, writer: &mut Writer, shape: Shap
 
 /// The identifiers of the readers and of the indexes: an in-place switch-over changes none of
 /// them.
-async fn ids(session: &mut Session, shape: Shape) -> Result<Vec<String>> {
+pub(super) async fn ids(session: &mut Session, shape: Shape) -> Result<Vec<String>> {
     let mut ids = vec![];
     for (name, ..) in shape.readers() {
         ids.push(
@@ -220,7 +232,7 @@ async fn ids(session: &mut Session, shape: Shape) -> Result<Vec<String>> {
 }
 
 /// The definition of `v` in force, among `candidates`.
-async fn current_def(session: &mut Session, candidates: &[Def]) -> Result<Def> {
+pub(super) async fn current_def(session: &mut Session, candidates: &[Def]) -> Result<Def> {
     let shown = session.run("SHOW CREATE VIEW v").await?;
     candidates
         .iter()
@@ -231,7 +243,7 @@ async fn current_def(session: &mut Session, candidates: &[Def]) -> Result<Def> {
 
 /// Every reader (and index, read directly as a table) equals a fresh one created
 /// on the query `def`, before and after new writes.
-async fn check_contents(
+pub(super) async fn check_contents(
     session: &mut Session,
     def: Def,
     writer: &mut Writer,
