@@ -1899,7 +1899,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `46fbe7bfd7` (« Fork Validation » 51289594867, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `4d6a77d6a7` (« Fork Validation » 51295574460, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -2073,6 +2073,7 @@ est poussée telle quelle.
 | 2026-12-22 | lecteurs d'une colonne élargie convertis en place | `e8d840f0bc` (fusionné dans la branche sans autre changement que la doc) | 51079206986, vert ; premier essai 51042084193 rouge sur `settings.slt`, corrigé | sans objet |
 | 2026-12-22 | propriété des MV reconstruites, vues `SELECT *`, contrôle du `search_path` | `0df3eb994c` (fusionné dans la branche sans autre changement que la doc) | 51148779422, vert ; premier essai 51118655748 rouge sur « Upgrade in place » (fichiers de données locales ajoutés par erreur à un commit, retirés) | sans objet |
 | 2026-12-23 | chaînes de MV modifiées en une bascule, fragment dont la partie basse est reconstruite | `46fbe7bfd7` (fusionné dans la branche sans autre changement que la doc) | 51289594867, vert ; essais précédents 51135857992 et 51140529712 rouges sur les dix tests de crash des chaînes (seconde modification refusée, corrigé) | trois graines vertes |
+| 2026-12-23 | transactions DDL | `4d6a77d6a7` | 51295574460, vert ; essai précédent 51163459651 rouge sur les dix tests de panne des chaînes, corrigés dans le moteur | 88 tests de panne sur 88 avec chacune des graines 1, 2 et 3, dans le même run |
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
