@@ -1,9 +1,10 @@
 # A CDC table is altered while its initial snapshot is still read: the actor that reads it is
 # replaced. The changes of the rows it already read, received since the last barrier, are not lost
-# (`Mutation::is_stop` in cdc_backfill.rs).
+# (docs/fork/corrections/cdc-backfill-changes-lost-when-replaced.md).
 #
 # The barrier interval is so long that the barriers of the test are those of its statements: the
-# changes always arrive between the last barrier and the ALTER TABLE.
+# changes always arrive between the last barrier and the ALTER TABLE. No FLUSH before them: with
+# selective barriers, it would let them through before the ALTER TABLE.
 
 control substitution on
 
@@ -52,9 +53,6 @@ statement ok
 alter system set barrier_interval_ms = 600000;
 
 sleep 2s
-
-statement ok
-flush;
 
 system ok
 psql -c "

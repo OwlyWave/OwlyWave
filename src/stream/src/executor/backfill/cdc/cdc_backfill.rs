@@ -743,7 +743,6 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                     let can_start_new_snapshot =
                                         barrier_count == self.options.snapshot_barrier_interval;
                                     let mut needs_rebuild_snapshot = false;
-                                    let mut is_stop = false;
 
                                     if let Some(mutation) = barrier.mutation.as_deref() {
                                         use crate::executor::Mutation;
@@ -772,30 +771,18 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
                                                     needs_rebuild_snapshot = true;
                                                 }
                                             }
-                                            mutation if mutation.is_stop(self.actor_ctx.id) => {
-                                                // The actor is dropped: exit the backfill loop
-                                                // below, once the buffered changes are emitted
-                                                // and the progress is persisted. Another actor
-                                                // may take over the backfill (`ALTER TABLE`,
-                                                // rescale), and it will not receive the changes
-                                                // of the rows that the snapshot already read.
-                                                tracing::info!(
-                                                    %table_id,
-                                                    upstream_table_name,
-                                                    "CdcBackfill has been dropped due to config change"
-                                                );
-                                                is_stop = true;
-                                            }
                                             _ => (),
                                         }
                                     }
 
                                     next_selective_hold = hold_snapshot(&barrier);
 
-                                    // when processing a barrier, check whether can start a new snapshot
-                                    // if the number of barriers reaches the snapshot interval
-                                    if (can_start_new_snapshot || needs_rebuild_snapshot)
-                                        && !is_stop
+                                    // On reschedule, the source checkpoints the preceding changes. Flush
+                                    // changes for the scanned prefix and persist the cursor before stopping.
+                                    // The replacement actor will snapshot the remaining keys.
+                                    let stopping = barrier.is_stop(self.actor_ctx.id);
+                                    if !stopping
+                                        && (can_start_new_snapshot || needs_rebuild_snapshot)
                                     {
                                         // staging the barrier
                                         pending_barrier = Some(barrier);
@@ -874,7 +861,7 @@ impl<S: StateStore> CdcBackfillExecutor<S> {
 
                                         // emit barrier and continue consume the backfill stream
                                         yield Message::Barrier(barrier);
-                                        if is_stop {
+                                        if stopping {
                                             break 'backfill_loop;
                                         }
                                     }
