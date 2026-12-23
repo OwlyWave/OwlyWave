@@ -136,6 +136,21 @@ pub trait Session: Send + Sync {
 
     fn transaction_status(&self) -> TransactionStatus;
 
+    /// Fork (DDL transactions): called when a message fails, wherever the error comes from (a
+    /// syntax error never reaches the session otherwise). An open DDL transaction is then in the
+    /// failed state, until `ROLLBACK`.
+    fn fail_transaction(&self) {}
+
+    /// Fork (DDL transactions): called with the statements of a simple query before the first one
+    /// runs. Returns whether they form one implicit transaction, which the caller ends with a
+    /// `COMMIT` after the last one, or with [`Session::rollback_implicit_block`] after an error.
+    fn begin_implicit_block(&self, _stmts: &[Statement]) -> bool {
+        false
+    }
+
+    /// Fork (DDL transactions): abandons the implicit transaction of a simple query.
+    fn rollback_implicit_block(&self) {}
+
     fn init_exec_context(&self, sql: Arc<str>) -> ExecContextGuard;
 
     fn check_idle_in_transaction_timeout(&self) -> PsqlResult<()>;

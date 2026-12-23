@@ -31,7 +31,7 @@ use risingwave_expr::sig::{CreateFunctionOutput, UDF_IMPLS, UdfImplDescriptor};
 use risingwave_frontend::handler::util::SourceSchemaCompatExt;
 use risingwave_frontend::handler::{
     HandlerArgs, create_function, create_index, create_mv, create_schema, create_source,
-    create_sql_function, create_table, create_view, drop_table, explain, variable,
+    create_sql_function, create_table, create_view, drop_table, explain, handle, variable,
 };
 use risingwave_frontend::optimizer::backfill_order_strategy::explain_backfill_order_in_dot_format;
 use risingwave_frontend::optimizer::plan_node::ConventionMarker;
@@ -457,6 +457,29 @@ impl TestCase {
     ) -> Result<Option<TestCaseResult>> {
         let statements = Parser::parse_sql(&sql).unwrap();
         for stmt in statements {
+            // Fork: the statements of a DDL transaction only have a meaning together.
+            if matches!(stmt, Statement::Begin { .. }) || session.in_ddl_transaction() {
+                let explain = matches!(stmt, Statement::Explain { .. });
+                let ret = match Box::pin(handle(session.clone(), stmt, sql.clone(), vec![])).await {
+                    Ok(rsp) if explain => TestCaseResult {
+                        explain_output: Some(get_explain_output(rsp).await),
+                        ..Default::default()
+                    },
+                    Ok(_) => continue,
+                    Err(error) => TestCaseResult {
+                        planner_error: Some(error.to_report_string()),
+                        ..Default::default()
+                    },
+                };
+                if result.is_some() {
+                    panic!("two queries in one test case");
+                }
+                if do_check_result {
+                    check_result(self, &ret)?;
+                }
+                result = Some(ret);
+                continue;
+            }
             // TODO: `sql` may contain multiple statements here.
             let handler_args = HandlerArgs::new(session.clone(), &stmt, sql.clone())?;
             let _guard = session.txn_begin_implicit();

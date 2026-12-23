@@ -124,5 +124,116 @@ class TestPsycopgExtendedMode(unittest.TestCase):
                 cur.execute("select '[{\"id\": 1, \"value\": null}, {\"id\": 2, \"value\": \"test\"}]'::jsonb", binary=True)
                 self.assertEqual(cur.fetchone(), ([{'id': 1, 'value': None}, {'id': 2, 'value': 'test'}],))
 
+class TestDdlTransaction(unittest.TestCase):
+    """DDL transactions through a driver: extended protocol, transaction status, SQLSTATE."""
+
+    A = 'select k, count(*) as n from pt_t where k > {} group by k'
+
+    def connect(self, setup=True):
+        conn = psycopg.connect(host=PG_HOST, port=PG_PORT, dbname=PG_DBNAME, user=PG_USER, autocommit=True)
+        if setup:
+            conn.execute('set alter_in_place = true')
+            conn.execute('set ddl_transaction = on')
+        self.addCleanup(conn.close)
+        return conn
+
+    def setUp(self):
+        conn = self.connect(False)
+        conn.execute('create table pt_t (k int)')
+        conn.execute('insert into pt_t select x % 10 from generate_series(1, 100) t(x)')
+        conn.execute('flush')
+        conn.execute('create view pt_v as select k from pt_t where k > 1')
+        conn.execute(f'create materialized view pt_a as {self.A.format(1)}')
+        conn.execute('create materialized view pt_b as select count(*) as c from pt_a')
+
+    def tearDown(self):
+        conn = self.connect(False)
+        for stmt in ('materialized view pt_b', 'materialized view pt_a', 'view pt_v', 'table pt_t'):
+            conn.execute(f'drop {stmt}')
+
+    def definitions(self):
+        conn = self.connect(False)
+        return (conn.execute('show create view pt_v').fetchone()[1].rsplit(' ', 1)[1],
+                conn.execute('show create materialized view pt_a').fetchone()[1].split('k > ')[1][0])
+
+    def alter(self, conn, bound):
+        # A tuple of parameters, even empty, makes psycopg use the extended protocol.
+        conn.execute(f'alter view pt_v as select k from pt_t where k > {bound}', ())
+        conn.execute(f'alter materialized view pt_a as {self.A.format(bound)}', ())
+
+    def test_commit_and_rollback(self):
+        Status = psycopg.pq.TransactionStatus
+        conn = self.connect()
+        # Unprepared statements, then prepared ones: definitions before and after the commit.
+        for prepare_threshold, before, after in ((None, 1, 3), (0, 3, 4)):
+            conn.prepare_threshold = prepare_threshold
+            with conn.transaction() as txn:
+                self.alter(conn, 2)
+                self.assertEqual(conn.info.transaction_status, Status.INTRANS)
+                raise psycopg.Rollback(txn)
+            self.assertEqual(conn.info.transaction_status, Status.IDLE)
+            self.assertEqual(self.definitions(), (str(before), str(before)))
+            with conn.transaction():
+                self.alter(conn, after)
+            self.assertEqual(self.definitions(), (str(after), str(after)))
+        self.assertEqual(conn.execute('select c from pt_b').fetchone(), (5,))
+
+    def test_failed_transaction(self):
+        conn = self.connect()
+        conn.execute('begin')
+        self.alter(conn, 2)
+        for query in ('select 1', 'select 1', 'syntax error'):
+            with self.assertRaises(psycopg.Error):
+                conn.execute(query, ())
+            self.assertEqual(conn.info.transaction_status, psycopg.pq.TransactionStatus.INERROR)
+        cur = conn.execute('commit')
+        self.assertEqual(cur.statusmessage, 'ROLLBACK')
+        self.assertEqual(conn.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
+        self.assertEqual(self.definitions(), ('1', '1'))
+
+        conn.execute('begin')
+        with self.assertRaises(psycopg.errors.ActiveSqlTransaction):
+            conn.execute('select 1', ())
+        with self.assertRaises(psycopg.errors.InFailedSqlTransaction):
+            conn.execute('select 1', ())
+        conn.execute('rollback')
+        self.assertEqual(conn.execute('select 1').fetchone(), (1,))
+
+    def test_concurrent_change(self):
+        one, two = self.connect(), self.connect()
+        one.execute('begin')
+        self.alter(one, 2)
+        two.execute('alter view pt_v as select k from pt_t where k > 5')
+        with self.assertRaises(psycopg.errors.SerializationFailure):
+            one.execute('commit')
+        self.assertEqual(one.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
+        self.assertEqual(self.definitions(), ('5', '1'))
+
+    def test_dropped_connection(self):
+        conn = self.connect()
+        conn.execute('begin')
+        self.alter(conn, 2)
+        conn.close()
+        self.assertEqual(self.definitions(), ('1', '1'))
+
+    def test_implicit_transaction(self):
+        conn = self.connect()
+        # Without parameters: one simple query with several statements.
+        with self.assertRaises(psycopg.Error):
+            conn.execute('alter view pt_v as select k from pt_t where k > 2; '
+                         'alter materialized view pt_a as select nothing from pt_t')
+        self.assertEqual(self.definitions(), ('1', '1'))
+        conn.execute('alter view pt_v as select k from pt_t where k > 2; '
+                     f'alter materialized view pt_a as {self.A.format(2)}')
+        self.assertEqual(self.definitions(), ('2', '2'))
+        self.assertEqual(conn.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
+
+    def test_variable_off(self):
+        conn = self.connect(False)
+        conn.execute('begin')
+        self.assertEqual(conn.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
+        self.assertEqual(conn.execute('select 1').fetchone(), (1,))
+        conn.execute('commit')
+
 if __name__ == '__main__':
     unittest.main()

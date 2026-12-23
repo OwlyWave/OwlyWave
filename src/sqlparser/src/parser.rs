@@ -337,7 +337,8 @@ impl Parser<'_> {
                 // standard `START TRANSACTION` statement. It is supported
                 // by at least PostgreSQL and MySQL.
                 Keyword::BEGIN => Ok(self.parse_begin()?),
-                Keyword::COMMIT => Ok(self.parse_commit()?),
+                // `END` is a synonym of `COMMIT` in PostgreSQL.
+                Keyword::COMMIT | Keyword::END => Ok(self.parse_commit()?),
                 Keyword::ROLLBACK => Ok(self.parse_rollback()?),
                 // `PREPARE`, `EXECUTE` and `DEALLOCATE` are Postgres-specific
                 // syntaxes. They are used for Postgres prepared statement.

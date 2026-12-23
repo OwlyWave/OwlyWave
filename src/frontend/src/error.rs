@@ -14,7 +14,8 @@
 
 use risingwave_batch::error::BatchError;
 use risingwave_common::array::ArrayError;
-use risingwave_common::error::{BoxedError, NoFunction, NotImplemented};
+use risingwave_common::error::code::PostgresErrorCode;
+use risingwave_common::error::{BoxedError, NoFunction, NotImplemented, error_request_copy};
 use risingwave_common::license::FeatureNotAvailable;
 use risingwave_common::secret::SecretError;
 use risingwave_common::session_config::SessionConfigError;
@@ -38,7 +39,10 @@ use crate::expr::CastError;
 // - Some variants store a type-erased `BoxedError` to resolve the reverse dependency.
 //   It's not necessary anymore as the error type is now defined at the top-level.
 #[derive(Error, thiserror_ext::ReportDebug, thiserror_ext::Box, thiserror_ext::Macro)]
-#[thiserror_ext(newtype(name = RwError, backtrace), macro(path = "crate::error"))]
+#[thiserror_ext(
+    newtype(name = RwError, backtrace, extra_provide = Self::provide_postgres_error_code),
+    macro(path = "crate::error")
+)]
 pub enum ErrorCode {
     #[error("internal error: {0}")]
     InternalError(String),
@@ -203,6 +207,24 @@ pub enum ErrorCode {
         #[backtrace]
         FeatureNotAvailable,
     ),
+    /// Fork: an error of a DDL transaction, with the SQLSTATE that clients act on (`40001`: retry
+    /// the transaction).
+    #[error("{1}")]
+    Transaction(PostgresErrorCode, String),
+}
+
+impl RwError {
+    fn provide_postgres_error_code(&self, request: &mut std::error::Request<'_>) {
+        if let ErrorCode::Transaction(code, _) = self.inner() {
+            request.provide_value(*code);
+        }
+    }
+
+    /// Fork: whether the statement was refused because of a concurrent DDL (`40001`).
+    pub fn is_serialization_failure(&self) -> bool {
+        error_request_copy::<PostgresErrorCode>(self)
+            == Some(PostgresErrorCode::SerializationFailure)
+    }
 }
 
 /// The result type for the frontend crate.
@@ -213,6 +235,17 @@ impl From<TonicStatusWrapper> for RwError {
         use tonic::Code;
 
         let message = status.inner().message();
+
+        // Fork: keep the SQLSTATE that tells the client to retry.
+        if error_request_copy::<PostgresErrorCode>(&status)
+            == Some(PostgresErrorCode::SerializationFailure)
+        {
+            return ErrorCode::Transaction(
+                PostgresErrorCode::SerializationFailure,
+                message.to_owned(),
+            )
+            .into();
+        }
 
         // TODO(error-handling): `message` loses the source chain.
         match status.inner().code() {

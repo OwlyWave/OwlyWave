@@ -100,6 +100,7 @@ pub async fn handle_parse(
     specified_param_types: Vec<Option<DataType>>,
 ) -> Result<PrepareStatement> {
     session.clear_cancel_query_flag();
+    session.check_in_ddl_transaction(&statement)?;
     let sql: Arc<str> = Arc::from(statement.to_string());
     let handler_args = HandlerArgs::new(session, &statement, sql)?;
     match &statement {
@@ -211,6 +212,7 @@ pub async fn handle_execute(session: Arc<SessionImpl>, portal: Portal) -> Result
         )),
         Portal::Portal(portal) => {
             session.clear_cancel_query_flag();
+            session.check_in_ddl_transaction(&portal.statement)?;
             let _guard = session.txn_begin_implicit(); // TODO(bugen): is this behavior correct?
             let sql: Arc<str> = Arc::from(portal.statement.to_string());
             let handler_args = HandlerArgs::new(session, &portal.statement, sql)?;

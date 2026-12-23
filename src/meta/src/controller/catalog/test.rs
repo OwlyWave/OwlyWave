@@ -1408,6 +1408,7 @@ mod tests {
                 view: Some(view),
                 old_columns,
                 dependencies: reads.iter().map(|id| id.as_raw_id()).collect(),
+                ..Default::default()
             })
         };
         let refused_with = |result: MetaResult<()>, text: &str| {

@@ -15,6 +15,7 @@
 mod alter_in_place;
 mod alter_in_place_cleanup;
 mod alter_in_place_replacement;
+mod alter_in_place_transaction;
 mod alter_view_in_place;
 mod backfill;
 mod background_ddl;
