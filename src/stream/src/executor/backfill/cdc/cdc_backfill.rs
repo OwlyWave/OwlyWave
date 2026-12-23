@@ -3000,7 +3000,10 @@ mod tests {
                 assert!(rows_until_barrier(&mut executor, 3).await.is_empty());
             }
 
-            let (tx, executor) = create_new_cdc_backfill(memory_state_store.clone()).await;
+            let (tx, mut executor) = create_new_cdc_backfill(memory_state_store.clone()).await;
+            // Each barrier restarts the snapshot, and first reads the current one once: the
+            // barrier after the rows sees its end.
+            executor.options.snapshot_barrier_interval = 1;
             let executor = executor.execute_inner();
             pin_mut!(executor);
             // The new actor starts with the barrier that stopped the previous one.
@@ -3019,10 +3022,7 @@ mod tests {
 
             tx.send_barrier(Barrier::new_test_barrier(test_epoch(5)));
             assert!(rows_until_barrier(&mut executor, 5).await.is_empty());
-            // One more barrier, in case the end of the snapshot is seen after the previous one.
-            tx.send_barrier(Barrier::new_test_barrier(test_epoch(6)));
-            assert!(rows_until_barrier(&mut executor, 6).await.is_empty());
-            let state = persisted_state(memory_state_store, 6).await;
+            let state = persisted_state(memory_state_store, 5).await;
             assert!(state.is_finished);
             assert_eq!(state.row_count, 6);
         }
