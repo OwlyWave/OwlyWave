@@ -22,7 +22,7 @@ env:
   PGUSER: postgres
   PGDATABASE: postgres
   OLD: 5eb09db68d
-  NEW: 18e994cc99df5f1c7ae6c4c14c207d73ebc0cbec
+  NEW: 1f0ccb60b0eb4655535ba63c372ef55b4c750d29
 jobs:
   proof:
     name: Before and after

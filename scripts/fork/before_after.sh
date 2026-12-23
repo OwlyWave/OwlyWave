@@ -80,7 +80,7 @@ slt() {
   if grep -a -l "panicked at" .risingwave/log/*.log 2>/dev/null; then echo "FAILED: panic"; return 1; fi
   if [[ $expect == pass ]]; then return $rc; fi
   if ((rc == 0)); then echo "NOT REPRODUCED: the old version passed"; return 1; fi
-  sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -aq "query result mismatch" \
+  sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a "query result mismatch" >/dev/null \
     || { echo "FAILED for another reason"; tail -30 "$log" | cut -c1-300; return 1; }
 }
 
