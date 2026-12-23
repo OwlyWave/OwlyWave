@@ -1191,7 +1191,20 @@ fn collect_readers(
             .iter_schemas(&db_name)?
             .find_map(|s| Some((s.get_sink_by_id(oid.as_sink_id())?, s.name())))
         {
-            session.check_privilege_for_drop_alter(&schema_name, &**sink)?;
+            if session
+                .check_privilege_for_drop_alter(&schema_name, &**sink)
+                .is_err()
+            {
+                return Err(ErrorCode::PermissionDenied(format!(
+                    "altering \"{}\" replans the sink \"{}\" that reads it, which the user \"{}\" \
+                     does not own. Only the owner of a sink, the owner of its schema or a \
+                     superuser can change it.",
+                    view.name,
+                    sink.name,
+                    session.user_name(),
+                ))
+                .into());
+            }
             if !sinks.iter().any(|(s, _)| s.id == sink.id) {
                 let name = ObjectName(vec![
                     Ident::from_real_value(&schema_name),
