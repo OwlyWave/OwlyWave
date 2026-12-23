@@ -45,6 +45,7 @@ use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryS
 use serde::Deserialize;
 
 use crate::MetaError;
+use crate::controller::connector_props::{ConnectorOwner, connector_props_mut};
 use crate::controller::streaming_job::{
     apply_sink_props_in_txn, apply_sink_rate_limit_in_txn, apply_source_props_in_txn,
 };
@@ -290,12 +291,12 @@ async fn drop_sink_secret_refs(
         let mut stream_node = stream_node.to_protobuf();
         let mut found = false;
         visit_stream_node_mut(&mut stream_node, |node| {
-            if let PbNodeBody::Sink(node) = node
-                && let Some(desc) = &mut node.sink_desc
+            if let Some(props) = connector_props_mut(node)
+                && props.owner == ConnectorOwner::Sink(sink.sink_id)
             {
-                let before = desc.secret_refs.len();
-                desc.secret_refs.retain(|k, _| !keys.contains(k));
-                found |= desc.secret_refs.len() != before;
+                let before = props.secret_refs.len();
+                props.secret_refs.retain(|k, _| !keys.contains(k));
+                found |= props.secret_refs.len() != before;
             }
         });
         if found {
@@ -312,6 +313,60 @@ async fn drop_sink_secret_refs(
     Ok(())
 }
 
+/// Checks that no node of any fragment keeps the value that an overridden property had in the
+/// environment of the backup: an actor built from it would connect to that environment. The
+/// restore is refused otherwise.
+async fn check_no_fragment_missed(
+    txn: &DatabaseTransaction,
+    overridden: &HashMap<ConnectorOwner, &BTreeMap<String, String>>,
+) -> BackupResult<()> {
+    let fragment_ids: Vec<FragmentId> = Fragment::find()
+        .select_only()
+        .column(fragment::Column::FragmentId)
+        .into_tuple()
+        .all(txn)
+        .await
+        .map_err(other)?;
+    for ids in fragment_ids.chunks(256) {
+        let fragments: Vec<(FragmentId, StreamNode)> = Fragment::find()
+            .select_only()
+            .columns([fragment::Column::FragmentId, fragment::Column::StreamNode])
+            .filter(fragment::Column::FragmentId.is_in(ids.iter().copied()))
+            .into_tuple()
+            .all(txn)
+            .await
+            .map_err(other)?;
+        for (fragment_id, stream_node) in fragments {
+            let mut missed = None;
+            visit_stream_node_mut(&mut stream_node.to_protobuf(), |node| {
+                if let Some(props) = connector_props_mut(node)
+                    && let Some(new) = overridden.get(&props.owner)
+                {
+                    missed = missed.take().or_else(|| {
+                        new.iter()
+                            .find(|&(k, v)| {
+                                props.secret_refs.contains_key(k)
+                                    || match props.properties.get(k) {
+                                        Some(value) => value != v,
+                                        // A CDC table has only a subset of the properties.
+                                        None => !props.is_cdc_table,
+                                    }
+                            })
+                            .map(|(k, _)| (props.owner, k.clone()))
+                    });
+                }
+            });
+            if let Some((owner, key)) = missed {
+                return Err(other(format!(
+                    "fragment {fragment_id} still has the property `{key}` of the backup for \
+                     {owner:?}: the clone would connect to the environment of the backup"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Applies `overrides` to a restored meta store, in one transaction. Returns one line per change
 /// (property names only, never their values).
 pub async fn apply_clone_overrides(
@@ -320,6 +375,7 @@ pub async fn apply_clone_overrides(
 ) -> BackupResult<Vec<RestoreOverride>> {
     let names = qualified_names(txn).await?;
     let mut report = vec![];
+    let mut overridden = HashMap::new();
 
     // Sources.
     let sources: Vec<(SourceId, String, Option<String>)> = Source::find()
@@ -340,6 +396,7 @@ pub async fn apply_clone_overrides(
     for (name, props) in &overrides.sources {
         let source_id = resolve("source", name, &source_candidates, &names)?;
         listed_sources.push(source_id);
+        overridden.insert(ConnectorOwner::Source(source_id), props);
         apply_source_props_in_txn(txn, source_id, props.clone(), BTreeMap::new(), true)
             .await
             .map_err(meta_err(format!(
@@ -383,6 +440,7 @@ pub async fn apply_clone_overrides(
     for (name, o) in &overrides.sinks {
         let sink_id: SinkId = resolve("sink", name, &sink_candidates, &names)?;
         listed_sinks.push(sink_id);
+        overridden.insert(ConnectorOwner::Sink(sink_id), &o.properties);
         let sink = sinks.iter().find(|s| s.sink_id == sink_id).unwrap();
         let mut changes = vec![];
         if !o.properties.is_empty() {
@@ -432,6 +490,7 @@ pub async fn apply_clone_overrides(
         }
     }
 
+    check_no_fragment_missed(txn, &overridden).await?;
     Ok(report)
 }
 

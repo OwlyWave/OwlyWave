@@ -43,6 +43,7 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 
 use crate::controller::catalog::CatalogController;
+use crate::controller::connector_props::connector_props_mut;
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::{MetaError, MetaResult};
 
@@ -173,57 +174,43 @@ pub async fn set_job_backfill_rate_limit_in_txn<C: ConnectionTrait>(
 /// (another target, a paused sink) are written on the fragments but not in the persisted intent
 /// from which its first recovery finishes the switch-over.
 pub fn keep_connector_settings(stored: &PbStreamNode, new: &mut PbStreamNode) {
-    let mut sinks = HashMap::new();
-    let mut sources = HashMap::new();
-    let mut fetches = HashMap::new();
-    visit_stream_node_body(stored, |body| match body {
-        PbNodeBody::Sink(node) => {
-            if let Some(desc) = &node.sink_desc {
-                sinks.insert(desc.id, node.clone());
-            }
+    // By kind of node and by source or sink.
+    let mut kept = HashMap::new();
+    let mut deadlines = HashMap::new();
+    visit_stream_node_mut(&mut stored.clone(), |body| {
+        let kind = std::mem::discriminant(body);
+        if let PbNodeBody::Sink(node) = body
+            && let Some(desc) = &node.sink_desc
+        {
+            deadlines.insert(desc.id, node.rate_limit_deadline);
         }
-        PbNodeBody::Source(node) => {
-            if let Some(inner) = &node.source_inner {
-                sources.insert(inner.source_id, inner.clone());
-            }
+        if let Some(props) = connector_props_mut(body) {
+            kept.insert(
+                (kind, props.owner),
+                (
+                    std::mem::take(props.properties),
+                    std::mem::take(props.secret_refs),
+                    props.rate_limit.and_then(|limit| limit.take()),
+                ),
+            );
         }
-        PbNodeBody::StreamFsFetch(node) => {
-            if let Some(inner) = &node.node_inner {
-                fetches.insert(inner.source_id, inner.clone());
-            }
-        }
-        _ => {}
     });
-    visit_stream_node_mut(new, |body| match body {
-        PbNodeBody::Sink(node) => {
-            if let Some(desc) = node.sink_desc.as_mut()
-                && let Some(stored) = sinks.get(&desc.id)
-                && let Some(stored_desc) = &stored.sink_desc
-            {
-                desc.properties = stored_desc.properties.clone();
-                desc.secret_refs = stored_desc.secret_refs.clone();
-                node.rate_limit = stored.rate_limit;
-                node.rate_limit_deadline = stored.rate_limit_deadline;
+    visit_stream_node_mut(new, |body| {
+        let kind = std::mem::discriminant(body);
+        if let PbNodeBody::Sink(node) = body
+            && let Some(desc) = &node.sink_desc
+            && let Some(deadline) = deadlines.get(&desc.id)
+        {
+            node.rate_limit_deadline = *deadline;
+        }
+        if let Some(props) = connector_props_mut(body)
+            && let Some((properties, secret_refs, rate_limit)) = kept.get(&(kind, props.owner))
+        {
+            *props.properties = properties.clone();
+            *props.secret_refs = secret_refs.clone();
+            if let Some(limit) = props.rate_limit {
+                *limit = *rate_limit;
             }
         }
-        PbNodeBody::Source(node) => {
-            if let Some(inner) = node.source_inner.as_mut()
-                && let Some(stored) = sources.get(&inner.source_id)
-            {
-                inner.with_properties = stored.with_properties.clone();
-                inner.secret_refs = stored.secret_refs.clone();
-                inner.rate_limit = stored.rate_limit;
-            }
-        }
-        PbNodeBody::StreamFsFetch(node) => {
-            if let Some(inner) = node.node_inner.as_mut()
-                && let Some(stored) = fetches.get(&inner.source_id)
-            {
-                inner.with_properties = stored.with_properties.clone();
-                inner.secret_refs = stored.secret_refs.clone();
-                inner.rate_limit = stored.rate_limit;
-            }
-        }
-        _ => {}
     });
 }

@@ -133,8 +133,10 @@ resolves an alteration in progress (`alter_in_place`) as the recovery of the sou
   The sinks that it rebuilds keep the properties, the secrets and the rate limit written in the
   catalog by the overrides of the restore, not those planned on the source cluster.
 
-On the source cluster, `ALTER SINK ... SET SINK_RATE_LIMIT` (with or without `UNTIL`) and the
-expiry of a deadline wait for the end of a switch-over that rebuilds sinks. Nothing is committed
+On the source cluster, `ALTER SINK` (properties, `SINK_RATE_LIMIT` with or without `UNTIL`) and the
+expiry of a deadline wait for the end of a switch-over that rebuilds sinks. The other changes of
+connector properties and of rate limits, the CDC fence included, wait for the end of any
+switch-over (`stream/fragment_node_lock.rs`). Nothing is committed
 during the switch epoch, so a cut waits for its end: choose deadlines longer than it, or do not
 cut during an alteration.
 

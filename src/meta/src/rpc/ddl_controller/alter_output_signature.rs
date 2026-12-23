@@ -67,6 +67,7 @@ use crate::controller::id::IdCategory;
 use crate::manager::NotificationVersion;
 use crate::model::FragmentId;
 use crate::stream::SourceChange;
+use crate::stream::fragment_node_lock::lock_fragment_nodes_for_switch;
 use crate::{MetaError, MetaResult};
 
 /// What the cleanup of the shadow of a failed replacement found and did.
@@ -333,6 +334,7 @@ impl DdlController {
         let new_view_id = replacements[0].1;
         test_pause_at("alter_in_place_before_switch").await;
         let reschedule_guard = self.stream_manager.reschedule_lock_write_guard().await;
+        let _fragment_nodes_guard = lock_fragment_nodes_for_switch().await;
         let source_tick_pause_guard = self.source_manager.pause_tick().await;
         let not_committed = |e: MetaError| (e, false);
 
@@ -616,7 +618,9 @@ impl DdlController {
                     .map(|(id, f)| (id.as_raw_id(), f.nodes.clone()))
                     .collect();
                 let check = check_conversion(&old_nodes, new_nodes).map_err(|reason| {
-                    rewire_refused(format!("job {job_id} cannot be converted in place: {reason}"))
+                    rewire_refused(format!(
+                        "job {job_id} cannot be converted in place: {reason}"
+                    ))
                 })?;
                 if let Some(operation) = &check.needs_no_eval_error {
                     let state = catalog.eval_error_state(job_id).await?;
@@ -765,9 +769,9 @@ impl DdlController {
             let mut final_nodes = vec![];
             for (fragment_id, fragment) in &fragments.fragments {
                 let old_node = &fragment.nodes;
-                let cut = cuts
-                    .iter()
-                    .find(|c| c.consumer_fragment == *fragment_id && job_cuts.contains(fragment_id));
+                let cut = cuts.iter().find(|c| {
+                    c.consumer_fragment == *fragment_id && job_cuts.contains(fragment_id)
+                });
                 let final_node = match cut {
                     Some(cut) => cut.consumer_node.clone(),
                     None => new_nodes[&fragment_id.as_raw_id()].clone(),
@@ -852,7 +856,10 @@ impl DdlController {
                 fragments: final_nodes,
             });
         }
-        if converted_nodes.keys().any(|job| !conversions.iter().any(|c| c.job_id == *job)) {
+        if converted_nodes
+            .keys()
+            .any(|job| !conversions.iter().any(|c| c.job_id == *job))
+        {
             return Err(rewire_refused("a converted job was not planned".to_owned()));
         }
         let plan = AlterInPlaceRewirePlan {

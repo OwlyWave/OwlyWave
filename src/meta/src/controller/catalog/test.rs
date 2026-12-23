@@ -3171,4 +3171,165 @@ mod tests {
         assert_eq!(node.rate_limit, Some(0));
         Ok(())
     }
+
+    /// The overrides of an environment clone reach every node that embeds the properties of an
+    /// overridden source or sink, and only those; a copy that they miss refuses the restore.
+    #[tokio::test]
+    async fn test_clone_overrides_reach_every_node() -> MetaResult<()> {
+        use risingwave_pb::catalog::{PbSink, PbSource};
+        use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+
+        use crate::backup_restore::clone_overrides::{CloneOverrides, apply_clone_overrides};
+        use crate::controller::connector_props::tests::nodes_with_properties;
+        use crate::controller::connector_props::{ConnectorOwner, connector_props_mut};
+
+        const SERVER: &str = "properties.bootstrap.server";
+        let source_props = BTreeMap::from([
+            ("connector".to_owned(), "kafka".to_owned()),
+            ("topic".to_owned(), "t".to_owned()),
+            (SERVER.to_owned(), "production:9092".to_owned()),
+        ]);
+        let sink_props = BTreeMap::from([
+            ("connector".to_owned(), "postgres".to_owned()),
+            ("host".to_owned(), "production".to_owned()),
+        ]);
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let source_id = CatalogController::create_object(
+            &txn,
+            ObjectType::Source,
+            TEST_OWNER_ID,
+            Some(TEST_SCHEMA_ID.as_object_id()),
+        )
+        .await?
+        .oid
+        .as_source_id();
+        insert_test_streaming_job_model(&txn, source_id.as_share_source_job_id(), None).await?;
+        source::ActiveModel::from(PbSource {
+            id: source_id,
+            name: "src".to_owned(),
+            with_properties: source_props.clone(),
+            definition: format!(
+                "CREATE SOURCE src (v INT) WITH (connector = 'kafka', topic = 't', \
+                 {SERVER} = 'production:9092') FORMAT PLAIN ENCODE JSON"
+            ),
+            info: Some(StreamSourceInfo {
+                cdc_source_job: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        let (mv_job_id, ..) = insert_test_streaming_job(&txn, "mv", true, None).await?;
+        let (sink_job_id, ..) = insert_test_streaming_job(&txn, "s", false, None).await?;
+        sink::ActiveModel::from(PbSink {
+            id: sink_job_id.as_sink_id(),
+            name: "s".to_owned(),
+            properties: sink_props.clone(),
+            definition: "CREATE SINK s FROM mv WITH (connector = 'postgres', host = 'production')"
+                .to_owned(),
+            sink_type: PbSinkType::Upsert as i32,
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        object_dependency::ActiveModel {
+            oid: Set(source_id.as_object_id()),
+            used_by: Set(mv_job_id.as_object_id()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+
+        let source_owner = ConnectorOwner::Source(source_id);
+        let is_source_node = |body: &mut PbNodeBody, owner| {
+            matches!(
+                connector_props_mut(body).unwrap().owner,
+                ConnectorOwner::Source(_)
+            ) == owner
+        };
+        let other_source = 99_999;
+        let mut nodes = vec![];
+        for (i, body) in nodes_with_properties(source_id.as_raw_id(), &source_props)
+            .into_iter()
+            .chain(nodes_with_properties(other_source, &source_props))
+            .filter_map(|mut body| is_source_node(&mut body, true).then_some(body))
+            .enumerate()
+        {
+            // The first one is the source job itself, the others are in the job that reads it.
+            let job_id = if i == 0 {
+                source_id.as_share_source_job_id()
+            } else {
+                mv_job_id
+            };
+            nodes.push((job_id, body));
+        }
+        nodes.extend(
+            nodes_with_properties(sink_job_id.as_raw_id(), &sink_props)
+                .into_iter()
+                .filter_map(|mut body| is_source_node(&mut body, false).then_some(body))
+                .map(|body| (sink_job_id, body)),
+        );
+        let insert_node = async |id: u32, job_id: JobId, body: PbNodeBody| {
+            let fragment_id = FragmentId::new(id);
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                stream_node: Set(StreamNode::from(&PbStreamNode {
+                    node_body: Some(body),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+            MetaResult::Ok(())
+        };
+        let node_count = nodes.len() as u32;
+        assert_eq!(node_count, 12);
+        for (i, (job_id, body)) in nodes.into_iter().enumerate() {
+            insert_node(9200 + i as u32, job_id, body).await?;
+        }
+
+        let overrides = CloneOverrides::from_json(&format!(
+            r#"{{"sources": {{"src": {{"{SERVER}": "clone:9092"}}}},
+                "sinks": {{"s": {{"properties": {{"host": "clone"}}}}}}}}"#
+        ))
+        .unwrap();
+        apply_clone_overrides(&txn, &overrides).await.unwrap();
+        let mut overridden = 0;
+        for i in 0..node_count {
+            let mut body = risingwave_meta_model::prelude::Fragment::find_by_id(9200 + i)
+                .one(&txn)
+                .await?
+                .unwrap()
+                .stream_node
+                .to_protobuf()
+                .node_body
+                .unwrap();
+            let props = connector_props_mut(&mut body).unwrap();
+            let (key, expected) = match props.owner {
+                owner if owner == source_owner => (SERVER, "clone:9092"),
+                ConnectorOwner::Source(_) => (SERVER, "production:9092"),
+                ConnectorOwner::Sink(_) => ("host", "clone"),
+            };
+            assert_eq!(props.properties[key], expected, "fragment {}", 9200 + i);
+            overridden += u32::from(expected.starts_with("clone"));
+        }
+        assert_eq!(overridden, 8);
+
+        // A copy in a job that is not known to read the source.
+        let missed = nodes_with_properties(source_id.as_raw_id(), &source_props).swap_remove(2);
+        insert_node(9300, sink_job_id, missed).await?;
+        let err = apply_clone_overrides(&txn, &overrides).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("fragment 9300 still has the property"),
+            "{err}"
+        );
+        Ok(())
+    }
 }

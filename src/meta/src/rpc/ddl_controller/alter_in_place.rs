@@ -83,6 +83,7 @@ use crate::controller::alter_in_place::{
 use crate::controller::id::IdCategory;
 use crate::manager::{IGNORED_NOTIFICATION_VERSION, NotificationVersion};
 use crate::model::{FragmentId, StreamContext};
+use crate::stream::fragment_node_lock::lock_fragment_nodes_for_switch;
 use crate::{MetaError, MetaResult};
 
 /// How long a statement whose switch-over failed waits for the recovery to resolve it before
@@ -679,6 +680,7 @@ impl DdlController {
         test_pause_at("alter_in_place_before_switch").await;
         // No reschedule may change the actors between the planning and the barriers.
         let _reschedule_guard = self.stream_manager.reschedule_lock_write_guard().await;
+        let _fragment_nodes_guard = lock_fragment_nodes_for_switch().await;
         // The new definition, and the shadow built from it, were planned against the catalog of
         // the frontend. The creation of the shadow checked it; checked again here, before the
         // intent, for what changed while the shadow was built. The lock held until the catalog

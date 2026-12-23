@@ -29,6 +29,7 @@ use risingwave_meta::manager::iceberg_compaction::IcebergCompactionManagerRef;
 use risingwave_meta::stream::cut_deadline::{
     lock_cut_deadline_changes, notify_cut_deadline_changed,
 };
+use risingwave_meta::stream::fragment_node_lock::lock_fragment_nodes_for_change;
 use risingwave_meta::stream::{GlobalRefreshManagerRef, SourceManagerRunningInfo};
 use risingwave_meta::{MetaError, model};
 use risingwave_meta_model::{ConnectionId, FragmentId, JobStatus, SourceId, StreamingParallelism};
@@ -210,6 +211,12 @@ impl StreamManagerService for StreamServiceImpl {
         // A sink rate limit is also changed by the deadline worker.
         let _guard = if throttle_type == ThrottleType::Sink {
             Some(lock_cut_deadline_changes().await)
+        } else {
+            None
+        };
+        // The other rate limits may be those of a fragment that an in-place alteration rebuilds.
+        let _fragment_nodes_guard = if throttle_type != ThrottleType::Sink {
+            Some(lock_fragment_nodes_for_change().await)
         } else {
             None
         };
@@ -753,7 +760,19 @@ impl StreamManagerService for StreamServiceImpl {
     ) -> Result<Response<AlterConnectorPropsResponse>, Status> {
         let request = request.into_inner();
         let secret_manager = LocalSecretManager::global();
-        let mut source_guard = None;
+        // From the catalog update to the end of the barrier command. The sources and the sinks may be
+        // rebuilt by an in-place alteration, whose actors would keep the previous properties; the
+        // fence of a source is also lifted by the deadline worker.
+        let changes_sink_only = matches!(
+            request.object_type(),
+            AlterConnectorPropsObject::Sink | AlterConnectorPropsObject::IcebergTable
+        );
+        let _fragment_nodes_guard = if changes_sink_only {
+            None
+        } else {
+            Some(lock_fragment_nodes_for_change().await)
+        };
+        let connector_guard = lock_cut_deadline_changes().await;
         let (new_props_plaintext, object_id) = match AlterConnectorPropsObject::try_from(
             request.object_type,
         ) {
@@ -785,8 +804,6 @@ impl StreamManagerService for StreamServiceImpl {
                         "alter connector_conn_ref is not supported",
                     ));
                 }
-                // The fence of a source is also lifted by the deadline worker.
-                source_guard = Some(lock_cut_deadline_changes().await);
                 let options_with_secret = self
                     .metadata_manager
                     .catalog_controller
@@ -900,7 +917,7 @@ impl StreamManagerService for StreamServiceImpl {
         }
         // Only once the new fence reached the readers: the deadline worker may lift it at once (a
         // deadline already past), and its command must come after this one.
-        drop(source_guard);
+        drop(connector_guard);
         if request.changed_props.contains_key(CDC_FENCE_DEADLINE_KEY) {
             notify_cut_deadline_changed();
         }
@@ -1003,6 +1020,10 @@ impl StreamManagerService for StreamServiceImpl {
             .catalog_controller
             .get_object_database_id(SourceId::from(source_id))
             .await?;
+
+        // As in `alter_connector_props`, before the pause: a switch-over in progress ends first.
+        let _fragment_nodes_guard = lock_fragment_nodes_for_change().await;
+        let _connector_guard = lock_cut_deadline_changes().await;
 
         // Step 1: Pause the stream (already commits state)
         tracing::info!(source_id = source_id, "Pausing stream");

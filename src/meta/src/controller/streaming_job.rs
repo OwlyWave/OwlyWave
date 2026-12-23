@@ -96,6 +96,7 @@ use crate::controller::alter_view_columns::{load_views, store_view_columns};
 use crate::controller::catalog::{
     CatalogController, DropTableConnectorContext, load_object_models,
 };
+use crate::controller::connector_props::{ConnectorOwner, ConnectorPropsMut, connector_props_mut};
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, check_if_belongs_to_iceberg_table,
@@ -164,6 +165,7 @@ fn job_initial_catalog_resource_group(
 /// `type_complexity` warnings.
 #[derive(Debug)]
 struct DependentSourceFragmentUpdate {
+    source_id: SourceId,
     job_ids: Vec<JobId>,
     with_properties: BTreeMap<String, String>,
     secret_refs: BTreeMap<String, PbSecretRef>,
@@ -3440,18 +3442,15 @@ impl CatalogController {
                 // Prepare fragment update:
                 // - If the source is a table-associated source, update fragments for the table job.
                 // - Otherwise update the shared source job.
-                // - For non-shared sources, also update any dependent streaming jobs that embed a copy.
+                // - Also update the dependent streaming jobs, which embed a copy.
                 let is_shared_source = source.is_shared();
-                let mut dep_source_job_ids: Vec<JobId> = Vec::new();
-                if !is_shared_source {
-                    dep_source_job_ids = ObjectDependency::find()
-                        .select_only()
-                        .column(object_dependency::Column::UsedBy)
-                        .filter(object_dependency::Column::Oid.eq(source_id))
-                        .into_tuple()
-                        .all(&txn)
-                        .await?;
-                }
+                let dep_source_job_ids: Vec<JobId> = ObjectDependency::find()
+                    .select_only()
+                    .column(object_dependency::Column::UsedBy)
+                    .filter(object_dependency::Column::Oid.eq(source_id))
+                    .into_tuple()
+                    .all(&txn)
+                    .await?;
 
                 let base_job_id =
                     if let Some(associate_table_id) = source.optional_associated_table_id {
@@ -3465,6 +3464,7 @@ impl CatalogController {
                     .collect_vec();
 
                 fragment_updates.push(DependentSourceFragmentUpdate {
+                    source_id,
                     job_ids,
                     with_properties: source_options_with_secret.as_plaintext().clone(),
                     secret_refs: source_options_with_secret.as_secret().clone(),
@@ -3489,6 +3489,7 @@ impl CatalogController {
 
             // Batch execute fragment updates
             for DependentSourceFragmentUpdate {
+                source_id,
                 job_ids,
                 with_properties,
                 secret_refs,
@@ -3498,15 +3499,10 @@ impl CatalogController {
                 update_connector_props_fragments(
                     &txn,
                     job_ids,
-                    FragmentTypeFlag::Source,
-                    |node, found| {
-                        if let PbNodeBody::Source(node) = node
-                            && let Some(source_inner) = &mut node.source_inner
-                        {
-                            source_inner.with_properties = with_properties.clone();
-                            source_inner.secret_refs = secret_refs.clone();
-                            *found = true;
-                        }
+                    ConnectorOwner::Source(source_id),
+                    |props| {
+                        *props.properties = with_properties.clone();
+                        *props.secret_refs = secret_refs.clone();
                     },
                     is_shared_source,
                 )
@@ -3564,16 +3560,8 @@ impl CatalogController {
                 update_connector_props_fragments(
                     &txn,
                     vec![sink_id.as_job_id()],
-                    FragmentTypeFlag::Sink,
-                    |node, found| {
-                        if let PbNodeBody::Sink(node) = node
-                            && let Some(sink_desc) = &mut node.sink_desc
-                            && sink_desc.id == sink_id.as_raw_id()
-                        {
-                            sink_desc.properties = new_sink_props.clone();
-                            *found = true;
-                        }
-                    },
+                    ConnectorOwner::Sink(sink_id),
+                    |props| *props.properties = new_sink_props.clone(),
                     true,
                 )
                 .await?;
@@ -3974,51 +3962,14 @@ async fn update_sink_fragment_props(
     sink_id: SinkId,
     props: BTreeMap<String, String>,
 ) -> MetaResult<()> {
-    let fragments: Vec<(FragmentId, i32, StreamNode)> = Fragment::find()
-        .select_only()
-        .columns([
-            fragment::Column::FragmentId,
-            fragment::Column::FragmentTypeMask,
-            fragment::Column::StreamNode,
-        ])
-        .filter(fragment::Column::JobId.eq(sink_id))
-        .into_tuple()
-        .all(txn)
-        .await?;
-    let fragments = fragments
-        .into_iter()
-        .filter(|(_, fragment_type_mask, _)| {
-            *fragment_type_mask & FragmentTypeFlag::Sink as i32 != 0
-        })
-        .filter_map(|(id, _, stream_node)| {
-            let mut stream_node = stream_node.to_protobuf();
-            let mut found = false;
-            visit_stream_node_mut(&mut stream_node, |node| {
-                if let PbNodeBody::Sink(node) = node
-                    && let Some(sink_desc) = &mut node.sink_desc
-                    && sink_desc.id == sink_id
-                {
-                    sink_desc.properties.extend(props.clone());
-                    found = true;
-                }
-            });
-            if found { Some((id, stream_node)) } else { None }
-        })
-        .collect_vec();
-    assert!(
-        !fragments.is_empty(),
-        "sink id should be used by at least one fragment"
-    );
-    for (id, stream_node) in fragments {
-        Fragment::update(fragment::ActiveModel {
-            fragment_id: Set(id),
-            stream_node: Set(StreamNode::from(&stream_node)),
-            ..Default::default()
-        })
-        .exec(txn)
-        .await?;
-    }
-    Ok(())
+    update_connector_props_fragments(
+        txn,
+        vec![sink_id.as_job_id()],
+        ConnectorOwner::Sink(sink_id),
+        |sink| sink.properties.extend(props.clone()),
+        true,
+    )
+    .await
 }
 
 pub struct SinkIntoTableContext {
@@ -4056,17 +4007,15 @@ pub(crate) async fn apply_source_props_in_txn(
     let connector = source.with_properties.0.get_connector().unwrap();
     let is_shared_source = source.is_shared();
 
-    let mut dep_source_job_ids: Vec<JobId> = Vec::new();
-    if !is_shared_source {
-        // mv using non-shared source holds a copy of source in their fragments
-        dep_source_job_ids = ObjectDependency::find()
-            .select_only()
-            .column(object_dependency::Column::UsedBy)
-            .filter(object_dependency::Column::Oid.eq(source_id))
-            .into_tuple()
-            .all(txn)
-            .await?;
-    }
+    // The jobs that read the source hold a copy of its properties in their fragments: in the source
+    // itself if it is not shared, in the backfill of a shared one.
+    let dep_source_job_ids: Vec<JobId> = ObjectDependency::find()
+        .select_only()
+        .column(object_dependency::Column::UsedBy)
+        .filter(object_dependency::Column::Oid.eq(source_id))
+        .into_tuple()
+        .all(txn)
+        .await?;
 
     // Validate that connector type is not being changed
     if let Some(new_connector) = alter_props.get(UPSTREAM_SOURCE_KEY)
@@ -4226,15 +4175,10 @@ pub(crate) async fn apply_source_props_in_txn(
     update_connector_props_fragments(
         txn,
         to_check_job_ids,
-        FragmentTypeFlag::Source,
-        |node, found| {
-            if let PbNodeBody::Source(node) = node
-                && let Some(source_inner) = &mut node.source_inner
-            {
-                source_inner.with_properties = options_with_secret.as_plaintext().clone();
-                source_inner.secret_refs = options_with_secret.as_secret().clone();
-                *found = true;
-            }
+        ConnectorOwner::Source(source_id),
+        |props| {
+            *props.properties = options_with_secret.as_plaintext().clone();
+            *props.secret_refs = options_with_secret.as_secret().clone();
         },
         is_shared_source,
     )
@@ -4340,24 +4284,21 @@ pub(crate) async fn apply_sink_rate_limit_in_txn(
     Ok(())
 }
 
-async fn update_connector_props_fragments<F>(
+/// Applies `update` to every copy of the connector properties of `owner` in the fragments of
+/// `job_ids`, except those of the CDC tables. With `must_exist`, there must be at least one.
+async fn update_connector_props_fragments(
     txn: &DatabaseTransaction,
     job_ids: Vec<JobId>,
-    expect_flag: FragmentTypeFlag,
-    mut alter_stream_node_fn: F,
-    is_shared_source: bool,
-) -> MetaResult<()>
-where
-    F: FnMut(&mut PbNodeBody, &mut bool),
-{
+    owner: ConnectorOwner,
+    mut update: impl FnMut(ConnectorPropsMut<'_>),
+    must_exist: bool,
+) -> MetaResult<()> {
+    // Not filtered by fragment type: the type of the `FsFetch` fragments of older versions is not
+    // set.
     let fragments: Vec<(FragmentId, StreamNode)> = Fragment::find()
         .select_only()
         .columns([fragment::Column::FragmentId, fragment::Column::StreamNode])
-        .filter(
-            fragment::Column::JobId
-                .is_in(job_ids.clone())
-                .and(FragmentTypeMask::intersects(expect_flag)),
-        )
+        .filter(fragment::Column::JobId.is_in(job_ids.clone()))
         .into_tuple()
         .all(txn)
         .await?;
@@ -4367,22 +4308,21 @@ where
             let mut stream_node = stream_node.to_protobuf();
             let mut found = false;
             visit_stream_node_mut(&mut stream_node, |node| {
-                alter_stream_node_fn(node, &mut found);
+                if let Some(props) = connector_props_mut(node)
+                    && props.owner == owner
+                    && !props.is_cdc_table
+                {
+                    update(props);
+                    found = true;
+                }
             });
-            if found { Some((id, stream_node)) } else { None }
+            found.then_some((id, stream_node))
         })
         .collect_vec();
-    if is_shared_source || job_ids.len() > 1 {
-        // the first element is the source_id or associated table_id
-        // if the source is non-shared, there is no updated fragments
-        // job_ids.len() > 1 means the source is used by other streaming jobs, so there should be at least one fragment updated
-        assert!(
-            !fragments.is_empty(),
-            "job ids {:?} (type: {:?}) should be used by at least one fragment",
-            job_ids,
-            expect_flag
-        );
-    }
+    assert!(
+        !must_exist || !fragments.is_empty(),
+        "{owner:?} should be used by at least one fragment of the jobs {job_ids:?}"
+    );
 
     for (id, stream_node) in fragments {
         Fragment::update(fragment::ActiveModel {

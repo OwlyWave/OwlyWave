@@ -65,6 +65,7 @@ use crate::controller::alter_view_in_place::{
 use crate::manager::{IGNORED_NOTIFICATION_VERSION, NotificationVersion};
 use crate::model::FragmentId;
 use crate::stream::cut_deadline::lock_cut_deadline_changes;
+use crate::stream::fragment_node_lock::lock_fragment_nodes_for_switch;
 use crate::{MetaError, MetaResult};
 
 /// A set of simple views and materialized views altered in place by one operation.
@@ -145,11 +146,16 @@ impl DdlController {
             let guard = self.stream_manager.reschedule_lock_write_guard().await;
             (None, Some(guard))
         };
-        // The nodes of the rebuilt sinks are planned below with their rate limits in place, and
-        // run from the finish barrier on: no `ALTER SINK ... SET SINK_RATE_LIMIT` nor expiry of a
-        // temporary one may change them in between. Always taken after the reschedule lock, which
-        // no holder of this one takes.
-        let _sink_rate_limit_guard = if !dry_run && jobs.iter().any(|job| job.is_sink) {
+        // Nor may anything change the nodes of the fragments (see `fragment_node_lock`).
+        let _fragment_nodes_guard = if dry_run {
+            None
+        } else {
+            Some(lock_fragment_nodes_for_switch().await)
+        };
+        // The nodes of the rebuilt sinks are planned below with their properties and rate limits
+        // in place, and run from the finish barrier on: no `ALTER SINK` nor expiry of a temporary
+        // rate limit may change them in between.
+        let _sink_guard = if !dry_run && jobs.iter().any(|job| job.is_sink) {
             Some(lock_cut_deadline_changes().await)
         } else {
             None
