@@ -82,7 +82,7 @@ Décisions prises le 2026-12-22 :
 | Chaînes de MV (question 11) | **Acceptées** : c'est le principe des transactions DDL (section 11). | Fait dans le moteur le 2026-12-22, et accessible par `ALTER VIEW` (11.3 et 14.3.3, « Chaînes de MV à basculer »). Reste une MV remplacée dans une chaîne : refusée. La syntaxe `BEGIN` / `COMMIT` est à faire (lot 7). |
 | Verrou des DDL pendant la bascule (question 12) | **Global** dans la 1.1.0. | Comportement actuel. |
 | `search_path` | Celui de la **session** qui lance l'`ALTER`. **Refus** si une MV que l'instruction ne redéfinit pas désignerait alors d'autres relations que dans le catalogue. | Fait pour les MV en aval d'un remplacement et, depuis le 2026-12-22, pour `ALTER VIEW` (14.3.3, « Droits et `SELECT *` des lecteurs »). |
-| Plan qui s'écarte à chaque bascule (question 13) | **Nettoyage automatique après chaque bascule**, dans la 1.1.0 : les fragments reliés par un échange marqué sont fusionnés en un seul, avec les mêmes tables d'état, sans recalcul ni copie. Un échec du nettoyage laisse la MV juste, avec son échange en trop. Les fragments gardés en double ne sont pas concernés. | À faire, après les transactions et les sinks. Faisabilité établie par lecture du code seulement. |
+| Plan qui s'écarte à chaque bascule (question 13) | **Nettoyage automatique après chaque bascule**, dans la 1.1.0 : les fragments reliés par un échange marqué sont fusionnés en un seul, avec les mêmes tables d'état, sans recalcul ni copie. Un échec du nettoyage laisse la MV juste, avec son échange en trop. Les fragments gardés en double ne sont pas concernés. | Fait le 2026-12-23 (14.3.3, « Fusion des échanges ajoutés par les bascules »), actif par défaut. `SET alter_in_place_cleanup = false` le désactive pour la session. |
 
 ## 2. Vocabulaire
 
@@ -543,7 +543,9 @@ Réalisation :
   reprise tranche (section 6.5).
 - **Nettoyage** : fait par la transaction de catalogue de la bascule, puis par le
   désenregistrement des tables dans Hummock. Aucun change log à retirer : celui du snapshot
-  backfill est géré par le meta le temps du backfill.
+  backfill est géré par le meta le temps du backfill. Puis, dans une barrière à part et sans
+  risque pour l'`ALTER` déjà réussi, fusion des fragments que la bascule a séparés par un échange
+  (14.3.3, « Fusion des échanges ajoutés par les bascules »).
 
 ### 6.2 Époque de bascule
 
@@ -1203,6 +1205,7 @@ liste complète, rangée par moment du refus, est en section 14.3.1.
 | Stockage temporaire | Les tables d'état de l'ombre, les copies des tables réutilisables et les stagings, jusqu'au nettoyage. |
 | Réconciliation | Un parcours séquentiel des deux tables de chaque coupe haute. Aucun travail en aval si le différentiel est vide. |
 | Gel de la base | Durée de l'absorption du différentiel par l'aval (section 7.3). |
+| Fusion des échanges ajoutés | Seulement si la bascule a reconstruit un consommateur : un checkpoint de plus, sans recalcul ni copie. Les opérateurs des fragments fusionnés redémarrent une seconde fois avec des caches vides. |
 
 Réalisation : il n'y a pas de copie de table. À la place, un producteur inchangé sous une coupe
 basse interne est recalculé dans l'ombre. S'il alimente aussi un fragment gardé, l'ancien et
@@ -1305,6 +1308,10 @@ l'ombre. Pendant la bascule, `Ctrl-C` n'a pas d'effet.
 
 **Revenir en arrière** après une bascule réussie : un nouvel `ALTER` avec l'ancienne
 définition.
+
+**Garder les échanges ajoutés.** `SET alter_in_place_cleanup = false` avant l'`ALTER` : la MV garde
+un fragment de plus que son plan, l'`ALTER` dure un checkpoint de moins et les caches ne sont
+refroidis qu'une fois. L'`ALTER` suivant de la même MV, avec la variable à `true`, la fusionne.
 
 **Variables de test**, à ne pas utiliser en production : `alter_in_place_keep_shadow` (garde
 l'ombre et ne bascule pas) et `alter_in_place_test_failure` (simule une panne, builds debug
@@ -1702,6 +1709,9 @@ tranchée :
     pour une époque géante, faut-il réduire la portée du verrou ?
 13. **Plan qui s'écarte à chaque bascule** (section 9.6) : faut-il un moyen de ramener une MV
     à son plan d'origine sans la recréer ?
+    *Tranchée le 2026-12-22, faite le 2026-12-23* : fusion automatique après chaque bascule
+    (14.3.3, « Fusion des échanges ajoutés par les bascules »). Les fragments gardés en double
+    restent.
 
 ## 14. Branche de développement
 
@@ -1777,6 +1787,7 @@ Dernière pointe validée : `46fbe7bfd7` (« Fork Validation » 51289594867, sec
 | 5. Entre jobs et vues simples | `work/alter-view-in-place-across-jobs`, puis `work/alter-view-in-place-lot5-cases` | fait le 2026-12-15 pour une vue simple lue par des MV indépendantes ; chaînes de MV et ensembles de modifications le 2026-12-22 (`work/alter-view-in-place-chains`) | Sinks qui lisent la vue directement : décision à prendre (14.3.3, « Sinks qui lisent une vue simple »). (La fenêtre résiduelle d'une MV créée pendant le commit est fermée depuis le 2026-12-17.) |
 | 6. Signature de sortie d'une MV | `work/alter-view-in-place-output-signature`, puis `work/alter-view-in-place-downstream` | première tranche faite le 2026-12-15 : remplacement de la MV ; deuxième tranche le 2026-12-17 : descendance de MV reconstruite et remplacée avec elle ; rebranchement des consommateurs compatibles le 2026-12-18 (`work/alter-view-in-place-rewire`) ; `EXPLAIN ALTER` dit qui est rebranché ou reconstruit le 2026-12-19 (`work/alter-view-in-place-rewire-more`) ; lecteurs d'une colonne élargie convertis en place le 2026-12-22 (`work/alter-view-in-place-widening`, section 8.1) | Scan `NoShuffle` ou sans backfill réparti (anciens jobs seulement) : reconstruit, décision à prendre ; type changé autrement qu'un élargissement sans perte converti en place : reconstruit (14.3.3, « Lot 6 : suites du rebranchement »). Sinks, souscriptions, lecteurs d'une autre base en aval : refusés. |
 | Bascules successives | `work/alter-view-in-place-successive` | fait le 2026-12-16 | Coupe qui retombe sur un échange marqué : fragment reconstruit alors qu'un rebranchement suffirait. Fragments gardés en double : appariement ambigu. |
+| Fusion des échanges ajoutés | `work/alter-view-in-place-exchange-cleanup` | fait le 2026-12-23 (14.3.3) | Fragments gardés en double. Échanges laissés en place dans les cas listés en 14.3.3. |
 | Sinks en aval d'une bascule | `work/alter-view-in-place-sinks` | fait le 2026-12-16 (14.3.3) | Sinks transactionnels non découplés : fenêtre résiduelle entre leur commit et celui de RisingWave. Pas d'avis à l'utilisateur pour un sink `force_append_only`. |
 | Plusieurs coupes hautes | `work/alter-view-in-place-multi-cut`, puis `work/alter-view-in-place-cuts-singleton` | fait le 2026-12-17 ; plusieurs coupes dans un même fragment reconstruit le 2026-12-22 (14.3.3) | Deux coupes sur la même paire de fragments, deux coupes l'une sous l'autre dans un fragment reconstruit : refusées. |
 | 7 et 8 (V2), 9 | | à faire | |
@@ -4426,6 +4437,67 @@ Branche de travail `work/alter-view-in-place-ownership-star-views`. Code :
 vue illisible (« The SQL's schema is different from catalog's schema »), avec ou sans
 `alter_in_place` : comportement d'upstream, reproduit, non modifié. Une MV déjà créée sur la vue
 continue.
+
+##### Fusion des échanges ajoutés par les bascules (2026-12-23)
+
+Branche de travail `work/alter-view-in-place-exchange-cleanup`. Une bascule qui reconstruit le
+consommateur d'une coupe haute laisse un **échange marqué** entre le producteur adopté (*U*) et le
+consommateur (*D*), là où le plan a un seul fragment. Sans nettoyage, chaque `ALTER` peut en ajouter.
+Après chaque bascule réussie, *U* est désormais refondu dans *D*.
+
+- **Mécanisme.** Un seul checkpoint `B` pour toutes les fusions de l'instruction, même quand plusieurs
+  MV sont basculées. À `B`, les acteurs de *U* et de *D* s'arrêtent ; de nouveaux acteurs exécutent
+  l'arbre fusionné (le `Merge` marqué est remplacé par l'arbre de *U*) sous l'identifiant de *D*, sur
+  les mêmes nœuds de calcul et les mêmes vnodes. Aucune table créée, supprimée ni copiée ; les
+  amonts et les consommateurs sont rebranchés sans redémarrer.
+- **Pourquoi c'est juste.** Une barrière ne laisse aucune ligne en transit dans l'échange : à `B`,
+  l'état de *U* et celui de *D* correspondent à la même entrée. L'échange répartit les lignes
+  comme l'état de *D* : à répartition des vnodes identique, la ligne que l'acteur de *U* envoyait est
+  destinée au même vnode dans l'acteur fusionné. Les nouveaux acteurs n'ouvrent les tables qu'une
+  fois l'époque de `B` committée.
+- **Panne.** La **transaction de catalogue**, après le commit de `B` dans Hummock, est le seul point de
+  décision. Avant elle, une reprise reconstruit l'ancien graphe ; après elle, le graphe fusionné. Les
+  deux donnent les mêmes résultats sur les mêmes tables. Il n'y a donc pas d'intention à trancher, et
+  la reprise ne retente pas la fusion : elle ne peut pas boucler dessus. Avant d'injecter la barrière,
+  la transaction est essayée à blanc.
+- **Un échec ne touche pas l'`ALTER`** : il est seulement écrit dans le log du meta, et l'`ALTER`
+  suivant de la même MV réessaie. Une erreur au pire moment (la transaction échoue après `B`) coûte
+  une reprise de la base, sur l'ancien graphe.
+- **Coût.** L'`ALTER` dure un checkpoint de plus, et les opérateurs de *U* et *D* redémarrent une
+  seconde fois avec des caches vides. Rien si la bascule n'a pas ajouté d'échange.
+- **Désactiver** : `SET alter_in_place_cleanup = false` (session, ou `ALTER SYSTEM` pour toutes).
+
+L'échange est laissé en place, sans erreur, quand :
+
+- *U* a un autre consommateur, ou *D* ne reçoit pas toutes ses colonnes telles quelles ;
+- un même fragment alimente *U* et *D* (un dispatcher est identifié par sa cible) ;
+- la répartition, le nombre de vnodes, le parallélisme ou les acteurs diffèrent ;
+- un opérateur n'est pas dans la liste de ceux que l'on sait recréer hors d'une reprise (source, DML,
+  filtre temporel, watermark, `TemporalJoin`…) ;
+- la base est en pause, la MV est en création ou en backfill, ou un voisin est en création.
+
+Les fragments **gardés en double** ne sont pas concernés.
+
+Code : choix et arbre fusionné dans
+[fuse.rs](../../src/common/src/util/alter_plan_diff/fuse.rs), transaction dans
+[controller/alter_in_place_cleanup.rs](../../src/meta/src/controller/alter_in_place_cleanup.rs),
+barrière dans
+[checkpoint/alter_in_place_cleanup.rs](../../src/meta/src/barrier/checkpoint/alter_in_place_cleanup.rs).
+
+**Tests.** [exchange_cleanup.slt](../../e2e_test/streaming/alter_in_place/exchange_cleanup.slt) : projection,
+deux jointures, agrégat et top-N par groupe, chacun avec les deux types de backfill, plus deux MV
+en chaîne derrière une vue, une MV en aval, un index et une souscription. Après chaque
+modification : autant de fragments qu'une MV neuve et contenus égaux, avant et après écritures, puis
+après une **reprise complète** (qui reconstruit les acteurs depuis le graphe persisté) ; ensuite
+changements de parallélisme, et écritures continues pendant les bascules et les fusions.
+`successive.slt` et `two_joins_one_fragment.slt` désactivent la fusion pour continuer à tester les
+bascules sur un échange marqué. Unitaires : choix des fusions, cas laissés en place, arbre fusionné,
+arêtes. Simulation des pannes : treize tests `recovery::alter_in_place_cleanup::*` (meta ou nœud de
+calcul tué avant la fusion, entre le commit de sa barrière et sa transaction, et après), une MV,
+MV avec index et chaîne ; chacun force ensuite une reprise, modifie de nouveau et change le
+parallélisme.
+
+@@RESULTS@@
 
 ### 14.4 Lot 0 : ce qui est en place
 
