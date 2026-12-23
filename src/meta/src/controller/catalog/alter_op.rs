@@ -21,6 +21,7 @@ use risingwave_common::id::JobId;
 use risingwave_common::system_param::{OverrideValidate, Validate};
 use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_meta_model::refresh_job::{self, RefreshState};
+use risingwave_pb::stream_plan::PbAlterInPlaceViewColumns;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::prelude::DateTime;
 use sea_orm::sea_query::Expr;
@@ -28,6 +29,7 @@ use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseTransaction, SqlErr};
 use thiserror_ext::AsReport;
 
 use super::*;
+use crate::controller::alter_view_columns::{load_views, store_view_columns};
 use crate::controller::utils::load_streaming_jobs_by_ids;
 use crate::error::bail_invalid_parameter;
 
@@ -255,6 +257,7 @@ impl CatalogController {
     pub async fn alter_non_shared_source(
         &self,
         pb_source: PbSource,
+        view_changes: &[PbAlterInPlaceViewColumns],
     ) -> MetaResult<NotificationVersion> {
         let source_id: SourceId = pb_source.id;
         let inner = self.inner.write().await;
@@ -275,12 +278,22 @@ impl CatalogController {
 
         let source: source::ActiveModel = pb_source.clone().into();
         Source::update(source).exec(&txn).await?;
+        // Fork: the simple views that read the source get their new columns.
+        let changed_views =
+            store_view_columns(&txn, view_changes, &HashMap::new(), &HashSet::new()).await?;
+        let mut objects = load_views(&txn, changed_views).await?;
         txn.commit().await?;
 
+        objects.push(PbObject {
+            object_info: Some(PbObjectInfo::Source(pb_source)),
+        });
         let version = self
-            .notify_frontend_relation_info(
+            .notify_frontend(
                 NotificationOperation::Update,
-                PbObjectInfo::Source(pb_source),
+                NotificationInfo::ObjectGroup(PbObjectGroup {
+                    objects,
+                    dependencies: vec![],
+                }),
             )
             .await;
         Ok(version)

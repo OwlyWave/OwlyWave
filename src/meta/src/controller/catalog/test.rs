@@ -1264,6 +1264,7 @@ mod tests {
                 .iter()
                 .map(|(id, sql)| (*id, (*sql).to_owned()))
                 .collect(),
+            ..Default::default()
         };
         let reads_v = HashSet::from([v.view_id.as_object_id()]);
         let check = |dependencies: HashSet<ObjectId>, snapshot: Option<PbBoundCatalogSnapshot>| {
@@ -1349,13 +1350,86 @@ mod tests {
         Ok(())
     }
 
+    /// Fork: a simple view planned with former columns of a relation it reads is refused.
+    #[tokio::test]
+    async fn test_bound_relation_columns() -> MetaResult<()> {
+        use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId, Field};
+        use risingwave_common::types::DataType;
+        use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, PbBoundRelationColumns};
+
+        use crate::controller::alter_in_place_guard::check_bound_catalog_snapshot;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let desc = |id: i32, name: &str, data_type: DataType| {
+            ColumnDesc::named(name, ColumnId::new(id), data_type)
+        };
+        let (source_id, _) = mgr
+            .create_source(
+                PbSource {
+                    schema_id: TEST_SCHEMA_ID,
+                    database_id: TEST_DATABASE_ID,
+                    name: "s".to_owned(),
+                    owner: TEST_OWNER_ID as _,
+                    columns: vec![
+                        ColumnCatalog::visible(desc(1, "a", DataType::Int32)).to_protobuf(),
+                        ColumnCatalog::visible(desc(2, "b", DataType::Varchar)).to_protobuf(),
+                        ColumnCatalog::hidden(desc(0, "_row_id", DataType::Serial)).to_protobuf(),
+                    ],
+                    info: Some(StreamSourceInfo::default()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        let check = async |columns: &[(&str, DataType)], accept_added_columns: bool| {
+            let columns = columns
+                .iter()
+                .map(|(name, data_type)| Field::with_name(data_type.clone(), *name).to_prost())
+                .collect();
+            let snapshot = PbBoundCatalogSnapshot {
+                relation_columns: HashMap::from([(
+                    source_id.as_raw_id(),
+                    PbBoundRelationColumns { columns },
+                )]),
+                accept_added_columns,
+                ..Default::default()
+            };
+            let reads = HashSet::from([source_id.as_object_id()]);
+            check_bound_catalog_snapshot(&mgr.inner.read().await.db, &reads, Some(&snapshot)).await
+        };
+        let (int, bigint, varchar) = (DataType::Int32, DataType::Int64, DataType::Varchar);
+        // The same visible columns.
+        let in_place = [("a", int.clone()), ("b", varchar.clone())];
+        check(&in_place, false).await?;
+        check(&in_place, true).await?;
+        // A column was added since: only accepted without `*`.
+        assert!(check(&in_place[..1], false).await.is_err());
+        check(&in_place[..1], true).await?;
+        // A column was dropped, renamed or changed its type since.
+        for other in [
+            vec![
+                ("a", int.clone()),
+                ("b", varchar.clone()),
+                ("c", int.clone()),
+            ],
+            vec![("a", int.clone()), ("c", varchar.clone())],
+            vec![("a", bigint), ("b", varchar)],
+        ] {
+            for accept_added_columns in [false, true] {
+                let err = check(&other, accept_added_columns).await.unwrap_err();
+                assert!(err.to_string().contains("the columns of \"s\""), "{err}");
+            }
+        }
+        Ok(())
+    }
+
     /// Fork: the columns of the simple views with a `SELECT *` over an altered relation are stored
     /// with the alteration, and refused if a view changed since they were computed.
     #[tokio::test]
     async fn test_view_columns_of_alterations() -> MetaResult<()> {
         use risingwave_common::catalog::Field;
         use risingwave_common::types::DataType;
-        use risingwave_pb::stream_plan::PbAlterInPlaceViewColumns;
+        use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbDependentViewColumns};
 
         use crate::controller::alter_view_columns::{
             check_view_columns_as_planned, store_view_columns,
@@ -1446,7 +1520,9 @@ mod tests {
         refused_with(check(dropped.clone()).await, "was dropped since");
         // Nothing was stored so far, and a dropped view does not make the commit fail.
         assert_eq!(in_place(w).await?.columns, columns(&["k"]));
-        let stored = store_view_columns(&mgr.inner.read().await.db, &[dropped]).await?;
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let stored = store_view_columns(&txn, &[dropped], &HashMap::new(), &HashSet::new()).await?;
+        txn.rollback().await?;
         assert!(stored.is_empty());
 
         // The commit of an `ALTER VIEW` stores the view and the columns of its readers, whose
@@ -1489,7 +1565,79 @@ mod tests {
             "is being altered in place",
         );
         drop(guard);
-        mgr.create_view(new_reader(), reads_v, None).await?;
+        mgr.create_view(new_reader(), reads_v.clone(), None).await?;
+
+        // The columns of a relation change (`v` stands for a table): every view that reads it is
+        // planned again, and none may be created until the change is committed.
+        let y = View::find()
+            .filter(view::Column::Name.eq("y"))
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap()
+            .view_id;
+        let relation = v.as_object_id();
+        let new_columns = ["k", "a", "b"];
+        let views = vec![
+            change(w, &[v], &new_columns).await?,
+            change(x, &[v, w], &new_columns).await?,
+            change(y, &[v], &new_columns).await?,
+        ];
+        let start = async |views: &[PbAlterInPlaceViewColumns]| {
+            let views = PbDependentViewColumns {
+                views: views.to_vec(),
+            };
+            mgr.start_relation_columns_change(relation, &views).await
+        };
+        let guard = start(&views).await?;
+        let other_reader = || PbView {
+            name: "z".to_owned(),
+            ..new_reader()
+        };
+        refused_with(
+            mgr.create_view(other_reader(), reads_v.clone(), None)
+                .await
+                .map(|_| ()),
+            "are being changed",
+        );
+        drop(guard);
+        let stale = |result: MetaResult<_>, text: &str| {
+            let err = result.err().expect("expected a refusal");
+            assert!(err.is_stale_dependent_views());
+            assert!(err.to_string().contains(text), "unexpected error: {err}");
+        };
+        // Created, or altered, since the planning.
+        stale(start(&views[..2]).await, "\"y\" was created");
+        let mut altered = views.clone();
+        altered[0].old_columns = columns(&["k"]);
+        stale(start(&altered).await, "\"w\" was altered");
+        let reads_of_x = async |txn: &DatabaseTransaction| {
+            let reads: Vec<ObjectId> = ObjectDependency::find()
+                .select_only()
+                .column(object_dependency::Column::Oid)
+                .filter(object_dependency::Column::UsedBy.eq(x.as_object_id()))
+                .into_tuple()
+                .all(txn)
+                .await?;
+            MetaResult::Ok(reads)
+        };
+        // A refused change leaves nothing behind.
+        mgr.create_view(other_reader(), reads_v, None).await?;
+
+        // An object replaced by the same alteration: the view depends on what takes its place.
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let mut change = views[1].clone();
+        change.new_dependencies = vec![x.as_raw_id() + 1000];
+        let replaced_by = HashMap::from([(ObjectId::new(x.as_raw_id() + 1000), w.as_object_id())]);
+        store_view_columns(&txn, &[change], &replaced_by, &HashSet::new()).await?;
+        assert_eq!(reads_of_x(&txn).await?, vec![w.as_object_id()]);
+        txn.rollback().await?;
+
+        // What a view depends on is stored with its columns when it changes.
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let mut change = views[1].clone();
+        change.new_dependencies = vec![w.as_raw_id()];
+        store_view_columns(&txn, &[change], &HashMap::new(), &HashSet::new()).await?;
+        assert_eq!(reads_of_x(&txn).await?, vec![w.as_object_id()]);
         Ok(())
     }
 
@@ -1527,6 +1675,7 @@ mod tests {
         let reads_w = HashSet::from([w.view_id.as_object_id()]);
         let snapshot = |sql: &str| PbBoundCatalogSnapshot {
             view_definitions: [(w_id, sql.to_owned())].into_iter().collect(),
+            ..Default::default()
         };
         let refused_with = |result: MetaResult<()>, texts: &[&str]| {
             let err = result.expect_err("expected a refusal").to_string();

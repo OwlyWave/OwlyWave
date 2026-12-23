@@ -27,6 +27,7 @@ use risingwave_sqlparser::ast::{
     SqlOption, Statement,
 };
 
+use super::alter_view_columns::views_following_source;
 use super::create_source::{
     generate_stream_graph_for_source, schema_has_schema_registry, validate_compatibility,
 };
@@ -278,6 +279,7 @@ pub async fn handle_alter_source_with_sr(
     }
 
     source.info = source_info;
+    let old_columns = source.columns.clone();
     source.columns.extend(added_columns);
     source.definition = alter_definition_format_encode(
         source.create_sql_ast_purified()?,
@@ -302,14 +304,20 @@ pub async fn handle_alter_source_with_sr(
     // update version
     source.version += 1;
 
+    let dependent_views = views_following_source(&session, &old_columns, &source);
     let pb_source = source.to_prost();
     let catalog_writer = session.catalog_writer()?;
     if source.info.is_shared() {
         let graph = generate_stream_graph_for_source(handler_args, source.clone())?;
-        catalog_writer.replace_source(pb_source, graph).await?
+        catalog_writer
+            .replace_source(pb_source, graph, dependent_views.changes.clone())
+            .await?
     } else {
-        catalog_writer.alter_source(pb_source).await?;
+        catalog_writer
+            .alter_source(pb_source, dependent_views.changes.clone())
+            .await?;
     }
+    dependent_views.notify_user(&session);
     Ok(RwPgResponse::empty_result(StatementType::ALTER_SOURCE))
 }
 

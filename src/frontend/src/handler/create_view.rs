@@ -103,10 +103,18 @@ pub(super) fn plan_view_query(
     let (dependent_relations, dependent_secrets, schema, bound_catalog) = {
         let context = OptimizerContext::from_handler_args(handler_args);
         let bound = super::query::gen_bound(
-            Binder::new_for_batch(&session),
+            Binder::new_for_batch(&session).recording_relation_columns(),
             Statement::Query(Box::new(query.clone())),
         )?;
-        let bound_catalog = bound.bound_catalog.clone();
+        let mut bound_catalog = bound.bound_catalog.clone();
+        // A column added to what the view reads can only be one of its columns through a `*`,
+        // which is looked for in the text: one that is something else only makes the check
+        // stricter.
+        bound_catalog.accept_added_columns = !query.to_string().contains('*')
+            && bound_catalog
+                .view_definitions
+                .values()
+                .all(|definition| !definition.contains('*'));
         let super::query::RwBatchQueryPlanResult {
             schema,
             dependent_relations,

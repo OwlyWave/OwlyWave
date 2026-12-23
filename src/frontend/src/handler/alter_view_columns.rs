@@ -23,6 +23,10 @@
 //! was created with a list of column names, is not refreshed: the alteration is refused if it
 //! would change its columns.
 //!
+//! The same views follow a table or a source whose columns change (`ALTER TABLE`, `ALTER SOURCE`,
+//! schema changes of a CDC table), with or without `alter_in_place`: [`views_following_table`],
+//! [`views_following_source`]. The materialized views already created on them do not change.
+//!
 //! A materialized view may also depend on the whole list of the columns it reads without
 //! reading them all in its plan. [`compare_reader_plans`] tells whether the plan in place of such
 //! a reader still is the plan of its definition.
@@ -31,18 +35,22 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use itertools::Itertools;
-use risingwave_common::catalog::{Field, SYS_CATALOG_START_ID, TableId};
-use risingwave_common::id::ObjectId;
+use risingwave_common::catalog::{ColumnCatalog, Field, SYS_CATALOG_START_ID, TableId};
+use risingwave_common::id::{ObjectId, SecretId, SourceId};
+use risingwave_common::session_config::SearchPath;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::catalog::PbView;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbStreamFragmentGraph, PbStreamNode};
+use risingwave_pb::stream_plan::{
+    PbAlterInPlaceViewColumns, PbDependentViewColumns, PbStreamFragmentGraph, PbStreamNode,
+};
 use risingwave_sqlparser::ast::{Query, SelectItem, SetExpr, Statement};
 use thiserror_ext::AsReport;
 
 use crate::TableCatalog;
 use crate::binder::Binder;
 use crate::catalog::ViewId;
+use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::view_catalog::ViewCatalog;
 use crate::error::Result;
 use crate::session::SessionImpl;
@@ -51,6 +59,7 @@ use crate::session::SessionImpl;
 #[derive(Debug, Clone, Default)]
 pub(super) struct CatalogOverrides {
     pub tables: HashMap<TableId, Arc<TableCatalog>>,
+    pub sources: HashMap<SourceId, SourceCatalog>,
     pub views: HashMap<ViewId, ViewCatalog>,
 }
 
@@ -60,6 +69,7 @@ pub(super) struct CatalogOverrideGuard<'a>(&'a SessionImpl);
 impl<'a> CatalogOverrideGuard<'a> {
     pub fn new(session: &'a SessionImpl, overrides: &CatalogOverrides) -> Self {
         session.set_table_overrides(overrides.tables.clone());
+        session.set_source_overrides(overrides.sources.clone());
         session.set_view_definition_overrides(overrides.views.clone());
         Self(session)
     }
@@ -68,6 +78,7 @@ impl<'a> CatalogOverrideGuard<'a> {
 impl Drop for CatalogOverrideGuard<'_> {
     fn drop(&mut self) {
         self.0.set_table_overrides(HashMap::new());
+        self.0.set_source_overrides(HashMap::new());
         self.0.set_view_definition_overrides(HashMap::new());
     }
 }
@@ -91,17 +102,50 @@ fn select_list_has_star(body: &SetExpr) -> bool {
     }
 }
 
-/// The columns of `query` and the relations it reads, bound as the query of a simple view.
+/// On whose behalf the query of a simple view is bound again.
+#[derive(Clone, Copy)]
+enum BindViewAs<'a> {
+    /// The user and the search path of the session, for a statement that alters views.
+    Session,
+    /// Without checking privileges, with this search path: the view follows a table or a source
+    /// whose owner may not have the right to read the view, nor its search path.
+    System(&'a SearchPath),
+}
+
+/// What the query of a simple view gives.
+struct BoundViewQuery {
+    columns: Vec<Field>,
+    /// The relations it reads, system relations included.
+    relations: HashSet<ObjectId>,
+    secrets: HashSet<SecretId>,
+}
+
+impl BoundViewQuery {
+    /// The objects that a view created with this query depends on.
+    fn dependencies(&self) -> HashSet<ObjectId> {
+        let relations = self.relations.iter().copied();
+        relations
+            .filter(|oid| !is_system(*oid))
+            .chain(self.secrets.iter().map(|id| id.as_object_id()))
+            .collect()
+    }
+}
+
 fn bind_view_query(
     session: &SessionImpl,
     query: &Query,
-) -> Result<(Vec<Field>, HashSet<ObjectId>)> {
-    let mut binder = Binder::new_for_batch(session);
+    bind_as: BindViewAs<'_>,
+) -> Result<BoundViewQuery> {
+    let mut binder = match bind_as {
+        BindViewAs::Session => Binder::new_for_batch(session),
+        BindViewAs::System(path) => Binder::new_for_system(session).with_search_path(path.clone()),
+    };
     let bound = binder.bind_query(query)?;
-    Ok((
-        bound.schema().fields().to_vec(),
-        binder.included_relations().clone(),
-    ))
+    Ok(BoundViewQuery {
+        columns: bound.schema().fields().to_vec(),
+        relations: binder.included_relations().clone(),
+        secrets: binder.included_secrets().clone(),
+    })
 }
 
 /// The objects that `object` reads according to the catalog (`reads`), with what the simple
@@ -177,8 +221,8 @@ pub(super) fn check_same_relations(
         let _guard = CatalogOverrideGuard::new(
             session,
             &CatalogOverrides {
-                tables: HashMap::new(),
                 views: opaque_views(altered),
+                ..Default::default()
             },
         );
         let mut binder = Binder::new_for_stream(session);
@@ -254,6 +298,53 @@ pub(super) fn refreshed_view(
     overrides: &CatalogOverrides,
     altered: &[&ViewCatalog],
 ) -> std::result::Result<Option<ViewCatalog>, String> {
+    rebind_view(
+        session,
+        view,
+        reads,
+        overrides,
+        altered,
+        BindViewAs::Session,
+    )
+    .map(|r| r.refreshed)
+}
+
+/// A simple view whose query was bound again.
+pub(super) struct ReboundView {
+    /// The view with its new columns, or `None` if they do not change.
+    pub refreshed: Option<ViewCatalog>,
+    /// The objects it depends on.
+    pub dependencies: HashSet<ObjectId>,
+}
+
+/// As [`refreshed_view`], for a view that reads one of the simple views `altered`, that the
+/// statement gives a new query: what the view depends on changes too, since a view depends on
+/// everything it reads through other views.
+pub(super) fn rebound_reader_of_view(
+    session: &SessionImpl,
+    view: &ViewCatalog,
+    reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+    overrides: &CatalogOverrides,
+    altered: &[&ViewCatalog],
+) -> std::result::Result<ReboundView, String> {
+    rebind_view(
+        session,
+        view,
+        reads,
+        overrides,
+        altered,
+        BindViewAs::Session,
+    )
+}
+
+fn rebind_view(
+    session: &SessionImpl,
+    view: &ViewCatalog,
+    reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+    overrides: &CatalogOverrides,
+    altered: &[&ViewCatalog],
+    bind_as: BindViewAs<'_>,
+) -> std::result::Result<ReboundView, String> {
     let Statement::Query(query) = view.sql_ast().map_err(|e| e.to_string())? else {
         return Err("its definition is not a query".to_owned());
     };
@@ -261,11 +352,12 @@ pub(super) fn refreshed_view(
         let _guard = CatalogOverrideGuard::new(
             session,
             &CatalogOverrides {
-                tables: HashMap::new(),
                 views: opaque_views(altered),
+                ..Default::default()
             },
         );
-        bind_view_query(session, &query).map_err(|e| e.to_string())?
+        let bound = bind_view_query(session, &query, bind_as).map_err(|e| e.to_string())?;
+        (bound.columns, bound.relations)
     };
     // The query is bound in this session: another search path could resolve its names to other
     // relations.
@@ -288,12 +380,15 @@ pub(super) fn refreshed_view(
     }
     let new = {
         let _guard = CatalogOverrideGuard::new(session, overrides);
-        bind_view_query(session, &query)
-            .map_err(|e| e.to_string())?
-            .0
+        bind_view_query(session, &query, bind_as).map_err(|e| e.to_string())?
     };
+    let dependencies = new.dependencies();
+    let new = new.columns;
     if same_columns(&new, &in_place) && itertools::equal(types(&new), types(&view.columns)) {
-        return Ok(None);
+        return Ok(ReboundView {
+            refreshed: None,
+            dependencies,
+        });
     }
     let change = format!(
         "its columns would be ({}) instead of ({})",
@@ -303,16 +398,217 @@ pub(super) fn refreshed_view(
     if !select_list_has_star(&query.body) {
         return Err(change);
     }
-    if !same_columns(&in_place, &view.columns) {
+    if !same_columns(&in_place, &view.columns) && !is_out_of_date(&view.columns, &in_place) {
         return Err(format!(
             "{change}, and it was created with a list of column names, which only fits the columns \
              in place"
         ));
     }
-    Ok(Some(ViewCatalog {
-        columns: new,
-        ..view.clone()
-    }))
+    Ok(ReboundView {
+        refreshed: Some(ViewCatalog {
+            columns: new,
+            ..view.clone()
+        }),
+        dependencies,
+    })
+}
+
+/// Whether the columns `stored` of a simple view with a `SELECT *` are those that its query gave
+/// before columns were added to, or removed from, what it reads: older versions did not store the
+/// change. A list of column names given at the creation of the view does not look like this.
+fn is_out_of_date(stored: &[Field], in_place: &[Field]) -> bool {
+    let is_part_of = |part: &[Field], all: &[Field]| {
+        let mut all = all.iter();
+        part.iter()
+            .all(|p| all.any(|a| a.name == p.name && a.data_type == p.data_type))
+    };
+    stored.len() != in_place.len() && (is_part_of(stored, in_place) || is_part_of(in_place, stored))
+}
+
+/// Sorts simple views so that each comes after those it reads. `None` if they read each other.
+pub(super) fn sort_views_by_reads(
+    mut pending: Vec<Arc<ViewCatalog>>,
+    reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+) -> Option<Vec<Arc<ViewCatalog>>> {
+    let mut sorted = vec![];
+    while !pending.is_empty() {
+        let ids: HashSet<ObjectId> = pending.iter().map(|v| v.id.as_object_id()).collect();
+        let (ready, blocked): (Vec<_>, Vec<_>) = pending.into_iter().partition(|v| {
+            reads
+                .get(&v.id.as_object_id())
+                .is_none_or(|read| read.is_disjoint(&ids))
+        });
+        if ready.is_empty() {
+            return None;
+        }
+        sorted.extend(ready);
+        pending = blocked;
+    }
+    Some(sorted)
+}
+
+/// The simple views that read a table or a source whose columns change with a statement.
+#[derive(Default)]
+pub struct ViewsFollowingRelation {
+    /// For the meta service, which stores their new columns with the change. `None` if the
+    /// visible columns do not change.
+    pub changes: Option<PbDependentViewColumns>,
+    /// Why each view that cannot follow may no longer be readable.
+    pub not_refreshed: Vec<String>,
+}
+
+impl ViewsFollowingRelation {
+    /// Tells the user, once the statement succeeded, which views did not follow.
+    pub fn notify_user(&self, session: &SessionImpl) {
+        for message in &self.not_refreshed {
+            session.notice_to_user(message);
+        }
+    }
+}
+
+/// The simple views that follow the change of the columns of the table `old` to those of `new`.
+pub fn views_following_table(
+    session: &SessionImpl,
+    old: &TableCatalog,
+    new: &TableCatalog,
+) -> ViewsFollowingRelation {
+    let mut table = old.clone();
+    table.columns = new.columns.clone();
+    views_following_relation(
+        session,
+        old.id.as_object_id(),
+        [&old.columns, &new.columns],
+        CatalogOverrides {
+            tables: HashMap::from([(old.id, Arc::new(table))]),
+            ..Default::default()
+        },
+    )
+}
+
+/// The simple views that follow the change of the columns of a source, `old` before, to `new`.
+pub fn views_following_source(
+    session: &SessionImpl,
+    old: &[ColumnCatalog],
+    new: &SourceCatalog,
+) -> ViewsFollowingRelation {
+    views_following_relation(
+        session,
+        new.id.as_object_id(),
+        [old, &new.columns],
+        CatalogOverrides {
+            sources: HashMap::from([(new.id, new.clone())]),
+            ..Default::default()
+        },
+    )
+}
+
+/// Binds again each simple view that reads `relation`, directly or through other simple views,
+/// once the binder resolves `overrides`, which has the relation with its new columns. A view that
+/// cannot follow keeps its columns: the change of the relation is not refused for it, as before.
+fn views_following_relation(
+    session: &SessionImpl,
+    relation: ObjectId,
+    [old_columns, new_columns]: [&[ColumnCatalog]; 2],
+    mut overrides: CatalogOverrides,
+) -> ViewsFollowingRelation {
+    let visible = |columns: &[ColumnCatalog]| -> Vec<Field> {
+        let columns = columns.iter().filter(|c| !c.is_hidden);
+        columns.map(|c| Field::from(&c.column_desc)).collect()
+    };
+    if same_columns(&visible(old_columns), &visible(new_columns)) {
+        return Default::default();
+    }
+    let session_path = session.config().search_path();
+    // The views with, for each, the search paths to try: the one of the session, then the
+    // schemas of the view and of what it reads.
+    let (views, reads, paths) = {
+        let reader = session.env().catalog_reader().read_guard();
+        let mut reads: HashMap<ObjectId, HashSet<ObjectId>> = HashMap::new();
+        for dependency in reader.iter_object_dependencies() {
+            reads
+                .entry(dependency.object_id)
+                .or_default()
+                .insert(dependency.referenced_object_id);
+        }
+        let schemas = match reader.iter_schemas(&session.database()) {
+            Ok(schemas) => schemas.collect_vec(),
+            Err(_) => vec![],
+        };
+        let is_view = |oid: ObjectId| {
+            let id = ViewId::new(oid.as_raw_id());
+            schemas.iter().any(|s| s.get_view_by_id(id).is_some())
+        };
+        let mut views = vec![];
+        let mut paths: HashMap<ViewId, SearchPath> = HashMap::new();
+        for schema in &schemas {
+            for view in schema.iter_view() {
+                let read = reads_through_views(view.id.as_object_id(), &reads, is_view);
+                if view.is_system_view() || !read.contains(&relation) {
+                    continue;
+                }
+                let schemas_read = schemas.iter().filter(|s| {
+                    read.iter().any(|oid| {
+                        let id = oid.as_raw_id();
+                        s.get_table_by_id(TableId::new(id)).is_some()
+                            || s.get_source_by_id(SourceId::new(id)).is_some()
+                            || s.get_view_by_id(ViewId::new(id)).is_some()
+                    })
+                });
+                let path = std::iter::once(schema.name())
+                    .chain(schemas_read.map(|s| s.name()))
+                    .unique()
+                    .join(", ");
+                paths.insert(view.id, path.parse().expect("infallible"));
+                views.push(view.clone());
+            }
+        }
+        (views, reads, paths)
+    };
+    let mut changes = vec![];
+    let mut not_refreshed = vec![];
+    let mut failed: HashSet<ObjectId> = HashSet::new();
+    // The views never read each other: the binder could not have bound them.
+    for view in sort_views_by_reads(views, &reads).unwrap_or_default() {
+        let oid = view.id.as_object_id();
+        let read_failed = reads
+            .get(&oid)
+            .is_some_and(|read| !read.is_disjoint(&failed));
+        let rebound = if read_failed {
+            Err("a view that it reads cannot follow".to_owned())
+        } else {
+            let rebind = |path: &SearchPath| {
+                let bind_as = BindViewAs::System(path);
+                rebind_view(session, &view, &reads, &overrides, &[], bind_as)
+            };
+            rebind(&session_path).or_else(|e| rebind(&paths[&view.id]).map_err(|_| e))
+        };
+        let refreshed = match rebound {
+            Ok(rebound) => rebound.refreshed,
+            Err(e) => {
+                tracing::warn!(view = %view.name, error = %e, "the columns of a view cannot follow");
+                not_refreshed.push(format!(
+                    "the view \"{}\" may no longer be readable, as it cannot follow the change of \
+                     the columns: {e}",
+                    view.name
+                ));
+                failed.insert(oid);
+                None
+            }
+        };
+        changes.push(view_columns_change(
+            &view,
+            refreshed.as_ref().unwrap_or(&view),
+            &reads,
+            &HashSet::new(),
+        ));
+        if let Some(new) = refreshed {
+            overrides.views.insert(view.id, new);
+        }
+    }
+    ViewsFollowingRelation {
+        changes: Some(PbDependentViewColumns { views: changes }),
+        not_refreshed,
+    }
 }
 
 /// Whether two lists of columns have the same names and types (the equality of [`Field`] ignores
@@ -329,11 +625,14 @@ fn types(fields: &[Field]) -> impl Iterator<Item = &risingwave_common::types::Da
 }
 
 /// The change of the columns of the simple view `old` to those of `new`, for the meta service.
+/// `new_dependencies` are the objects it depends on afterwards, empty if they do not change.
 pub(super) fn view_columns_change(
     old: &ViewCatalog,
     new: &ViewCatalog,
     reads: &HashMap<ObjectId, HashSet<ObjectId>>,
+    new_dependencies: &HashSet<ObjectId>,
 ) -> PbAlterInPlaceViewColumns {
+    let sorted = |ids: &HashSet<ObjectId>| ids.iter().map(|oid| oid.as_raw_id()).sorted().collect();
     PbAlterInPlaceViewColumns {
         view: Some(PbView {
             id: old.id,
@@ -349,14 +648,11 @@ pub(super) fn view_columns_change(
         }),
         old_columns: old.columns.iter().map(|f| f.to_prost()).collect(),
         new_query: None,
-        new_dependencies: vec![],
         dependencies: reads
             .get(&old.id.as_object_id())
-            .into_iter()
-            .flatten()
-            .map(|oid| oid.as_raw_id())
-            .sorted()
-            .collect(),
+            .map(sorted)
+            .unwrap_or_default(),
+        new_dependencies: sorted(new_dependencies),
     }
 }
 
@@ -535,6 +831,26 @@ mod tests {
         assert_eq!(changed(&[1, 2, 3]), Some((vec![1, 2, 3], vec![1, 2, 3, 4])));
         // System relations are not recorded.
         assert_eq!(changed(&[1, 3, 4, SYS_CATALOG_START_ID as u32]), None);
+    }
+
+    #[test]
+    fn test_is_out_of_date() {
+        use risingwave_common::types::DataType;
+        let columns = |names: &[&str]| {
+            let names = names.iter();
+            names
+                .map(|n| Field::new(*n, DataType::Int32))
+                .collect::<Vec<_>>()
+        };
+        let out_of_date =
+            |stored: &[&str], now: &[&str]| is_out_of_date(&columns(stored), &columns(now));
+        assert!(out_of_date(&["a", "b"], &["a", "b", "c"]));
+        assert!(out_of_date(&["a", "b", "c"], &["a", "c"]));
+        // Names given at the creation of the view.
+        assert!(!out_of_date(&["x", "y"], &["a", "b"]));
+        assert!(!out_of_date(&["x", "y"], &["a", "b", "c"]));
+        assert!(!out_of_date(&["b", "a"], &["a", "b"]));
+        assert!(!out_of_date(&["b", "a"], &["a", "b", "c"]));
     }
 
     #[test]

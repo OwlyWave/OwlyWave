@@ -59,7 +59,6 @@ use thiserror_ext::AsReport;
 use super::DdlController;
 use super::alter_in_place::{ComputedSwitch, TestFailure, refused};
 use crate::controller::alter_in_place::test_pause_at;
-use crate::controller::alter_view_columns::same_view_columns;
 use crate::controller::alter_view_in_place::{
     AlterInPlaceUnchangedJob, AlterInPlaceViewDependent, alter_in_place_view_updates,
 };
@@ -74,8 +73,8 @@ pub struct AlterInPlaceSet {
     /// Every materialized view that reads one of `views`, and every materialized view whose own
     /// definition changes.
     pub jobs: Vec<AlterViewInPlaceJob>,
-    /// The simple views that read one of `views` whose columns change and are not in `views`, with
-    /// their new columns.
+    /// The simple views that read one of `views` and are not in `views`, with their columns and
+    /// what they depend on afterwards.
     pub dependent_views: Vec<PbAlterInPlaceViewColumns>,
     /// Checks everything before any shadow is built, and changes nothing.
     pub dry_run: bool,
@@ -353,9 +352,9 @@ impl DdlController {
             _ => Ok(()),
         };
         let mut found = HashSet::new();
-        // The simple views that read a view whose columns change and are not altered themselves:
-        // they were bound again by the frontend. (Binding a view records every view it goes
-        // through: the dependents are all the readers.)
+        // The simple views that read an altered view and are not altered themselves: they were all
+        // bound again by the frontend, for their columns and what they depend on. (Binding a view
+        // records every view it goes through: the dependents are all the readers.)
         let mut views_to_bind = HashSet::new();
         for AlterInPlaceSetView { view, .. } in views {
             // The view in place: only its query and columns change.
@@ -370,12 +369,11 @@ impl DdlController {
                 )));
             }
             check_database(view.database_id, format!("the view \"{}\"", view.name))?;
-            let columns_change = !same_view_columns(&view_in_place.columns, &view.columns);
             for dependent in catalog.alter_in_place_view_dependents(view.id).await? {
                 match dependent {
                     AlterInPlaceViewDependent::View(oid) => {
                         let reader = oid.as_view_id();
-                        if columns_change && !altered_views.contains(&reader) {
+                        if !altered_views.contains(&reader) {
                             views_to_bind.insert(reader);
                         }
                     }
@@ -412,8 +410,7 @@ impl DdlController {
                 .is_some_and(|view| views_to_bind.contains(&view.id))
         }) {
             return Err(refused(format!(
-                "the columns of the view {:?} cannot change: it reads no altered view whose \
-                 columns change",
+                "the columns of the view {:?} cannot change: it reads no altered view",
                 change.view.as_ref().map(|view| &view.name)
             )));
         }
@@ -448,6 +445,9 @@ impl DdlController {
         if catalog.get_streaming_job_status(job_id).await? != JobStatus::Created {
             return Err(refused(format!("job {job_id} is not created")));
         }
+        catalog
+            .check_alteration_row_formats(&table.name, fragment_graph)
+            .await?;
         let info = self.alter_in_place_fragment_info(job_id).await?;
         let old = PlanGraph::from_table_fragment_info(&info)
             .map_err(|e| refused(format!("fragments in place: {}", e.0)))?;

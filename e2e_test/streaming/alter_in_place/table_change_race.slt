@@ -1,0 +1,386 @@
+# The columns of a table change (`ALTER TABLE`) while an in-place alteration of the simple views that
+# read it is in progress (docs/fork/alter-view-in-place.md, 14.3.3). The stored columns of a simple
+# view are those its query gives on the columns of the table when the statement was planned: the
+# alteration is refused, with an invitation to retry, if they changed since, and nothing changes.
+# No view is left with columns that are not those of its query, which would make it unreadable.
+#
+# `alter_in_place_test_failure = delay_alter_after_planning` (debug builds) holds an alteration 20
+# seconds between its planning and its first shadow, or its meta call; `delay_create_after_planning`
+# does so for a creation. Each case checks that `ALTER TABLE` returned in between.
+#
+# Cases, each with the retry:
+# - ALTER VIEW with a `SELECT *`; ALTER VIEW whose reader has the `SELECT *`;
+# - ALTER VIEW without any `*`: an added column changes nothing, accepted;
+# - a DDL transaction altered in place; one that replaces a materialized view (other output);
+# - CREATE VIEW with a `SELECT *`, without `alter_in_place`;
+# - ALTER TABLE while the shadow that reads the table is built: refused, the alteration goes on.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table tr_t (k int, a int);
+
+statement ok
+insert into tr_t select x % 10, x from generate_series(1, 100) t(x);
+
+######## ALTER VIEW with a `SELECT *`, and a view that reads it.
+
+statement ok
+create view tr_v as select * from tr_t;
+
+statement ok
+create view tr_w as select * from tr_v;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_tr.out /tmp/rw_tr.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set alter_in_place_test_failure = delay_alter_after_planning" -c "alter view tr_v as select * from tr_t where a > 50" > /tmp/rw_tr.out 2>&1; echo "exit=$?" >> /tmp/rw_tr.out; touch /tmp/rw_tr.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -v processlist | grep -ic "alter view tr_v")" -ge 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter table tr_t add column b int;
+
+skipif madsim
+system ok
+test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
+
+skipif madsim
+system ok
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q 'the columns of "tr_t" that .* reads changed since the statement was planned' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+
+# Nothing of the alteration was applied, and both views have the new column.
+query III
+select count(*), count(b), min(a) from tr_v;
+----
+100 0 1
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_v';
+----
+3
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_w';
+----
+3
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+alter view tr_v as select * from tr_t where a > 50;
+
+query III
+select count(*), count(b), min(a) from tr_w;
+----
+50 0 51
+
+######## The new query has no `*`, and what it reads neither: the added column does not matter.
+
+statement ok
+create view tr_n as select k, a from tr_t;
+
+statement ok
+create view tr_nw as select * from tr_n;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_tr.out /tmp/rw_tr.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set alter_in_place_test_failure = delay_alter_after_planning" -c "alter view tr_n as select k, a, a + 1 as a1 from tr_t" > /tmp/rw_tr.out 2>&1; echo "exit=$?" >> /tmp/rw_tr.out; touch /tmp/rw_tr.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -v processlist | grep -ic "alter view tr_n")" -ge 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter table tr_t add column c int;
+
+skipif madsim
+system ok
+test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
+
+skipif madsim
+system ok
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+
+query II
+select count(*), min(a1) from tr_nw;
+----
+100 2
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_nw';
+----
+3
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_v';
+----
+4
+
+######## The same view, with a column that it names dropped meanwhile.
+
+skipif madsim
+system ok
+rm -f /tmp/rw_tr.out /tmp/rw_tr.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set alter_in_place_test_failure = delay_alter_after_planning" -c "alter view tr_n as select k, a, b from tr_t" > /tmp/rw_tr.out 2>&1; echo "exit=$?" >> /tmp/rw_tr.out; touch /tmp/rw_tr.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -v processlist | grep -ic "alter view tr_n")" -ge 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter table tr_t drop column b;
+
+skipif madsim
+system ok
+test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
+
+skipif madsim
+system ok
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q 'the columns of "tr_t" that .* reads changed since the statement was planned' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+
+query II
+select count(*), min(a1) from tr_nw;
+----
+100 2
+
+statement ok
+set ddl_transaction = on;
+
+######## A DDL transaction whose materialized view is altered in place.
+
+statement ok
+create materialized view tr_m as select k, count(*) as n from tr_v group by k;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_tr.out /tmp/rw_tr.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set ddl_transaction = on" -c "set alter_in_place_test_failure = delay_alter_after_planning" -c "begin" -c "alter view tr_v as select * from tr_t where a > 60" -c "alter materialized view tr_m as select k, count(*) as n from tr_v where k <> 3 group by k" -c "commit" > /tmp/rw_tr.out 2>&1; echo "exit=$?" >> /tmp/rw_tr.out; touch /tmp/rw_tr.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -v processlist | grep -ic "commit")" -ge 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter table tr_t add column d int;
+
+skipif madsim
+system ok
+test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
+
+skipif madsim
+system ok
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q 'the columns of "tr_t" that .* reads changed since the statement was planned' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+
+query II
+select count(*), sum(n) from tr_m;
+----
+10 50
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_v';
+----
+4
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_w';
+----
+4
+
+query T
+select name from rw_relations where name like 'tr%shadow%';
+----
+
+statement ok
+begin;
+
+statement ok
+alter view tr_v as select * from tr_t where a > 60;
+
+statement ok
+alter materialized view tr_m as select k, count(*) as n from tr_v where k <> 3 group by k;
+
+statement ok
+commit;
+
+query II
+select count(*), sum(n) from tr_m;
+----
+9 36
+
+query II
+select count(*), count(d) from tr_w;
+----
+40 0
+
+######## A DDL transaction that replaces the materialized view (its output changes).
+
+skipif madsim
+system ok
+rm -f /tmp/rw_tr.out /tmp/rw_tr.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set ddl_transaction = on" -c "set alter_in_place_test_failure = delay_alter_after_planning" -c "begin" -c "alter view tr_v as select * from tr_t where a > 70" -c "alter materialized view tr_m as select k, count(*) as n, max(a) as ma from tr_v group by k" -c "commit" > /tmp/rw_tr.out 2>&1; echo "exit=$?" >> /tmp/rw_tr.out; touch /tmp/rw_tr.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -v processlist | grep -ic "commit")" -ge 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter table tr_t add column e int;
+
+skipif madsim
+system ok
+test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
+
+skipif madsim
+system ok
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q 'the columns of "tr_t" that .* reads changed since the statement was planned' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+
+query II
+select count(*), sum(n) from tr_m;
+----
+9 36
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_v';
+----
+5
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_w';
+----
+5
+
+query T
+select name from rw_relations where name like 'tr%shadow%';
+----
+
+statement ok
+begin;
+
+statement ok
+alter view tr_v as select * from tr_t where a > 70;
+
+statement ok
+alter materialized view tr_m as select k, count(*) as n, max(a) as ma from tr_v group by k;
+
+statement ok
+commit;
+
+query III
+select count(*), sum(n), max(ma) from tr_m;
+----
+10 30 100
+
+query II
+select count(*), count(e) from tr_w;
+----
+30 0
+
+######## CREATE VIEW planned before the change, recorded after it.
+
+statement ok
+set alter_in_place = false;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_tr.out /tmp/rw_tr.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place_test_failure = delay_create_after_planning" -c "create view tr_c as select * from tr_t" > /tmp/rw_tr.out 2>&1; echo "exit=$?" >> /tmp/rw_tr.out; touch /tmp/rw_tr.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -v processlist | grep -ic "create view tr_c")" -ge 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter table tr_t add column f int;
+
+skipif madsim
+system ok
+test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
+
+skipif madsim
+system ok
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q 'the columns of "tr_t" that .* reads changed since the statement was planned' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+
+statement ok
+create view tr_c as select * from tr_t;
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_c';
+----
+6
+
+query II
+select count(*), count(f) from tr_c;
+----
+100 0
+
+######## The shadow that reads the table is being built (about 40 s): the table cannot change.
+
+statement ok
+insert into tr_t select x % 10, x from generate_series(101, 20000) t(x);
+
+skipif madsim
+system ok
+rm -f /tmp/rw_tr.out /tmp/rw_tr.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set backfill_rate_limit = 500" -c "alter view tr_v as select * from tr_t where a > 80" > /tmp/rw_tr.out 2>&1; echo "exit=$?" >> /tmp/rw_tr.out; touch /tmp/rw_tr.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_ddl_progress where ddl_statement like \$\$%tr_m__alter_in_place_shadow%\$\$")" = 1 ]; do sleep 0.5; done'
+
+skipif madsim
+statement error creating
+alter table tr_t add column g int;
+
+skipif madsim
+system ok
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+
+query II
+select sum(n), max(ma) from tr_m;
+----
+19920 20000
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_v';
+----
+6
+
+statement ok
+alter table tr_t add column g int;
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_v';
+----
+7
+
+query I
+select count(*) from information_schema.columns where table_name = 'tr_w';
+----
+7
+
+query II
+select count(*), count(g) from tr_w;
+----
+19920 0
+
+######## Cleanup
+
+statement ok
+drop materialized view tr_m;
+
+statement ok
+drop view tr_c;
+
+statement ok
+drop view tr_nw;
+
+statement ok
+drop view tr_n;
+
+statement ok
+drop view tr_w;
+
+statement ok
+drop view tr_v;
+
+statement ok
+drop table tr_t;

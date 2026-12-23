@@ -105,8 +105,8 @@ use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::subscription_catalog::SubscriptionCatalog;
 use crate::catalog::view_catalog::ViewCatalog;
 use crate::catalog::{
-    CatalogError, CatalogErrorInner, DatabaseId, OwnedByUserCatalog, SchemaId, TableId, ViewId,
-    check_schema_writable,
+    CatalogError, CatalogErrorInner, DatabaseId, OwnedByUserCatalog, SchemaId, SourceId, TableId,
+    ViewId, check_schema_writable,
 };
 use crate::error::{
     ErrorCode, Result, RwError, bail_catalog_error, bail_permission_denied, bail_protocol_error,
@@ -805,6 +805,9 @@ pub struct SessionImpl {
 
     /// Fork: the open DDL transaction (see `handler::ddl_transaction`).
     ddl_transaction: Arc<Mutex<Option<DdlTransaction>>>,
+    /// Fork: catalogs of sources bound instead of the catalog with the same id, while an
+    /// `ALTER SOURCE` that changes the columns of a source binds the simple views that read it.
+    source_overrides: Arc<Mutex<HashMap<SourceId, SourceCatalog>>>,
 }
 
 /// If TEMPORARY or TEMP is specified, the source is created as a temporary source.
@@ -919,6 +922,7 @@ impl SessionImpl {
             view_definition_overrides: Default::default(),
             table_overrides: Default::default(),
             ddl_transaction: Default::default(),
+            source_overrides: Default::default(),
         }
     }
 
@@ -955,6 +959,7 @@ impl SessionImpl {
             view_definition_overrides: Default::default(),
             table_overrides: Default::default(),
             ddl_transaction: Default::default(),
+            source_overrides: Default::default(),
         }
     }
 
@@ -1541,6 +1546,17 @@ impl SessionImpl {
     /// with the same id (empty to remove them).
     pub fn set_table_overrides(&self, overrides: HashMap<TableId, Arc<TableCatalog>>) {
         *self.table_overrides.lock() = overrides;
+    }
+
+    /// Fork: the catalogs of sources that binding uses instead of the catalog with the same id.
+    pub fn source_overrides(&self) -> HashMap<SourceId, SourceCatalog> {
+        self.source_overrides.lock().clone()
+    }
+
+    /// Fork: sets the catalogs of sources that binding uses instead of the catalog with the same
+    /// id (empty to remove them).
+    pub fn set_source_overrides(&self, overrides: HashMap<SourceId, SourceCatalog>) {
+        *self.source_overrides.lock() = overrides;
     }
 
     pub async fn check_cluster_limits(&self) -> Result<()> {

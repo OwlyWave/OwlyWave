@@ -17,11 +17,11 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use parking_lot::RwLock;
-use risingwave_common::catalog::FunctionId;
+use risingwave_common::catalog::{Field, FunctionId};
 use risingwave_common::session_config::{SearchPath, SessionConfig};
 use risingwave_common::types::DataType;
 use risingwave_common::util::iter_util::ZipEqDebug;
-use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
+use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, PbBoundRelationColumns};
 use risingwave_sqlparser::ast::Statement;
 
 use crate::error::Result;
@@ -71,8 +71,9 @@ pub use values::BoundValues;
 use crate::catalog::catalog_service::CatalogReadGuard;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::schema_catalog::SchemaCatalog;
+use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::view_catalog::ViewCatalog;
-use crate::catalog::{CatalogResult, DatabaseId, SecretId, TableId, ViewId};
+use crate::catalog::{CatalogResult, DatabaseId, SecretId, SourceId, TableId, ViewId};
 use crate::error::ErrorCode;
 use crate::session::{AuthContext, SessionImpl, StagingCatalogManager, TemporarySourceManager};
 use crate::user::user_service::UserInfoReadGuard;
@@ -155,9 +156,16 @@ pub struct Binder {
     /// of a new object, so that the meta service refuses it if a view changed since.
     bound_view_definitions: HashMap<ViewId, String>,
 
+    /// Fork: whether the snapshot of the bound catalog has the columns of the relations, for a
+    /// simple view, whose own columns are stored (see [`Binder::recording_relation_columns`]).
+    record_relation_columns: bool,
+
     /// Fork (alter a view in place): catalogs of materialized views bound instead of the
     /// catalog with the same id.
     table_overrides: HashMap<TableId, Arc<crate::catalog::TableCatalog>>,
+
+    /// Fork: catalogs of sources bound instead of the catalog with the same id.
+    source_overrides: HashMap<SourceId, SourceCatalog>,
 
     /// Information for `secure_compare` function. It's ONLY available when binding the
     /// `VALIDATE` clause of Webhook source i.e. `VALIDATE SECRET ... AS SECURE_COMPARE(...)`.
@@ -284,7 +292,9 @@ impl Binder {
             staging_catalog_manager: session.staging_catalog_manager(),
             view_definition_overrides: session.view_definition_overrides(),
             bound_view_definitions: HashMap::new(),
+            record_relation_columns: false,
             table_overrides: session.table_overrides(),
+            source_overrides: session.source_overrides(),
             secure_compare_context: None,
         }
     }
@@ -308,6 +318,19 @@ impl Binder {
     /// Set the specified parameter types.
     pub fn with_specified_params_types(mut self, param_types: Vec<Option<DataType>>) -> Self {
         self.param_types = ParameterTypes::new(param_types);
+        self
+    }
+
+    /// Fork: resolves the names without schema in `search_path` instead of the path of the session.
+    pub fn with_search_path(mut self, search_path: SearchPath) -> Self {
+        self.search_path = search_path;
+        self
+    }
+
+    /// Fork: [`Binder::bound_catalog_snapshot`] also has the columns of the relations bound, so
+    /// that the meta service refuses a simple view whose stored columns would be out of date.
+    pub fn recording_relation_columns(mut self) -> Self {
+        self.record_relation_columns = true;
         self
     }
 
@@ -368,7 +391,38 @@ impl Binder {
                 .iter()
                 .map(|(id, sql)| (id.as_raw_id(), sql.clone()))
                 .collect(),
+            relation_columns: if self.record_relation_columns {
+                self.relation_columns_in_place()
+            } else {
+                HashMap::new()
+            },
+            accept_added_columns: false,
         }
+    }
+
+    /// The visible columns of each table, materialized view and source bound, as the catalog of
+    /// the binding has them, overrides excepted.
+    fn relation_columns_in_place(&self) -> HashMap<u32, PbBoundRelationColumns> {
+        let columns_of = |oid: ObjectId| {
+            let id = oid.as_raw_id();
+            if let Ok(table) = self.catalog.get_any_table_by_id(TableId::new(id)) {
+                return Some(&table.columns);
+            }
+            let mut schemas = self.catalog.iter_databases().flat_map(|d| d.iter_schemas());
+            schemas
+                .find_map(|schema| schema.get_source_by_id(SourceId::new(id)))
+                .map(|source| &source.columns)
+        };
+        self.included_relations
+            .iter()
+            .filter_map(|oid| {
+                let columns = columns_of(*oid)?.iter().filter(|c| !c.is_hidden);
+                let columns = columns
+                    .map(|c| Field::from(&c.column_desc).to_prost())
+                    .collect();
+                Some((oid.as_raw_id(), PbBoundRelationColumns { columns }))
+            })
+            .collect()
     }
 
     fn push_context(&mut self) {

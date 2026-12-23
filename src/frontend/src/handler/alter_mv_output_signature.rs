@@ -24,9 +24,9 @@
 //! rebuilt as a whole and gets a new identifier:
 //!
 //! 1. every refusal is checked before anything is built: the objects that read the view,
-//!    directly or not, must be materialized views of the same database (rebuilt: the session user
-//!    must own them), simple views, whose query must still bind to the same columns, or have a
-//!    `SELECT *` (their columns are refreshed, see `alter_view_columns`), or indexes, whose definition must still
+//!    directly or not, must be materialized views of the same database (rebuilt or converted in
+//!    place: the session user must own them), simple views, whose query must still bind to the
+//!    same columns, or have a `SELECT *` (their columns are refreshed, see `alter_view_columns`), or indexes, whose definition must still
 //!    plan on their new view. Sinks, subscriptions, tables and readers in other databases are
 //!    refused. Each downstream definition is planned with the binder resolving every replaced
 //!    view to its new catalog (`table_overrides`), and must still plan and read the same
@@ -999,39 +999,69 @@ fn view_columns_error(
     )
 }
 
-/// Refuses the replacement of `original` unless the session user could alter each of the other
-/// materialized views it rebuilds: their owner, the owner of their schema or a superuser, as for
-/// `ALTER MATERIALIZED VIEW` on them. The views that are rewired or not touched keep their
-/// definition, their identifier and their state: they are not concerned.
-fn check_ownership_of_rebuilt(
+/// Refuses the replacement of `original` unless the session user owns each of the other
+/// materialized views it rebuilds or converts in place, see [`check_ownership_of_changed`]. The
+/// views that are only rewired or not touched keep their definition, their columns and their
+/// state: they are not concerned.
+fn check_ownership_of_replaced(
     session: &SessionImpl,
     original: &TableCatalog,
     descendance: &Descendance,
     classification: &Classification,
+    converted: &HashMap<ObjectId, ConvertedConsumer>,
 ) -> Result<()> {
-    let mut not_owned = vec![];
-    for view in &descendance.views {
-        if view.id != original.id
-            && classification.rebuilt.contains(&view.id.as_object_id())
-            && session
-                .check_privilege_for_drop_alter(&schema_name_of(session, view)?, &**view)
+    let changed = descendance.views.iter().filter(|view| {
+        let oid = view.id.as_object_id();
+        view.id != original.id
+            && (classification.rebuilt.contains(&oid) || converted.contains_key(&oid))
+    });
+    let changed = changed
+        .map(|view| Ok((view, schema_name_of(session, view)?)))
+        .collect::<Result<Vec<_>>>()?;
+    check_ownership_of_changed(
+        session,
+        &original.name,
+        changed.iter().map(|(view, schema)| (&***view, &**schema)),
+    )
+}
+
+/// Refuses the alteration of `altered` unless the session user could alter each of the
+/// materialized views downstream that it changes (with the name of their schema): their owner,
+/// the owner of their schema or a superuser, as for `ALTER MATERIALIZED VIEW` on them.
+pub(super) fn check_ownership_of_changed<'a>(
+    session: &SessionImpl,
+    altered: &str,
+    changed: impl Iterator<Item = (&'a TableCatalog, &'a str)>,
+) -> Result<()> {
+    match not_owned_message(session, altered, changed) {
+        None => Ok(()),
+        Some(message) => Err(ErrorCode::PermissionDenied(message).into()),
+    }
+}
+
+/// Why [`check_ownership_of_changed`] refuses, naming every materialized view not owned.
+fn not_owned_message<'a>(
+    session: &SessionImpl,
+    altered: &str,
+    changed: impl Iterator<Item = (&'a TableCatalog, &'a str)>,
+) -> Option<String> {
+    let not_owned = changed
+        .filter(|&(view, schema_name)| {
+            session
+                .check_privilege_for_drop_alter(schema_name, view)
                 .is_err()
-        {
-            not_owned.push(format!("\"{}\"", view.name));
-        }
-    }
+        })
+        .map(|(view, _)| format!("\"{}\"", view.name))
+        .join(", ");
     if not_owned.is_empty() {
-        return Ok(());
+        return None;
     }
-    Err(ErrorCode::PermissionDenied(format!(
-        "altering \"{}\" rebuilds materialized views downstream of it that the user \"{}\" does \
-         not own: {}. Only the owner of a materialized view, the owner of its schema or a \
-         superuser can rebuild it.",
-        original.name,
+    Some(format!(
+        "altering \"{altered}\" rebuilds, converts or replans materialized views downstream of it \
+         that the user \"{}\" does not own: {not_owned}. Only the owner of a materialized view, \
+         the owner of its schema or a superuser can change it.",
         session.user_name(),
-        not_owned.join(", ")
     ))
-    .into())
 }
 
 /// The definition of an index, with its table and its own name replaced.
@@ -1228,21 +1258,16 @@ struct ToReplace {
 struct ViewChange {
     in_place: Arc<ViewCatalog>,
     new: ViewCatalog,
-    /// What its new query reads, by the ids in place; `None` if its query does not change.
-    new_reads: Option<HashSet<ObjectId>>,
+    /// What the planning of its new query bound; `None` if its query does not change.
+    new_query: Option<PbBoundCatalogSnapshot>,
+    /// What it depends on afterwards, by the ids in place; empty if that does not change.
+    new_reads: HashSet<ObjectId>,
 }
 
 impl ViewChange {
     fn to_pb(&self, reads: &HashMap<ObjectId, HashSet<ObjectId>>) -> PbAlterInPlaceViewColumns {
-        let mut change = view_columns_change(&self.in_place, &self.new, reads);
-        if let Some(new_reads) = &self.new_reads {
-            change.new_query = Some(self.new.sql.clone());
-            change.new_dependencies = new_reads
-                .iter()
-                .map(|oid| oid.as_raw_id())
-                .sorted()
-                .collect();
-        }
+        let mut change = view_columns_change(&self.in_place, &self.new, reads, &self.new_reads);
+        change.new_query = self.new_query.is_some().then(|| self.new.sql.clone());
         change
     }
 }
@@ -1293,8 +1318,8 @@ async fn classify_replacement(
 }
 
 /// Every refusal of the replacement of `original` that planning can find, before anything is
-/// built: the session user must own each rebuilt materialized view, which must still plan on the
-/// new views and read the same relations, each affected simple view must still bind, to the same
+/// built: the session user must own each materialized view rebuilt or converted in place; each
+/// rebuilt one must still plan on the new views and read the same relations, each affected simple view must still bind, to the same
 /// columns unless it has a `SELECT *`, and each index of a rebuilt view must still plan.
 fn check_replacement(
     session: &Arc<SessionImpl>,
@@ -1303,8 +1328,9 @@ fn check_replacement(
     new_query: &Query,
     descendance: &Descendance,
     classification: &Classification,
+    converted: &HashMap<ObjectId, ConvertedConsumer>,
 ) -> Result<PlannedReplacement> {
-    check_ownership_of_rebuilt(session, original, descendance, classification)?;
+    check_ownership_of_replaced(session, original, descendance, classification, converted)?;
     let rebuilt: HashSet<ObjectId> = classification.rebuilt.iter().copied().collect();
     let affected_views: HashSet<ObjectId> = classification.simple_views.iter().copied().collect();
     let mut to_replace = vec![];
@@ -1355,7 +1381,8 @@ fn check_replacement(
                 refreshed_views.push(ViewChange {
                     in_place: view.clone(),
                     new,
-                    new_reads: None,
+                    new_query: None,
+                    new_reads: HashSet::new(),
                 });
             }
             continue;
@@ -1464,6 +1491,7 @@ pub(super) async fn explain_replacement(
             new_query,
             &descendance,
             &classification,
+            &converted,
         )
     } else {
         Err(refused_readers_error(original, &descendance.refused))
@@ -1574,6 +1602,7 @@ pub(super) async fn handle_alter_mv_by_replacement(
         &new_query,
         &descendance,
         &classification,
+        &converted,
     )?;
     tracing::info!(
         mv = %original.name,
@@ -1791,11 +1820,11 @@ async fn build_and_replace(
     // The binder resolves each replaced view to its new view, and each simple view with a
     // `SELECT *` to its new columns.
     let mut overrides = CatalogOverrides {
-        tables: HashMap::new(),
         views: refreshed_views
             .iter()
             .map(|view| (view.in_place.id, view.new.clone()))
             .collect(),
+        ..Default::default()
     };
     let mut replacements = vec![];
     for view in to_replace {
@@ -1886,9 +1915,9 @@ async fn build_and_replace(
 
     let original = &to_replace[0].original;
     let test_failure = session.config().alter_in_place_test_failure();
-    let views: Vec<PbAlterInPlaceViewColumns> = refreshed_views
+    let views = refreshed_views
         .iter()
-        .map(|view| view.to_pb(reads))
+        .map(|view| (view.to_pb(reads), view.new_query.clone()))
         .collect();
     execute_with_long_running_notification(
         catalog_writer.replace_materialized_view_in_place(

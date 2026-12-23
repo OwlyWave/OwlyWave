@@ -43,7 +43,7 @@ use sea_orm::{
 };
 
 use crate::controller::ObjectModel;
-use crate::controller::alter_view_columns::store_view_columns;
+use crate::controller::alter_view_columns::{load_views, store_view_columns};
 use crate::controller::catalog::CatalogController;
 use crate::controller::utils::list_object_dependencies_by_object_id;
 use crate::manager::NotificationVersion;
@@ -109,9 +109,9 @@ pub(super) struct ViewUpdateNotification {
 }
 
 /// Applies the catalog changes of an `ALTER VIEW` in `txn`: the new query, columns and
-/// dependencies of the simple view, if any, the new columns of the simple views that read the
-/// altered ones, and the new definition and dependencies of the materialized views whose plan
-/// does not change. `excluded` (shadow jobs about to be dropped) is never recorded as a
+/// dependencies of the simple view, if any, those of the simple views that read the altered ones,
+/// and the new definition and dependencies of the materialized views whose plan does not change.
+/// `excluded` (shadow jobs about to be dropped) is never recorded as a
 /// dependency.
 pub(super) async fn apply_view_update_in_txn(
     txn: &DatabaseTransaction,
@@ -143,24 +143,16 @@ pub(super) async fn apply_view_update_in_txn(
             excluded,
         )
         .await?;
-        notification
-            .dependencies
-            .extend(list_object_dependencies_by_object_id(txn, view_oid).await?);
         changed_views.push(view_id);
     }
-    changed_views.extend(store_view_columns(txn, &update.dependent_views).await?);
-    for view_id in changed_views {
-        let (view, obj) = View::find_by_id(view_id)
-            .find_also_related(Object)
-            .one(txn)
-            .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found("view", view_id))?;
-        notification.objects.push(PbObject {
-            object_info: Some(PbObjectInfo::View(
-                ObjectModel(view, obj.unwrap(), None).into(),
-            )),
-        });
+    changed_views
+        .extend(store_view_columns(txn, &update.dependent_views, &HashMap::new(), excluded).await?);
+    for view_id in &changed_views {
+        notification
+            .dependencies
+            .extend(list_object_dependencies_by_object_id(txn, view_id.as_object_id()).await?);
     }
+    notification.objects = load_views(txn, changed_views).await?;
 
     for unchanged in &update.unchanged_jobs {
         let job_id = JobId::from(unchanged.job_id);

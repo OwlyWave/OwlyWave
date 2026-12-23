@@ -35,7 +35,7 @@
 //!
 //! Outside of any alteration, a new object is also refused when the catalog it was planned
 //! against changed since ([`check_bound_catalog_snapshot`]): a simple view altered in place, or a
-//! relation replaced or dropped, between the planning in the frontend and the transaction that
+//! relation replaced or dropped, or the columns that a simple view reads changed, between the planning in the frontend and the transaction that
 //! records the object. The guards above only cover the time while the alteration is in progress.
 //! So is a streaming job that reads a materialized view converted in place since: the view keeps
 //! its identifier, but its rows no longer have the column types of the plan
@@ -43,20 +43,22 @@
 
 use std::collections::{HashMap, HashSet};
 
-use risingwave_common::catalog::SYS_CATALOG_START_ID;
+use risingwave_common::catalog::{ColumnCatalog, Field, SYS_CATALOG_START_ID};
 use risingwave_common::util::stream_graph_visitor::visit_stream_node;
 use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::table::TableType;
 use risingwave_meta_model::{
-    JobStatus, ObjectId, SchemaId, TableId, ViewId, index, object, object_dependency,
-    streaming_job, table, view,
+    ColumnCatalogArray, JobStatus, ObjectId, SchemaId, SourceId, TableId, ViewId, index, object,
+    object_dependency, source, streaming_job, table, view,
 };
 use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
+use risingwave_pb::plan_common::PbField;
 use risingwave_pb::stream_plan::PbStreamFragmentGraph;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 
 use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
+use crate::controller::alter_view_columns::same_view_columns;
 use crate::controller::catalog::CatalogController;
 use crate::controller::utils::get_referring_objects_cascade;
 use crate::{MetaError, MetaResult};
@@ -305,7 +307,7 @@ pub(crate) async fn check_planned_row_format_versions<C: ConnectionTrait>(
         .await?;
     for table in tables {
         if table.row_format_version() != planned[&table.table_id] {
-            return Err(refused(format!(
+            return Err(subject.refused(format!(
                 "the column types of \"{}\" that {} reads were widened in place (in-place \
                  alteration of a materialized view) since the statement was planned: {}",
                 table.name,
@@ -408,6 +410,72 @@ pub(crate) async fn check_bound_catalog_snapshot_of<C: ConnectionTrait>(
              {retry}"
         )));
     }
+    check_bound_relation_columns(db, snapshot, subject).await
+}
+
+/// Refuses a simple view planned with other columns than those of a table, a materialized view or
+/// a source it reads: they changed since (`ALTER TABLE`, `ALTER SOURCE`, a schema change of a CDC
+/// table, an in-place alteration), and the stored columns of the view would be out of date. Later
+/// changes of these columns find the view among the readers of the relation.
+async fn check_bound_relation_columns<C: ConnectionTrait>(
+    db: &C,
+    snapshot: &PbBoundCatalogSnapshot,
+    subject: BoundCatalogSubject<'_>,
+) -> MetaResult<()> {
+    if snapshot.relation_columns.is_empty() {
+        return Ok(());
+    }
+    let ids = || snapshot.relation_columns.keys().copied();
+    let tables: Vec<(TableId, String, ColumnCatalogArray)> = Table::find()
+        .select_only()
+        .columns([
+            table::Column::TableId,
+            table::Column::Name,
+            table::Column::Columns,
+        ])
+        .filter(table::Column::TableId.is_in(ids().map(TableId::new)))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let sources: Vec<(SourceId, String, ColumnCatalogArray)> = Source::find()
+        .select_only()
+        .columns([
+            source::Column::SourceId,
+            source::Column::Name,
+            source::Column::Columns,
+        ])
+        .filter(source::Column::SourceId.is_in(ids().map(SourceId::new)))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let relations = (tables.into_iter())
+        .map(|(id, name, columns)| (id.as_raw_id(), name, columns))
+        .chain((sources.into_iter()).map(|(id, name, columns)| (id.as_raw_id(), name, columns)));
+    for (id, name, columns) in relations {
+        let in_place: Vec<PbField> = (columns.to_protobuf().into_iter())
+            .map(ColumnCatalog::from)
+            .filter(|c| !c.is_hidden)
+            .map(|c| Field::from(&c.column_desc).to_prost())
+            .collect();
+        let bound = &snapshot.relation_columns[&id].columns;
+        let same = if snapshot.accept_added_columns {
+            bound.iter().all(|column| {
+                in_place.iter().any(|c| {
+                    same_view_columns(std::slice::from_ref(c), std::slice::from_ref(column))
+                })
+            })
+        } else {
+            same_view_columns(bound, &in_place)
+        };
+        if !same {
+            return Err(subject.refused(format!(
+                "the columns of \"{name}\" that {} reads changed since the statement was planned: \
+                 {}",
+                subject.reader(),
+                subject.retry()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -434,6 +502,23 @@ impl CatalogController {
             .await?;
         }
         Ok(())
+    }
+
+    /// Refuses the new plan `fragment_graph` of the materialized view `name` if a table it reads
+    /// was converted in place since it was planned, see [`check_planned_row_format_versions`].
+    /// Called under the reschedule lock, as [`Self::check_alteration_bound_catalogs`].
+    pub(crate) async fn check_alteration_row_formats(
+        &self,
+        name: &str,
+        fragment_graph: &PbStreamFragmentGraph,
+    ) -> MetaResult<()> {
+        let inner = self.inner.read().await;
+        check_planned_row_format_versions(
+            &inner.db,
+            &planned_row_format_versions(fragment_graph),
+            BoundCatalogSubject::Alteration(name),
+        )
+        .await
     }
 
     /// Refuses a new object named `name` in the schema `schema_id` that reads `dependencies` (a

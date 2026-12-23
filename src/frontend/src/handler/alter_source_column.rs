@@ -17,6 +17,7 @@ use risingwave_common::catalog::max_column_id;
 use risingwave_connector::source::{SourceEncode, SourceStruct, extract_source_struct};
 use risingwave_sqlparser::ast::{AlterSourceOperation, ObjectName};
 
+use super::alter_view_columns::views_following_source;
 use super::create_source::{generate_stream_graph_for_source, reject_variant_columns};
 use super::create_table::bind_sql_columns;
 use super::{HandlerArgs, RwPgResponse};
@@ -93,6 +94,7 @@ pub async fn handle_alter_source_column(
         SourceEncode::Json | SourceEncode::Csv | SourceEncode::Bytes | SourceEncode::Parquet => {}
     }
 
+    let old_columns = catalog.columns.clone();
     let columns = &mut catalog.columns;
     match operation {
         AlterSourceOperation::AddColumn { column_def } => {
@@ -127,16 +129,20 @@ pub async fn handle_alter_source_column(
     catalog.version += 1;
     catalog.fill_purified_create_sql();
 
+    let dependent_views = views_following_source(&session, &old_columns, &catalog);
     let catalog_writer = session.catalog_writer()?;
     if catalog.info.is_shared() {
         let graph = generate_stream_graph_for_source(handler_args, catalog.clone())?;
         catalog_writer
-            .replace_source(catalog.to_prost(), graph)
+            .replace_source(catalog.to_prost(), graph, dependent_views.changes.clone())
             .await?
     } else {
-        catalog_writer.alter_source(catalog.to_prost()).await?
+        catalog_writer
+            .alter_source(catalog.to_prost(), dependent_views.changes.clone())
+            .await?
     };
 
+    dependent_views.notify_user(&session);
     Ok(PgResponse::empty_result(StatementType::ALTER_SOURCE))
 }
 

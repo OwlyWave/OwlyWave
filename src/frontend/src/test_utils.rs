@@ -516,7 +516,10 @@ impl CatalogWriter for MockCatalogWriter {
         _replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
         _rewired_jobs: Vec<JobId>,
         _converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
-        _views: Vec<risingwave_pb::stream_plan::PbAlterInPlaceViewColumns>,
+        _views: Vec<(
+            risingwave_pb::stream_plan::PbAlterInPlaceViewColumns,
+            Option<PbBoundCatalogSnapshot>,
+        )>,
         _test_failure: String,
     ) -> Result<()> {
         unreachable!()
@@ -595,6 +598,7 @@ impl CatalogWriter for MockCatalogWriter {
         mut table: PbTable,
         _graph: StreamFragmentGraph,
         _job_type: TableJobType,
+        _dependent_views: Option<risingwave_pb::stream_plan::PbDependentViewColumns>,
     ) -> Result<()> {
         table.stream_job_status = PbStreamJobStatus::Created as _;
         assert_eq!(table.vnode_count(), VirtualNode::COUNT_FOR_TEST);
@@ -602,7 +606,12 @@ impl CatalogWriter for MockCatalogWriter {
         Ok(())
     }
 
-    async fn replace_source(&self, source: PbSource, _graph: StreamFragmentGraph) -> Result<()> {
+    async fn replace_source(
+        &self,
+        source: PbSource,
+        _graph: StreamFragmentGraph,
+        _dependent_views: Option<risingwave_pb::stream_plan::PbDependentViewColumns>,
+    ) -> Result<()> {
         self.catalog.write().update_source(&source);
         Ok(())
     }
@@ -909,7 +918,11 @@ impl CatalogWriter for MockCatalogWriter {
         }
     }
 
-    async fn alter_source(&self, source: PbSource) -> Result<()> {
+    async fn alter_source(
+        &self,
+        source: PbSource,
+        _dependent_views: Option<risingwave_pb::stream_plan::PbDependentViewColumns>,
+    ) -> Result<()> {
         self.catalog.write().update_source(&source);
         Ok(())
     }

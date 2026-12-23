@@ -1,0 +1,120 @@
+# The columns of a simple view with a `SELECT *` over a CDC table follow the schema changes of the
+# upstream table (docs/fork/corrections/star-view-after-table-change.md). The view is in another
+# schema and names the table without its schema: the schema change is planned without the session
+# that created the view.
+
+control substitution on
+
+system ok
+psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'star_view_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'star_view_slot';
+    DROP TABLE IF EXISTS star_view_t;
+    CREATE TABLE star_view_t (id int PRIMARY KEY, a varchar);
+    INSERT INTO star_view_t VALUES (1, 'x'), (2, 'y');
+"
+
+statement ok
+create schema star_cdc;
+
+statement ok
+create source star_cdc.star_s with (
+  connector = 'postgres-cdc',
+  hostname = '${PGHOST:localhost}',
+  port = '${PGPORT:5432}',
+  username = '${PGUSER:$USER}',
+  password = '${PGPASSWORD:}',
+  database.name = '${PGDATABASE:postgres}',
+  schema.name = 'public',
+  slot.name = 'star_view_slot',
+  auto.schema.change = 'true'
+);
+
+statement ok
+create table star_cdc.star_view_t (*) from star_cdc.star_s table 'public.star_view_t';
+
+statement ok
+set search_path = star_cdc;
+
+statement ok
+create view public.star_v as select * from star_view_t;
+
+statement ok
+create view public.star_w as select v.*, 1 as one from public.star_v v;
+
+statement ok
+create materialized view public.star_m as select * from public.star_v;
+
+statement ok
+set search_path to default;
+
+query ITI rowsort retry 6 backoff 1s
+select * from star_w;
+----
+1 x 1
+2 y 1
+
+system ok
+psql -c "
+    ALTER TABLE star_view_t ADD COLUMN b int;
+    INSERT INTO star_view_t VALUES (3, 'z', 30);
+"
+
+query ITI rowsort retry 20 backoff 1s
+select * from star_v;
+----
+1 x NULL
+2 y NULL
+3 z 30
+
+query ITII rowsort
+select * from star_w;
+----
+1 x NULL 1
+2 y NULL 1
+3 z 30 1
+
+# The materialized view already created keeps its columns and is maintained.
+query IT rowsort retry 6 backoff 1s
+select * from star_m;
+----
+1 x
+2 y
+3 z
+
+statement ok
+drop materialized view star_m;
+
+system ok
+psql -c "
+    ALTER TABLE star_view_t DROP COLUMN a;
+    INSERT INTO star_view_t VALUES (4, 40);
+"
+
+query III rowsort retry 20 backoff 1s
+select * from star_w;
+----
+1 NULL 1
+2 NULL 1
+3 30 1
+4 40 1
+
+statement ok
+drop view star_w;
+
+statement ok
+drop view star_v;
+
+statement ok
+drop source star_cdc.star_s cascade;
+
+statement ok
+drop schema star_cdc;
+
+system ok
+psql -c "DROP TABLE IF EXISTS star_view_t;"

@@ -26,7 +26,7 @@
 use super::super::alter_mv_in_place::{
     check_no_alter_in_place_in_progress, gen_alter_in_place_plan,
 };
-use super::super::alter_view_columns::check_same_relations;
+use super::super::alter_view_columns::{ReboundView, check_same_relations, rebound_reader_of_view};
 use super::super::alter_view_in_place::AlterationSet;
 use super::super::create_view::plan_view_query;
 use super::*;
@@ -99,7 +99,7 @@ pub(in crate::handler) async fn plan_set_replacement(
                 &alteration.query,
             );
             drop(guard);
-            let (new_reads, columns, _) = match planned {
+            let (new_reads, columns, bound_catalog) = match planned {
                 Ok(planned) => planned,
                 Err(e) => {
                     failed.insert(*oid);
@@ -119,21 +119,25 @@ pub(in crate::handler) async fn plan_set_replacement(
             views.push(ViewChange {
                 in_place: alteration.view.clone(),
                 new,
-                new_reads: Some(new_reads),
+                new_query: Some(bound_catalog),
+                new_reads,
             });
         } else if let Some(view) = descendance
             .simple_views
             .iter()
             .find(|v| v.id.as_object_id() == *oid)
         {
-            match refreshed_view(
+            match rebound_reader_of_view(
                 session,
                 view,
                 &descendance.reads,
                 &overrides,
                 &altered_views,
             ) {
-                Ok(new) => {
+                Ok(ReboundView {
+                    refreshed: new,
+                    dependencies,
+                }) => {
                     if let Some(new) = &new {
                         overrides.views.insert(view.id, new.clone());
                     }
@@ -142,7 +146,8 @@ pub(in crate::handler) async fn plan_set_replacement(
                     views.push(ViewChange {
                         in_place: view.clone(),
                         new: new.unwrap_or_else(|| view.as_ref().clone()),
-                        new_reads: None,
+                        new_query: None,
+                        new_reads: dependencies,
                     });
                 }
                 Err(e) => {
@@ -233,18 +238,14 @@ pub(in crate::handler) async fn plan_set_replacement(
              (same columns, types and primary key)"
         )
     }));
+    problems.extend(not_owned_message(
+        session,
+        &set.names(),
+        to_replace
+            .iter()
+            .map(|view| (view.original.as_ref(), view.schema_name.as_str())),
+    ));
     for view in &to_replace {
-        if session
-            .check_privilege_for_drop_alter(&view.schema_name, &*view.original)
-            .is_err()
-        {
-            problems.push(format!(
-                "the user \"{}\" does not own the materialized view \"{}\", which has to be \
-                 rebuilt",
-                session.user_name(),
-                view.original.name
-            ));
-        }
         let guard = CatalogOverrideGuard::new(session, &overrides);
         for index in &view.indexes {
             if let Err(e) = plan_index_shadow(
@@ -299,7 +300,7 @@ impl SetReplacement {
             }));
         }
         for view in &self.views {
-            let change = match &view.new_reads {
+            let change = match &view.new_query {
                 Some(_) => "new definition",
                 None => "bound again",
             };

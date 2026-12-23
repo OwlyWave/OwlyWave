@@ -313,6 +313,9 @@ impl DdlController {
         if catalog.get_streaming_job_status(view_job_id).await? != JobStatus::Created {
             return Err(refused(format!("job {view_job_id} is not created")));
         }
+        catalog
+            .check_alteration_row_formats(&view.name, &fragment_graph)
+            .await?;
         let view_info = self.alter_in_place_fragment_info(view_job_id).await?;
         let old = PlanGraph::from_table_fragment_info(&view_info)
             .map_err(|e| refused(format!("fragments in place: {}", e.0)))?;
@@ -872,6 +875,9 @@ impl DdlController {
         let catalog = &self.metadata_manager.catalog_controller;
         let view_job_id = view.id.as_job_id();
         let view_in_place = catalog.get_table_by_id(view.id).await?;
+        catalog
+            .check_alteration_row_formats(&view.name, &fragment_graph)
+            .await?;
         let Some(shadow_job_id) = shadow_job_id else {
             if catalog.get_streaming_job_status(view_job_id).await? != JobStatus::Created {
                 return Err(refused(format!("job {view_job_id} is not created")));

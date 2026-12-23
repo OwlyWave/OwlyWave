@@ -1,8 +1,8 @@
 # Who may rebuild the readers of a materialized view whose output signature changes
 # (`alter_in_place`, docs/fork/alter-view-in-place.md, section 8): the session user must be able to
-# alter each materialized view that the alteration rebuilds (its owner, the owner of its schema or
-# a superuser, as for ALTER MATERIALIZED VIEW). The readers that are rewired or not touched are not
-# concerned. EXPLAIN ALTER shows the same refusal, and nothing is built.
+# alter each materialized view that the alteration rebuilds or converts in place (its owner, the
+# owner of its schema or a superuser, as for ALTER MATERIALIZED VIEW). The readers that are only
+# rewired or not touched are not concerned. EXPLAIN ALTER shows the same refusal, and nothing is built.
 
 statement ok
 SET RW_IMPLICIT_FLUSH TO true;
@@ -71,7 +71,7 @@ system ok
 
 skipif madsim
 system ok
-grep -F 'rebuilds materialized views downstream of it that the user "ow_alice" does not own: "ow_b", "ow_d"' /tmp/rw_ow_out.txt
+grep -F 'rebuilds, converts or replans materialized views downstream of it that the user "ow_alice" does not own: "ow_b", "ow_d"' /tmp/rw_ow_out.txt
 
 query T
 select name from rw_relations where name like '%alter_in_place_shadow%';
@@ -89,7 +89,7 @@ psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -
 
 skipif madsim
 system ok
-grep -F 'Replacement refused:' /tmp/rw_ow_out.txt && grep -F 'rebuilds materialized views downstream of it that the user "ow_alice" does not own: "ow_b", "ow_d"' /tmp/rw_ow_out.txt
+grep -F 'Replacement refused:' /tmp/rw_ow_out.txt && grep -F 'rebuilds, converts or replans materialized views downstream of it that the user "ow_alice" does not own: "ow_b", "ow_d"' /tmp/rw_ow_out.txt
 
 # A user that does not own the altered view cannot alter it at all, as before.
 
@@ -202,6 +202,157 @@ mx bigint
 query T
 select name from rw_relations where name like '%alter_in_place_shadow%';
 ----
+
+######## A reader converted in place (it reads a column that widens, and nothing reads it) must be
+######## owned too. ow_h, which does not read the column, is rewired: its owner is not asked for.
+
+statement ok
+create materialized view ow_g as select k, max(b) as mx from ow_t group by k;
+
+statement ok
+create materialized view ow_i as select k, mx from ow_g;
+
+statement ok
+create materialized view ow_j as select mx, k from ow_g;
+
+statement ok
+create materialized view ow_h as select k from ow_g;
+
+statement ok
+alter materialized view ow_g owner to ow_alice;
+
+statement ok
+alter materialized view ow_j owner to ow_alice;
+
+statement ok
+alter materialized view ow_i owner to ow_bob;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('ow_h', 'ow_i', 'ow_j') order by 1" > /tmp/rw_ow_4.txt
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter materialized view ow_g as select k, max(b)::bigint as mx from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -F 'the user "ow_alice" does not own: "ow_i". Only' /tmp/rw_ow_out.txt
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "explain alter materialized view ow_g as select k, max(b)::bigint as mx from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1; grep -F 'converted in place' /tmp/rw_ow_out.txt && grep -F 'the user "ow_alice" does not own: "ow_i". Only' /tmp/rw_ow_out.txt
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+statement ok
+alter materialized view ow_i owner to ow_alice;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter materialized view ow_g as select k, max(b)::bigint as mx from ow_t group by k" > /tmp/rw_ow_out.txt 2>&1
+
+# They kept their identifiers: converted or rewired.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('ow_h', 'ow_i', 'ow_j') order by 1" | diff /tmp/rw_ow_4.txt -
+
+skipif madsim
+query TTT
+select table_name, column_name, data_type from information_schema.columns where table_name in ('ow_i', 'ow_j') and column_name = 'mx' order by 1;
+----
+ow_i mx bigint
+ow_j mx bigint
+
+######## ALTER VIEW: every materialized view that reads the view, all named.
+
+statement ok
+create view ow_v as select k, mx from ow_g;
+
+statement ok
+create materialized view ow_k as select k, max(mx) as m from ow_v group by k;
+
+statement ok
+create materialized view ow_l as select sum(mx) as s from ow_v;
+
+statement ok
+alter view ow_v owner to ow_alice;
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter view ow_v as select k, mx + 1 as mx from ow_g" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -F 'altering "ow_v" rebuilds, converts or replans materialized views downstream of it that the user "ow_alice" does not own: "ow_k", "ow_l". Only' /tmp/rw_ow_out.txt
+
+######## A DDL transaction: the same check for the readers that it does not redefine, altered in place.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set ddl_transaction = on" -c "begin" -c "alter view ow_v as select k, mx + 1 as mx from ow_g" -c "alter materialized view ow_g as select k, max(b)::bigint as mx from ow_t where a > 3 group by k" -c "commit" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -F 'altering "ow_v", "ow_g" rebuilds, converts or replans materialized views downstream of it that the user "ow_alice" does not own: ' /tmp/rw_ow_out.txt && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_k"' && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_l"' || { cat /tmp/rw_ow_out.txt; exit 1; }
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set ddl_transaction = on" -c "begin" -c "alter view ow_v as select k, mx + 1 as mx from ow_g" -c "explain alter materialized view ow_g as select k, max(b)::bigint as mx from ow_t where a > 3 group by k" -c "rollback" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -F 'COMMIT would be refused' /tmp/rw_ow_out.txt && grep -F 'altering "ow_v", "ow_g" rebuilds, converts or replans materialized views downstream of it that the user "ow_alice" does not own: ' /tmp/rw_ow_out.txt && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_k"' && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_l"' || { cat /tmp/rw_ow_out.txt; exit 1; }
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+######## A DDL transaction that replaces the materialized views (other output): every reader is rebuilt.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set ddl_transaction = on" -c "begin" -c "alter view ow_v as select k, mx + 1 as mx from ow_g" -c "alter materialized view ow_g as select k, max(b)::numeric as mx from ow_t group by k" -c "commit" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -F 'altering "ow_v", "ow_g" rebuilds, converts or replans materialized views downstream of it that the user "ow_alice" does not own: ' /tmp/rw_ow_out.txt && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_h"' && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_k"' && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_l"' || { cat /tmp/rw_ow_out.txt; exit 1; }
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U ow_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set ddl_transaction = on" -c "begin" -c "alter view ow_v as select k, mx + 1 as mx from ow_g" -c "explain alter materialized view ow_g as select k, max(b)::numeric as mx from ow_t group by k" -c "rollback" > /tmp/rw_ow_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -F 'COMMIT would be refused' /tmp/rw_ow_out.txt && grep -F 'altering "ow_v", "ow_g" rebuilds, converts or replans materialized views downstream of it that the user "ow_alice" does not own: ' /tmp/rw_ow_out.txt && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_h"' && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_k"' && grep -F 'does not own' /tmp/rw_ow_out.txt | grep -F '"ow_l"' || { cat /tmp/rw_ow_out.txt; exit 1; }
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+statement ok
+drop materialized view ow_k;
+
+statement ok
+drop materialized view ow_l;
+
+statement ok
+drop view ow_v;
+
+statement ok
+drop materialized view ow_h;
+
+statement ok
+drop materialized view ow_i;
+
+statement ok
+drop materialized view ow_j;
+
+statement ok
+drop materialized view ow_g;
 
 statement ok
 set alter_in_place = false;

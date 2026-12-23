@@ -77,6 +77,8 @@ message DropSourceResponse {
 // Only for non-shared source
 message AlterSourceRequest {
   catalog.Source source = 1;
+  // Fork: see `ReplaceJobPlan.ReplaceTable.dependent_views`.
+  optional stream_plan.DependentViewColumns dependent_views = 1001;
 }
 
 // Only for non-shared source
@@ -104,6 +106,18 @@ message BoundCatalogSnapshot {
   // The stored definition (`catalog.View.sql`) of each simple view that the planning bound, by
   // view id, system views excepted.
   map<uint32, string> view_definitions = 1;
+  // Only for a simple view, whose columns are stored and must follow those of what it reads: the
+  // columns in place of each table, materialized view and source that the planning of its query
+  // bound, directly or through other simple views, by id.
+  map<uint32, BoundRelationColumns> relation_columns = 1001;
+  // Whether columns may have been added to these relations since: neither the query nor the simple
+  // views it reads have a `*`.
+  bool accept_added_columns = 1002;
+}
+
+// Fork: the visible columns of a relation, see `BoundCatalogSnapshot`.
+message BoundRelationColumns {
+  repeated plan_common.Field columns = 1;
 }
 
 message CreateSinkRequest {
@@ -520,10 +534,15 @@ message ReplaceJobPlan {
     // Source catalog of table's associated source
     catalog.Source source = 2;
     TableJobType job_type = 3;
+    // Fork: set when the visible columns of the table change. Absent from older frontends:
+    // nothing is checked and no view follows.
+    optional stream_plan.DependentViewColumns dependent_views = 1001;
   }
 
   message ReplaceSource {
     catalog.Source source = 1;
+    // Fork: see `ReplaceTable.dependent_views`.
+    optional stream_plan.DependentViewColumns dependent_views = 1001;
   }
 
   message ReplaceMaterializedView {
@@ -597,6 +616,8 @@ message AlterMaterializedViewInPlace {
   // With `replacements`: the simple views whose columns change with the replacement (`SELECT *`
   // over a replaced view), updated in the same catalog transaction.
   repeated stream_plan.AlterInPlaceViewColumns views = 1003;
+  // What the planning of the new query of each of `views` that has one bound, by view id.
+  map<uint32, BoundCatalogSnapshot> view_bound_catalogs = 1004;
 }
 
 // Fork (alter a view in place): a rewired materialized view whose state is converted to widened

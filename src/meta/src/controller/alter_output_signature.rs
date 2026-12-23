@@ -80,7 +80,6 @@ use crate::controller::alter_in_place_settings::{
 use crate::controller::alter_view_columns::{
     check_readers_of_altered_views, check_view_columns_as_planned, store_view_columns,
 };
-use crate::controller::alter_view_in_place::replace_dependencies_in_txn;
 use crate::controller::catalog::{CatalogController, CatalogControllerInner, load_object_models};
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, get_belong_objects_by_ids,
@@ -826,22 +825,13 @@ async fn stage_replacement(
             .await?;
         view_ids.insert(view);
     }
-    // The simple views with a new query (DDL transaction) read what it reads, the shadow of each
-    // replaced object instead of this object.
     let shadow_of: HashMap<ObjectId, ObjectId> =
         pairs.iter().map(|p| (p.old.oid, p.new.oid)).collect();
-    for change in views.iter().filter(|c| c.new_query.is_some()) {
-        let Some(view) = &change.view else { continue };
-        let new_reads = change.new_dependencies.iter().map(|id| {
-            let oid = ObjectId::from(*id);
-            shadow_of.get(&oid).copied().unwrap_or(oid)
-        });
-        replace_dependencies_in_txn(txn, view.id.as_object_id(), new_reads, &HashSet::new())
-            .await?;
-    }
-    // The columns of those whose `SELECT *` gives other columns now, and the new queries.
+    // The columns of those whose `SELECT *` gives other columns now, the new queries (DDL
+    // transaction), and what these make the simple views read: the shadow of each replaced
+    // object instead of this object.
     view_ids.extend(
-        store_view_columns(txn, views)
+        store_view_columns(txn, views, &shadow_of, &HashSet::new())
             .await?
             .into_iter()
             .map(|view| view.as_object_id()),
@@ -1111,6 +1101,24 @@ impl CatalogController {
         let txn = inner.db.begin().await?;
         check_view_columns_as_planned(&txn, views).await?;
         check_readers_of_altered_views(&txn, views).await?;
+        // The new queries of the simple views were planned against the catalog of the frontend,
+        // before the shadows were built.
+        for change in views.iter().filter(|c| c.new_query.is_some()) {
+            let Some(view) = &change.view else { continue };
+            let read = change
+                .new_dependencies
+                .iter()
+                .copied()
+                .map(ObjectId::from)
+                .collect();
+            check_bound_catalog_snapshot_of(
+                &txn,
+                &read,
+                bound_catalogs.get(&view.id.as_object_id()),
+                BoundCatalogSubject::Alteration(&view.name),
+            )
+            .await?;
+        }
         let staged = stage_replacement(&txn, replacements, bound_catalogs, &[], &[], views).await?;
         txn.commit().await?;
         Ok(self
