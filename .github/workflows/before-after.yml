@@ -1,0 +1,100 @@
+# Temporary: proof of a fix before and after it, for this branch only. Not meant to be merged.
+name: Rows held across a table change
+permissions:
+  contents: read
+  actions: read
+on:
+  push:
+    branches: ['validate/owlywave-1.0.3-held-rows']
+concurrency:
+  group: before-after-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '3'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  SCCACHE_CACHE_SIZE: 6G
+  SCCACHE_IDLE_TIMEOUT: '0'
+  OUT: ${{ github.workspace }}/selbar-out
+  PGHOST: localhost
+  PGPORT: '5433'
+  PGUSER: postgres
+  PGDATABASE: postgres
+  OLD: owlywave-v1.0.2
+  NEW: 8504193eb8
+jobs:
+  proof:
+    name: Before and after
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/fork-validation-setup
+        with:
+          compile: 'true'
+          maven-cache: 'true'
+          services: 'true'
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.19.0
+          disable_annotations: 'true'
+      - name: Restore the compiler cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp scripts/fork/before_after.sh "$RUNNER_TEMP/proof.sh"
+          cp -r .github/actions "$RUNNER_TEMP/actions"
+          git show "$NEW:e2e_test" > /dev/null
+          mkdir -p "$RUNNER_TEMP/new" && git archive "$NEW" e2e_test | tar -x -C "$RUNNER_TEMP/new"
+          mv "$RUNNER_TEMP/new/e2e_test" "$RUNNER_TEMP/e2e_test"
+          scripts/fork/sccache-artifact.sh setup
+          SCCACHE_DIR="$RUNNER_TEMP/sccache" \
+            scripts/fork/sccache-artifact.sh restore sccache-validation-dev-amd64
+      - name: Build the new version
+        id: build_new
+        run: bash "$RUNNER_TEMP/proof.sh" build-new
+      - name: Build the old version and start once
+        id: build_old
+        run: bash "$RUNNER_TEMP/proof.sh" build-old
+      - name: Old version holds a row, restart with the new version
+        id: held_row
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" held-row
+      - name: INSERT then ALTER TABLE, old version loses rows
+        id: old_insert
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" old-insert
+      - name: CDC and ALTER TABLE, old version loses rows
+        id: old_cdc
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" old-cdc
+      - name: INSERT then ALTER TABLE, new version
+        id: new_insert
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" new-insert
+      - name: CDC and ALTER TABLE, new version
+        id: new_cdc
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" new-cdc
+      - name: Consistency, new version
+        id: new_consistency
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" new-consistency
+      - name: Freshness, new version
+        id: new_freshness
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        run: bash "$RUNNER_TEMP/proof.sh" new-freshness
+      - name: Restore the actions for the post steps
+        if: ${{ always() }}
+        run: mkdir -p .github && cp -rn "$RUNNER_TEMP/actions" .github/ || true
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: before-after
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 14
