@@ -1,0 +1,123 @@
+# Temporary: not meant to be merged. Unit tests and clippy of the meta crates.
+name: Meta tests and clippy
+
+permissions:
+  contents: read
+  actions: read
+
+on:
+  push:
+    branches:
+      - 'validate/clone-overrides-by-source'
+
+concurrency:
+  group: meta-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '3'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  SCCACHE_CACHE_SIZE: 6G
+  SCCACHE_IDLE_TIMEOUT: '0'
+
+jobs:
+  unit-tests:
+    name: Meta tests and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Free disk space and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker image prune --all --force || true
+          sudo fallocate -l 16G /swapfile-build
+          sudo chmod 600 /swapfile-build
+          sudo mkswap /swapfile-build
+          sudo swapon /swapfile-build
+          df -h /
+          free -h
+
+      - name: Install build dependencies
+        run: |
+          # A mirror of Ubuntu can be unreachable for an hour: each of the 5 rounds tries several
+          # mirrors in turn.
+          sudo --preserve-env=APT_MIRRORS bash scripts/fork/apt-install-with-mirrors.sh --rounds 5 \
+            build-essential pkg-config make cmake lld protobuf-compiler libprotobuf-dev \
+            curl git unzip \
+            libssl-dev libsasl2-dev python3.12 python3.12-dev libblas-dev liblapack-dev libomp-dev
+
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- --no-modify-path --default-toolchain none -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install --profile minimal
+          rustup show
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-amd64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-amd64-
+
+      - name: Install cargo-nextest
+        run: |
+          # The download of the installer fails now and then (HTTP errors from the CDN): retry it.
+          for i in 1 2 3 4 5; do
+            curl -L --proto '=https' --tlsv1.2 -sSf \
+              https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh \
+              | bash && break
+            [ "$i" = 5 ] && exit 1
+            sleep $((i * 15))
+          done
+          cargo binstall -y --locked cargo-nextest
+
+      # Only the dependencies of the tested crates come from the cache: a test binary is not
+      # cacheable.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.19.0
+          disable_annotations: 'true'
+
+      - name: Restore the compiler cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/fork/sccache-artifact.sh setup
+          SCCACHE_DIR="$RUNNER_TEMP/sccache" \
+            scripts/fork/sccache-artifact.sh restore sccache-unit-tests-amd64
+
+      # Servers for the tests of the meta backup restore on Postgres and MySQL meta stores
+      # (src/meta/src/backup_restore/bootstrap.rs); each test creates its own database.
+      - name: Start Postgres and MySQL for the meta store tests
+        run: |
+          docker run -d --name ut-meta-pg -p 5461:5432 -e POSTGRES_PASSWORD=ut-meta postgres:15
+          docker run -d --name ut-meta-mysql -p 3361:3306 -e MYSQL_ROOT_PASSWORD=ut-meta mysql:8.0
+
+      - name: Meta unit tests
+        if: ${{ !cancelled() }}
+        env:
+          RW_TEST_META_STORE_POSTGRES_URL: postgres://postgres:ut-meta@127.0.0.1:5461
+          RW_TEST_META_STORE_MYSQL_URL: mysql://root:ut-meta@127.0.0.1:3361
+          RW_TEST_META_STORE_SERVERS_REQUIRED: '1'
+        run: |
+          cargo nextest run --no-fail-fast --lib -p risingwave_meta
+
+      # The callers of the changed command are in another crate.
+      - name: Clippy of the meta crates
+        if: ${{ !cancelled() }}
+        run: |
+          rustup component add clippy
+          cargo clippy -p risingwave_meta -p risingwave_meta_service --lib
