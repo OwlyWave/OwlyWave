@@ -227,9 +227,11 @@ skipif madsim
 system ok
 test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
 
+# The replacement is planned in several steps: the view of the transaction may no longer bind over
+# the changed table, which refuses the commit too.
 skipif madsim
 system ok
-timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -Eq 'the columns of "tr_t" that .* reads changed since the statement was planned|the view "tr_w", whose columns change with this alteration, was altered since' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -Eq 'retry the statement|failed to bind view tr_v' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
 
 query II
 select count(*), sum(n) from tr_m;

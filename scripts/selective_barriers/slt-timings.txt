@@ -261,6 +261,7 @@
 2 e2e_test/streaming/row_id_cast.slt
 3 e2e_test/streaming/row_number_mv.slt
 124 e2e_test/streaming/row_number_unique_key.slt
+20 e2e_test/streaming/selective_barrier/alter_table_after_insert.slt
 50 e2e_test/streaming/selective_barrier/cdc/shared_cdc.slt
 54 e2e_test/streaming/selective_barrier/checkpoint_frequency.slt
 34 e2e_test/streaming/selective_barrier/consistency.slt

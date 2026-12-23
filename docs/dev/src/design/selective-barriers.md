@@ -127,6 +127,16 @@ and DML statements are only acknowledged as durable after `FLUSH` (a barrier com
 | Shared CDC (D1) | routes per table sent by meta, per-table gate in the source, held rows in the split state table | `barrier/checkpoint/selective.rs`, `executor/source/cdc_router.rs`, `source_executor.rs` |
 | Shared CDC (D4, superseded) | gate after a `CdcFilter` that has a state table | `executor/cdc_filter_gate.rs` |
 
+## Commands that stop actors
+
+A command that replaces or reschedules a job (`ReplaceStreamJob`, `RescheduleIntent`) stops actors.
+Rows held in memory for a fragment that wakes up are emitted after the barrier that wakes it: if
+the same barrier stops the actor, they are lost. The barrier scheduler therefore queues a `Flush`
+right before such a command (`schedule.rs`). A `Flush` barrier wakes every fragment up and releases
+every fragment that may hold rows, which is safe because the next barrier is also delivered to
+every fragment. At the barrier of the command nothing sleeps, and rows that arrived in between are
+emitted before it.
+
 ## Intermediate barrier
 
 Data held by a sleeping fragment needs two barriers: one that releases the fragment, and one that
@@ -287,8 +297,11 @@ sleep with their table, and needs no new state table, so it applies to existing 
 - **Routes.** For a shared CDC source whose consumers are all `CdcFilter` fragments, meta reads
   the table name of each `CdcFilter` (`_rw_table_name = '<name>'`) and sends the routes
   (table name -> `CdcFilter` fragment) with the first selective barrier after each reset of the
-  scheduler (recovery or command, the only times the graph changes). The source keeps the last
-  routes it received.
+  scheduler (recovery or command, the only times the graph changes). When there is no route
+  left, meta sends one that belongs to no source. The source keeps the last routes it received.
+- **Replaced tables.** `ALTER TABLE` gives a table a new `CdcFilter` fragment, and the source only
+  learns it one barrier after the command. Held rows are therefore routed by the name of their
+  table each time routes arrive; the fragment id in their key is not used.
 - **Sleeping `CdcFilter`.** A routed `CdcFilter` is scheduled like a gated origin: it sleeps
   unless released, and is released when its source rings for it. Its descendants follow.
 - **Per-table gate in the source.** After a selective barrier, a row of a routed table is emitted
@@ -316,8 +329,8 @@ sleep with their table, and needs no new state table, so it applies to existing 
   split state table). Rows of tables without route are not held and may still overtake.
 - **Recovery.** The source reads held rows back after initializing its state table, and emits
   them after the first barrier that releases their table (barriers after a recovery are not
-  selective, so the first one). Held rows of a table that is no longer routed (dropped) are
-  deleted.
+  selective, so the first one). Held rows of a table that has no route any more are emitted:
+  several tables may now consume it, and if it was dropped no `CdcFilter` keeps them.
 - **Broadcast.** The dispatcher still sends every chunk to every `CdcFilter`, including sleeping
   ones. This is safe: a sleeping `CdcFilter` only receives rows of other tables (the rows of its
   table are held by the source), which it filters out, so it emits and writes nothing. Routing
