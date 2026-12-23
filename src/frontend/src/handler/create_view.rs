@@ -27,8 +27,10 @@ use risingwave_sqlparser::ast::{Ident, ObjectName, Query, Statement};
 
 use super::RwPgResponse;
 use crate::binder::Binder;
+use crate::catalog::view_catalog::view_columns_to_prost;
 use crate::error::Result;
 use crate::handler::HandlerArgs;
+use crate::handler::alter_view_columns::select_list_has_star;
 use crate::handler::util::{
     delay_creation_after_planning_for_test, reject_internal_table_dependencies,
 };
@@ -57,7 +59,8 @@ pub async fn handle_create_view(
         return Ok(resp);
     }
 
-    let (dependencies, columns, bound_catalog) = plan_view_query(handler_args, columns, &query)?;
+    let (dependencies, columns, query_column_names, bound_catalog) =
+        plan_view_query(handler_args, columns, &query)?;
 
     let (properties, secret_refs, connection_refs) = properties.into_parts();
     if !secret_refs.is_empty() || !connection_refs.is_empty() {
@@ -76,7 +79,7 @@ pub async fn handle_create_view(
         properties,
         owner: session.user_id(),
         sql: format!("{}", query),
-        columns: columns.into_iter().map(|f| f.to_prost()).collect(),
+        columns: view_columns_to_prost(&columns, &query_column_names),
         created_at_epoch: None,
         created_at_cluster_version: None,
     };
@@ -91,13 +94,19 @@ pub async fn handle_create_view(
 }
 
 /// Plans the query of a view to validate it: returns the objects it depends on (relations and
-/// secrets), the columns of the view, named after `columns` if given, and what the binding read
-/// of the catalog (fork, see `PbBoundCatalogSnapshot`).
+/// secrets), the columns of the view, named after `columns` if given, the names that the query
+/// gives them if they are to be recorded (fork, see `ViewCatalog::query_column_names`), and what
+/// the binding read of the catalog (fork, see `PbBoundCatalogSnapshot`).
 pub(super) fn plan_view_query(
     handler_args: HandlerArgs,
     columns: Vec<Ident>,
     query: &Query,
-) -> Result<(HashSet<ObjectId>, Vec<Field>, PbBoundCatalogSnapshot)> {
+) -> Result<(
+    HashSet<ObjectId>,
+    Vec<Field>,
+    Vec<String>,
+    PbBoundCatalogSnapshot,
+)> {
     let session = handler_args.session.clone();
     // plan the query to validate it and resolve dependencies
     let (dependent_relations, dependent_secrets, schema, bound_catalog) = {
@@ -132,6 +141,11 @@ pub(super) fn plan_view_query(
         )
     };
 
+    let query_column_names = if columns.is_empty() || !select_list_has_star(&query.body) {
+        vec![]
+    } else {
+        schema.fields().iter().map(|f| f.name.clone()).collect()
+    };
     let columns = if columns.is_empty() {
         schema.fields().to_vec()
     } else {
@@ -161,5 +175,5 @@ pub(super) fn plan_view_query(
                 .map(|id| id.as_object_id()),
         )
         .collect();
-    Ok((dependencies, columns, bound_catalog))
+    Ok((dependencies, columns, query_column_names, bound_catalog))
 }

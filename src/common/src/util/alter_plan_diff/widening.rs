@@ -1079,7 +1079,7 @@ mod tests {
                 .iter()
                 .map(|t| PbField {
                     data_type: Some(ty(*t)),
-                    name: String::new(),
+                    ..Default::default()
                 })
                 .collect(),
             input,

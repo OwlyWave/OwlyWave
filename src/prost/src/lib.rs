@@ -864,7 +864,7 @@ mod tests {
         };
         let field = Field {
             data_type: Some(data_type),
-            name: "".to_owned(),
+            ..Default::default()
         };
         assert!(field.get_data_type().unwrap().is_nullable);
     }

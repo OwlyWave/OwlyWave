@@ -163,6 +163,7 @@ mod tests {
         PbField {
             data_type: Some(data_type.to_protobuf()),
             name: "c".to_owned(),
+            ..Default::default()
         }
     }
 
