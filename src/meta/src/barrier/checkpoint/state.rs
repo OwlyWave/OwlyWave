@@ -1463,6 +1463,18 @@ impl DatabaseCheckpointControl {
             }
 
             Some(Command::ConnectorPropsChange(config)) => {
+                // Fork: the actors that a later reschedule creates are built from these nodes.
+                self.database_info.pre_apply_connector_props_change(&config);
+                for job in self.independent_checkpoint_job_controls.values_mut() {
+                    match job {
+                        IndependentCheckpointJobControl::CreatingStreamingJob(job) => {
+                            job.pre_apply_connector_props_change(&config)
+                        }
+                        IndependentCheckpointJobControl::BatchRefresh(job) => {
+                            job.pre_apply_connector_props_change(&config)
+                        }
+                    }
+                }
                 let mutation = Some(Command::connector_props_change_to_mutation(&config));
                 let (table_ids, node_actors) = self.collect_base_info();
                 (
@@ -3624,5 +3636,282 @@ mod alter_in_place_tests {
             .map(|d| d.dispatcher_id.as_raw_id())
             .collect();
         assert_eq!(ids, vec![100, 101]);
+    }
+}
+
+#[cfg(test)]
+mod connector_props_tests {
+    use std::collections::BTreeMap;
+
+    use risingwave_common::catalog::DatabaseId;
+    use risingwave_connector::WithOptionsSecResolved;
+    use risingwave_pb::common::HostAddress;
+    use risingwave_pb::secret::PbSecretRef;
+    use risingwave_pb::stream_plan::{
+        PbSinkDesc, PbSinkNode, PbSourceBackfillNode, PbSourceNode, PbStreamSource,
+    };
+    use risingwave_pb::stream_service::streaming_control_stream_request::Request;
+    use risingwave_pb::stream_service::{InjectBarrierRequest, StreamingControlStreamRequest};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::barrier::Reschedule;
+    use crate::barrier::checkpoint::control::DatabaseCheckpointControlMetrics;
+    use crate::barrier::rpc::ControlStreamManager;
+    use crate::manager::MetaSrvEnv;
+    use crate::stream::ConnectorPropsChange;
+
+    const WORKER: u32 = 1;
+    const FRAGMENT: u32 = 10;
+
+    fn map<V: Clone>(entries: &[(&str, V)]) -> BTreeMap<String, V> {
+        let entries = entries.iter().cloned();
+        entries.map(|(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    fn props(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let entries = entries.iter().copied();
+        entries.map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+    }
+
+    fn secret(id: u32) -> PbSecretRef {
+        PbSecretRef {
+            secret_id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn actor_info() -> InflightActorInfo {
+        InflightActorInfo {
+            worker_id: WORKER.into(),
+            vnode_bitmap: None,
+            splits: vec![],
+        }
+    }
+
+    /// Applies commands to a database with one job of one fragment, whose actor is 1.
+    struct Database {
+        control: DatabaseCheckpointControl,
+        manager: PartialGraphManager,
+        requests: UnboundedReceiver<StreamingControlStreamRequest>,
+        epoch: u64,
+    }
+
+    impl Database {
+        async fn new(node: PbStreamNode) -> Self {
+            let env = MetaSrvEnv::for_test().await;
+            let database_id = DatabaseId::new(1);
+            let job_id = JobId::new(100);
+            let fragment = InflightFragmentInfo {
+                fragment_id: FRAGMENT.into(),
+                distribution_type: DistributionType::Single,
+                fragment_type_mask: FragmentTypeMask::empty(),
+                vnode_count: 1,
+                nodes: node,
+                actors: HashMap::from([(ActorId::from(1), actor_info())]),
+                state_table_ids: HashSet::new(),
+            };
+            let info = InflightDatabaseInfo::recover(
+                database_id,
+                std::iter::once(InflightStreamingJobInfo {
+                    job_id,
+                    fragment_infos: HashMap::from([(FRAGMENT.into(), fragment)]),
+                    subscribers: Default::default(),
+                    status: CreateStreamingJobStatus::Created,
+                    cdc_table_backfill_tracker: None,
+                }),
+                env.shared_actor_infos().clone(),
+            );
+            let worker = WorkerNode {
+                id: WORKER.into(),
+                host: Some(HostAddress::default()),
+                ..Default::default()
+            };
+            let (streams, requests) = ControlStreamManager::for_test(env, worker);
+            let mut manager = PartialGraphManager::for_test(streams);
+            manager
+                .add_partial_graph(
+                    to_partial_graph_id(database_id, None),
+                    DatabaseCheckpointControlMetrics::new(database_id),
+                )
+                .added();
+            Self {
+                control: DatabaseCheckpointControl::recovery(
+                    database_id,
+                    BarrierWorkerState::new(),
+                    1,
+                    info,
+                    HashMap::new(),
+                ),
+                manager,
+                requests,
+                epoch: 1,
+            }
+        }
+
+        /// Returns what the worker receives.
+        fn apply(&mut self, command: Command) -> InjectBarrierRequest {
+            let prev = self.epoch;
+            self.epoch += 1;
+            let barrier = BarrierInfo {
+                prev_epoch: TracedEpoch::new(Epoch(prev)),
+                curr_epoch: TracedEpoch::new(Epoch(self.epoch)),
+                kind: BarrierKind::Checkpoint(vec![prev]),
+            };
+            let result = self.control.apply_command(
+                Some(command),
+                &mut None,
+                barrier,
+                &mut self.manager,
+                &mut PeriodicBarriers::default(),
+                &HummockVersionStats::default(),
+                &HashMap::new(),
+            );
+            assert!(result.is_ok());
+            loop {
+                let request = self.requests.try_recv().unwrap().request.unwrap();
+                if let Request::InjectBarrier(request) = request {
+                    return request;
+                }
+            }
+        }
+
+        /// Rebuilds the actor `old` as `new`, and returns the node that the new actor is built from.
+        fn reschedule(&mut self, old: u32, new: u32) -> PbStreamNode {
+            let (old, new) = (ActorId::from(old), ActorId::from(new));
+            let actor = StreamActor {
+                actor_id: new,
+                fragment_id: FRAGMENT.into(),
+                vnode_bitmap: None,
+                mview_definition: String::new(),
+                expr_context: None,
+                config_override: "".into(),
+            };
+            let reschedule = Reschedule {
+                added_actors: HashMap::from([(WORKER.into(), vec![new])]),
+                removed_actors: HashSet::from([old]),
+                vnode_bitmap_updates: HashMap::new(),
+                upstream_fragment_dispatcher_ids: vec![],
+                upstream_dispatcher_mapping: None,
+                downstream_fragment_ids: vec![],
+                actor_splits: HashMap::new(),
+                newly_created_actors: HashMap::from([(new, ((actor, vec![]), WORKER.into()))]),
+            };
+            let request = self.apply(Command::RescheduleIntent {
+                context: crate::barrier::RescheduleContext::empty(),
+                reschedule_plan: Some(ReschedulePlan {
+                    reschedules: HashMap::from([(FRAGMENT.into(), reschedule)]),
+                    fragment_actors: HashMap::from([(FRAGMENT.into(), HashSet::from([old]))]),
+                }),
+            });
+            let [fragment] = <[_; 1]>::try_from(request.actors_to_build).unwrap();
+            assert_eq!(fragment.actors.len(), 1);
+            assert_eq!(fragment.actors[0].actor_id, new);
+            fragment.node.unwrap()
+        }
+    }
+
+    fn sink_properties(node: &PbStreamNode) -> BTreeMap<String, String> {
+        let Some(NodeBody::Sink(sink)) = &node.node_body else {
+            panic!("not a sink")
+        };
+        sink.sink_desc.as_ref().unwrap().properties.clone()
+    }
+
+    #[tokio::test]
+    async fn test_actors_rescheduled_after_a_sink_change_use_the_new_target() {
+        let mut database = Database::new(PbStreamNode {
+            node_body: Some(NodeBody::Sink(Box::new(PbSinkNode {
+                sink_desc: Some(PbSinkDesc {
+                    id: 7.into(),
+                    properties: props(&[("connector", "jdbc"), ("jdbc.url", "old")]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        })
+        .await;
+        let change = |id: u32, url: &str| {
+            Command::ConnectorPropsChange(ConnectorPropsChange {
+                props: HashMap::from([(
+                    id.into(),
+                    HashMap::from([("jdbc.url".to_owned(), url.to_owned())]),
+                )]),
+                sources: HashMap::new(),
+            })
+        };
+
+        // The running actors receive the change.
+        let request = database.apply(change(7, "new"));
+        let mutation = request.barrier.unwrap().mutation.unwrap().mutation.unwrap();
+        let Mutation::ConnectorPropsChange(mutation) = mutation else {
+            panic!("{mutation:?}")
+        };
+        assert_eq!(
+            mutation.connector_props_infos[&7].connector_props_info["jdbc.url"],
+            "new"
+        );
+        let expected = props(&[("connector", "jdbc"), ("jdbc.url", "new")]);
+        assert_eq!(sink_properties(&database.reschedule(1, 2)), expected);
+
+        // A change of another sink.
+        database.apply(change(8, "other"));
+        assert_eq!(sink_properties(&database.reschedule(2, 3)), expected);
+    }
+
+    #[tokio::test]
+    async fn test_actors_rescheduled_after_a_source_change_use_the_new_properties() {
+        // A source and the backfill of another one.
+        let source = PbStreamNode {
+            node_body: Some(NodeBody::Source(Box::new(PbSourceNode {
+                source_inner: Some(PbStreamSource {
+                    source_id: 5.into(),
+                    with_properties: props(&[("server", "old"), ("removed", "x")]),
+                    secret_refs: map(&[("password", secret(1))]),
+                    ..Default::default()
+                }),
+            }))),
+            ..Default::default()
+        };
+        let mut database = Database::new(PbStreamNode {
+            node_body: Some(NodeBody::SourceBackfill(Box::new(PbSourceBackfillNode {
+                upstream_source_id: 6.into(),
+                with_properties: props(&[("server", "untouched")]),
+                ..Default::default()
+            }))),
+            input: vec![source],
+            ..Default::default()
+        })
+        .await;
+        database.apply(Command::ConnectorPropsChange(ConnectorPropsChange {
+            props: HashMap::from([(
+                5.into(),
+                HashMap::from([
+                    ("server".to_owned(), "new".to_owned()),
+                    ("password".to_owned(), "the value of the secret".to_owned()),
+                ]),
+            )]),
+            sources: HashMap::from([(
+                5.into(),
+                WithOptionsSecResolved::new(
+                    props(&[("server", "new")]),
+                    map(&[("password", secret(2))]),
+                ),
+            )]),
+        }));
+
+        let node = database.reschedule(1, 2);
+        let Some(NodeBody::SourceBackfill(backfill)) = &node.node_body else {
+            panic!("not a source backfill")
+        };
+        assert_eq!(backfill.with_properties, props(&[("server", "untouched")]));
+        let Some(NodeBody::Source(source)) = &node.input[0].node_body else {
+            panic!("not a source")
+        };
+        let source = source.source_inner.as_ref().unwrap();
+        // The secret stays a reference: its value is not in the plan of the actors.
+        assert_eq!(source.with_properties, props(&[("server", "new")]));
+        assert_eq!(source.secret_refs, map(&[("password", secret(2))]));
     }
 }

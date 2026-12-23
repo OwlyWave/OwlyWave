@@ -777,14 +777,15 @@ impl PostCollectCommand {
             }
 
             PostCollectCommand::DropStreamingJobs => {}
-            PostCollectCommand::ConnectorPropsChange(obj_id_map_props) => {
+            PostCollectCommand::ConnectorPropsChange(change) => {
                 // todo: we dont know the type of the object id, it can be a source or a sink. Should carry more info in the barrier command.
                 barrier_manager_context
                     .source_manager
                     .apply_source_change(SourceChange::UpdateSourceProps {
                         // Only sources are managed in source manager. Convert object IDs to source IDs and let
                         // source manager ignore unknown/unregistered sources.
-                        source_id_map_new_props: obj_id_map_props
+                        source_id_map_new_props: change
+                            .props
                             .iter()
                             .map(|(object_id, props)| (object_id.as_source_id(), props.clone()))
                             .collect(),

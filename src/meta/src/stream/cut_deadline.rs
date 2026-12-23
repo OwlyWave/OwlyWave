@@ -45,6 +45,7 @@ use tokio::task::JoinHandle;
 use crate::MetaResult;
 use crate::barrier::{BarrierScheduler, Command};
 use crate::manager::MetadataManager;
+use crate::stream::ConnectorPropsChange;
 
 /// Wakes the worker up when a deadline is set, so that it learns the new earliest deadline.
 static DEADLINE_CHANGED: Notify = Notify::const_new();
@@ -120,7 +121,7 @@ async fn expire_deadlines(
 
     let (sources, next_fence_ms) = catalog.expire_cdc_fence_deadlines(now as i64).await?;
     for (source_id, options_with_secret) in sources {
-        let (props, secret_refs) = options_with_secret.into_parts();
+        let (props, secret_refs) = options_with_secret.clone().into_parts();
         let props = LocalSecretManager::global()
             .fill_secrets(props, secret_refs)?
             .into_iter()
@@ -129,7 +130,10 @@ async fn expire_deadlines(
         barrier_scheduler
             .run_command(
                 database_id,
-                Command::ConnectorPropsChange(HashMap::from([(source_id.as_object_id(), props)])),
+                Command::ConnectorPropsChange(ConnectorPropsChange {
+                    props: HashMap::from([(source_id.as_object_id(), props)]),
+                    sources: HashMap::from([(source_id, options_with_secret)]),
+                }),
             )
             .await?;
     }

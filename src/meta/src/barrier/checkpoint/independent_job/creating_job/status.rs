@@ -31,6 +31,7 @@ use crate::barrier::partial_graph::PartialGraphManager;
 use crate::barrier::progress::{CreateMviewProgressTracker, TrackingJob};
 use crate::barrier::{BarrierInfo, BarrierKind, TracedEpoch};
 use crate::controller::fragment::InflightFragmentInfo;
+use crate::stream::ConnectorPropsChange;
 
 #[derive(Debug)]
 pub(super) enum CreatingStreamingJobStatus {
@@ -308,6 +309,24 @@ impl CreatingStreamingJobStatus {
             | CreatingStreamingJobStatus::Finishing(_, _)
             | CreatingStreamingJobStatus::Resetting(_) => true,
             CreatingStreamingJobStatus::ConsumingUpstream { .. } => false,
+            CreatingStreamingJobStatus::PlaceHolder => {
+                unreachable!()
+            }
+        }
+    }
+
+    /// Fork: the actors of the job in the database graph are built from these nodes.
+    pub(super) fn pre_apply_connector_props_change(&mut self, change: &ConnectorPropsChange) {
+        match self {
+            CreatingStreamingJobStatus::ConsumingSnapshot { info, .. }
+            | CreatingStreamingJobStatus::ConsumingLogStore { info, .. }
+            | CreatingStreamingJobStatus::ConsumingUpstream { info, .. } => {
+                for fragment in info.fragment_infos.values_mut() {
+                    change.apply_to_nodes(&mut fragment.nodes);
+                }
+            }
+            CreatingStreamingJobStatus::Finishing(..)
+            | CreatingStreamingJobStatus::Resetting(..) => {}
             CreatingStreamingJobStatus::PlaceHolder => {
                 unreachable!()
             }

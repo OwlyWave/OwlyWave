@@ -30,7 +30,9 @@ use risingwave_meta::stream::cut_deadline::{
     lock_cut_deadline_changes, notify_cut_deadline_changed,
 };
 use risingwave_meta::stream::fragment_node_lock::lock_fragment_nodes_for_change;
-use risingwave_meta::stream::{GlobalRefreshManagerRef, SourceManagerRunningInfo};
+use risingwave_meta::stream::{
+    ConnectorPropsChange, GlobalRefreshManagerRef, SourceManagerRunningInfo,
+};
 use risingwave_meta::{MetaError, model};
 use risingwave_meta_model::{ConnectionId, FragmentId, JobStatus, SourceId, StreamingParallelism};
 use risingwave_pb::common::ThrottleType;
@@ -773,6 +775,7 @@ impl StreamManagerService for StreamServiceImpl {
             Some(lock_fragment_nodes_for_change().await)
         };
         let connector_guard = lock_cut_deadline_changes().await;
+        let mut changed_sources = HashMap::new();
         let (new_props_plaintext, object_id) = match AlterConnectorPropsObject::try_from(
             request.object_type,
         ) {
@@ -820,6 +823,7 @@ impl StreamManagerService for StreamServiceImpl {
                     .validate_source_once(request.object_id.into(), options_with_secret.clone())
                     .await?;
 
+                changed_sources.insert(request.object_id.into(), options_with_secret.clone());
                 let (options, secret_refs) = options_with_secret.into_parts();
                 (
                     secret_manager
@@ -857,7 +861,8 @@ impl StreamManagerService for StreamServiceImpl {
 
                 // Broadcast changes to dependent sources and sinks if any exist.
                 let mut dependent_mutation = HashMap::default();
-                for (source_id, complete_source_props) in updated_sources_with_props {
+                for (source_id, options, complete_source_props) in updated_sources_with_props {
+                    changed_sources.insert(source_id, options);
                     dependent_mutation.insert(source_id.as_object_id(), complete_source_props);
                 }
                 for (sink_id, complete_sink_props) in updated_sinks_with_props {
@@ -879,7 +884,10 @@ impl StreamManagerService for StreamServiceImpl {
                         .barrier_scheduler
                         .run_command(
                             database_id,
-                            Command::ConnectorPropsChange(dependent_mutation),
+                            Command::ConnectorPropsChange(ConnectorPropsChange {
+                                props: dependent_mutation,
+                                sources: std::mem::take(&mut changed_sources),
+                            }),
                         )
                         .await?;
                 }
@@ -912,7 +920,13 @@ impl StreamManagerService for StreamServiceImpl {
             mutation.insert(object_id, new_props_plaintext);
             let _version = self
                 .barrier_scheduler
-                .run_command(database_id, Command::ConnectorPropsChange(mutation))
+                .run_command(
+                    database_id,
+                    Command::ConnectorPropsChange(ConnectorPropsChange {
+                        props: mutation,
+                        sources: changed_sources,
+                    }),
+                )
                 .await?;
         }
         // Only once the new fence reached the readers: the deadline worker may lift it at once (a
@@ -1052,7 +1066,7 @@ impl StreamManagerService for StreamServiceImpl {
                 .validate_source_once(source_id.into(), options_with_secret.clone())
                 .await?;
 
-            let (props, secret_refs) = options_with_secret.into_parts();
+            let (props, secret_refs) = options_with_secret.clone().into_parts();
             let new_props_plaintext: HashMap<String, String> = secret_manager
                 .fill_secrets(props, secret_refs)
                 .map_err(MetaError::from)?
@@ -1067,7 +1081,13 @@ impl StreamManagerService for StreamServiceImpl {
             let mut mutation = HashMap::default();
             mutation.insert(source_id.into(), new_props_plaintext);
             self.barrier_scheduler
-                .run_command(database_id, Command::ConnectorPropsChange(mutation))
+                .run_command(
+                    database_id,
+                    Command::ConnectorPropsChange(ConnectorPropsChange {
+                        props: mutation,
+                        sources: HashMap::from([(source_id.into(), options_with_secret)]),
+                    }),
+                )
                 .await?;
 
             // Step 4: Optional split reset

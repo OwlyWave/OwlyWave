@@ -96,8 +96,16 @@ pub enum ReplaceJobSplitPlan {
     AlignFromPrevious,
 }
 
-// ALTER CONNECTOR parameters, specifying the new parameters to be set for each job_id (source_id/sink_id)
-pub type ConnectorPropsChange = HashMap<ObjectId, HashMap<String, String>>;
+/// New connector properties of sources and sinks.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectorPropsChange {
+    /// What the running actors receive, with the values of the secrets: all the properties of a
+    /// source, the changed ones of a sink.
+    pub props: HashMap<ObjectId, HashMap<String, String>>,
+    /// Fork: all the properties of the sources of `props`, with references to their secrets, as in
+    /// the catalog. The other objects of `props` are sinks, whose secrets cannot be changed.
+    pub sources: HashMap<SourceId, WithOptionsSecResolved>,
+}
 
 const DEFAULT_SOURCE_TICK_TIMEOUT: Duration = Duration::from_secs(10);
 

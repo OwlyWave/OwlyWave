@@ -67,7 +67,7 @@ use crate::model::{
     FragmentDownstreamRelation, StreamActor, StreamJobActorsToCreate, StreamingJobModelContextExt,
 };
 use crate::rpc::metrics::GLOBAL_META_METRICS;
-use crate::stream::ExtendedFragmentBackfillOrder;
+use crate::stream::{ConnectorPropsChange, ExtendedFragmentBackfillOrder};
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -1139,6 +1139,17 @@ impl BatchRefreshJobCheckpointControl {
             BatchRefreshJobStatus::FinishingSnapshot { .. }
             | BatchRefreshJobStatus::Idle { .. }
             | BatchRefreshJobStatus::Resetting { .. } => None,
+        }
+    }
+
+    pub(crate) fn pre_apply_connector_props_change(&mut self, change: &ConnectorPropsChange) {
+        if let BatchRefreshJobStatus::ConsumingSnapshot { fragment_infos, .. }
+        | BatchRefreshJobStatus::InitializingBatchRefresh { fragment_infos, .. }
+        | BatchRefreshJobStatus::ConsumingLogStore { fragment_infos, .. } = &mut self.status
+        {
+            for fragment in fragment_infos.values_mut() {
+                change.apply_to_nodes(&mut fragment.nodes);
+            }
         }
     }
 

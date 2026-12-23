@@ -57,7 +57,7 @@ use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::utils::rebuild_fragment_mapping;
 use crate::manager::NotificationManagerRef;
 use crate::model::{ActorId, BackfillUpstreamType, FragmentId, StreamActor, StreamJobFragments};
-use crate::stream::UpstreamSinkInfo;
+use crate::stream::{ConnectorPropsChange, UpstreamSinkInfo};
 use crate::{MetaError, MetaResult};
 
 #[derive(Debug, Clone)]
@@ -1277,6 +1277,16 @@ impl InflightDatabaseInfo {
             self.fragment_mut(fragment_id).0.nodes = stream_node.clone();
             true
         })
+    }
+
+    /// Fork: sync the connector properties of the inflight `nodes`, so that a later reschedule does
+    /// not create actors that connect to the previous external system.
+    pub(crate) fn pre_apply_connector_props_change(&mut self, change: &ConnectorPropsChange) {
+        for job in self.jobs.values_mut() {
+            for fragment in job.fragment_infos.values_mut() {
+                change.apply_to_nodes(&mut fragment.nodes);
+            }
+        }
     }
 
     /// Update split assignments for actors in fragments.

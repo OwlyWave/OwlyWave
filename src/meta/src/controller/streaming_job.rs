@@ -3225,9 +3225,10 @@ impl CatalogController {
         alter_props: BTreeMap<String, String>,
         alter_secret_refs: BTreeMap<String, PbSecretRef>,
     ) -> MetaResult<(
-        WithOptionsSecResolved,                   // Connection's new properties
-        Vec<(SourceId, HashMap<String, String>)>, // Source ID and their complete properties
-        Vec<(SinkId, HashMap<String, String>)>,   // Sink ID and their complete properties
+        WithOptionsSecResolved, // Connection's new properties
+        // Source ID and their complete properties, with references to the secrets then without
+        Vec<(SourceId, WithOptionsSecResolved, HashMap<String, String>)>,
+        Vec<(SinkId, HashMap<String, String>)>, // Sink ID and their complete properties
     )> {
         let inner = self.inner.read().await;
         let txn = inner.db.begin().await?;
@@ -3362,7 +3363,7 @@ impl CatalogController {
             .await?;
 
         // Batch update dependent sources and collect their complete properties
-        let mut updated_sources_with_props: Vec<(SourceId, HashMap<String, String>)> = Vec::new();
+        let mut updated_sources_with_props = Vec::new();
 
         if !dependent_sources.is_empty() {
             // Batch fetch all dependent sources
@@ -3480,7 +3481,11 @@ impl CatalogController {
                     .map_err(MetaError::from)?
                     .into_iter()
                     .collect::<HashMap<String, String>>();
-                updated_sources_with_props.push((source_id, complete_source_props));
+                updated_sources_with_props.push((
+                    source_id,
+                    source_options_with_secret,
+                    complete_source_props,
+                ));
             }
 
             for source_update in source_updates {

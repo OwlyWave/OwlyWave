@@ -356,6 +356,15 @@ impl PartialGraphManager {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test(control_stream_manager: ControlStreamManager) -> Self {
+        Self {
+            control_stream_manager,
+            term_id: "test".to_owned(),
+            graphs: HashMap::new(),
+        }
+    }
+
     pub(super) async fn recover(
         env: MetaSrvEnv,
         nodes: &HashMap<WorkerId, WorkerNode>,
