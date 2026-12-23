@@ -40,8 +40,8 @@
 #   madsim-compile        build the deterministic simulation tests (crate risingwave_simulation
 #                         with `--cfg madsim`, as upstream CI does) into MADSIM_TARGET_DIR
 #   madsim-alter [seed..] run the crash tests of in-place alterations (`recovery::alter_` of the
-#                         simulation tests) on each seed (default: MADSIM_SEEDS, else 1 2 3);
-#                         needs cargo-nextest
+#                         simulation tests) and the coordinated sink with a singleton input on
+#                         each seed (default: MADSIM_SEEDS, else 1 2 3); needs cargo-nextest
 #
 # Environment:
 #   OUT                   directory of the outputs and of the copied logs (default: ./selbar-out)
@@ -53,7 +53,7 @@
 #                         the state of the cluster saved in $OUT/stall-<step> (default 40)
 #   MADSIM_TARGET_DIR     target directory of the simulation build (default: ./target/sim)
 #   MADSIM_JOBS           simulation tests run at once, each in its own process (default 4)
-#   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 98): a filter that matches
+#   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 99): a filter that matches
 #                         nothing, or a stale binary, fails the step instead of passing it
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -620,12 +620,14 @@ step_madsim_compile() {
 }
 
 step_madsim_alter() {
-  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-98}
+  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-99}
   for seed in $seeds; do
     log="$OUT/madsim-alter-seed-$seed.log"
     echo "== seed $seed"
     MADSIM_TEST_SEED=$seed RUST_LOG=${RUST_LOG:-info} madsim_nextest --profile ci-sim \
-      --no-fail-fast -j "${MADSIM_JOBS:-4}" -E 'test(/^recovery::alter_/)' >"$log" 2>&1 || rc=1
+      --no-fail-fast -j "${MADSIM_JOBS:-4}" \
+      -E 'test(/^recovery::alter_/) + test(=sink::basic::test_coordinated_sink_with_singleton_input)' \
+      >"$log" 2>&1 || rc=1
     # The lines of the tests (PASS, FAIL, SLOW...) and the summary; the output of the failed
     # tests stays in the log.
     sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -E '^ *(PASS|FAIL|SIGSEGV|SIGABRT|TIMEOUT|LEAK) |^ *Summary|^error' | cut -c1-200
