@@ -1263,7 +1263,7 @@ mod tests {
 
     /// Runs the switch of a sink fed by `SELECT <projection> FROM (k int, v int) WHERE <filter>`,
     /// both versions being computed from the upstream table, and returns the executor.
-    async fn recompute_executor(
+    fn recompute_executor(
         store: &MemoryStateStore,
         table: &TestTable,
         old: (&str, &str),
@@ -1328,8 +1328,7 @@ mod tests {
                     "(greatest:int4 $1:int4 20:int4)",
                 ),
                 chunk_size,
-            )
-            .await;
+            );
             tx.send_barrier(switch_barrier(test_epoch(2), false));
             tx.send_barrier(Barrier::new_test_barrier(test_epoch(3)));
             let messages = collect_until(&mut stream, test_epoch(3)).await;
@@ -1381,8 +1380,7 @@ mod tests {
             ("(less_than:boolean $1:int4 10:int4)", "$1:int4"),
             ("(less_than:boolean $1:int4 100:int4)", "$1:int4"),
             1024,
-        )
-        .await;
+        );
         tx.send_barrier(switch_barrier(test_epoch(2), false));
         let live = StreamChunk::from_pretty(
             " i i

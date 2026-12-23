@@ -48,7 +48,7 @@ fn build_side<S: StateStore>(
 
 fn build_chain(
     chain: &PbChain,
-    error_report: &(impl EvalErrorReport + Clone + 'static),
+    error_report: &(impl EvalErrorReport + 'static),
 ) -> StreamResult<RecomputeChain> {
     let build = |expr| build_non_strict_from_prost(expr, error_report.clone());
     let steps = chain

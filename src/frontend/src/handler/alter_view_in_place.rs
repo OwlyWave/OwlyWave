@@ -239,7 +239,7 @@ pub async fn handle_alter_view_in_place(
         }],
         materialized_views: vec![],
     };
-    alter_set_in_place(handler_args, set, statement_type).await
+    Box::pin(alter_set_in_place(handler_args, set, statement_type)).await
 }
 
 /// The refusals of the alteration of a set, and how they name it.
@@ -1123,10 +1123,14 @@ mod tests {
             ],
             materialized_views: vec![],
         };
-        let error = alter_set_in_place(handler_args, set, StatementType::ALTER_VIEW)
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = Box::pin(alter_set_in_place(
+            handler_args,
+            set,
+            StatementType::ALTER_VIEW,
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("altering these views in place"), "{error}");
     }
 }
