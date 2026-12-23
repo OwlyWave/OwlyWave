@@ -3893,6 +3893,16 @@ fn test_refuse_sink_input_that_cannot_be_recomputed() {
         plan(T1, vec![input_ref(0), shifted(2)], ttl),
         "forgets rows",
     );
+    // The type of a column widened in place: the old expressions would decode it wrongly.
+    let widened = |s: &mut StreamNode| {
+        let desc = scan_body(s).table_desc.as_mut().unwrap();
+        desc.columns[2].column_type = Some(DataType::Decimal.to_protobuf());
+    };
+    refused(
+        plan(T1, vec![input_ref(0), shifted(1)], keep),
+        plan(T1, vec![input_ref(0), shifted(2)], widened),
+        "changed since the sink was planned",
+    );
 }
 
 /// The reasons that depend on the sink in place only, whatever the new definition.

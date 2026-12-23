@@ -211,6 +211,22 @@ pub(super) fn recompute_input(
         .clone()
         .ok_or("the scan of the upstream table has no table description")?;
 
+    // The rows are decoded once, with the types of the new plan: the old expressions must have been
+    // planned on the same ones (a type widened in place keeps the identifier of the column).
+    let column_type = |chain: &Chain<'_>, id: i32| {
+        let desc = chain.scan.table_desc.as_ref()?;
+        let column = desc.columns.iter().find(|c| c.column_id == id)?;
+        column.column_type.as_ref().map(DataType::from)
+    };
+    for &id in &old_chain.scan.upstream_column_ids {
+        let (old_type, new_type) = (column_type(&old_chain, id), column_type(&new_chain, id));
+        if new_type.is_some() && old_type != new_type {
+            return Err(format!(
+                "the type of the column {id} of the upstream table changed since the sink was planned"
+            ));
+        }
+    }
+
     // The columns that either version reads.
     let mut column_ids = vec![];
     let mut seen = HashSet::new();
