@@ -180,6 +180,9 @@ fn expected(phase: Phase, crash: Crash) -> Option<Outcome> {
         (Phase::BeforeSwitch, Crash::Compute) => Some(Outcome::RolledForward),
         (Phase::BeforeInstall | Phase::BetweenBarriers, _) => Some(Outcome::RolledBack),
         (Phase::BeforeCatalogCommit | Phase::AfterCatalogCommit, _) => Some(Outcome::RolledForward),
+        (Phase::BeforeCleanup | Phase::BeforeCleanupCommit | Phase::AfterCleanup, _) => {
+            unreachable!("a replacement adds no exchange to clean up")
+        }
     }
 }
 
