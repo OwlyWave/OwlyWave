@@ -253,7 +253,7 @@ statement ok
 alter table sf_s.sf_o owner to sf_alice;
 
 statement ok
-grant usage on schema sf_s to sf_alice;
+grant usage, create on schema sf_s to sf_alice;
 
 skipif madsim
 system ok

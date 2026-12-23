@@ -4325,6 +4325,16 @@ dépendance de `v` elle-même. Ces dépendances sont maintenant recalculées et 
 toutes les MV, et le même texte dans `EXPLAIN ALTER`. `ALTER VIEW` nomme de la même façon toutes les
 MV lectrices que la session ne possède pas, au lieu de s'arrêter à la première.
 
+**Limite connue.** Une vue créée avec une liste de noms n'est comparée qu'aux **types** des colonnes de
+sa requête, comme dans upstream. Si une colonne est ajoutée à la table puis une autre du même type
+supprimée, la vue redevient lisible, mais un nom donné désigne alors une autre colonne. Vu avec
+`CREATE VIEW v (x, y) AS SELECT * FROM t`, où `y` a pris les valeurs de la colonne ajoutée. L'enregistrement
+de la liste dans le catalogue (section 1) devra lever ce cas.
+
+**Résultats locaux (2026-12-23, build debug, un nœud).** 36 tests unitaires du frontend, 19 du meta,
+206 du planificateur, verts. `star_views_of_tables.slt` 22 s, `ownership.slt` 63 s, `star_views.slt` 216 s,
+`search_path.slt` 15 s, `views.slt` 114 s, `views_more.slt` 159 s, tous verts.
+
 ### 14.4 Lot 0 : ce qui est en place
 
 Tableau écrit à la fin du lot 0 (2026-12-14). Les mentions « depuis » signalent ce que les
