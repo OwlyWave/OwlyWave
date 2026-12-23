@@ -50,8 +50,9 @@ create view public.star_w as select v.*, 1 as one from public.star_v v;
 statement ok
 create materialized view public.star_m as select * from public.star_v;
 
+# The names of a view are resolved with the search path of the session that reads it.
 statement ok
-set search_path to default;
+set search_path = star_cdc, public;
 
 query ITI rowsort retry 6 backoff 1s
 select * from star_w;
@@ -112,6 +113,9 @@ drop view star_v;
 
 statement ok
 drop source star_cdc.star_s cascade;
+
+statement ok
+set search_path to default;
 
 statement ok
 drop schema star_cdc;
