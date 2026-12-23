@@ -12,6 +12,8 @@
 # - ALTER VIEW with a `SELECT *`;
 # - ALTER VIEW without any `*`: an added column changes nothing, accepted;
 # - a DDL transaction altered in place; one that replaces a materialized view (other output);
+# - ALTER MATERIALIZED VIEW that replaces the view, a column that it names dropped meanwhile; the
+#   same definition once the column is gone: the error of the binder, not an invitation to retry;
 # - CREATE VIEW with a `SELECT *`, without `alter_in_place`;
 # - ALTER TABLE while the shadow that reads the table is built: refused, the alteration goes on.
 
@@ -227,11 +229,9 @@ skipif madsim
 system ok
 test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
 
-# The replacement is planned in several steps: the view of the transaction may no longer bind over
-# the changed table, which refuses the commit too.
 skipif madsim
 system ok
-timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -Eq 'retry the statement|failed to bind view tr_v' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -Eq 'the columns of "tr_t" that .* reads changed since the statement was planned|the view "tr_w", whose columns change with this alteration, was altered since' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
 
 query II
 select count(*), sum(n) from tr_m;
@@ -273,6 +273,42 @@ query II
 select count(*), count(e) from tr_w;
 ----
 30 0
+
+######## ALTER MATERIALIZED VIEW whose output changes, with a column that it names dropped meanwhile.
+
+statement ok
+alter table tr_t add column z int;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_tr.out /tmp/rw_tr.done; nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "set alter_in_place = true" -c "set alter_in_place_test_failure = delay_alter_after_planning" -c "alter materialized view tr_m as select k, count(*) as n, max(z) as mz from tr_v group by k" > /tmp/rw_tr.out 2>&1; echo "exit=$?" >> /tmp/rw_tr.out; touch /tmp/rw_tr.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -v processlist | grep -ic "alter materialized view tr_m")" -ge 1 ]; do sleep 0.2; done' && sleep 3
+
+statement ok
+alter table tr_t drop column z;
+
+skipif madsim
+system ok
+test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
+
+skipif madsim
+system ok
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q '40001.*the columns of "tr_t" that .* reads changed since the statement was planned' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+
+statement error (Invalid column|not found)
+alter materialized view tr_m as select k, count(*) as n, max(z) as mz from tr_v group by k;
+
+query III
+select count(*), sum(n), max(ma) from tr_m;
+----
+10 30 100
+
+query T
+select name from rw_relations where name like 'tr%shadow%';
+----
 
 ######## CREATE VIEW planned before the change, recorded after it.
 

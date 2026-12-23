@@ -119,11 +119,13 @@ impl PendingAlteration {
     }
 }
 
-/// An object as the transaction saw it.
+/// An object as the transaction, or the planning of an alteration, saw it.
 #[derive(Clone, PartialEq, Eq)]
-struct SeenObject {
+pub(super) struct SeenObject {
+    kind: &'static str,
     name: String,
-    /// Everything that a new definition may have bound: name, schema, definition, columns.
+    columns: String,
+    /// Everything else that a new definition may have bound: name, schema, definition.
     state: String,
 }
 
@@ -150,9 +152,11 @@ impl SeenObject {
             .map(|f| format!("{} {}", f.name, f.data_type))
             .join(",");
         Self {
-            name: format!("the view \"{}\"", view.name),
+            kind: "view",
+            name: view.name.clone(),
+            columns,
             state: format!(
-                "{} {} {} ({columns}) {}",
+                "{} {} {} {}",
                 view.schema_id, view.name, view.owner, view.sql
             ),
         }
@@ -160,30 +164,31 @@ impl SeenObject {
 
     fn table(table: &TableCatalog) -> Self {
         Self {
-            name: format!("the relation \"{}\"", table.name),
+            kind: "relation",
+            name: table.name.clone(),
+            columns: describe_column_catalogs(&table.columns),
             state: format!(
-                "{} {} {} ({}) {}",
-                table.schema_id,
-                table.name,
-                table.owner,
-                describe_column_catalogs(&table.columns),
-                table.definition
+                "{} {} {} {}",
+                table.schema_id, table.name, table.owner, table.definition
             ),
         }
     }
 
     fn source(source: &SourceCatalog) -> Self {
         Self {
-            name: format!("the source \"{}\"", source.name),
+            kind: "source",
+            name: source.name.clone(),
+            columns: describe_column_catalogs(&source.columns),
             state: format!(
-                "{} {} {} ({}) {}",
-                source.schema_id,
-                source.name,
-                source.owner,
-                describe_column_catalogs(&source.columns),
-                source.definition
+                "{} {} {} {}",
+                source.schema_id, source.name, source.owner, source.definition
             ),
         }
+    }
+
+    /// As the messages name it.
+    fn describe(&self) -> String {
+        format!("the {} \"{}\"", self.kind, self.name)
     }
 
     /// The object `oid` in the catalog; `None` if it is not there, or not a relation.
@@ -200,6 +205,47 @@ impl SeenObject {
             .find_map(|schema| schema.get_source_by_id(oid.as_raw_id().into()))
             .map(|source| Self::source(source))
     }
+}
+
+/// The objects `oids` as they are in the catalog, without those that are not relations nor views
+/// (functions, secrets).
+pub(super) fn see_objects(
+    session: &SessionImpl,
+    oids: impl IntoIterator<Item = ObjectId>,
+) -> HashMap<ObjectId, SeenObject> {
+    let db_name = session.database();
+    let reader = session.env().catalog_reader().read_guard();
+    oids.into_iter()
+        .filter_map(|oid| Some((oid, SeenObject::in_catalog(&reader, &db_name, oid)?)))
+        .collect()
+}
+
+/// The error for a definition that planned when its objects were as in `planned`, and no longer
+/// does now that they are as in `now`: the statement is to be retried (`40001`) if one of them
+/// changed or was dropped in between. `None` if nothing changed: the error is then a genuine one.
+/// The tables and sources are named first, as the views that read them follow their columns.
+pub(super) fn changed_since_planning(
+    reader: &str,
+    planned: &HashMap<ObjectId, SeenObject>,
+    now: &HashMap<ObjectId, SeenObject>,
+) -> Option<RwError> {
+    let (oid, before) = planned
+        .iter()
+        .filter(|(oid, before)| now.get(*oid) != Some(*before))
+        .min_by_key(|(_, before)| (before.kind == "view", &before.name))?;
+    let what = match now.get(oid) {
+        Some(now) if now.columns != before.columns => {
+            format!("the columns of \"{}\"", before.name)
+        }
+        _ => before.describe(),
+    };
+    Some(error(
+        PostgresErrorCode::SerializationFailure,
+        format!(
+            "{what} that the new plan of \"{reader}\" reads changed since the statement was \
+             planned: nothing was changed; retry the statement, which binds the current catalog"
+        ),
+    ))
 }
 
 fn describe_column_catalogs(columns: &[ColumnCatalog]) -> String {
@@ -446,7 +492,7 @@ impl DdlTransaction {
                     self.seen.insert(oid, now);
                 }
                 (Some(before), now) if now.as_ref() != Some(before) => {
-                    return Err(conflict(&before.name));
+                    return Err(conflict(&before.describe()));
                 }
                 _ => {}
             }
@@ -464,10 +510,10 @@ impl DdlTransaction {
             .filter(|(oid, seen)| {
                 SeenObject::in_catalog(&reader, &db_name, **oid).as_ref() != Some(seen)
             })
-            .map(|(_, seen)| seen.name.as_str())
+            .map(|(_, seen)| seen.describe())
             .min()
         {
-            Some(name) => Err(conflict(name)),
+            Some(name) => Err(conflict(&name)),
             None => Ok(()),
         }
     }
@@ -599,7 +645,7 @@ impl DdlTransaction {
         if let Some(before) = new.seen.get(&oid)
             && *before != in_place
         {
-            return Err(conflict(&before.name));
+            return Err(conflict(&before.describe()));
         }
         new.seen.insert(oid, in_place);
         new.see(session, alteration.dependencies.iter().copied())?;
@@ -1051,5 +1097,49 @@ mod tests {
         let reads = [(1, 3), (2, 1)];
         let sorted = sort_by_dependency(vec![2, 1, 0, 3], |a, b| reads.contains(&(*a, *b)));
         assert_eq!(sorted, vec![0, 3, 1, 2]);
+    }
+
+    #[test]
+    fn test_changed_since_planning() {
+        let object = |kind, name: &str, columns: &str| SeenObject {
+            kind,
+            name: name.to_owned(),
+            columns: columns.to_owned(),
+            state: String::new(),
+        };
+        let table = ObjectId::new(1);
+        let view = ObjectId::new(2);
+        let planned = HashMap::from([
+            (table, object("relation", "t", "k")),
+            (view, object("view", "a", "k")),
+        ]);
+        let changed = |now: &HashMap<ObjectId, SeenObject>| {
+            changed_since_planning("mv", &planned, now).map(|e| {
+                assert!(e.is_serialization_failure());
+                e.to_string()
+            })
+        };
+
+        // Nothing changed: the error of the binder is kept.
+        assert_eq!(changed(&planned), None);
+
+        // The table comes before the view that follows its columns.
+        let message = changed(&HashMap::from([
+            (table, object("relation", "t", "k,v")),
+            (view, object("view", "a", "k,v")),
+        ]))
+        .unwrap();
+        assert!(
+            message.contains(
+                "the columns of \"t\" that the new plan of \"mv\" reads changed since the \
+                 statement was planned"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("retry the statement"), "{message}");
+
+        // Dropped.
+        let message = changed(&HashMap::from([(table, planned[&table].clone())])).unwrap();
+        assert!(message.contains("the view \"a\" that"), "{message}");
     }
 }

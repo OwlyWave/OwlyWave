@@ -74,7 +74,9 @@ use super::alter_view_columns::{
     CatalogOverrideGuard, CatalogOverrides, ReaderPlanChange, compare_reader_plans,
     describe_columns, other_relations_message, refreshed_view, view_columns_change,
 };
+use super::alter_view_in_place::refused_by_meta;
 use super::create_index::gen_create_index_plan;
+use super::ddl_transaction::{SeenObject, changed_since_planning, see_objects};
 use super::util::{
     LongRunningNotificationAction, delay_alteration_after_planning_for_test,
     execute_with_long_running_notification,
@@ -1252,6 +1254,8 @@ struct ToReplace {
     name: ObjectName,
     query: Query,
     indexes: Vec<Arc<IndexCatalog>>,
+    /// What its definition reads, as it was when the alteration was planned.
+    planned_reads: HashMap<ObjectId, SeenObject>,
 }
 
 /// A simple view that changes with a replacement.
@@ -1359,6 +1363,7 @@ fn check_replacement(
                 .get(&view.id)
                 .cloned()
                 .unwrap_or_default(),
+            planned_reads: HashMap::new(),
         });
     }
 
@@ -1388,7 +1393,7 @@ fn check_replacement(
             continue;
         }
         let Some((position, view)) = to_replace
-            .iter()
+            .iter_mut()
             .enumerate()
             .find(|(_, v)| v.original.id.as_object_id() == *oid)
         else {
@@ -1435,6 +1440,7 @@ fn check_replacement(
                 ));
             }
         }
+        view.planned_reads = see_objects(session, dependencies);
         overrides
             .tables
             .insert(view.original.id, as_view(&view.original, &table));
@@ -1700,7 +1706,8 @@ pub(super) async fn handle_alter_mv_by_replacement(
             }
             let detail =
                 drop_built_shadows(&session, &built, &format!("\"{}\" is", original.name)).await?;
-            Err(not_supported(
+            Err(refused_by_meta(
+                &e,
                 "replacing the materialized view by its new definition",
                 format!("{e}\n{detail}"),
             ))
@@ -1837,7 +1844,19 @@ async fn build_and_replace(
             &view.query,
         );
         drop(guard);
-        let (table, graph, mut dependencies, resource_type, bound_catalog) = planned?;
+        let (table, graph, mut dependencies, resource_type, bound_catalog) =
+            planned.map_err(|e| {
+                // The definition planned before: a relation that it reads may have changed since,
+                // which the user is told rather than the consequence. The replaced objects are
+                // bound to their new catalogs, whatever happens to those in place.
+                let mut planned_reads = view.planned_reads.clone();
+                planned_reads.retain(|oid, _| {
+                    !overrides.tables.keys().any(|id| id.as_object_id() == *oid)
+                        && !overrides.views.keys().any(|id| id.as_object_id() == *oid)
+                });
+                let now = see_objects(session, planned_reads.keys().copied());
+                changed_since_planning(&view.original.name, &planned_reads, &now).unwrap_or(e)
+            })?;
         // Its dependency on the view in place is the DDL lock of the alteration.
         dependencies.insert(view.original.id.as_object_id());
         let shadow = create_shadow_view(

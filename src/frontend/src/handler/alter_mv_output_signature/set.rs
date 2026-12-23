@@ -204,9 +204,10 @@ pub(in crate::handler) async fn plan_set_replacement(
             let guard = CatalogOverrideGuard::new(session, &overrides);
             let planned = plan_view_shadow(session, mv, &schema_name, &name, &query);
             drop(guard);
-            match planned {
-                Ok((table, ..)) => {
+            let planned_reads = match planned {
+                Ok((table, _, dependencies, ..)) => {
                     overrides.tables.insert(mv.id, as_view(mv, &table));
+                    see_objects(session, dependencies)
                 }
                 Err(e) => {
                     failed.insert(*oid);
@@ -225,13 +226,14 @@ pub(in crate::handler) async fn plan_set_replacement(
                     });
                     continue;
                 }
-            }
+            };
             to_replace.push(ToReplace {
                 original: mv.clone(),
                 schema_name,
                 name,
                 query,
                 indexes: descendance.indexes.get(&mv.id).cloned().unwrap_or_default(),
+                planned_reads,
             });
         }
     }
@@ -366,7 +368,7 @@ impl SetReplacement {
         let detail =
             drop_built_shadows(session, &built, "the altered objects and their readers are")
                 .await?;
-        Err(super::super::alter_view_in_place::refused_by_meta(
+        Err(refused_by_meta(
             &e,
             "replacing the materialized views by their new definitions",
             format!("{e}\n{detail}"),
