@@ -39,7 +39,6 @@ use risingwave_meta_model::{
     FragmentId, JobId, ObjectId, SecretRef, SinkId, SourceId, StreamNode, fragment, object,
     object_dependency, sink,
 };
-use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect};
 use serde::Deserialize;
@@ -229,13 +228,15 @@ async fn apply_to_cdc_tables(
         let mut stream_node = stream_node.to_protobuf();
         let mut found = false;
         visit_stream_node_mut(&mut stream_node, |node| {
-            if let PbNodeBody::StreamCdcScan(node) = node
-                && let Some(desc) = &mut node.cdc_table_desc
+            // The other sources that the job reads are not concerned.
+            if let Some(node) = connector_props_mut(node)
+                && node.is_cdc_table
+                && node.owner == ConnectorOwner::Source(source_id)
             {
                 for (k, v) in props {
-                    if desc.connect_properties.contains_key(k) || desc.secret_refs.contains_key(k) {
-                        desc.secret_refs.remove(k);
-                        desc.connect_properties.insert(k.clone(), v.clone());
+                    if node.properties.contains_key(k) || node.secret_refs.contains_key(k) {
+                        node.secret_refs.remove(k);
+                        node.properties.insert(k.clone(), v.clone());
                         found = true;
                     }
                 }
