@@ -1,56 +1,63 @@
-# `changelog from` sur une entrée singleton faisait paniquer le compute node
+# `changelog from` over a singleton input made the compute node panic
 
-- **Nature** : bug upstream (panic à la création d'une vue matérialisée). Rétroportage upstream du
-  correctif risingwavelabs/risingwave#27524 (issue #27517), commit `3ac6053235` (2026-10-15).
-- **Versions touchées** : upstream `v3.1.2` et les versions du fork qui en dérivent jusqu'à
-  OwlyWave 1.0.2 comprise. Présent aussi, avant ce rétroportage, dans la branche de l'altération de
-  vue en place.
+- **Kind**: upstream bug (panic when creating a materialized view). Backport of the upstream fix
+  (risingwavelabs/risingwave#27524, issue #27517, commit `3ac6053235`, 2026-10-15).
+- **Affected versions**: upstream `v3.1.2` and every fork build based on it up to OwlyWave 1.0.2
+  included, as well as the in-place view alteration branch before this backport.
 
-## Symptôme
+## Symptom
 
 ```sql
 create table t (v int);
-create materialized view mv as select count(*) as c from t;  -- fragment singleton
+create materialized view mv as select count(*) as c from t;  -- singleton fragment
 create materialized view single_log as with x as changelog from mv select * from x;
--- faux : panic du compute node, "vnodes not set for changelog executor"
--- correct : la vue est créée et contient le journal des changements de mv
+-- wrong: compute node panic, "vnodes not set for changelog executor"
+-- correct: the view is created and holds the changelog of mv
 ```
 
 ## Cause
 
-Un acteur singleton n'avait pas de bitmap de vnodes (`Option<Bitmap>` à `None`), alors que
-l'exécuteur changelog en exigeait un. De plus, le plan déclarait la sortie distribuée par
-`_changelog_row_id` même quand l'entrée était singleton.
+A singleton actor had no vnode bitmap (`Option<Bitmap>` set to `None`), while the changelog
+executor required one. Besides, the plan declared the output hash distributed by
+`_changelog_row_id` even when the input was a singleton.
 
-## Correctif
+## Fix
 
-Celui d'upstream :
+The upstream one:
 
-- tout acteur reçoit un bitmap de vnodes ; celui d'un acteur singleton contient le seul
-  `SINGLETON_VNODE` (`ExecutorParams::vnode_bitmap`, `SinkWriterParam::vnode_bitmap` et le log store
-  KV ne sont plus des `Option`) ;
-- `LogicalChangeLog` garde une entrée singleton dans son fragment singleton.
+- every actor gets a vnode bitmap; the one of a singleton actor holds the single `SINGLETON_VNODE`
+  (`ExecutorParams::vnode_bitmap`, `SinkWriterParam::vnode_bitmap` and the KV log store no longer
+  take an `Option`);
+- `LogicalChangeLog` keeps a singleton input in its singleton fragment.
 
-Adaptations au fork : les appelants propres au fork (`from_proto/reconcile.rs`, tests de
-`executor/sink/hold_until_committed.rs`, `PositionDeleteHandlerImpl::new` qui reçoit aussi
-l'identifiant d'acteur) ; le refus des clés non incluses dans la clé de flux pour une entrée upsert
-est conservé ; `from_proto/match_recognize.rs` n'existe pas dans le fork.
+Adaptations to the fork: the callers that only exist in the fork (`from_proto/reconcile.rs`, tests
+of the KV log store and of `executor/sink/hold_until_committed.rs`,
+`PositionDeleteHandlerImpl::new`, which also takes the actor id) follow the new types; the refusal
+of keys outside the stream key on an upsert input is unchanged; `from_proto/match_recognize.rs`
+does not exist in the fork.
 
-Conséquence du changement de type : un sink coordonné (Iceberg, par exemple) alimenté par un fragment
-singleton, jusqu'ici refusé par `sink needs coordination and should not have singleton input`, est
-maintenant accepté, son unique écrivain détenant le vnode singleton. C'est le comportement
-d'upstream depuis risingwavelabs/risingwave#26865 (commit `89566d7c64`), dont les tests ne sont pas
-rétroportés ici.
+## Behaviour change for coordinated sinks
+
+A coordinated sink (Iceberg, for instance) fed by a singleton fragment (a streaming `LIMIT`, a
+global aggregation) was created, then failed in its executor with `sink needs coordination and
+should not have singleton input`, retried forever without writing anything. It now works: its only
+writer owns the singleton vnode. This is the upstream fix risingwavelabs/risingwave#26865
+(commit `89566d7c64`, issue #26854), whose only non-test change is in
+`connector/src/sink/coordinate.rs` and is covered by the line of #27524.
 
 ## Tests
 
-- Planner : `changelog.yaml`, cas `changelog over a singleton input` (upstream).
-- De bout en bout : `e2e_test/streaming/changelog.slt` (upstream).
-- Tests unitaires du log store KV et du changelog de `risingwave_stream`.
+- Planner: `changelog.yaml`, case `changelog over a singleton input` (upstream).
+- End to end: `e2e_test/streaming/changelog.slt` (upstream).
+- Deterministic simulation: `sink::basic::test_coordinated_sink_with_singleton_input` (upstream,
+  from #26865).
+- Unit tests of the KV log store and of the changelog in `risingwave_stream`.
 
-La validation GitHub complète se fera avec l'assemblage de la 1.1.0.
+The Iceberg end-to-end test of #26865 (`iceberg_sink_singleton.slt`) is not backported: the fork's
+validation workflow does not run the Iceberg SLT. The full GitHub validation comes with the
+assembly of 1.1.0.
 
-## État upstream
+## Upstream status
 
-Corrigé sur `main` par <https://github.com/risingwavelabs/risingwave/pull/27524>, absent de
-`v3.1.2`.
+Fixed on `main` by <https://github.com/risingwavelabs/risingwave/pull/27524> and
+<https://github.com/risingwavelabs/risingwave/pull/26865>, neither of them in `v3.1.2`.
