@@ -304,6 +304,16 @@ impl GraphView {
             .copied()
     }
 
+    /// Routes to send to the sources, which keep their last routes when a barrier carries none: a
+    /// route that belongs to no source makes them forget those they had.
+    fn cdc_routes_to_send(&self) -> Vec<PbCdcRoute> {
+        if self.cdc_routes.is_empty() {
+            vec![PbCdcRoute::default()]
+        } else {
+            self.cdc_routes.clone()
+        }
+    }
+
     fn descendants(&self, seeds: impl IntoIterator<Item = FragmentId>) -> HashSet<FragmentId> {
         let mut seen: HashSet<FragmentId> = HashSet::new();
         let mut stack: Vec<FragmentId> = seeds.into_iter().collect();
@@ -380,7 +390,7 @@ impl SelectiveBarrierState {
         // Sources keep the last routes they received: send them after each reset (recovery or
         // command), the only times the graph may change.
         let cdc_routes = if self.prev_woken.is_none() {
-            view.cdc_routes.clone()
+            view.cdc_routes_to_send()
         } else {
             vec![]
         };
@@ -1329,7 +1339,8 @@ mod tests {
         let fragments: Vec<_> = graph.iter().collect();
         let mut state = SelectiveBarrierState::default();
         let plan = state.plan(&fragments, true, true, 0);
-        assert!(plan.info.cdc_routes.is_empty());
+        // The source is told that there is no route, to forget those it had.
+        assert_eq!(plan.info.cdc_routes, vec![PbCdcRoute::default()]);
         let plan = state.plan(&fragments, true, true, 0);
         assert!(woken(&plan, &CDC_ALL).is_superset(&ids(&[10, 11, 12])));
     }
