@@ -109,6 +109,7 @@ user client_min_messages
 user create_compaction_group_for_mv
 user datafusion_prefer_hash_join
 user datestyle
+user ddl_transaction
 user disable_purify_definition
 user dml_rate_limit
 user dml_wait_persistence

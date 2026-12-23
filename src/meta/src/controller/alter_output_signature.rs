@@ -77,7 +77,10 @@ use crate::controller::alter_in_place_guard::{
 use crate::controller::alter_in_place_settings::{
     job_backfill_rate_limit_in_txn, set_job_backfill_rate_limit_in_txn,
 };
-use crate::controller::alter_view_columns::{check_view_columns_as_planned, store_view_columns};
+use crate::controller::alter_view_columns::{
+    check_readers_of_altered_views, check_view_columns_as_planned, store_view_columns,
+};
+use crate::controller::alter_view_in_place::replace_dependencies_in_txn;
 use crate::controller::catalog::{CatalogController, CatalogControllerInner, load_object_models};
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, get_belong_objects_by_ids,
@@ -662,7 +665,17 @@ async fn stage_replacement(
     // records the tables read through a view as dependencies, so this only guards the
     // frontend's walk.) The walk stops at the jobs: those that read a replaced or rewired job
     // are checked above, or keep reading it.
-    let mut to_visit: Vec<ObjectId> = retargeted_views.iter().map(|(view, ..)| *view).collect();
+    let mut to_visit: Vec<ObjectId> = retargeted_views
+        .iter()
+        .map(|(view, ..)| *view)
+        .chain(
+            // The readers of a simple view with a new query are replaced too.
+            views
+                .iter()
+                .filter(|c| c.new_query.is_some())
+                .filter_map(|c| c.view.as_ref().map(|v| v.id.as_object_id())),
+        )
+        .collect();
     let mut visited: HashSet<ObjectId> = to_visit.iter().copied().collect();
     while let Some(view) = to_visit.pop() {
         for reader in get_referring_objects(view, txn).await? {
@@ -677,8 +690,8 @@ async fn stage_replacement(
                 && !rewired_jobs.contains(&reader.oid)
             {
                 return Err(refused(format!(
-                    "the {} {} reads a replaced view through the view {view}, and is neither \
-                     replaced nor rewired",
+                    "the {} {} reads a replaced or altered view through the view {view}, and is \
+                     neither replaced nor rewired",
                     reader.obj_type.as_str(),
                     reader.oid
                 )));
@@ -813,7 +826,20 @@ async fn stage_replacement(
             .await?;
         view_ids.insert(view);
     }
-    // The columns of those whose `SELECT *` gives other columns now.
+    // The simple views with a new query (DDL transaction) read what it reads, the shadow of each
+    // replaced object instead of this object.
+    let shadow_of: HashMap<ObjectId, ObjectId> =
+        pairs.iter().map(|p| (p.old.oid, p.new.oid)).collect();
+    for change in views.iter().filter(|c| c.new_query.is_some()) {
+        let Some(view) = &change.view else { continue };
+        let new_reads = change.new_dependencies.iter().map(|id| {
+            let oid = ObjectId::from(*id);
+            shadow_of.get(&oid).copied().unwrap_or(oid)
+        });
+        replace_dependencies_in_txn(txn, view.id.as_object_id(), new_reads, &HashSet::new())
+            .await?;
+    }
+    // The columns of those whose `SELECT *` gives other columns now, and the new queries.
     view_ids.extend(
         store_view_columns(txn, views)
             .await?
@@ -1084,6 +1110,7 @@ impl CatalogController {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
         check_view_columns_as_planned(&txn, views).await?;
+        check_readers_of_altered_views(&txn, views).await?;
         let staged = stage_replacement(&txn, replacements, bound_catalogs, &[], &[], views).await?;
         txn.commit().await?;
         Ok(self
@@ -1164,8 +1191,7 @@ impl CatalogController {
         let Some(intent) = load_intent(&txn, view_id).await? else {
             return Ok(None);
         };
-        let staged =
-            stage_replacement(
+        let staged = stage_replacement(
             &txn,
             &intent.replacements,
             &HashMap::new(),
@@ -1498,6 +1524,8 @@ mod tests {
                 }),
                 old_columns: vec![Default::default()],
                 dependencies: vec![1],
+                new_query: Some("SELECT 1".to_owned()),
+                new_dependencies: vec![2],
             }],
         };
         let round_trip = |pb: PbAlterInPlaceReplacementIntent| {

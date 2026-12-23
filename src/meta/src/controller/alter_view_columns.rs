@@ -24,14 +24,16 @@
 use std::collections::{HashMap, HashSet};
 
 use risingwave_common::catalog::Field;
+use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::{ObjectId, ViewId, object_dependency, view};
 use risingwave_pb::plan_common::PbField;
 use risingwave_pb::stream_plan::PbAlterInPlaceViewColumns;
-use sea_orm::ActiveValue::Set;
+use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 
 use crate::controller::catalog::CatalogController;
+use crate::controller::utils::get_referring_objects;
 use crate::{MetaError, MetaResult};
 
 fn view_of(change: &PbAlterInPlaceViewColumns) -> MetaResult<&risingwave_pb::catalog::PbView> {
@@ -62,7 +64,7 @@ pub(super) async fn check_view_columns_as_planned<C: ConnectionTrait>(
     for change in changes {
         let planned = view_of(change)?;
         let refused = |what: &str| {
-            MetaError::permission_denied(format!(
+            MetaError::concurrent_ddl(format!(
                 "the view \"{}\", whose columns change with this alteration, {what} since the \
                  statement was planned: nothing was changed; retry the statement, which binds \
                  the current catalog",
@@ -115,6 +117,10 @@ pub(super) async fn store_view_columns<C: ConnectionTrait>(
         View::update(view::ActiveModel {
             view_id: Set(view.id),
             columns: Set(view.columns.clone().into()),
+            definition: match &change.new_query {
+                Some(query) => Set(query.clone()),
+                None => NotSet,
+            },
             ..Default::default()
         })
         .exec(db)
@@ -122,6 +128,33 @@ pub(super) async fn store_view_columns<C: ConnectionTrait>(
         stored.push(view.id);
     }
     Ok(stored)
+}
+
+/// Refuses the replacement of a set (`changes` has simple views with a new query) unless every
+/// simple view that reads one of these is in `changes` too: the columns of a missing one,
+/// created meanwhile, could be out of date.
+pub(super) async fn check_readers_of_altered_views<C: ConnectionTrait>(
+    db: &C,
+    changes: &[PbAlterInPlaceViewColumns],
+) -> MetaResult<()> {
+    let mut listed = HashSet::new();
+    for change in changes {
+        listed.insert(view_of(change)?.id.as_object_id());
+    }
+    for change in changes.iter().filter(|c| c.new_query.is_some()) {
+        let view = view_of(change)?;
+        for reader in get_referring_objects(view.id.as_object_id(), db).await? {
+            if reader.obj_type == ObjectType::View && !listed.contains(&reader.oid) {
+                return Err(MetaError::concurrent_ddl(format!(
+                    "the view {} started reading the view \"{}\" since the statement was \
+                     planned: nothing was changed; retry the statement, which binds the current \
+                     catalog",
+                    reader.oid, view.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl CatalogController {

@@ -1,0 +1,111 @@
+- name: two materialized views of a chain and a view, the materialized view between them is not altered
+  sql: |
+    create table t (k int, a int);
+    create view v as select k, a from t where a > 10;
+    create materialized view a as select k, count(*) as n, sum(a) as s from t group by k;
+    create materialized view b as select n % 5 as g, count(*) as c, sum(s) as s from a group by n % 5;
+    create materialized view c as select g, c from b where c > 0;
+    create materialized view w as select k, count(*) as n from v group by k;
+    begin;
+    alter materialized view a as select k, count(*) as n, sum(a) as s from t where a > 5 group by k;
+    create or replace view v as select k, a from t where a > 20;
+    explain alter materialized view c as select g, c from b where c > 1;
+  with_config_map:
+    alter_in_place: 'true'
+    ddl_transaction: 'true'
+  expected_outputs:
+    - explain_output
+- name: the last definition of an object wins, and one equal to the definition in place does nothing
+  sql: |
+    create table t (k int, a int);
+    create view v as select k, a from t where a > 10;
+    create materialized view a as select k, count(*) as n, sum(a) as s from t group by k;
+    create materialized view b as select n % 5 as g, count(*) as c, sum(s) as s from a group by n % 5;
+    create materialized view c as select g, c from b where c > 0;
+    create materialized view w as select k, count(*) as n from v group by k;
+    begin;
+    alter materialized view a as select k, count(*) as n, sum(a) as s from t where a > 5 group by k;
+    explain alter materialized view a as select k, count(*) as n, sum(a) as s from t group by k;
+  with_config_map:
+    alter_in_place: 'true'
+    ddl_transaction: 'true'
+  expected_outputs:
+    - explain_output
+- name: a column removed, the reader that needs it is listed
+  sql: |
+    create table t (k int, a int);
+    create view v as select k, a from t where a > 10;
+    create materialized view a as select k, count(*) as n, sum(a) as s from t group by k;
+    create materialized view b as select n % 5 as g, count(*) as c, sum(s) as s from a group by n % 5;
+    create materialized view c as select g, c from b where c > 0;
+    create materialized view w as select k, count(*) as n from v group by k;
+    begin;
+    explain alter materialized view a as select k, count(*) as n from t group by k;
+  with_config_map:
+    alter_in_place: 'true'
+    ddl_transaction: 'true'
+  expected_outputs:
+    - explain_output
+- name: a column removed, after its reader was altered
+  sql: |
+    create table t (k int, a int);
+    create view v as select k, a from t where a > 10;
+    create materialized view a as select k, count(*) as n, sum(a) as s from t group by k;
+    create materialized view b as select n % 5 as g, count(*) as c, sum(s) as s from a group by n % 5;
+    create materialized view c as select g, c from b where c > 0;
+    create materialized view w as select k, count(*) as n from v group by k;
+    begin;
+    alter materialized view b as select n % 5 as g, count(*) as c, sum(k) as s from a group by n % 5;
+    explain alter materialized view a as select k, count(*) as n from t group by k;
+  with_config_map:
+    alter_in_place: 'true'
+    ddl_transaction: 'true'
+  expected_outputs:
+    - explain_output
+- name: a column added, then read by an altered view and an altered materialized view
+  sql: |
+    create table t (k int, a int);
+    create view v as select k, a from t where a > 10;
+    create materialized view a as select k, count(*) as n, sum(a) as s from t group by k;
+    create materialized view b as select n % 5 as g, count(*) as c, sum(s) as s from a group by n % 5;
+    create materialized view c as select g, c from b where c > 0;
+    create materialized view w as select k, count(*) as n from v group by k;
+    begin;
+    alter materialized view a as select k, count(*) as n, sum(a) as s, max(a) as m from t group by k;
+    alter view v as select k, m as a from a where m > 10;
+    explain alter materialized view b as select n % 5 as g, count(*) as c, sum(m) as s from a group by n % 5;
+  with_config_map:
+    alter_in_place: 'true'
+    ddl_transaction: 'true'
+  expected_outputs:
+    - explain_output
+- name: a definition that reads an object that reads it
+  sql: |
+    create table t (k int, a int);
+    create view v as select k, a from t where a > 10;
+    create materialized view a as select k, count(*) as n, sum(a) as s from t group by k;
+    create materialized view b as select n % 5 as g, count(*) as c, sum(s) as s from a group by n % 5;
+    create materialized view c as select g, c from b where c > 0;
+    create materialized view w as select k, count(*) as n from v group by k;
+    begin;
+    alter materialized view a as select g as k, c as n, c::numeric as s from c;
+  with_config_map:
+    alter_in_place: 'true'
+    ddl_transaction: 'true'
+  expected_outputs:
+    - planner_error
+- name: a statement that a transaction does not accept
+  sql: |
+    create table t (k int, a int);
+    create view v as select k, a from t where a > 10;
+    create materialized view a as select k, count(*) as n, sum(a) as s from t group by k;
+    create materialized view b as select n % 5 as g, count(*) as c, sum(s) as s from a group by n % 5;
+    create materialized view c as select g, c from b where c > 0;
+    create materialized view w as select k, count(*) as n from v group by k;
+    begin;
+    select * from a;
+  with_config_map:
+    alter_in_place: 'true'
+    ddl_transaction: 'true'
+  expected_outputs:
+    - planner_error

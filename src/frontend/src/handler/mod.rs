@@ -94,6 +94,7 @@ pub mod create_table;
 pub mod create_table_as;
 pub mod create_user;
 pub mod create_view;
+pub mod ddl_transaction;
 pub mod declare_cursor;
 mod delete_meta_snapshot;
 pub mod describe;
@@ -315,6 +316,10 @@ pub async fn handle(
 ) -> Result<RwPgResponse> {
     session.clear_cancel_query_flag();
     let _guard = session.txn_begin_implicit();
+    // Fork: the statements of a DDL transaction are recorded until its `COMMIT`.
+    if session.in_ddl_transaction() {
+        return ddl_transaction::handle_in_ddl_transaction(session, stmt, sql).await;
+    }
     let handler_args = HandlerArgs::new(session, &stmt, sql)?;
 
     check_ban_ddl_for_iceberg_engine_table(handler_args.session.clone(), &stmt)?;

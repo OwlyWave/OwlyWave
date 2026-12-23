@@ -502,6 +502,10 @@ where
         match fut.await {
             Ok(()) => Some(()),
             Err(e) => {
+                // Fork (DDL transactions): any error fails the transaction, syntax errors included.
+                if let Some(session) = self.session.as_ref() {
+                    session.fail_transaction();
+                }
                 match e {
                     PsqlError::IoError(io_err) => {
                         if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -860,14 +864,42 @@ where
             self.stream.write_no_flush(BeMessage::EmptyQueryResponse)?;
         }
 
+        // Fork (DDL transactions): several alterations in one simple query are one transaction.
+        let implicit_block = session.begin_implicit_block(&stmts);
+
         // Execute multiple statements in simple query. KISS later.
         for stmt in stmts {
-            self.inner_process_query_msg_one_stmt(stmt, session.clone())
-                .await?;
+            let result = self
+                .inner_process_query_msg_one_stmt(stmt, session.clone())
+                .await;
+            if result.is_err() && implicit_block {
+                session.rollback_implicit_block();
+            }
+            result?;
+        }
+        if implicit_block {
+            self.commit_implicit_block(session.clone()).await?;
         }
         // Put this line inside the for loop above will lead to unfinished/stuck regress test...Not
         // sure the reason.
         self.ready_for_query()?;
+        Ok(())
+    }
+
+    /// Commits the implicit transaction of a simple query. As in PostgreSQL, the client gets the
+    /// error if it fails, but no `CommandComplete` otherwise.
+    async fn commit_implicit_block(&mut self, session: Arc<SM::Session>) -> PsqlResult<()> {
+        let commit = Statement::Commit { chain: false };
+        let res = session.clone().run_one_query(commit, Format::Text).await;
+        while let Some(notice) = session.next_notice().now_or_never() {
+            self.stream
+                .write_no_flush(BeMessage::NoticeResponse(&notice))?;
+        }
+        let res = res.map_err(|e| PsqlError::SimpleQueryError(e.into()))?;
+        for notice in res.notices() {
+            self.stream
+                .write_no_flush(BeMessage::NoticeResponse(notice))?;
+        }
         Ok(())
     }
 
