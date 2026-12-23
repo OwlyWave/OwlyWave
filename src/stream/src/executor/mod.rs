@@ -431,7 +431,8 @@ pub struct SelectiveBarrierInfo {
     /// Fragments released by the barrier: they and their descendants receive the next barrier.
     pub released_fragments: HashSet<FragmentId>,
     /// Routes of shared CDC sources (design D1), only set on some barriers. Empty means that
-    /// sources keep their last routes.
+    /// sources keep their last routes; when no route is left, meta sends a single default route,
+    /// which belongs to no source.
     pub cdc_routes: Vec<CdcRoute>,
 }
 
