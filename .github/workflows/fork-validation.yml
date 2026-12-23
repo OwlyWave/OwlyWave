@@ -181,6 +181,7 @@ jobs:
       cdc_postgres: ${{ steps.cdc_postgres.outcome }}
       sink_chaos: ${{ steps.sink_chaos.outcome }}
       sink_final_delete: ${{ steps.sink_final_delete.outcome }}
+      changelog_recovery: ${{ steps.changelog_recovery.outcome }}
       sink_wal_cluster: ${{ steps.sink_wal_cluster.outcome }}
       sink_alter_in_place: ${{ steps.sink_alter_in_place.outcome }}
       udf: ${{ steps.udf.outcome }}
@@ -235,6 +236,11 @@ jobs:
         id: sink_final_delete
         if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
         run: scripts/selective_barriers/ci_validate.sh sink-final-delete
+
+      - name: Changelog over a singleton input after a recovery (SLT)
+        id: changelog_recovery
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: scripts/selective_barriers/ci_validate.sh changelog-recovery
 
       - name: WAL limit of a Postgres sink and a CDC source on two compute nodes (SLT)
         id: sink_wal_cluster
@@ -694,6 +700,7 @@ jobs:
           CDC_POSTGRES: ${{ needs.connectors.outputs.cdc_postgres || 'skipped' }}
           SINK_CHAOS: ${{ needs.connectors.outputs.sink_chaos || 'skipped' }}
           SINK_FINAL_DELETE: ${{ needs.connectors.outputs.sink_final_delete || 'skipped' }}
+          CHANGELOG_RECOVERY: ${{ needs.connectors.outputs.changelog_recovery || 'skipped' }}
           SINK_WAL_CLUSTER: ${{ needs.connectors.outputs.sink_wal_cluster || 'skipped' }}
           SINK_ALTER_IN_PLACE: ${{ needs.connectors.outputs.sink_alter_in_place || 'skipped' }}
           SUITE: ${{ needs.suite.outputs.suite || 'skipped' }}
@@ -730,6 +737,7 @@ jobs:
             echo "| Postgres CDC with both engines (SLT) | $CDC_POSTGRES |"
             echo "| Decoupled sink chaos | $SINK_CHAOS |"
             echo "| Final delete of a Postgres upsert sink | $SINK_FINAL_DELETE |"
+            echo "| Changelog over a singleton input after a recovery | $CHANGELOG_RECOVERY |"
             echo "| WAL limit of a Postgres sink, two compute nodes | $SINK_WAL_CLUSTER |"
             echo "| Sinks downstream of an in-place alteration | $SINK_ALTER_IN_PLACE |"
             echo "| Suite with chaos | $SUITE |"

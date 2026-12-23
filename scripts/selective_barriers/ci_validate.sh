@@ -28,6 +28,7 @@
 #                         CDC_POSTGRES_SLT below)
 #   sink-chaos            crash/restart test of decoupled sinks
 #   sink-final-delete     SLT of the final delete of a Postgres upsert sink that lags or recovers
+#   changelog-recovery    SLT of the changelog over a singleton input after a recovery
 #   sink-wal-cluster      SLT of the WAL limit of a Postgres sink held by the slot of a CDC source
 #   sink-alter-in-place   SLT of sinks downstream of the switch-over of an in-place alteration
 #                         that runs on another compute node, across a restart of the cluster
@@ -526,6 +527,20 @@ step_sink_final_delete() {
   return $rc
 }
 
+# Changelog over a singleton input. The file runs `recover`, which acts on the whole cluster:
+# alone on its node.
+step_changelog_recovery() {
+  local rc=0 log="$OUT/slt-changelog-recovery.log"
+  fresh selbar-on || return 1
+  run_slt changelog-recovery "$log" -p $PORT -d dev \
+    './e2e_test/streaming/changelog_singleton_recovery.slt.serial' || rc=1
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs changelog-recovery
+  no_panic || rc=1
+  return $rc
+}
+
 # Sinks downstream of the switch-over of an in-place alteration: an HTTP sink posts to a local
 # mock server, started here outside `risedev slt` and stopped after, so that nothing it keeps
 # open outlives the file.
@@ -675,13 +690,14 @@ case "$step" in
   cdc-postgres) step_cdc_postgres "$@" ;;
   sink-chaos) step_sink_chaos ;;
   sink-final-delete) step_sink_final_delete ;;
+  changelog-recovery) step_changelog_recovery ;;
   sink-wal-cluster) step_sink_wal_cluster ;;
   sink-alter-in-place) step_sink_alter_in_place ;;
   alter-giant-epoch) step_alter_giant_epoch ;;
   suite) step_suite ;;
   madsim-compile) step_madsim_compile; exit $? ;;
   madsim-alter) step_madsim_alter "$@"; exit $? ;;
-  *) sed -n '2,57p' "$0"; exit 2 ;;
+  *) sed -n '2,58p' "$0"; exit 2 ;;
 esac
 rc=$?
 ./risedev k >/dev/null 2>&1 || true
