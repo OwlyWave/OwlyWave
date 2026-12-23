@@ -127,6 +127,16 @@ and DML statements are only acknowledged as durable after `FLUSH` (a barrier com
 | Shared CDC (D1) | routes per table sent by meta, per-table gate in the source, held rows in the split state table | `barrier/checkpoint/selective.rs`, `executor/source/cdc_router.rs`, `source_executor.rs` |
 | Shared CDC (D4, superseded) | gate after a `CdcFilter` that has a state table | `executor/cdc_filter_gate.rs` |
 
+## Commands that stop actors
+
+A command that replaces or reschedules a job (`ReplaceStreamJob`, `RescheduleIntent`) stops actors.
+Rows held in memory for a fragment that wakes up are emitted after the barrier that wakes it: if
+the same barrier stops the actor, they are lost. The barrier scheduler therefore queues a `Flush`
+right before such a command (`schedule.rs`). A `Flush` barrier wakes every fragment up and releases
+every fragment that may hold rows, which is safe because the next barrier is also delivered to
+every fragment. At the barrier of the command nothing sleeps, and rows that arrived in between are
+emitted before it.
+
 ## Intermediate barrier
 
 Data held by a sleeping fragment needs two barriers: one that releases the fragment, and one that

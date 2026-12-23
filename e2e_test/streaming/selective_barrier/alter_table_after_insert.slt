@@ -1,0 +1,86 @@
+# With selective barriers, the rows inserted into a sleeping table are held until a barrier wakes
+# it. An ALTER TABLE or a change of parallelism that comes right after the INSERT stops the actors
+# that hold them: the rows must not be lost.
+
+statement ok
+create table alter_held_t (id int primary key, a int);
+
+statement ok
+create materialized view alter_held_m as select count(*) as c, sum(a) as s from alter_held_t;
+
+statement ok
+insert into alter_held_t values (1, 10);
+
+statement ok
+flush;
+
+# The table falls asleep.
+sleep 4s
+
+statement ok
+insert into alter_held_t values (2, 20);
+
+statement ok
+alter table alter_held_t add column b int;
+
+statement ok
+flush;
+
+query III rowsort
+select * from alter_held_t;
+----
+1 10 NULL
+2 20 NULL
+
+query II
+select * from alter_held_m;
+----
+2 30
+
+sleep 4s
+
+statement ok
+insert into alter_held_t values (3, 30, 300);
+
+statement ok
+alter table alter_held_t drop column b;
+
+statement ok
+flush;
+
+query II rowsort
+select * from alter_held_t;
+----
+1 10
+2 20
+3 30
+
+sleep 4s
+
+statement ok
+insert into alter_held_t values (4, 40);
+
+statement ok
+alter table alter_held_t set parallelism = 2;
+
+statement ok
+flush;
+
+query II rowsort
+select * from alter_held_t;
+----
+1 10
+2 20
+3 30
+4 40
+
+query II
+select * from alter_held_m;
+----
+4 100
+
+statement ok
+drop materialized view alter_held_m;
+
+statement ok
+drop table alter_held_t;
