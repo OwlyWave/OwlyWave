@@ -19,11 +19,13 @@ use anyhow::anyhow;
 use risingwave_common::system_param::common::CommonHandler;
 use risingwave_common::system_param::reader::SystemParamsReader;
 use risingwave_common::system_param::{
+    CLONE_BASE_DATA_DIRECTORY_KEY, CLONE_BASE_MAX_OBJECT_ID_KEY, CLONE_BASE_STATE_STORE_KEY,
     check_missing_params, derive_missing_fields, set_system_param, validate_init_system_params,
 };
 use risingwave_common::{for_all_params, key_of};
 use risingwave_meta_model::prelude::SystemParameter;
 use risingwave_meta_model::system_parameter;
+use risingwave_meta_model_migration::OnConflict;
 use risingwave_pb::meta::PbSystemParams;
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
 use sea_orm::ActiveValue::Set;
@@ -225,6 +227,56 @@ impl SystemParamsController {
         Ok(params)
     }
 
+    /// Clears the immutable clone base layer parameters (`clone_base_state_store`,
+    /// `clone_base_data_directory`, `clone_base_max_object_id`): the cluster stops reading from
+    /// the base layer it was cloned from at its next restart.
+    ///
+    /// This is the only path that changes them after a restore. The caller must have checked
+    /// that every object the cluster still references at or below the base threshold exists in
+    /// its own data directory (see `HummockManager::detach_clone_base`). Returns `false` if there
+    /// was no base layer.
+    pub async fn clear_clone_base_layer(&self) -> MetaResult<bool> {
+        let _set_param_guard = self.set_param_lock.lock().await;
+        let mut params = self.params.read().await.clone();
+        if params
+            .clone_base_state_store
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        params.clone_base_state_store = Some(String::new());
+        params.clone_base_data_directory = Some(String::new());
+        params.clone_base_max_object_id = Some(0);
+        let models = system_params_to_model(&params)?;
+        let keys = [
+            CLONE_BASE_STATE_STORE_KEY,
+            CLONE_BASE_DATA_DIRECTORY_KEY,
+            CLONE_BASE_MAX_OBJECT_ID_KEY,
+        ];
+        let txn = self.db.begin().await?;
+        for model in models {
+            if !keys.contains(&model.name.as_ref().as_str()) {
+                continue;
+            }
+            SystemParameter::insert(model)
+                .on_conflict(
+                    OnConflict::column(system_parameter::Column::Name)
+                        .update_column(system_parameter::Column::Value)
+                        .to_owned(),
+                )
+                .exec(&txn)
+                .await?;
+        }
+        txn.commit().await?;
+        *self.params.write().await = params.clone();
+        tracing::info!("cleared the clone base layer parameters");
+        self.notification_manager
+            .notify_local_subscribers(LocalNotification::SystemParamsChange(params.clone().into()));
+        self.notify_workers(&params);
+        Ok(true)
+    }
+
     // Periodically sync params to worker nodes.
     pub fn start_params_notifier(
         system_params_controller: Arc<Self>,
@@ -388,5 +440,76 @@ mod tests {
             system_param_ctl.get_params().await.checkpoint_frequency(),
             15
         );
+    }
+
+    /// The clone base layer parameters are immutable to `set_param`; only the dedicated path
+    /// clears them, in memory and in the meta store.
+    #[tokio::test]
+    async fn test_clear_clone_base_layer() {
+        let env = MetaSrvEnv::for_test().await;
+        let meta_store = env.meta_store();
+        // As `restore-meta --as-clone` does: the parameters are written in the meta store before
+        // the meta node starts.
+        for (name, value) in [
+            (CLONE_BASE_STATE_STORE_KEY, "hummock+fs:///parent"),
+            (CLONE_BASE_DATA_DIRECTORY_KEY, "parent_dir"),
+            (CLONE_BASE_MAX_OBJECT_ID_KEY, "1000"),
+        ] {
+            SystemParameter::update(system_parameter::ActiveModel {
+                name: Set(name.to_owned()),
+                value: Set(value.to_owned()),
+                is_mutable: Set(false),
+                description: Set(None),
+            })
+            .exec(&meta_store.conn)
+            .await
+            .unwrap();
+        }
+        let system_param_ctl = SystemParamsController::new(
+            meta_store.clone(),
+            env.notification_manager_ref(),
+            system_params_for_test(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            system_param_ctl
+                .get_params()
+                .await
+                .clone_base_max_object_id(),
+            1000
+        );
+        assert!(
+            system_param_ctl
+                .set_param(CLONE_BASE_STATE_STORE_KEY, Some(String::new()))
+                .await
+                .is_err()
+        );
+
+        assert!(system_param_ctl.clear_clone_base_layer().await.unwrap());
+        let check = |params: PbSystemParams| {
+            let reader = SystemParamsReader::new(&params);
+            assert_eq!(reader.clone_base_state_store().expose(), "");
+            assert_eq!(reader.clone_base_data_directory(), "");
+            assert_eq!(reader.clone_base_max_object_id(), 0);
+        };
+        check(system_param_ctl.get_pb_params().await);
+        let models = SystemParameter::find()
+            .all(&system_param_ctl.db)
+            .await
+            .unwrap();
+        check(system_params_from_db(models).unwrap());
+        // Idempotent.
+        assert!(!system_param_ctl.clear_clone_base_layer().await.unwrap());
+
+        // A restart keeps the persisted (cleared) values.
+        let system_param_ctl = SystemParamsController::new(
+            meta_store,
+            env.notification_manager_ref(),
+            system_params_for_test(),
+        )
+        .await
+        .unwrap();
+        check(system_param_ctl.get_pb_params().await);
     }
 }

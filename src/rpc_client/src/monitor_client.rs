@@ -23,9 +23,10 @@ use risingwave_pb::configured_monitor_service_client;
 use risingwave_pb::monitor_service::monitor_service_client::MonitorServiceClient;
 use risingwave_pb::monitor_service::{
     AnalyzeHeapRequest, AnalyzeHeapResponse, GetProfileStatsRequest, GetProfileStatsResponse,
-    GetStreamingStatsRequest, GetStreamingStatsResponse, HeapProfilingRequest,
-    HeapProfilingResponse, ListHeapProfilingRequest, ListHeapProfilingResponse, ProfilingRequest,
-    ProfilingResponse, StackTraceRequest, StackTraceResponse,
+    GetSinkPauseStatusRequest, GetSinkPauseStatusResponse, GetStreamingStatsRequest,
+    GetStreamingStatsResponse, HeapProfilingRequest, HeapProfilingResponse,
+    ListHeapProfilingRequest, ListHeapProfilingResponse, ProfilingRequest, ProfilingResponse,
+    StackTraceRequest, StackTraceResponse,
 };
 use tonic::transport::Endpoint;
 
@@ -88,6 +89,17 @@ impl MonitorClient {
             .monitor_client
             .clone()
             .get_profile_stats(request)
+            .await
+            .map_err(RpcError::from_monitor_status)?
+            .into_inner())
+    }
+
+    /// Available on compute node.
+    pub async fn get_sink_pause_status(&self) -> Result<GetSinkPauseStatusResponse> {
+        Ok(self
+            .monitor_client
+            .clone()
+            .get_sink_pause_status(GetSinkPauseStatusRequest::default())
             .await
             .map_err(RpcError::from_monitor_status)?
             .into_inner())

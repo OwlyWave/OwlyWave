@@ -3526,9 +3526,15 @@ impl Parser<'_> {
         ] {
             if self.parse_word(rate_limit_type.as_str()) {
                 let rate_limit = self.parse_rate_limit_value()?;
+                let until = if self.parse_word("UNTIL") {
+                    Some(self.parse_literal_string()?)
+                } else {
+                    None
+                };
                 return Ok(Some(AlterRateLimit {
                     rate_limit_type,
                     rate_limit,
+                    until,
                 }));
             }
         }
@@ -4146,6 +4152,7 @@ impl Parser<'_> {
             return Ok(AlterRateLimit {
                 rate_limit_type: AlterRateLimitType::Backfill,
                 rate_limit,
+                until: None,
             });
         }
         if let Some(rate_limit) = self.parse_alter_rate_limit()? {

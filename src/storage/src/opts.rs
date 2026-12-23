@@ -19,6 +19,7 @@ use risingwave_common::config::{
 };
 use risingwave_common::system_param::reader::{SystemParamsRead, SystemParamsReader};
 use risingwave_common::system_param::system_params_for_test;
+use risingwave_object_store::object::CloneBaseLayer;
 
 #[derive(Clone, Debug)]
 pub struct StorageOpts {
@@ -48,6 +49,8 @@ pub struct StorageOpts {
     pub shared_buffer_min_batch_flush_size_mb: usize,
     /// Remote directory for storing data and metadata objects.
     pub data_directory: String,
+    /// Read-only base layer of a cloned cluster. `None` when the cluster has no base layer.
+    pub clone_base: Option<CloneBaseLayer>,
     /// Whether to enable write conflict detection
     pub write_conflict_detection_enabled: bool,
     /// Capacity of sstable block cache.
@@ -240,6 +243,7 @@ impl From<(&RwConfig, &SystemParamsReader, &StorageMemoryConfig)> for StorageOpt
             shared_buffer_flush_ratio: c.storage.shared_buffer_flush_ratio,
             shared_buffer_min_batch_flush_size_mb: c.storage.shared_buffer_min_batch_flush_size_mb,
             data_directory: p.data_directory().to_owned(),
+            clone_base: CloneBaseLayer::from_system_params(p),
             write_conflict_detection_enabled: c.storage.write_conflict_detection_enabled,
             block_cache_capacity_mb: s.block_cache_capacity_mb,
             block_cache_shard_num: s.block_cache_shard_num,

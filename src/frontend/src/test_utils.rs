@@ -1616,6 +1616,7 @@ impl FrontendMetaClient for MockFrontendMetaClient {
         _throttle_type: risingwave_pb::common::PbThrottleType,
         _id: u32,
         _rate_limit: Option<u32>,
+        _deadline_ms: Option<u64>,
     ) -> RpcResult<()> {
         unimplemented!()
     }
@@ -1638,6 +1639,12 @@ impl FrontendMetaClient for MockFrontendMetaClient {
 
     async fn list_rate_limits(&self) -> RpcResult<Vec<RateLimitInfo>> {
         Ok(vec![])
+    }
+
+    async fn get_clone_base_repatriation_status(
+        &self,
+    ) -> RpcResult<risingwave_pb::hummock::CloneBaseRepatriationStatus> {
+        Ok(Default::default())
     }
 
     async fn list_cdc_progress(&self) -> RpcResult<HashMap<JobId, PbCdcProgress>> {

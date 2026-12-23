@@ -1354,12 +1354,14 @@ impl MetaClient {
         throttle_type: risingwave_pb::common::PbThrottleType,
         id: u32,
         rate: Option<u32>,
+        deadline_ms: Option<u64>,
     ) -> Result<ApplyThrottleResponse> {
         let request = ApplyThrottleRequest {
             throttle_target: throttle_target as i32,
             throttle_type: throttle_type as i32,
             id,
             rate,
+            deadline_ms,
         };
         let resp = self.inner.apply_throttle(request).await?;
         Ok(resp)
@@ -1532,9 +1534,48 @@ impl MetaClient {
     }
 
     pub async fn backup_meta(&self, remarks: Option<String>) -> Result<u64> {
-        let req = BackupMetaRequest { remarks };
+        self.backup_meta_with_protection(remarks, None).await
+    }
+
+    /// Starts a backup job whose snapshot is protected against deletion on behalf of
+    /// `protect_for` (e.g. the clone that will be restored from it).
+    pub async fn backup_meta_with_protection(
+        &self,
+        remarks: Option<String>,
+        protect_for: Option<String>,
+    ) -> Result<u64> {
+        let req = BackupMetaRequest {
+            remarks,
+            protect_for,
+        };
         let resp = self.inner.backup_meta(req).await?;
         Ok(resp.job_id)
+    }
+
+    /// Protects a meta snapshot against deletion on behalf of `holder`. Returns `false` if the
+    /// holder already protected it.
+    pub async fn protect_meta_snapshot(&self, snapshot_id: u64, holder: String) -> Result<bool> {
+        let req = ProtectMetaSnapshotRequest {
+            snapshot_id,
+            holder,
+        };
+        let resp = self.inner.protect_meta_snapshot(req).await?;
+        Ok(resp.added)
+    }
+
+    /// Releases the protection of a meta snapshot by `holder`, or by every holder if `None`.
+    pub async fn release_meta_snapshot(
+        &self,
+        snapshot_id: u64,
+        holder: Option<String>,
+    ) -> Result<ReleaseMetaSnapshotResponse> {
+        let req = ReleaseMetaSnapshotRequest {
+            snapshot_id,
+            all_holders: holder.is_none(),
+            holder: holder.unwrap_or_default(),
+        };
+        let resp = self.inner.release_meta_snapshot(req).await?;
+        Ok(resp)
     }
 
     pub async fn get_backup_job_status(&self, job_id: u64) -> Result<(BackupJobStatus, String)> {
@@ -2016,6 +2057,52 @@ impl MetaClient {
         };
         self.inner.merge_compaction_group(req).await?;
         Ok(())
+    }
+
+    /// Copies the base objects a cloned cluster still references into its own data directory.
+    pub async fn repatriate_clone_base(
+        &self,
+        dry_run: bool,
+        concurrency: u32,
+        verify_checksum: bool,
+    ) -> Result<RiseCtlRepatriateCloneBaseResponse> {
+        let req = RiseCtlRepatriateCloneBaseRequest {
+            dry_run,
+            concurrency,
+            verify_checksum,
+        };
+        self.inner.rise_ctl_repatriate_clone_base(req).await
+    }
+
+    /// Starts the repatriation of the clone base layer in the background, unless it runs.
+    pub async fn start_clone_base_repatriation(
+        &self,
+        concurrency: u32,
+        verify_checksum: bool,
+        max_bytes_per_second: u64,
+    ) -> Result<StartCloneBaseRepatriationResponse> {
+        let req = StartCloneBaseRepatriationRequest {
+            concurrency,
+            verify_checksum,
+            max_bytes_per_second,
+        };
+        self.inner.start_clone_base_repatriation(req).await
+    }
+
+    /// Progress of the repatriation job of the clone base layer.
+    pub async fn get_clone_base_repatriation_status(&self) -> Result<CloneBaseRepatriationStatus> {
+        let req = GetCloneBaseRepatriationStatusRequest {};
+        let resp = self.inner.get_clone_base_repatriation_status(req).await?;
+        Ok(resp.status.unwrap_or_default())
+    }
+
+    /// Switches a cloned cluster whose base objects were repatriated to no-base mode.
+    pub async fn detach_clone_base(
+        &self,
+        concurrency: u32,
+    ) -> Result<RiseCtlDetachCloneBaseResponse> {
+        let req = RiseCtlDetachCloneBaseRequest { concurrency };
+        self.inner.rise_ctl_detach_clone_base(req).await
     }
 
     /// List all rate limits for sources and backfills
@@ -2832,6 +2919,10 @@ macro_rules! for_all_meta_rpc {
             ,{ hummock_client, get_version_by_epoch, GetVersionByEpochRequest, GetVersionByEpochResponse }
             ,{ hummock_client, merge_compaction_group, MergeCompactionGroupRequest, MergeCompactionGroupResponse }
             ,{ hummock_client, get_table_change_logs, GetTableChangeLogsRequest, GetTableChangeLogsResponse }
+            ,{ hummock_client, rise_ctl_repatriate_clone_base, RiseCtlRepatriateCloneBaseRequest, RiseCtlRepatriateCloneBaseResponse }
+            ,{ hummock_client, rise_ctl_detach_clone_base, RiseCtlDetachCloneBaseRequest, RiseCtlDetachCloneBaseResponse }
+            ,{ hummock_client, start_clone_base_repatriation, StartCloneBaseRepatriationRequest, StartCloneBaseRepatriationResponse }
+            ,{ hummock_client, get_clone_base_repatriation_status, GetCloneBaseRepatriationStatusRequest, GetCloneBaseRepatriationStatusResponse }
             ,{ user_client, create_user, CreateUserRequest, CreateUserResponse }
             ,{ user_client, update_user, UpdateUserRequest, UpdateUserResponse }
             ,{ user_client, drop_user, DropUserRequest, DropUserResponse }
@@ -2845,6 +2936,8 @@ macro_rules! for_all_meta_rpc {
             ,{ backup_client, get_backup_job_status, GetBackupJobStatusRequest, GetBackupJobStatusResponse }
             ,{ backup_client, delete_meta_snapshot, DeleteMetaSnapshotRequest, DeleteMetaSnapshotResponse}
             ,{ backup_client, get_meta_snapshot_manifest, GetMetaSnapshotManifestRequest, GetMetaSnapshotManifestResponse}
+            ,{ backup_client, protect_meta_snapshot, ProtectMetaSnapshotRequest, ProtectMetaSnapshotResponse}
+            ,{ backup_client, release_meta_snapshot, ReleaseMetaSnapshotRequest, ReleaseMetaSnapshotResponse}
             ,{ telemetry_client, get_telemetry_info, GetTelemetryInfoRequest, TelemetryInfoResponse}
             ,{ system_params_client, get_system_params, GetSystemParamsRequest, GetSystemParamsResponse }
             ,{ system_params_client, set_system_param, SetSystemParamRequest, SetSystemParamResponse }

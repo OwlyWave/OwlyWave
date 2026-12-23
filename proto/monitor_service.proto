@@ -145,6 +145,25 @@ message GetTableCacheRefillStatsResponse {
   string stats = 1;
 }
 
+message GetSinkPauseStatusRequest {}
+
+// The sink actors of a compute node and the pause of their log reader (`SINK_RATE_LIMIT = 0`).
+message GetSinkPauseStatusResponse {
+  message SinkActorPauseStatus {
+    uint32 sink_id = 1;
+    uint32 actor_id = 2;
+    // The sink reads its output from a log store (sink decoupling): a paused sink keeps its
+    // pending output there and does not block its upstream.
+    bool decoupled = 3;
+    // The log reader of the sink has applied the pause.
+    bool paused = 4;
+    // The sink writer waits for its next item while the log reader is paused: it has finished
+    // writing every item it received.
+    bool idle = 5;
+  }
+  repeated SinkActorPauseStatus actors = 1;
+}
+
 service MonitorService {
   rpc StackTrace(StackTraceRequest) returns (StackTraceResponse);
   rpc Profiling(ProfilingRequest) returns (ProfilingResponse);
@@ -155,4 +174,6 @@ service MonitorService {
   rpc TieredCacheTracing(TieredCacheTracingRequest) returns (TieredCacheTracingResponse);
   rpc GetProfileStats(GetProfileStatsRequest) returns (GetProfileStatsResponse);
   rpc GetTableCacheRefillStats(GetTableCacheRefillStatsRequest) returns (GetTableCacheRefillStatsResponse);
+  // Only served by compute nodes.
+  rpc GetSinkPauseStatus(GetSinkPauseStatusRequest) returns (GetSinkPauseStatusResponse);
 }

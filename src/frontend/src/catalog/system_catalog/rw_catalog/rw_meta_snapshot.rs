@@ -28,6 +28,9 @@ struct RwMetaSnapshot {
     remarks: Option<String>,
     state_table_info: Option<JsonbVal>,
     rw_version: Option<String>,
+    /// Holders that forbid the deletion of the snapshot (e.g. clones restored from it that still
+    /// read the objects it pins). Empty when the snapshot can be deleted.
+    protected_by: Vec<String>,
 }
 
 #[system_catalog(table, "rw_catalog.rw_meta_snapshot")]
@@ -43,6 +46,7 @@ async fn read_meta_snapshot(reader: &SysCatalogReaderImpl) -> Result<Vec<RwMetaS
             remarks: s.remarks,
             state_table_info: Some(json!(s.state_table_info).into()),
             rw_version: s.rw_version,
+            protected_by: s.protections.into_iter().map(|p| p.holder).collect(),
         })
         .collect();
     Ok(meta_snapshots)

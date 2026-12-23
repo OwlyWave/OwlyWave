@@ -1,63 +1,79 @@
-
 <p align="center">
-  <picture>
-    <source srcset=".github/RisingWave-logo-dark.svg" width="500px" media="(prefers-color-scheme: dark)">
-    <img src=".github/RisingWave-logo-light.svg" width="500px">
-  </picture>
+  <img src=".github/owlywave-logo.png" width="260px" alt="OwlyWave">
 </p>
 
+<h1 align="center">OwlyWave</h1>
 
 <div align="center">
 
-### 🌊 Event Streaming for Agentic AI
+### 🦉 A fork of RisingWave, the event streaming database
 
 </div>
-<p align="center">
-  <a href="https://docs.risingwave.com/">Docs</a> | <a href="https://docs.risingwave.com/get-started/rw-benchmarks-stream-processing">Benchmarks</a> | <a href="https://docs.risingwave.com/demos/overview">Demos</a> | <a href="https://risingwave.com/customers/">Case Studies</a>
-</p>
 
-<p align="center">
+OwlyWave is a fork of [RisingWave](https://github.com/risingwavelabs/risingwave), based on the upstream release **`v3.1.2`**. It keeps the RisingWave SQL interface, wire protocol and deployment model, and adds the evolutions listed below.
 
-<div align="center">
-  <a
-    href="https://github.com/risingwavelabs/risingwave/releases/latest"
-    target="_blank"
-  >
-    <img alt="Release" src="https://img.shields.io/github/v/release/risingwavelabs/risingwave.svg?sort=semver" />
-  </a>
-  <a
-    href="https://go.risingwave.com/slack"
-    target="_blank"
-  >
-    <img alt="Slack" src="https://badgen.net/badge/Slack/Join%20RisingWave/0abd59?icon=slack" />
-  </a>
-  <a
-    href="https://x.com/risingwavelabs"
-    target="_blank"
-  >
-    <img alt="X" src="https://img.shields.io/twitter/follow/risingwavelabs" />
-  </a>
-  <a
-    href="https://www.youtube.com/@risingwave-labs"
-    target="_blank"
-  >
-    <img alt="YouTube" src="https://img.shields.io/youtube/channel/views/UCsHwdyBRxBpmkA5RRd0YNEA" />
-  </a>
-</div>
+Each evolution lives on its own `fork/*` branch that starts from the upstream tag, so that it can be carried to a new RisingWave version on its own. The branch `integration/v3.1.2` merges all of them. Optimizer rules and most new behaviours are behind a session variable or a configuration option that is off by default.
+
+The detailed documentation of every evolution (purpose, configuration, status) is in [`docs/fork/`](https://github.com/Lazare/owlywave/tree/fork/docs/docs/fork) on the `fork/docs` branch.
+
+## Evolutions
+
+### Streaming engine
+
+- **Selective barriers**: periodic barriers only reach the fragments whose inputs may have produced data; idle fragments sleep.
+- **Snapshot backfill**: fixes of deadlocks and of the stream key during backfill, and a warning when a backfill lags behind.
+- **Warnings for stalls**: barrier stall and memory manager exhaustion are reported in the logs.
+
+### Connectors
+
+- **Native Postgres CDC engine**: Postgres CDC sources can read the replication stream in Rust instead of running Debezium in the JVM.
+- **Postgres sink groups**: sinks to the same Postgres database share a connection pool, and one of them can be written last in each epoch.
+- **`force_compaction` for `force_append_only` sinks**.
+
+### SQL and user-defined functions
+
+- **Purity of user-defined functions**: backport of the upstream `IMMUTABLE` mechanism, so that pure UDF calls need not be materialized.
+
+### Batch engine
+
+- **Resource governance of batch queries**: memory limits per query and per operator, admission control, a budget of spill files.
+- **Memory safety**: spill when memory is short, memory accounting of exchange buffers.
+- **Block cache read buffers**: cached blocks no longer keep their whole read buffer alive, so the block cache stays within its capacity.
+
+### Query optimizer (plan reduction)
+
+General rewrite rules, for streaming and batch plans, that remove redundant joins, aggregations, scans and exchanges:
+
+- column facts and empty relations, unique-key simplifications;
+- merge of repeated lookups, duplicates a consumer does not see;
+- joins and scans common to the branches of a `UNION ALL`, status ladders picked with one `CASE`;
+- unnesting of aggregating subqueries and of lateral table functions;
+- stacked aggregations, sharing of identical sub-plans;
+- joins on keys known to be `NULL`, narrow values of `first_value` / `last_value`;
+- batch only: `lag` duplicates, window top-n, distributed `UNION ALL`, limit pushdown, cost-based join ordering, cardinality feedback.
+
+### Operations
+
+- **Resource journal**: each process raises its open file limit and logs its memory and file descriptor usage periodically.
+
+### Correctness fixes
+
+Fixes of upstream code, and backports of selected upstream fixes: snapshot backfill, spill of the batch hash aggregation, outer joins with `NULL` rows in batch, streaming `sum` and `internal_last_seen_value` with `NULL` inputs, locality backfill buffering, a deadlock on the system parameters lock, webhooks during recovery, and several sink and Postgres CDC fixes.
+
+### Tooling
+
+- A workflow that builds multi-architecture Docker images.
+- Validation workflows that check each `fork/*` branch alone and the integration branch end to end.
+
+---
+
+## About RisingWave
+
+The rest of this page is the upstream RisingWave introduction.
 
 RisingWave is an event streaming platform for agentic AI. It continuously ingests data from databases, event streams, and webhooks, processes it incrementally, and serves fresh results at low latency, replacing the traditional event streaming stack (e.g., Debezium + Kafka + Flink + serving DB) with a single system.
 
 ![RisingWave](./docs/dev/src/images/architecture_20250609.jpg)
-
----
-
-## Try it out in 60 seconds
-
-```shell
-curl -L https://risingwave.com/sh | sh
-```
-
-For Docker, Kubernetes, and other options, see the [quick start guide](https://docs.risingwave.com/get-started/quickstart).
 
 ---
 

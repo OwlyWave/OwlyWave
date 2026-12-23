@@ -429,6 +429,21 @@ message SinkNode {
   catalog.Table table = 2;
   SinkLogStoreType log_store_type = 3;
   optional uint32 rate_limit = 4;
+  // Set by `ALTER SINK ... SET SINK_RATE_LIMIT = n UNTIL '<timestamptz>'`, cleared by any
+  // other change of the rate limit. Only read by the meta node, which restores the rate limit
+  // of before at the deadline.
+  optional SinkRateLimitDeadline rate_limit_deadline = 5;
+}
+
+// A temporary rate limit of a sink, e.g. the pause of a sink during the cut of an environment
+// clone, which must not outlive a cut abandoned by its orchestrator.
+message SinkRateLimitDeadline {
+  // Unix time in milliseconds, compared with the wall clock of the meta node.
+  uint64 deadline_ms = 1;
+  // The rate limit restored at the deadline, absent for no rate limit.
+  optional uint32 resume_rate_limit = 2;
+  // The deadline passed and the meta node restored `resume_rate_limit`.
+  bool expired = 3;
 }
 
 message IcebergWithPkIndexWriterNode {

@@ -29,7 +29,9 @@ use risingwave_common::RW_VERSION;
 use risingwave_hummock_sdk::state_table_info::StateTableInfo;
 use risingwave_hummock_sdk::version::HummockVersion;
 use risingwave_hummock_sdk::{HummockRawObjectId, HummockVersionId};
-use risingwave_pb::backup_service::{PbMetaSnapshotManifest, PbMetaSnapshotMetadata};
+use risingwave_pb::backup_service::{
+    PbMetaSnapshotManifest, PbMetaSnapshotMetadata, PbMetaSnapshotProtection,
+};
 use risingwave_pb::id::TableId;
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +54,21 @@ pub struct MetaSnapshotMetadata {
     #[serde(default)]
     pub state_table_info: HashMap<TableId, StateTableInfo>,
     pub rw_version: Option<String>,
+    /// Holders that forbid the deletion of this snapshot, typically a clone restored from it
+    /// that still reads the objects it pins (copy-on-write storage). Empty when unprotected.
+    /// Skipped when empty, so that the manifest of a cluster without protection keeps its
+    /// upstream format.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protections: Vec<MetaSnapshotProtection>,
+}
+
+/// A protection of a meta snapshot against deletion, set and released explicitly.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MetaSnapshotProtection {
+    /// Who depends on the snapshot, e.g. the name of a clone.
+    pub holder: String,
+    /// Unix time (seconds) at which the protection was set.
+    pub created_at_unix_secs: u64,
 }
 
 impl MetaSnapshotMetadata {
@@ -79,6 +96,7 @@ impl MetaSnapshotMetadata {
                 .map(|(id, info)| (*id, info.into()))
                 .collect(),
             rw_version: Some(RW_VERSION.to_owned()),
+            protections: vec![],
         }
     }
 }
@@ -118,6 +136,14 @@ impl From<&MetaSnapshotMetadata> for PbMetaSnapshotMetadata {
                 .map(|(t, i)| ((*t), i.into()))
                 .collect(),
             rw_version: m.rw_version.clone(),
+            protections: m
+                .protections
+                .iter()
+                .map(|p| PbMetaSnapshotProtection {
+                    holder: p.holder.clone(),
+                    created_at_unix_secs: p.created_at_unix_secs,
+                })
+                .collect(),
         }
     }
 }

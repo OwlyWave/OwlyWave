@@ -330,6 +330,10 @@ pub struct MetaOpts {
     pub enable_legacy_table_migration: bool,
     pub pause_on_next_bootstrap_offline: bool,
     pub serverless_backfill_controller_addr: String,
+    /// Restore a meta backup into an empty meta store before the first start (see
+    /// [`crate::backup_restore::bootstrap_meta_store`]).
+    #[serde(skip)]
+    pub bootstrap_restore: crate::backup_restore::BootstrapRestoreOpts,
 }
 
 impl MetaOpts {
@@ -444,6 +448,7 @@ impl MetaOpts {
             refresh_scheduler_interval_sec: 60,
             pause_on_next_bootstrap_offline: false,
             serverless_backfill_controller_addr: String::new(),
+            bootstrap_restore: Default::default(),
             table_change_log_insert_batch_size: 1000,
             table_change_log_delete_batch_size: 1000,
         }
@@ -482,13 +487,24 @@ impl MetaSrvEnv {
             );
         }
 
-        let cluster_first_launch = meta_store_impl.up().await.context(
+        let mut cluster_first_launch = meta_store_impl.up().await.context(
             "Failed to initialize the meta store, \
             this may happen if there's existing metadata incompatible with the current version of RisingWave, \
             e.g., downgrading from a newer release or a nightly build to an older one. \
             For a single-node deployment, you may want to reset all data by deleting the data directory, \
             typically located at `~/.risingwave`.",
         )?;
+        // Refuses to start on a half-written restore, and restores a backup into an empty meta
+        // store when requested. Exits the process on a failure.
+        if crate::backup_restore::bootstrap_meta_store(
+            &meta_store_impl,
+            &opts.bootstrap_restore,
+            &init_system_params,
+        )
+        .await
+        {
+            cluster_first_launch = false;
+        }
 
         let notification_manager =
             Arc::new(NotificationManager::new(meta_store_impl.clone()).await);

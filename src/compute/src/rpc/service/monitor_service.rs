@@ -30,11 +30,12 @@ use risingwave_pb::monitor_service::monitor_service_server::MonitorService;
 use risingwave_pb::monitor_service::stack_trace_request::ActorTracesFormat;
 use risingwave_pb::monitor_service::{
     AnalyzeHeapRequest, AnalyzeHeapResponse, ChannelStats, FragmentStats, GetProfileStatsRequest,
-    GetProfileStatsResponse, GetStreamingStatsRequest, GetStreamingStatsResponse,
-    GetTableCacheRefillStatsRequest, GetTableCacheRefillStatsResponse, HeapProfilingRequest,
-    HeapProfilingResponse, ListHeapProfilingRequest, ListHeapProfilingResponse, ProfilingRequest,
-    ProfilingResponse, RelationStats, StackTraceRequest, StackTraceResponse,
-    TieredCacheTracingRequest, TieredCacheTracingResponse,
+    GetProfileStatsResponse, GetSinkPauseStatusRequest, GetSinkPauseStatusResponse,
+    GetStreamingStatsRequest, GetStreamingStatsResponse, GetTableCacheRefillStatsRequest,
+    GetTableCacheRefillStatsResponse, HeapProfilingRequest, HeapProfilingResponse,
+    ListHeapProfilingRequest, ListHeapProfilingResponse, ProfilingRequest, ProfilingResponse,
+    RelationStats, StackTraceRequest, StackTraceResponse, TieredCacheTracingRequest,
+    TieredCacheTracingResponse, get_sink_pause_status_response,
 };
 use risingwave_storage::hummock::compactor::await_tree_key::Compaction;
 use risingwave_storage::hummock::event_handler::refiller::{
@@ -473,6 +474,25 @@ impl MonitorService for MonitorServiceImpl {
         }
 
         Ok(Response::new(TieredCacheTracingResponse::default()))
+    }
+
+    async fn get_sink_pause_status(
+        &self,
+        _request: Request<GetSinkPauseStatusRequest>,
+    ) -> Result<Response<GetSinkPauseStatusResponse>, Status> {
+        let actors = risingwave_stream::executor::sink_pause_status::list()
+            .into_iter()
+            .map(
+                |status| get_sink_pause_status_response::SinkActorPauseStatus {
+                    sink_id: status.sink_id.as_raw_id(),
+                    actor_id: status.actor_id.as_raw_id(),
+                    decoupled: status.decoupled,
+                    paused: status.paused,
+                    idle: status.idle,
+                },
+            )
+            .collect();
+        Ok(Response::new(GetSinkPauseStatusResponse { actors }))
     }
 
     async fn get_table_cache_refill_stats(

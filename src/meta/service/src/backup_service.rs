@@ -18,7 +18,8 @@ use risingwave_pb::backup_service::backup_service_server::BackupService;
 use risingwave_pb::backup_service::{
     BackupMetaRequest, BackupMetaResponse, DeleteMetaSnapshotRequest, DeleteMetaSnapshotResponse,
     GetBackupJobStatusRequest, GetBackupJobStatusResponse, GetMetaSnapshotManifestRequest,
-    GetMetaSnapshotManifestResponse,
+    GetMetaSnapshotManifestResponse, ProtectMetaSnapshotRequest, ProtectMetaSnapshotResponse,
+    ReleaseMetaSnapshotRequest, ReleaseMetaSnapshotResponse,
 };
 use tonic::{Request, Response, Status};
 
@@ -40,8 +41,11 @@ impl BackupService for BackupServiceImpl {
         &self,
         request: Request<BackupMetaRequest>,
     ) -> Result<Response<BackupMetaResponse>, Status> {
-        let remarks = request.into_inner().remarks;
-        let job_id = self.backup_manager.start_backup_job(remarks).await?;
+        let request = request.into_inner();
+        let job_id = self
+            .backup_manager
+            .start_backup_job_with_protection(request.remarks, request.protect_for)
+            .await?;
         Ok(Response::new(BackupMetaResponse { job_id }))
     }
 
@@ -73,6 +77,42 @@ impl BackupService for BackupServiceImpl {
     ) -> Result<Response<GetMetaSnapshotManifestResponse>, Status> {
         Ok(Response::new(GetMetaSnapshotManifestResponse {
             manifest: Some(self.backup_manager.manifest().await.deref().into()),
+        }))
+    }
+
+    async fn protect_meta_snapshot(
+        &self,
+        request: Request<ProtectMetaSnapshotRequest>,
+    ) -> Result<Response<ProtectMetaSnapshotResponse>, Status> {
+        let request = request.into_inner();
+        let added = self
+            .backup_manager
+            .protect_backup(request.snapshot_id, &request.holder)
+            .await?;
+        Ok(Response::new(ProtectMetaSnapshotResponse { added }))
+    }
+
+    async fn release_meta_snapshot(
+        &self,
+        request: Request<ReleaseMetaSnapshotRequest>,
+    ) -> Result<Response<ReleaseMetaSnapshotResponse>, Status> {
+        let request = request.into_inner();
+        let holder = if request.all_holders {
+            None
+        } else if request.holder.is_empty() {
+            return Err(Status::invalid_argument(
+                "give the holder to release, or release all holders",
+            ));
+        } else {
+            Some(request.holder.as_str())
+        };
+        let (released, remaining) = self
+            .backup_manager
+            .release_backup(request.snapshot_id, holder)
+            .await?;
+        Ok(Response::new(ReleaseMetaSnapshotResponse {
+            released,
+            remaining,
         }))
     }
 }

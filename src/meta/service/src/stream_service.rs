@@ -20,11 +20,15 @@ use risingwave_common::id::JobId;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_connector::source::SplitMetaData;
+use risingwave_connector::source::cdc::native::CDC_FENCE_DEADLINE_KEY;
 use risingwave_meta::barrier::BarrierManagerRef;
 use risingwave_meta::controller::fragment::StreamingJobInfo;
 use risingwave_meta::controller::utils::FragmentDesc;
 use risingwave_meta::manager::MetadataManager;
 use risingwave_meta::manager::iceberg_compaction::IcebergCompactionManagerRef;
+use risingwave_meta::stream::cut_deadline::{
+    lock_cut_deadline_changes, notify_cut_deadline_changed,
+};
 use risingwave_meta::stream::{GlobalRefreshManagerRef, SourceManagerRunningInfo};
 use risingwave_meta::{MetaError, model};
 use risingwave_meta_model::{ConnectionId, FragmentId, JobStatus, SourceId, StreamingParallelism};
@@ -196,6 +200,20 @@ impl StreamManagerService for StreamServiceImpl {
         let raw_object_id: u32;
         let fragments: HashMap<FragmentId, _>;
 
+        if request.deadline_ms.is_some()
+            && (throttle_type, throttle_target) != (ThrottleType::Sink, ThrottleTarget::Sink)
+        {
+            return Err(Status::invalid_argument(
+                "a deadline is only supported for the sink rate limit of a sink",
+            ));
+        }
+        // A sink rate limit is also changed by the deadline worker.
+        let _guard = if throttle_type == ThrottleType::Sink {
+            Some(lock_cut_deadline_changes().await)
+        } else {
+            None
+        };
+
         match (throttle_type, throttle_target) {
             (ThrottleType::Source, ThrottleTarget::Source | ThrottleTarget::Table) => {
                 fragments = self
@@ -223,7 +241,11 @@ impl StreamManagerService for StreamServiceImpl {
             (ThrottleType::Sink, ThrottleTarget::Sink) => {
                 fragments = self
                     .metadata_manager
-                    .update_sink_rate_limit_by_sink_id(request.id.into(), request.rate)
+                    .update_sink_rate_limit_by_sink_id(
+                        request.id.into(),
+                        request.rate,
+                        request.deadline_ms,
+                    )
                     .await?;
                 raw_object_id = request.id;
             }
@@ -272,6 +294,11 @@ impl StreamManagerService for StreamServiceImpl {
             .barrier_scheduler
             .run_command(database_id, Command::Throttle { config })
             .await?;
+        // Only once the new rate limit is applied: the deadline worker may restore the rate limit
+        // of before at once (a deadline already past), and its command must come after this one.
+        if request.deadline_ms.is_some() {
+            notify_cut_deadline_changed();
+        }
 
         Ok(Response::new(ApplyThrottleResponse { status: None }))
     }
@@ -726,6 +753,7 @@ impl StreamManagerService for StreamServiceImpl {
     ) -> Result<Response<AlterConnectorPropsResponse>, Status> {
         let request = request.into_inner();
         let secret_manager = LocalSecretManager::global();
+        let mut source_guard = None;
         let (new_props_plaintext, object_id) = match AlterConnectorPropsObject::try_from(
             request.object_type,
         ) {
@@ -757,6 +785,8 @@ impl StreamManagerService for StreamServiceImpl {
                         "alter connector_conn_ref is not supported",
                     ));
                 }
+                // The fence of a source is also lifted by the deadline worker.
+                source_guard = Some(lock_cut_deadline_changes().await);
                 let options_with_secret = self
                     .metadata_manager
                     .catalog_controller
@@ -867,6 +897,12 @@ impl StreamManagerService for StreamServiceImpl {
                 .barrier_scheduler
                 .run_command(database_id, Command::ConnectorPropsChange(mutation))
                 .await?;
+        }
+        // Only once the new fence reached the readers: the deadline worker may lift it at once (a
+        // deadline already past), and its command must come after this one.
+        drop(source_guard);
+        if request.changed_props.contains_key(CDC_FENCE_DEADLINE_KEY) {
+            notify_cut_deadline_changed();
         }
 
         Ok(Response::new(AlterConnectorPropsResponse {}))

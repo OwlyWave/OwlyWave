@@ -115,6 +115,18 @@ impl Metadata for ClusterMetadata {
     fn table_change_log_object_ids(&self) -> HashSet<HummockRawObjectId> {
         HashSet::default()
     }
+
+    fn system_parameter(&self, _name: &str) -> Option<String> {
+        unreachable!("");
+    }
+
+    fn hummock_sequence(&self, _name: &str) -> Option<i64> {
+        unreachable!("");
+    }
+
+    fn migration_names(&self) -> Vec<String> {
+        unreachable!("");
+    }
 }
 
 /// For backward compatibility, never remove fields and only append new field.

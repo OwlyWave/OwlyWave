@@ -532,6 +532,113 @@ jobs:
 
   # Joins the outputs of the test jobs into the artifacts of a whole run (`fork-validation`, and
   # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
+  # Restore of a hot backup as a clone with copy-on-write storage (scripts/fork/clone_storage_e2e.sh):
+  # the clone reads the parent's objects, writes and collects garbage in its own directory only.
+  clone-storage:
+    name: Clone with copy-on-write storage
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-binaries
+          path: ${{ runner.temp }}
+
+      - name: Unpack the binaries
+        run: scripts/selective_barriers/ci_validate.sh unpack "$RUNNER_TEMP/fv-binaries.tar.zst"
+
+      - name: Restore a backup as a clone and check both clusters
+        timeout-minutes: 30
+        run: |
+          test -x target/debug/risingwave
+          scripts/fork/clone_storage_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-storage"
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-clone-storage
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
+  # Clone of an environment (scripts/fork/clone_env_e2e.sh): the cut on a production cluster
+  # under writes, a branch of its Postgres at the cut (point-in-time recovery, no Neon), the
+  # restore of the clone with connector overrides, follower mode, and production unaffected.
+  clone-env:
+    name: Clone of a Postgres + RisingWave environment
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-binaries
+          path: ${{ runner.temp }}
+
+      - name: Unpack the binaries
+        run: scripts/selective_barriers/ci_validate.sh unpack "$RUNNER_TEMP/fv-binaries.tar.zst"
+
+      - name: Cut, branch, clone and check both environments
+        timeout-minutes: 30
+        run: |
+          test -x target/debug/risingwave
+          scripts/fork/clone_env_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-env"
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-clone-env
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
+  # Bootstrap of a clone's meta node on Postgres and MySQL meta stores
+  # (scripts/fork/clone_meta_backends_e2e.sh): rollback of a failed restore, refusals, restore-only,
+  # then the deadline of a sink pause across a full restart and a change of meta leader.
+  clone-meta-backends:
+    name: Clone bootstrap on Postgres and MySQL meta stores
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-binaries
+          path: ${{ runner.temp }}
+
+      - name: Unpack the binaries
+        run: scripts/selective_barriers/ci_validate.sh unpack "$RUNNER_TEMP/fv-binaries.tar.zst"
+
+      - name: Bootstrap, restarts and change of leader on Postgres and MySQL meta stores
+        timeout-minutes: 40
+        run: |
+          test -x target/debug/risingwave
+          scripts/fork/clone_meta_backends_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-meta-backends"
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-clone-meta-backends
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
   report:
     name: Summary
     needs: [build, connectors, suite, giant-epoch, streaming, batch, alter-crash-tests]
@@ -897,11 +1004,32 @@ jobs:
           SCCACHE_DIR="$RUNNER_TEMP/sccache" \
             scripts/fork/sccache-artifact.sh restore sccache-unit-tests-amd64
 
+      # Servers for the tests of the meta backup restore on Postgres and MySQL meta stores
+      # (src/meta/src/backup_restore/bootstrap.rs); each test creates its own database.
+      - name: Start Postgres and MySQL for the meta store tests
+        run: |
+          docker run -d --name ut-meta-pg -p 5461:5432 -e POSTGRES_PASSWORD=ut-meta postgres:15
+          docker run -d --name ut-meta-mysql -p 3361:3306 -e MYSQL_ROOT_PASSWORD=ut-meta mysql:8.0
+
       # The library tests of the crates that hold the engine: meta (barrier scheduler), stream,
       # storage, batch, frontend, connectors and common.
       - name: Library tests
         id: lib
+        env:
+          RW_TEST_META_STORE_POSTGRES_URL: postgres://postgres:ut-meta@127.0.0.1:5461
+          RW_TEST_META_STORE_MYSQL_URL: mysql://root:ut-meta@127.0.0.1:3361
+          RW_TEST_META_STORE_SERVERS_REQUIRED: '1'
         run: |
+          # The servers started long before (during the build of the tests); MySQL restarts once
+          # after its initialization.
+          for i in $(seq 1 90); do
+            if docker exec ut-meta-pg pg_isready -U postgres > /dev/null 2>&1 \
+              && docker logs ut-meta-mysql 2>&1 | grep -q 'port: 3306  MySQL Community Server'; then
+              break
+            fi
+            sleep 2
+          done
+          docker ps
           cargo nextest run --no-fail-fast --lib \
             -p risingwave_meta -p risingwave_stream -p risingwave_storage \
             -p risingwave_batch -p risingwave_batch_executors -p risingwave_frontend \

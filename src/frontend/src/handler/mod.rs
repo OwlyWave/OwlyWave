@@ -150,7 +150,15 @@ fn ensure_rate_limit_type_supported(
     supported_types: &[AlterRateLimitType],
     target: &str,
 ) -> Result<()> {
-    if supported_types.contains(&rate_limit.rate_limit_type) {
+    if rate_limit.until.is_some()
+        && !(target == "SINK" && rate_limit.rate_limit_type == AlterRateLimitType::Sink)
+    {
+        Err(ErrorCode::InvalidInputSyntax(format!(
+            "ALTER {target} SET {} ... UNTIL is not supported, only ALTER SINK SET SINK_RATE_LIMIT ... UNTIL",
+            rate_limit.rate_limit_type
+        ))
+        .into())
+    } else if supported_types.contains(&rate_limit.rate_limit_type) {
         Ok(())
     } else {
         Err(ErrorCode::InvalidInputSyntax(format!(
@@ -991,6 +999,7 @@ pub async fn handle(
                     rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                     name,
                     rate_limit.rate_limit,
+                    None,
                 )
                 .await
             }
@@ -1213,6 +1222,7 @@ pub async fn handle(
                         rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                         name,
                         rate_limit.rate_limit,
+                        None,
                     )
                     .await
                 }
@@ -1388,12 +1398,18 @@ pub async fn handle(
                     &[AlterRateLimitType::Sink, AlterRateLimitType::Backfill],
                     "SINK",
                 )?;
+                let deadline_ms = rate_limit
+                    .until
+                    .as_deref()
+                    .map(alter_streaming_rate_limit::parse_rate_limit_deadline)
+                    .transpose()?;
                 alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
                     handler_args,
                     PbThrottleTarget::Sink,
                     rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                     name,
                     rate_limit.rate_limit,
+                    deadline_ms,
                 )
                 .await
             }
@@ -1505,6 +1521,7 @@ pub async fn handle(
                     rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                     name,
                     rate_limit.rate_limit,
+                    None,
                 )
                 .await
             }
@@ -1655,12 +1672,19 @@ pub async fn handle(
                     )
                     .into());
                 };
+                if rate_limit.until.is_some() {
+                    return Err(ErrorCode::InvalidInputSyntax(
+                        "ALTER FRAGMENT ... SET rate limit does not support UNTIL".to_owned(),
+                    )
+                    .into());
+                }
                 alter_streaming_rate_limit::handle_alter_streaming_rate_limit_by_id(
                     &handler_args.session,
                     PbThrottleTarget::Fragment,
                     rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                     *fragment_id,
                     rate_limit.rate_limit,
+                    None,
                     StatementType::SET_VARIABLE,
                 )
                 .await

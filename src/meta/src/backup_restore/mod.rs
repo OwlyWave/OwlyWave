@@ -13,6 +13,9 @@
 // limitations under the License.
 
 mod backup_manager;
+mod bootstrap;
+pub use bootstrap::*;
+mod clone_overrides;
 pub use backup_manager::*;
 mod error;
 mod meta_snapshot_builder;

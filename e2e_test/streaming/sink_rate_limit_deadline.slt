@@ -1,0 +1,132 @@
+# A temporary sink rate limit (`SINK_RATE_LIMIT = n UNTIL '<timestamptz>'`), e.g. the pause of a
+# read sink during the cut of an environment clone: at the deadline, the meta node restores the
+# rate limit of before by itself, also across a recovery, and `rw_sink_pause_status` tells that
+# the pause expired.
+
+statement ok
+drop sink if exists sink_rld;
+
+statement ok
+drop table if exists t_rld;
+
+statement ok
+create table t_rld (k int primary key, v int);
+
+statement ok
+set sink_decouple = true;
+
+statement ok
+create sink sink_rld from t_rld with (connector = 'blackhole');
+
+statement ok
+set sink_decouple = default;
+
+statement error UNTIL is not supported
+alter table t_rld set dml_rate_limit = 0 until '2099-01-01 00:00:00+00:00';
+
+statement error invalid deadline
+alter sink sink_rld set sink_rate_limit = 0 until 'tomorrow';
+
+# The time zone is required.
+statement error invalid deadline
+alter sink sink_rld set sink_rate_limit = 0 until '2099-01-01 00:00:00';
+
+# The rate limit of before.
+statement ok
+alter sink sink_rld set sink_rate_limit = 100;
+
+# A pause with a deadline far away: pending, kept across a recovery.
+statement ok
+alter sink sink_rld set sink_rate_limit = 0 until '2099-01-01 00:00:00+00:00';
+
+query TT
+select rate_limit_deadline, rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'sink_rld';
+----
+2099-01-01 00:00:00+00:00 f
+
+query I
+select rate_limit from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id::int = s.id::int where s.name = 'sink_rld';
+----
+0
+
+# Pausing the paused sink again keeps the rate limit of before (100), not the pause.
+statement ok
+alter sink sink_rld set sink_rate_limit = 0 until '2098-01-01 00:00:00+00:00';
+
+statement ok
+recover;
+
+query TT retry 10 backoff 1s
+select rate_limit_deadline, rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'sink_rld';
+----
+2098-01-01 00:00:00+00:00 f
+
+query I
+select rate_limit from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id::int = s.id::int where s.name = 'sink_rld';
+----
+0
+
+# A deadline a few seconds away, then a recovery before it passes: the pause still expires.
+system ok
+python3 -c "import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=8)).strftime('%Y-%m-%d %H:%M:%S+00:00'))" | xargs -I{} env PGPASSWORD= psql -X -q -h "${RISEDEV_RW_FRONTEND_LISTEN_ADDRESS:-localhost}" -p "${RISEDEV_RW_FRONTEND_PORT:-4566}" -U root -d dev -v ON_ERROR_STOP=1 -c "ALTER SINK sink_rld SET SINK_RATE_LIMIT = 0 UNTIL '{}'" > /dev/null
+
+query T
+select rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'sink_rld';
+----
+f
+
+statement ok
+recover;
+
+query T retry 30 backoff 1s
+select rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'sink_rld';
+----
+t
+
+# The rate limit of before is back, on the actors too.
+query I
+select rate_limit from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id::int = s.id::int where s.name = 'sink_rld';
+----
+100
+
+query I retry 10 backoff 1s
+select paused_actor_count from rw_catalog.rw_sink_pause_status where sink_name = 'sink_rld';
+----
+0
+
+# A deadline already past: the rate limit of before (none here) is restored at once.
+statement ok
+alter sink sink_rld set sink_rate_limit = default;
+
+query TT
+select rate_limit_deadline is null, rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'sink_rld';
+----
+t f
+
+statement ok
+alter sink sink_rld set sink_rate_limit = 0 until '2000-01-01 00:00:00+00:00';
+
+query T retry 10 backoff 1s
+select rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'sink_rld';
+----
+t
+
+query I
+select count(*) from rw_catalog.rw_rate_limit r join rw_catalog.rw_sinks s on r.table_id::int = s.id::int where s.name = 'sink_rld';
+----
+0
+
+# Any other change of the rate limit cancels the deadline and its expiry.
+statement ok
+alter sink sink_rld set sink_rate_limit = 0;
+
+query TT
+select rate_limit_deadline is null, rate_limit_expired from rw_catalog.rw_sink_pause_status where sink_name = 'sink_rld';
+----
+t f
+
+statement ok
+drop sink sink_rld;
+
+statement ok
+drop table t_rld;

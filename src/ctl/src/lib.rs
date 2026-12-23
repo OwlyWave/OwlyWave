@@ -161,6 +161,10 @@ enum HummockCommands {
         #[clap(short, long = "prefix", required = false)]
         prefix: Option<String>,
     },
+    /// Print an object id above every object id allocated so far (the `sstable_object`
+    /// sequence), e.g. for `restore-meta --as-clone --clone-base-object-id-floor`. Allocates one
+    /// object id.
+    NextObjectId,
     /// List pinned versions of each worker.
     ListPinnedVersions {},
     /// List all compaction groups.
@@ -321,6 +325,40 @@ enum HummockCommands {
         #[clap(long)]
         record_hybrid_fetch_threshold_ms: Option<u32>,
     },
+    /// Copy the objects of the clone base layer that this cloned cluster still references into
+    /// its own data directory (same path and id). Idempotent and resumable. Run it, then
+    /// `detach-clone-base`, then restart every node.
+    RepatriateCloneBase {
+        /// Only report the inventory, copy nothing.
+        #[clap(long)]
+        dry_run: bool,
+        /// Number of objects copied in parallel.
+        #[clap(long, default_value_t = 16)]
+        concurrency: u32,
+        /// Only compare sizes after each copy, not CRC32 checksums (which read both copies).
+        #[clap(long)]
+        skip_checksum: bool,
+        /// Start the repatriation as a background job of the meta leader and return at once
+        /// (no effect if a job is running); follow it with `clone-base-repatriation-status`.
+        #[clap(long)]
+        background: bool,
+        /// Throttle of the copied bytes of a background job, 0 for none.
+        #[clap(long, default_value_t = 0)]
+        max_bytes_per_second: u64,
+    },
+    /// Status and progress of the repatriation job of the clone base layer.
+    CloneBaseRepatriationStatus {
+        /// Poll while the job runs, then print the final status; fail if it failed.
+        #[clap(long)]
+        wait: bool,
+    },
+    /// Switch a cloned cluster to no-base mode: check that every base object it still references
+    /// is in its own data directory, then clear the clone base system parameters. Every node must
+    /// be restarted afterwards; the base directory can be deleted after the restart.
+    DetachCloneBase {
+        #[clap(long, default_value_t = 16)]
+        concurrency: u32,
+    },
     MergeCompactionGroup {
         #[clap(long)]
         left_group_id: CompactionGroupId,
@@ -439,11 +477,45 @@ enum MetaCommands {
         #[clap(long, default_value = "false")]
         resolve_no_shuffle: bool,
     },
-    /// backup meta by taking a meta snapshot
+    /// backup meta by taking a meta snapshot; prints the snapshot id on the last line
     BackupMeta {
         #[clap(long)]
         remarks: Option<String>,
+        /// Protect the new snapshot against deletion on behalf of this holder (e.g. the name of
+        /// the clone that will be restored from it), see `protect-meta-snapshot`.
+        #[clap(long)]
+        protect_for: Option<String>,
     },
+    /// Protect a meta snapshot against deletion on behalf of a holder, typically a clone
+    /// restored from it that still reads the objects it pins from this cluster's data directory.
+    /// `delete-meta-snapshots` (and `DELETE META SNAPSHOTS`) refuse to delete it while it is
+    /// protected. Idempotent.
+    ProtectMetaSnapshot {
+        #[clap(long)]
+        snapshot_id: u64,
+        /// Who depends on the snapshot: 1 to 128 ASCII letters, digits, `_`, `-`, `.`, `:`.
+        #[clap(long)]
+        holder: String,
+    },
+    /// Release the protection of a meta snapshot, once the clone that held it has detached its
+    /// base layer (`risectl hummock detach-clone-base`, then a restart of all its nodes) or has
+    /// been deleted. Idempotent.
+    ReleaseMetaSnapshot {
+        #[clap(long)]
+        snapshot_id: u64,
+        /// The holder to release.
+        #[clap(
+            long,
+            required_unless_present = "all_holders",
+            conflicts_with = "all_holders"
+        )]
+        holder: Option<String>,
+        /// Release every holder: for a stale protection whose clone is gone without releasing it.
+        #[clap(long)]
+        all_holders: bool,
+    },
+    /// List the meta snapshots with their protections
+    ListMetaSnapshots,
     /// restore meta by recovering from a meta snapshot
     RestoreMeta {
         #[command(flatten)]
@@ -716,6 +788,9 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
             sst_retention_time_sec,
             prefix,
         }) => cmd_impl::hummock::trigger_full_gc(context, sst_retention_time_sec, prefix).await?,
+        Commands::Hummock(HummockCommands::NextObjectId) => {
+            cmd_impl::hummock::next_object_id(context).await?
+        }
         Commands::Hummock(HummockCommands::ListPinnedVersions {}) => {
             list_pinned_versions(context).await?
         }
@@ -904,6 +979,29 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
             )
             .await?
         }
+        Commands::Hummock(HummockCommands::RepatriateCloneBase {
+            dry_run,
+            concurrency,
+            skip_checksum,
+            background,
+            max_bytes_per_second,
+        }) => {
+            cmd_impl::hummock::repatriate_clone_base(
+                context,
+                dry_run,
+                concurrency,
+                skip_checksum,
+                background,
+                max_bytes_per_second,
+            )
+            .await?
+        }
+        Commands::Hummock(HummockCommands::CloneBaseRepatriationStatus { wait }) => {
+            cmd_impl::hummock::clone_base_repatriation_status(context, wait).await?
+        }
+        Commands::Hummock(HummockCommands::DetachCloneBase { concurrency }) => {
+            cmd_impl::hummock::detach_clone_base(context, concurrency).await?
+        }
         Commands::Hummock(HummockCommands::MergeCompactionGroup {
             left_group_id,
             right_group_id,
@@ -973,8 +1071,21 @@ async fn start_impl(opts: CliOpts, context: &CtlContext) -> Result<()> {
             cmd_impl::meta::reschedule(context, plan, revision, from, dry_run, resolve_no_shuffle)
                 .await?
         }
-        Commands::Meta(MetaCommands::BackupMeta { remarks }) => {
-            cmd_impl::meta::backup_meta(context, remarks).await?
+        Commands::Meta(MetaCommands::BackupMeta {
+            remarks,
+            protect_for,
+        }) => cmd_impl::meta::backup_meta(context, remarks, protect_for).await?,
+        Commands::Meta(MetaCommands::ProtectMetaSnapshot {
+            snapshot_id,
+            holder,
+        }) => cmd_impl::meta::protect_meta_snapshot(context, snapshot_id, holder).await?,
+        Commands::Meta(MetaCommands::ReleaseMetaSnapshot {
+            snapshot_id,
+            holder,
+            all_holders: _,
+        }) => cmd_impl::meta::release_meta_snapshot(context, snapshot_id, holder).await?,
+        Commands::Meta(MetaCommands::ListMetaSnapshots) => {
+            cmd_impl::meta::list_meta_snapshots(context).await?
         }
         Commands::Meta(MetaCommands::RestoreMeta { opts }) => {
             risingwave_meta::backup_restore::restore(opts).await?

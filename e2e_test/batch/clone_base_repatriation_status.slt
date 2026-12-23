@@ -1,0 +1,14 @@
+# `rw_catalog.rw_clone_base_repatriation_status` always has one row. On a cluster that was not
+# restored as a clone, no repatriation job ever ran and there is no base layer. The progress of a
+# real job is checked by scripts/fork/clone_storage_e2e.sh.
+
+query TTBIIIT
+select state, phase, has_base_layer, total_objects, processed_objects, copied_bytes, last_error
+from rw_catalog.rw_clone_base_repatriation_status;
+----
+idle (empty) f 0 0 0 NULL
+
+query BB
+select started_at is null, progress_percent is null from rw_catalog.rw_clone_base_repatriation_status;
+----
+t t

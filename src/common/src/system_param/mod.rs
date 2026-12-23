@@ -25,6 +25,7 @@ pub mod common;
 pub mod diff;
 pub mod local_manager;
 pub mod reader;
+pub mod restore_status;
 mod state_store_url;
 
 use std::fmt::Debug;
@@ -99,6 +100,10 @@ macro_rules! for_all_params {
             { time_travel_retention_ms,                 u64,                            Some(600000_u64),               true,   "The data retention period for time travel.", },
             { per_database_isolation,                   bool,                           Some(true),                     true,   "Whether per database isolation is enabled", },
             { enforce_secret,                  bool,                           Some(false),                    true,   "Whether to enforce secret on cloud.", },
+            { clone_base_state_store,                   $crate::system_param::StateStoreUrl, Some($crate::system_param::StateStoreUrl::from(String::new())), false, "State store URL of the read-only base layer of a cloned cluster. Objects whose id is at most `clone_base_max_object_id` are read from it. Empty means no base layer.", },
+            { clone_base_data_directory,                String,                         Some(String::new()),            false,  "Data directory of the read-only base layer of a cloned cluster.", },
+            { clone_base_max_object_id,                 u64,                            Some(0_u64),                    false,  "Highest object id that may be read from the base layer of a cloned cluster.", },
+            { restore_status,                           String,                         Some(String::new()),            false,  "Outcome of the meta backup restore that created this cluster (JSON). Empty when the cluster was not created by a restore. Written by the restore only.", },
         }
     };
 }
@@ -486,7 +491,26 @@ impl Validate for OverrideValidate {
 for_all_params!(impl_default_from_other_params);
 
 struct OverrideFromParams;
-impl FromParams for OverrideFromParams {}
+impl FromParams for OverrideFromParams {
+    // The clone base parameters default to empty strings, which the `[system]` config section
+    // deserializes as `None`. Derive them so that a cluster without a base layer never reports
+    // them as missing.
+    fn clone_base_state_store(_params: &PbSystemParams) -> Option<StateStoreUrl> {
+        default::clone_base_state_store_opt()
+    }
+
+    fn clone_base_data_directory(_params: &PbSystemParams) -> Option<String> {
+        default::clone_base_data_directory_opt()
+    }
+
+    fn clone_base_max_object_id(_params: &PbSystemParams) -> Option<u64> {
+        default::clone_base_max_object_id_opt()
+    }
+
+    fn restore_status(_params: &PbSystemParams) -> Option<String> {
+        default::restore_status_opt()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -515,6 +539,10 @@ mod tests {
             (TIME_TRAVEL_RETENTION_MS_KEY, "0"),
             (PER_DATABASE_ISOLATION_KEY, "true"),
             (ENFORCE_SECRET_KEY, "false"),
+            (CLONE_BASE_STATE_STORE_KEY, ""),
+            (CLONE_BASE_DATA_DIRECTORY_KEY, ""),
+            (CLONE_BASE_MAX_OBJECT_ID_KEY, "0"),
+            (RESTORE_STATUS_KEY, ""),
             ("a_deprecated_param", "foo"),
         ];
 

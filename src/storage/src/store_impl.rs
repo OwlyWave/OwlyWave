@@ -31,7 +31,7 @@ use risingwave_common::license::Feature;
 use risingwave_common::monitor::GLOBAL_METRICS_REGISTRY;
 use risingwave_common_service::RpcNotificationClient;
 use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId, SyncResult};
-use risingwave_object_store::object::build_remote_object_store;
+use risingwave_object_store::object::build_hummock_object_store;
 use thiserror_ext::AsReport;
 
 use crate::StateStore;
@@ -943,8 +943,11 @@ impl StateStoreImpl {
 
         let store = match s {
             hummock if hummock.starts_with("hummock+") => {
-                let object_store = build_remote_object_store(
+                let object_store = build_hummock_object_store(
                     hummock.strip_prefix("hummock+").unwrap(),
+                    &opts.data_directory,
+                    opts.clone_base.as_ref(),
+                    use_new_object_prefix_strategy,
                     object_store_metrics.clone(),
                     "Hummock",
                     Arc::new(opts.object_store_config.clone()),

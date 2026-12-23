@@ -52,6 +52,16 @@ pub trait Metadata: Display + Send + Sync {
     fn storage_directory(&self) -> BackupResult<String>;
 
     fn table_change_log_object_ids(&self) -> HashSet<HummockRawObjectId>;
+
+    /// Returns the persisted value of the system parameter `name`, if present.
+    fn system_parameter(&self, name: &str) -> Option<String>;
+
+    /// Returns the value of the Hummock sequence `name`, if present.
+    fn hummock_sequence(&self, name: &str) -> Option<i64>;
+
+    /// Returns the names of the meta store schema migrations applied by the cluster the snapshot
+    /// was taken from.
+    fn migration_names(&self) -> Vec<String>;
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]

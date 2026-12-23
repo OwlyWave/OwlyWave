@@ -48,6 +48,46 @@ CREATE TABLE t1 (id int PRIMARY KEY, v text) FROM pg_src TABLE 'public.t1';
 - Offsets of a source read by the native engine are committed by the native reader, not through
   the JVM (`WaitCheckpointTask` in `src/connector/src/source/mod.rs`).
 
+## Resume guard and switching to another slot
+
+Postgres silently starts a replication stream at the `confirmed_flush_lsn` of the slot when the
+requested start position is below it. A source whose slot is ahead of its offset would therefore
+lose every transaction committed in between, without any error. Both engines now refuse to start
+in that case (`src/connector/src/source/cdc/native/resume_guard.rs`; the native reader checks in
+`prepare_slot`, the Debezium engine is checked from Rust before the JVM starts, since Debezium
+itself only compares the `restart_lsn` of the slot).
+
+The invariant behind the guard: a reader only ever confirms to the slot the `lsn_commit` of an
+offset already committed by a checkpoint, and a recovery restores the latest committed offset, so
+`confirmed_flush_lsn <= lsn_commit` of the restored offset unless the state does not belong to the
+slot (restore from an older backup, switch to another slot, slot advanced by another consumer).
+To keep the invariant, a new native reader no longer confirms its start offset: when the reader
+is rebuilt after an error or a change of the properties, that offset is the in-memory state of
+the executor and may not be committed yet (before, a crash right after such a rebuild could lose
+the changes of the last epoch).
+
+`cdc.resume.cut.lsn = '<X/Y>'` certifies a cut: the operator states that no change of the
+published tables was committed between the offset of the source and that LSN. The guard then
+accepts a slot with `offset < confirmed_flush_lsn <= cut`; a slot beyond the cut, or an offset
+inside a transaction, is still refused. Once the source has consumed changes after the cut, the
+option no longer excuses anything. For a clone of an environment, the cut is the LSN returned by
+`pg_create_logical_replication_slot` for the slot created on the branch before any write.
+
+`username`, `slot.name`, `publication.name` and `cdc.resume.cut.lsn` are alterable with
+`ALTER SOURCE ... CONNECTOR WITH (...)`, like `hostname`, `port` and `password`. The change
+reaches the source executor through a `ConnectorPropsChange` barrier, which rebuilds the reader
+from the latest offset of the source; the tables created from a shared source only read the
+upstream database during their backfill, with the properties copied at their creation.
+`database.name` is not alterable (it is part of the identity of the source and of its tables).
+
+## Fence at an LSN
+
+`cdc.fence.lsn = '<X/Y>'` (alterable, native engine only) stops the reader in front of the first
+transaction committed at or after that LSN. The reader persists that LSN as its offset and holds
+until the option is lifted (`''`). This is how the cut of an environment clone takes a backup at
+the position of a new slot, see [environment-clone-cut](environment-clone-cut.md) and
+`src/connector/src/source/cdc/native/fence.rs`.
+
 ## Configuration
 
 `cdc.engine` on the source: `native` or `debezium`. The frontend rejects `native` for any
