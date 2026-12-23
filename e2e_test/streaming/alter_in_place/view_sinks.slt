@@ -1046,6 +1046,108 @@ alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 80
 statement ok
 drop sink vs_j;
 
+# A column added to the view would be added to the sinks that read all its columns.
+
+statement error (?s)sink "vs_s1" cannot be altered in place
+alter view vs_v as select id, k, a, a * 2 as c, a + 1 as d from vs_t where a > 100;
+
+# The user must own each sink and each materialized view that is altered with the view.
+
+statement ok
+create user vs_alice;
+
+statement ok
+grant create, usage on schema public to vs_alice;
+
+statement ok
+grant select on all tables in schema public to vs_alice;
+
+statement ok
+grant select on all materialized views in schema public to vs_alice;
+
+statement ok
+alter view vs_v owner to vs_alice;
+
+# Neither the sinks nor the materialized view.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U vs_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800" > /tmp/rw_vs_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -i 'only the relation owner' /tmp/rw_vs_out.txt > /dev/null
+
+statement ok
+alter materialized view vs_m owner to vs_alice;
+
+# The materialized view, not the sinks.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U vs_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800" > /tmp/rw_vs_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -i 'only the relation owner' /tmp/rw_vs_out.txt > /dev/null
+
+statement ok
+alter materialized view vs_m owner to root;
+
+statement ok
+alter sink vs_s1 owner to vs_alice;
+
+statement ok
+alter sink vs_s2 owner to vs_alice;
+
+statement ok
+alter sink vs_s3 owner to vs_alice;
+
+statement ok
+alter sink vs_s4 owner to vs_alice;
+
+# The sinks, not the materialized view.
+
+skipif madsim
+system ok
+! psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U vs_alice -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "alter view vs_v as select id, k, a, a * 3 as c from vs_t where a > 50 and a < 800" > /tmp/rw_vs_out.txt 2>&1
+
+skipif madsim
+system ok
+grep -i 'only the relation owner' /tmp/rw_vs_out.txt > /dev/null
+
+statement ok
+alter sink vs_s1 owner to root;
+
+statement ok
+alter sink vs_s2 owner to root;
+
+statement ok
+alter sink vs_s3 owner to root;
+
+statement ok
+alter sink vs_s4 owner to root;
+
+statement ok
+alter view vs_v owner to root;
+
+statement ok
+revoke create, usage on schema public from vs_alice;
+
+statement ok
+revoke select on all tables in schema public from vs_alice;
+
+statement ok
+revoke select on all materialized views in schema public from vs_alice;
+
+statement ok
+drop user vs_alice;
+
+query TT
+show create view vs_v;
+----
+public.vs_v CREATE VIEW vs_v AS SELECT id, k, a, a * 2 AS c FROM (SELECT * FROM vs_t) AS t WHERE a > 100
+
 query T
 select name from rw_streaming_jobs where name like '%alter_in_place_shadow' order by name;
 ----
