@@ -49,7 +49,7 @@ impl ExecutorBuilder for ReconcileExecutorBuilder {
         store: impl StateStore,
     ) -> StreamResult<Executor> {
         let [input]: [_; 1] = params.input.try_into().unwrap();
-        let vnodes = params.vnode_bitmap.map(Arc::new);
+        let vnodes = Some(Arc::new(params.vnode_bitmap));
         let old_copy = build_side(node.get_old_copy()?, store.clone(), vnodes.clone())?;
         let new_copy = build_side(node.get_new_copy()?, store, vnodes)?;
         let exec = ReconcileExecutor::new(
