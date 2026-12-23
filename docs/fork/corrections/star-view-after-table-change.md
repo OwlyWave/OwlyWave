@@ -40,9 +40,16 @@ Unchanged:
 
 - a column dropped while a view names it: the statement succeeds, and the view is not readable as
   long as the column is missing. A notice now names the view and the reason;
-- a view created with a list of column names (`create view v (x, y) as select * ..`) does not
-  follow: same notice;
 - the materialized views already created on the view keep their columns.
+
+A view created with a list of column names (`create view v (x, y) as select * ..`) follows too. Each
+name stays with the column it was given to and goes away with it; an added column keeps its own name.
+Upstream compares only the number and the types of the columns: after `add column b int` and `drop
+column a`, `y` silently gave the values of `b`. The catalog now stores the name that the query gives to
+each column (`Field.view_query_name`), and reading the view compares them. The view gives an error, and
+the statement a notice, if an added column has a name of the list, or if a join gives several columns
+of one name and one of them comes or goes. A view created before this was recorded gets it at the next
+change of its table; if the columns had already changed, it has to be created again.
 
 New refusals, when a statement meets another one: `CREATE VIEW` on a table whose columns are being
 changed, and the change of the table if a view that reads it was created or altered since it was

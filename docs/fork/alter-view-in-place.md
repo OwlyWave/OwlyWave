@@ -4743,8 +4743,11 @@ dans [star-view-after-table-change.md](corrections/star-view-after-table-change.
   rafraîchissement du schéma, retrait du connecteur, `ALTER SOURCE`, changement de schéma
   automatique d'une table CDC. **Toujours actif**, sans `alter_in_place`.
 - **MV déjà créées** sur une telle vue : inchangées, comme avant.
-- **Vue qui ne peut pas suivre** (elle nomme une colonne supprimée, ou a été créée avec une liste de
-  noms) : l'instruction passe, comme avant, et la vue n'est pas lisible tant que la colonne manque.
+- **Vue créée avec une liste de noms** (`CREATE VIEW v (x, y) AS SELECT * FROM t`) : elle suit aussi
+  (décision du 2026-12-23). Chaque nom reste attaché à la colonne pour laquelle il a été donné ; si
+  elle est supprimée, seul ce nom disparaît. Une colonne ajoutée entre sous son propre nom.
+- **Vue qui ne peut pas suivre** (elle nomme une colonne supprimée, ou l'un des cas de « Listes de
+  noms » ci-dessous) : l'instruction passe, comme avant, et la vue n'est pas lisible tant que la colonne manque.
   Un message (`NOTICE`) la nomme avec la raison. Upstream ne refuse un `DROP COLUMN` que pour un job
   de streaming qui lit la colonne.
 - **Droits et chemin de recherche.** Le propriétaire de la table n'a pas forcément le droit de lire la
@@ -4768,11 +4771,21 @@ dépendance de `v` elle-même. Ces dépendances sont maintenant recalculées et 
 toutes les MV, et le même texte dans `EXPLAIN ALTER`. `ALTER VIEW` nomme de la même façon toutes les
 MV lectrices que la session ne possède pas, au lieu de s'arrêter à la première.
 
-**Limite connue.** Une vue créée avec une liste de noms n'est comparée qu'aux **types** des colonnes de
-sa requête, comme dans upstream. Si une colonne est ajoutée à la table puis une autre du même type
-supprimée, la vue redevient lisible, mais un nom donné désigne alors une autre colonne. Vu avec
-`CREATE VIEW v (x, y) AS SELECT * FROM t`, où `y` a pris les valeurs de la colonne ajoutée. L'enregistrement
-de la liste dans le catalogue (section 1) devra lever ce cas.
+**Listes de noms (2026-12-23).** Upstream ne compare que les **types** des colonnes. Une colonne ajoutée
+puis une autre du même type supprimée rendaient la vue lisible, avec `y` qui prenait les valeurs de la
+colonne ajoutée. Le catalogue garde maintenant, pour chaque colonne d'une telle vue, le nom que lui
+donne sa requête (`Field.view_query_name`, champ facultatif, sans migration). La lecture compare aussi
+ces noms : une vue qui n'a pas pu suivre donne une erreur, jamais les valeurs d'une autre colonne.
+Restent illisibles, avec un `NOTICE` :
+
+- une colonne ajoutée qui porte déjà un nom de la liste, tant qu'elle existe ;
+- une jointure qui donne plusieurs colonnes du même nom, quand l'une d'elles apparaît ou disparaît :
+  on ne peut pas dire laquelle reste.
+
+Vues créées avant cet enregistrement : les noms sont enregistrés au premier changement de colonnes de
+la table. Si les colonnes avaient déjà changé avant la mise à jour, la correspondance est perdue : il
+faut recréer la vue, et un décalage déjà présent n'est pas détecté. Une `ALTER VIEW` ou `ALTER
+MATERIALIZED VIEW` qui changerait les colonnes d'une telle vue reste refusée en 1.1.0.
 
 **Résultats locaux (2026-12-23, build debug, un nœud).** 36 tests unitaires du frontend, 19 du meta,
 206 du planificateur, verts. `star_views_of_tables.slt` 22 s, `ownership.slt` 63 s, `star_views.slt` 216 s,

@@ -488,13 +488,15 @@ impl DdlTransaction {
                     &Statement::Query(Box::new(query.clone())),
                     Arc::from(""),
                 )?;
-                let (dependencies, fields, _) = plan_view_query(args, columns.clone(), query)?;
+                let (dependencies, fields, query_column_names, _) =
+                    plan_view_query(args, columns.clone(), query)?;
                 drop(guard);
                 self.overrides.views.insert(
                     in_place.id,
                     ViewCatalog {
                         sql: query.to_string(),
                         columns: fields,
+                        query_column_names,
                         ..in_place.as_ref().clone()
                     },
                 );

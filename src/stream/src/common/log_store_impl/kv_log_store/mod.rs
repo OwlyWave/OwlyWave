@@ -2365,12 +2365,14 @@ mod tests {
                             .clone(),
                     ),
                     name: col.column_desc.as_ref().unwrap().name.clone(),
+                    ..Default::default()
                 })
                 .collect(),
             op: Some(PbSchemaChangeOp::AddColumns(PbSinkAddColumnsOp {
                 fields: vec![PbField {
                     data_type: Some(DataType::Int32.to_protobuf()),
                     name: "new_col".to_owned(),
+                    ..Default::default()
                 }],
             })),
         };
@@ -2579,6 +2581,7 @@ mod tests {
                             .clone(),
                     ),
                     name: col.column_desc.as_ref().unwrap().name.clone(),
+                    ..Default::default()
                 })
                 .collect(),
             op: Some(
@@ -2587,6 +2590,7 @@ mod tests {
                         fields: vec![PbField {
                             data_type: Some(DataType::Int32.to_protobuf()),
                             name: "age".to_owned(),
+                            ..Default::default()
                         }],
                     },
                 ),

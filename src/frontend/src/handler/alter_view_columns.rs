@@ -25,7 +25,8 @@
 //!
 //! The same views follow a table or a source whose columns change (`ALTER TABLE`, `ALTER SOURCE`,
 //! schema changes of a CDC table), with or without `alter_in_place`: [`views_following_table`],
-//! [`views_following_source`]. The materialized views already created on them do not change.
+//! [`views_following_source`]. The materialized views already created on them do not change. Here
+//! a view created with a list of column names follows too: each name stays with its column.
 //!
 //! A materialized view may also depend on the whole list of the columns it reads without
 //! reading them all in its plan. [`compare_reader_plans`] tells whether the plan in place of such
@@ -51,7 +52,7 @@ use crate::TableCatalog;
 use crate::binder::Binder;
 use crate::catalog::ViewId;
 use crate::catalog::source_catalog::SourceCatalog;
-use crate::catalog::view_catalog::ViewCatalog;
+use crate::catalog::view_catalog::{ViewCatalog, view_columns_to_prost};
 use crate::error::Result;
 use crate::session::SessionImpl;
 
@@ -84,7 +85,7 @@ impl Drop for CatalogOverrideGuard<'_> {
 }
 
 /// Whether the select list of `body` has a star, in any branch of its set operations.
-fn select_list_has_star(body: &SetExpr) -> bool {
+pub(super) fn select_list_has_star(body: &SetExpr) -> bool {
     match body {
         SetExpr::Select(select) => select.projection.iter().any(|item| {
             matches!(
@@ -382,7 +383,10 @@ fn rebind_view(
     };
     let dependencies = new.dependencies();
     let new = new.columns;
-    if same_columns(&new, &in_place) && itertools::equal(types(&new), types(&view.columns)) {
+    if same_columns(&new, &in_place)
+        && itertools::equal(types(&new), types(&view.columns))
+        && view.given_names_fit(&new)
+    {
         return Ok(ReboundView {
             refreshed: None,
             dependencies,
@@ -396,7 +400,22 @@ fn rebind_view(
     if !select_list_has_star(&query.body) {
         return Err(change);
     }
-    if !same_columns(&in_place, &view.columns) && !is_out_of_date(&view.columns, &in_place) {
+    let has_given_names = !view.query_column_names.is_empty()
+        || (!same_columns(&in_place, &view.columns) && !is_out_of_date(&view.columns, &in_place));
+    // Only the change of a table or a source: an in-place alteration that would change the columns
+    // of such a view is refused.
+    if has_given_names && matches!(bind_as, BindViewAs::System(_)) {
+        let columns = columns_with_given_names(view, &in_place, &new)?;
+        return Ok(ReboundView {
+            refreshed: Some(ViewCatalog {
+                columns,
+                query_column_names: new.into_iter().map(|f| f.name).collect(),
+                ..view.clone()
+            }),
+            dependencies,
+        });
+    }
+    if has_given_names {
         return Err(format!(
             "{change}, and it was created with a list of column names, which only fits the columns \
              in place"
@@ -409,6 +428,72 @@ fn rebind_view(
         }),
         dependencies,
     })
+}
+
+/// The columns of the simple view `view`, created with a list of column names, once its query gives
+/// `new` instead of `in_place`: each name of the list stays with the column it was given to, and
+/// goes away with it; a column that the list does not have keeps the name that the query gives it.
+/// The error is why it cannot be told which column has which name.
+fn columns_with_given_names(
+    view: &ViewCatalog,
+    in_place: &[Field],
+    new: &[Field],
+) -> std::result::Result<Vec<Field>, String> {
+    let names = |fields: &[Field]| fields.iter().map(|f| f.name.clone()).collect_vec();
+    // A view created before the names of its query were recorded: they are those of its columns in
+    // place, as long as these are the ones it was created with.
+    let named = if !view.query_column_names.is_empty() {
+        view.query_column_names.clone()
+    } else if itertools::equal(types(in_place), types(&view.columns)) {
+        names(in_place)
+    } else {
+        return Err(
+            "it was created with a list of column names, and the columns that it reads changed \
+             before the fork recorded which one each name stands for; create it again"
+                .to_owned(),
+        );
+    };
+    let in_place = names(in_place);
+    let mut columns = vec![];
+    let mut added = vec![];
+    // How many columns of each name were met: a join may give several of the same name.
+    let mut met: HashMap<&str, usize> = HashMap::new();
+    for column in new {
+        let name = column.name.as_str();
+        let before = named.iter().positions(|n| n == name).collect_vec();
+        if before.is_empty() {
+            added.push(name);
+            columns.push(column.clone());
+            continue;
+        }
+        let nth = met.entry(name).or_default();
+        let position = before.get(*nth).copied();
+        *nth += 1;
+        let several = before.len() > 1 || new.iter().filter(|f| f.name == name).count() > 1;
+        // With several columns of this name, their order only tells them apart if none came or went.
+        let told_apart = !several
+            || (in_place == named && before.len() == new.iter().filter(|f| f.name == name).count());
+        let Some(position) = position.filter(|_| told_apart) else {
+            return Err(format!(
+                "it was created with a list of column names, and its query gives several columns \
+                 \"{name}\", that cannot be told apart"
+            ));
+        };
+        columns.push(Field::with_name(
+            column.data_type.clone(),
+            view.columns[position].name.clone(),
+        ));
+    }
+    if let Some(name) = added
+        .into_iter()
+        .find(|name| columns.iter().filter(|c| c.name == *name).count() > 1)
+    {
+        return Err(format!(
+            "it was created with a list of column names, and it would have several columns \
+             \"{name}\""
+        ));
+    }
+    Ok(columns)
 }
 
 /// Whether the columns `stored` of a simple view with a `SELECT *` are those that its query gave
@@ -640,11 +725,11 @@ pub(super) fn view_columns_change(
             owner: old.owner,
             properties: Default::default(),
             sql: old.sql.clone(),
-            columns: new.columns.iter().map(|f| f.to_prost()).collect(),
+            columns: view_columns_to_prost(&new.columns, &new.query_column_names),
             created_at_epoch: None,
             created_at_cluster_version: None,
         }),
-        old_columns: old.columns.iter().map(|f| f.to_prost()).collect(),
+        old_columns: view_columns_to_prost(&old.columns, &old.query_column_names),
         new_query: None,
         dependencies: reads
             .get(&old.id.as_object_id())

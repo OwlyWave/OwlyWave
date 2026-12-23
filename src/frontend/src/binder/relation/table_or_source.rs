@@ -679,7 +679,8 @@ impl Binder {
         if !itertools::equal(
             query.schema().fields().iter().map(|f| &f.data_type),
             view_catalog.columns.iter().map(|f| &f.data_type),
-        ) {
+        ) || (!opaque && !view_catalog.given_names_fit(query.schema().fields()))
+        {
             return Err(ErrorCode::BindError(format!(
                 "failed to bind view {}. The SQL's schema is different from catalog's schema sql: {}, bound schema: {:?}, catalog schema: {:?}",
                 view_catalog.name, view_catalog.sql, query.schema(), columns
@@ -824,6 +825,7 @@ mod tests {
             properties: Default::default(),
             sql: "SELECT 'secret' FROM".to_owned(),
             columns: vec![],
+            query_column_names: vec![],
             created_at_epoch: None,
             created_at_cluster_version: None,
         };

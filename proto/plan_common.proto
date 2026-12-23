@@ -14,6 +14,10 @@ option optimize_for = SPEED;
 message Field {
   data.DataType data_type = 1;
   string name = 2;
+  // Fork: only for the stored columns of a simple view with a `SELECT *` that was created with a
+  // list of column names: the name that the query of the view gives to this column. `name` is the
+  // one of the list.
+  optional string view_query_name = 1001;
 }
 
 enum ColumnDescVersion {

@@ -196,6 +196,7 @@ impl From<&BuiltinView> for ViewCatalog {
                 .iter()
                 .map(|(name, ty)| Field::with_name(ty.clone(), name.to_string()))
                 .collect(),
+            query_column_names: vec![],
             sql: val.sql.clone(),
             owner: DEFAULT_SUPER_USER_ID,
             properties: Default::default(),

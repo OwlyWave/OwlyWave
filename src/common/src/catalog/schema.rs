@@ -51,6 +51,7 @@ impl Field {
         PbField {
             data_type: Some(self.data_type.to_protobuf()),
             name: self.name.clone(),
+            view_query_name: None,
         }
     }
 

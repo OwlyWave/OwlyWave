@@ -44,6 +44,10 @@ set search_path = star_cdc;
 statement ok
 create view public.star_v as select * from star_view_t;
 
+# A list of column names: each name stays with the column it was given to.
+statement ok
+create view public.star_named (key, label) as select * from star_view_t;
+
 statement ok
 create view public.star_w as select v.*, 1 as one from public.star_v v;
 
@@ -104,6 +108,20 @@ select * from star_w;
 2 NULL 1
 3 30 1
 4 40 1
+
+query II rowsort
+select key, b from star_named;
+----
+1 NULL
+2 NULL
+3 30
+4 40
+
+statement error
+select label from star_named;
+
+statement ok
+drop view star_named;
 
 statement ok
 drop view star_w;

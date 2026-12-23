@@ -65,6 +65,7 @@ fn fields(n: usize) -> Vec<PbField> {
         .map(|i| PbField {
             data_type: Some(int64()),
             name: format!("c{i}"),
+            ..Default::default()
         })
         .collect()
 }

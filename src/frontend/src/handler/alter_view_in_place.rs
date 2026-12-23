@@ -77,7 +77,7 @@ use crate::TableCatalog;
 use crate::binder::Binder;
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::table_catalog::TableType;
-use crate::catalog::view_catalog::ViewCatalog;
+use crate::catalog::view_catalog::{ViewCatalog, view_columns_to_prost};
 use crate::error::{ErrorCode, Result, RwError};
 use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
@@ -504,7 +504,7 @@ async fn plan_set(
         query,
     } in &set.views
     {
-        let (dependencies, fields, bound_catalog) = {
+        let (dependencies, fields, query_column_names, bound_catalog) = {
             let _overrides = CatalogOverrideGuard::new(session.as_ref(), &overrides);
             plan_view_query(handler_args.clone(), columns.clone(), query)?
         };
@@ -516,7 +516,7 @@ async fn plan_set(
             properties: Default::default(),
             owner: view.owner,
             sql: query.to_string(),
-            columns: fields.iter().map(|f| f.to_prost()).collect(),
+            columns: view_columns_to_prost(&fields, &query_column_names),
             created_at_epoch: None,
             created_at_cluster_version: None,
         };

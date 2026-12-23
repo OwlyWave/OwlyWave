@@ -99,7 +99,7 @@ pub(in crate::handler) async fn plan_set_replacement(
                 &alteration.query,
             );
             drop(guard);
-            let (new_reads, columns, bound_catalog) = match planned {
+            let (new_reads, columns, query_column_names, bound_catalog) = match planned {
                 Ok(planned) => planned,
                 Err(e) => {
                     failed.insert(*oid);
@@ -113,6 +113,7 @@ pub(in crate::handler) async fn plan_set_replacement(
             let new = ViewCatalog {
                 sql: alteration.query.to_string(),
                 columns,
+                query_column_names,
                 ..alteration.view.as_ref().clone()
             };
             overrides.views.insert(alteration.view.id, new.clone());
