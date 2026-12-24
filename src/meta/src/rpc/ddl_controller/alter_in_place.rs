@@ -555,6 +555,7 @@ impl DdlController {
         shadow_job_id: Option<JobId>,
         dependencies: HashSet<ObjectId>,
         test_failure: String,
+        skip_cleanup: bool,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         let test_failure = TestFailure::parse(&test_failure)?;
@@ -575,6 +576,7 @@ impl DdlController {
             shadow_job_id,
             dependencies,
             test_failure,
+            skip_cleanup,
             bound_catalog,
         ))
         .await
@@ -673,6 +675,7 @@ impl DdlController {
         shadow_job_id: JobId,
         dependencies: HashSet<ObjectId>,
         test_failure: TestFailure,
+        skip_cleanup: bool,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         let catalog = &self.metadata_manager.catalog_controller;
@@ -705,8 +708,14 @@ impl DdlController {
             )
             .await?;
         let database_id = catalog.get_object_database_id(view_job_id).await?;
-        self.run_alter_in_place_switches(database_id, vec![planned], test_failure)
-            .await
+        let version = self
+            .run_alter_in_place_switches(database_id, vec![planned], test_failure)
+            .await?;
+        if !skip_cleanup {
+            self.clean_up_after_alter_in_place(database_id, &[view_job_id])
+                .await;
+        }
+        Ok(version)
     }
 
     /// Runs the planned switch-overs of one statement, all in the database `database_id`: persists

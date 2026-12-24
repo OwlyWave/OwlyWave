@@ -73,6 +73,14 @@ pub(super) enum Phase {
     BeforeCatalogCommit,
     /// The catalog is committed, the tables it dropped are not yet removed from Hummock.
     AfterCatalogCommit,
+    /// The switch-over is complete, the clean-up of the added exchanges is not planned yet.
+    BeforeCleanup,
+    /// The barrier of the clean-up is collected, its epoch is not committed.
+    BeforeCleanupEpochCommit,
+    /// The barrier of the clean-up is committed, the catalog still has the added exchanges.
+    BeforeCleanupCommit,
+    /// The clean-up is complete, the statement has not answered yet.
+    AfterCleanup,
 }
 
 /// What the recovery must do with the switch-over.
@@ -93,6 +101,10 @@ impl Phase {
             Phase::BetweenBarriers => Some("alter_in_place_reconcile_after_merge"),
             Phase::BeforeCatalogCommit => Some("alter_in_place_before_catalog_commit"),
             Phase::AfterCatalogCommit => Some("alter_in_place_after_catalog_commit"),
+            Phase::BeforeCleanup => Some("alter_in_place_before_cleanup"),
+            Phase::BeforeCleanupEpochCommit => Some("alter_in_place_before_cleanup_epoch_commit"),
+            Phase::BeforeCleanupCommit => Some("alter_in_place_before_cleanup_commit"),
+            Phase::AfterCleanup => Some("alter_in_place_after_cleanup"),
         }
     }
 
@@ -107,9 +119,15 @@ impl Phase {
             (Phase::BeforeSwitch, Crash::Meta) => Some(Outcome::RolledBack),
             (Phase::BeforeSwitch, Crash::Compute) => Some(Outcome::RolledForward),
             (Phase::BeforeInstall | Phase::BetweenBarriers, _) => Some(Outcome::RolledBack),
-            (Phase::BeforeCatalogCommit | Phase::AfterCatalogCommit, _) => {
-                Some(Outcome::RolledForward)
-            }
+            (
+                Phase::BeforeCatalogCommit
+                | Phase::AfterCatalogCommit
+                | Phase::BeforeCleanup
+                | Phase::BeforeCleanupEpochCommit
+                | Phase::BeforeCleanupCommit
+                | Phase::AfterCleanup,
+                _,
+            ) => Some(Outcome::RolledForward),
         }
     }
 }
@@ -119,9 +137,9 @@ impl Phase {
 /// fragment of the consumer of the high cut, which leaves the view with chained old fragments
 /// for the next alteration (successive switch-overs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Def {
-    mul: i32,
-    min_a: i32,
+pub(super) struct Def {
+    pub(super) mul: i32,
+    pub(super) min_a: i32,
 }
 
 impl Def {
@@ -178,7 +196,7 @@ impl Writer {
     }
 }
 
-async fn setup(session: &mut Session, def: Def, writer: &mut Writer) -> Result<()> {
+pub(super) async fn setup(session: &mut Session, def: Def, writer: &mut Writer) -> Result<()> {
     session.run("CREATE TABLE t (k INT, a INT)").await?;
     session.run("CREATE TABLE u (k INT, b INT)").await?;
     writer.write(session, 400).await?;
@@ -285,7 +303,11 @@ pub(super) async fn check_no_leftovers(session: &mut Session) -> Result<()> {
 
 /// `m`, `m_down` and `m_total` hold what views freshly created with `def` give, multiplicities
 /// included, before and after new writes.
-async fn check_contents(session: &mut Session, def: Def, writer: &mut Writer) -> Result<()> {
+pub(super) async fn check_contents(
+    session: &mut Session,
+    def: Def,
+    writer: &mut Writer,
+) -> Result<()> {
     session
         .run(format!("CREATE MATERIALIZED VIEW r AS {}", def.query()))
         .await?;
@@ -345,7 +367,11 @@ async fn check_contents(session: &mut Session, def: Def, writer: &mut Writer) ->
 }
 
 /// An alteration without failure, checked.
-async fn alter_and_check(session: &mut Session, def: Def, writer: &mut Writer) -> Result<()> {
+pub(super) async fn alter_and_check(
+    session: &mut Session,
+    def: Def,
+    writer: &mut Writer,
+) -> Result<()> {
     session
         .run(format!("ALTER MATERIALIZED VIEW m AS {}", def.query()))
         .await?;
@@ -358,7 +384,7 @@ async fn alter_and_check(session: &mut Session, def: Def, writer: &mut Writer) -
 
 /// Alters `m` from `from` to `to`, kills `crash` at `phase`, and checks the recovery. Returns
 /// the definition in force afterwards.
-async fn crash_during_alter(
+pub(super) async fn crash_during_alter(
     cluster: &mut Cluster,
     from: Def,
     to: Def,
@@ -535,7 +561,8 @@ async fn second_switch(phase: Phase, crash: Crash) -> Result<()> {
     setup(&mut session, base, &mut writer).await?;
 
     // The first alteration rebuilds the consumer of the high cut (the expression above the
-    // join): the view has one fragment more than its plan.
+    // join): without the clean-up, the view has one fragment more than its plan.
+    session.run("SET alter_in_place_cleanup TO false").await?;
     let first = Def { mul: 3, min_a: 100 };
     alter_and_check(&mut session, first, &mut writer).await?;
     let fragments = session

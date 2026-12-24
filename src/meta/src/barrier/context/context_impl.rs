@@ -767,6 +767,13 @@ impl PostCollectCommand {
     ) -> MetaResult<()> {
         match self {
             PostCollectCommand::Command(_) => {}
+            PostCollectCommand::AlterInPlaceCleanup { fused } => {
+                barrier_manager_context
+                    .metadata_manager
+                    .catalog_controller
+                    .commit_alter_in_place_cleanup(&fused)
+                    .await?;
+            }
             PostCollectCommand::SourceChangeSplit {
                 split_assignment: assignment,
             } => {

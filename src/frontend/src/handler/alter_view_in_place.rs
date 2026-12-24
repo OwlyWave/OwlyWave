@@ -418,6 +418,7 @@ impl PlannedSet {
                 .collect(),
             test_failure,
             dry_run: true,
+            skip_cleanup: false,
         }
     }
 }
@@ -938,6 +939,7 @@ pub async fn alter_set_in_place(
         .shadows(&names.subject)
         .map_err(|refusals| names.refuse(refusals.join("\n")))?;
     let mut request = planned.dry_run_request(session.config().alter_in_place_test_failure());
+    request.skip_cleanup = !session.config().alter_in_place_cleanup();
     let SetNames {
         subject,
         several,

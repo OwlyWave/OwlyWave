@@ -30,12 +30,14 @@ use risingwave_pb::stream_service::barrier_complete_response::{
 use tokio::task::JoinHandle;
 
 use crate::barrier::checkpoint::CheckpointControl;
+use crate::barrier::command::PostCollectCommand;
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::barrier::info::BarrierInfo;
 use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::rpc::from_partial_graph_id;
 use crate::barrier::schedule::PeriodicBarriers;
+use crate::controller::alter_in_place::test_pause_at;
 use crate::hummock::CommitEpochInfo;
 use crate::manager::MetaSrvEnv;
 use crate::rpc::metrics::GLOBAL_META_METRICS;
@@ -139,6 +141,14 @@ impl CompleteBarrierTask {
                 iceberg_pk_index_commit_sink_ids = res;
             }
 
+            if self.epoch_infos.values().any(|info| {
+                matches!(
+                    info.post_collect_command,
+                    PostCollectCommand::AlterInPlaceCleanup { .. }
+                )
+            }) {
+                test_pause_at("alter_in_place_before_cleanup_epoch_commit").await;
+            }
             let version_stats = context.commit_epoch(self.commit_info).await?;
 
             if !iceberg_pk_index_commit_sink_ids.is_empty() {

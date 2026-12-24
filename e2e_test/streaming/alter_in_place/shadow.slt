@@ -303,9 +303,21 @@ select count(*) from mv_filter where a = 1000;
 1
 
 # The filter is chained under the `Materialize`: the switch-over rebuilds the fragment of the
-# view (switch.slt), whose contents are then those of the new definition.
+# view (switch.slt), whose contents are then those of the new definition. Without the clean-up,
+# the exchange that it adds stays.
+statement ok
+set alter_in_place_cleanup = false;
+
 statement ok
 alter materialized view mv_filter as select k, a from t1 where a > 300;
+
+statement ok
+set alter_in_place_cleanup = default;
+
+query T
+show alter_in_place_cleanup;
+----
+true
 
 query BI
 select (select count(*) from mv_filter) = (select count(*) from t1 where a > 300),
@@ -318,9 +330,10 @@ t 0
 statement ok
 set alter_in_place = false;
 
-# After a switch-over that rebuilt a fragment, the view has one more fragment than its plan
-# (the recomputed filter feeds the rebuilt materialize through a hash exchange): the upstream
-# alteration, which requires the same fragments, refuses it and changes nothing.
+# After a switch-over that rebuilt a fragment without the clean-up, the view has one more
+# fragment than its plan (the recomputed filter feeds the rebuilt materialize through a hash
+# exchange): the upstream alteration, which requires the same fragments, refuses it and changes
+# nothing.
 statement error graphs have different number of fragments
 alter materialized view mv_filter as select k, a from t1 where a > 100;
 
@@ -345,6 +358,149 @@ query B
 select count(*) > 0 from mv_join where b <= 300;
 ----
 t
+
+# The same after a switch-over followed by the clean-up: the view has the fragments of its plan
+# again, so the upstream alteration accepts it, and gives what it gives for a view that was never
+# altered in place (`mv_never`): the historical rows are not recomputed.
+statement ok
+create materialized view mv_cleaned as select k, a from t1 where a > 450;
+
+statement ok
+create materialized view mv_never as select k, a from t1 where a > 300;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+alter materialized view mv_cleaned as select k, a from t1 where a > 300;
+
+statement ok
+set alter_in_place = false;
+
+query B
+select (select count(*) from rw_fragments where table_id = (select id from rw_materialized_views where name = 'mv_cleaned'))
+     = (select count(*) from rw_fragments where table_id = (select id from rw_materialized_views where name = 'mv_never'));
+----
+t
+
+query I
+select count(*) from
+  (select k, a, count(*) as n from mv_cleaned group by k, a) x
+  full join (select k, a, count(*) as n from mv_never group by k, a) y
+  on x.k = y.k and x.a = y.a and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+alter materialized view mv_cleaned as select k, a from t1 where a > 100;
+
+statement ok
+alter materialized view mv_never as select k, a from t1 where a > 100;
+
+query TT
+show create materialized view mv_cleaned;
+----
+public.mv_cleaned CREATE MATERIALIZED VIEW mv_cleaned AS SELECT k, a FROM t1 WHERE a > 100
+
+query BB
+select (select count(*) from t1 where a between 101 and 300) > 0,
+       (select count(*) from mv_cleaned where a <= 300) = 0;
+----
+t t
+
+query I
+select count(*) from
+  (select k, a, count(*) as n from mv_cleaned group by k, a) x
+  full join (select k, a, count(*) as n from mv_never group by k, a) y
+  on x.k = y.k and x.a = y.a and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+# Writes on the rows that the view holds, and new rows, some of which only the last definition
+# lets through.
+statement ok
+insert into t1 select x % 50, x from generate_series(1901, 2000) t(x);
+
+statement ok
+insert into t1 select 1000 + x, x from generate_series(101, 121) t(x);
+
+statement ok
+update t1 set a = a + 5000 where a between 1911 and 1931;
+
+statement ok
+update t1 set k = k + 1 where a between 1941 and 1951 or a between 401 and 410;
+
+statement ok
+delete from t1 where a between 1961 and 1981 or (k > 1000 and a between 111 and 116) or a between 421 and 430;
+
+query I
+select count(*) from
+  (select k, a, count(*) as n from mv_cleaned group by k, a) x
+  full join (select k, a, count(*) as n from mv_never group by k, a) y
+  on x.k = y.k and x.a = y.a and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query II
+select (select count(*) from mv_cleaned where a between 1901 and 2000), (select count(*) from mv_cleaned where a between 101 and 121);
+----
+58 15
+
+# Every actor is built again from the catalog.
+statement ok
+recover;
+
+sleep 5s
+
+statement ok retry 30 backoff 2s
+flush;
+
+query I
+select count(*) from
+  (select k, a, count(*) as n from mv_cleaned group by k, a) x
+  full join (select k, a, count(*) as n from mv_never group by k, a) y
+  on x.k = y.k and x.a = y.a and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+insert into t1 select x % 50, x from generate_series(2001, 2100) t(x);
+
+statement ok
+insert into t1 select 1000 + x, x from generate_series(201, 221) t(x);
+
+statement ok
+update t1 set a = a + 5000 where a between 2011 and 2031;
+
+statement ok
+update t1 set k = k + 1 where a between 2041 and 2051 or a between 401 and 410;
+
+statement ok
+delete from t1 where a between 2061 and 2081 or (k > 1000 and a between 211 and 216) or a between 421 and 430;
+
+query I
+select count(*) from
+  (select k, a, count(*) as n from mv_cleaned group by k, a) x
+  full join (select k, a, count(*) as n from mv_never group by k, a) y
+  on x.k = y.k and x.a = y.a and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query II
+select (select count(*) from mv_cleaned where a between 2001 and 2100), (select count(*) from mv_cleaned where a between 201 and 221);
+----
+58 15
+
+statement ok
+drop materialized view mv_cleaned;
+
+statement ok
+drop materialized view mv_never;
 
 statement ok
 drop materialized view mv_join;

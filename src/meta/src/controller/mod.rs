@@ -37,6 +37,7 @@ use sea_orm::{ConnectOptions, DatabaseConnection, DbBackend, ModelTrait};
 use crate::{MetaError, MetaResult, MetaStoreBackend};
 
 pub mod alter_in_place;
+pub mod alter_in_place_cleanup;
 pub mod alter_in_place_guard;
 pub mod alter_in_place_settings;
 pub mod alter_output_signature;

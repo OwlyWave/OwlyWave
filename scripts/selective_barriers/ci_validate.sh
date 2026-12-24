@@ -54,7 +54,7 @@
 #                         the state of the cluster saved in $OUT/stall-<step> (default 40)
 #   MADSIM_TARGET_DIR     target directory of the simulation build (default: ./target/sim)
 #   MADSIM_JOBS           simulation tests run at once, each in its own process (default 4)
-#   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 99): a filter that matches
+#   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 117): a filter that matches
 #                         nothing, or a stale binary, fails the step instead of passing it
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -644,7 +644,7 @@ step_madsim_compile() {
 }
 
 step_madsim_alter() {
-  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-99}
+  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-117}
   for seed in $seeds; do
     log="$OUT/madsim-alter-seed-$seed.log"
     echo "== seed $seed"

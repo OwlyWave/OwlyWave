@@ -166,7 +166,7 @@ pub(super) struct ApplyCommandInfo {
 
 /// Result tuple of `apply_command`: mutation, table IDs to commit, actors to create,
 /// node actors, and post-collect command.
-type ApplyCommandResult = (
+pub(super) type ApplyCommandResult = (
     Option<Mutation>,
     HashSet<TableId>,
     Option<StreamJobActorsToCreate>,
@@ -396,7 +396,9 @@ pub(super) fn render_actors(
 }
 impl DatabaseCheckpointControl {
     /// Collect table IDs to commit and actor IDs to collect from current fragment infos.
-    fn collect_base_info(&self) -> (HashSet<TableId>, HashMap<WorkerId, HashSet<ActorId>>) {
+    pub(super) fn collect_base_info(
+        &self,
+    ) -> (HashSet<TableId>, HashMap<WorkerId, HashSet<ActorId>>) {
         let table_ids_to_commit = self.database_info.existing_table_ids().collect();
         let node_actors =
             InflightFragmentInfo::actor_ids_to_collect(self.database_info.fragment_infos());
@@ -2056,6 +2058,9 @@ impl DatabaseCheckpointControl {
                 }
                 Ok(())
             }
+            AlterInPlaceSwitchStep::CleanUp(plan) => self
+                .check_alter_in_place_cleanup(plan)
+                .map_err(AlterInPlaceSwitchRefusal::Refused),
             AlterInPlaceSwitchStep::RewireInstall(plan) => self
                 .check_alter_in_place_rewire_install(plan)
                 .map_err(AlterInPlaceSwitchRefusal::Refused),
@@ -2465,6 +2470,9 @@ impl DatabaseCheckpointControl {
                     node_actors,
                     PostCollectCommand::Command("AlterInPlaceSwitchFinish".to_owned()),
                 ))
+            }
+            AlterInPlaceSwitchStep::CleanUp(plan) => {
+                self.apply_alter_in_place_cleanup(*plan, partial_graph_manager)
             }
             AlterInPlaceSwitchStep::RewireInstall(plan) => {
                 self.apply_alter_in_place_rewire_install(&plan, partial_graph_manager)
@@ -3193,7 +3201,7 @@ impl DatabaseCheckpointControl {
 }
 
 /// The actors of a new fragment with their worker.
-fn with_workers<'a>(
+pub(super) fn with_workers<'a>(
     info: &InflightFragmentInfo,
     actors: &'a [StreamActor],
 ) -> Vec<(&'a StreamActor, WorkerId)> {
@@ -3360,7 +3368,7 @@ type ActorsOfFragment<'a> = (
 
 /// A new fragment whose actors are placed like those of `template` (same workers, same vnode
 /// bitmaps), with fresh actor ids.
-fn aligned_fragment(
+pub(super) fn aligned_fragment(
     template: &InflightFragmentInfo,
     fragment_id: FragmentId,
     fragment_type_mask: FragmentTypeMask,

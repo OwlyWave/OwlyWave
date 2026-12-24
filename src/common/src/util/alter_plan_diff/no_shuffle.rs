@@ -25,7 +25,7 @@ use risingwave_pb::stream_plan::{
     StreamNode, StreamScanType,
 };
 
-use super::graph::PlanGraphError;
+use super::graph::{CHAIN_MERGE_IDENTITY, PlanGraphError};
 use super::{AlterPlanDiff, NoShuffleInsertion};
 use crate::catalog::{FragmentTypeFlag, FragmentTypeMask};
 use crate::util::stream_graph_visitor::visit_stream_node;
@@ -206,7 +206,7 @@ impl AlterPlanDiff {
                 input: vec![],
                 stream_key: child.stream_key.clone(),
                 stream_kind: child.stream_kind,
-                identity: "StreamNoShuffleExchange".to_owned(),
+                identity: CHAIN_MERGE_IDENTITY.to_owned(),
                 fields: child.fields.clone(),
                 node_body: Some(NodeBody::Exchange(Box::new(ExchangeNode {
                     strategy: Some(strategy.clone()),

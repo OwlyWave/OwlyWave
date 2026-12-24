@@ -1711,6 +1711,14 @@ pub struct SessionConfig {
     #[parameter(default = false)]
     alter_in_place: bool,
 
+    /// After an alteration with `alter_in_place`, fuse back the fragments that the switch-over
+    /// had to separate, so that the job runs with as many fragments as if it had just been
+    /// created. This takes one more checkpoint, and the operators of these fragments restart with
+    /// cold caches. When false, or when the clean-up cannot be done, the exchanges added stay,
+    /// with the same results, and the next alteration of the view tries again. Defaults to true.
+    #[parameter(default = true)]
+    alter_in_place_cleanup: bool,
+
     /// For tests of `alter_in_place`: keep the shadow of an in-place alteration instead of
     /// dropping it once it has caught up, as a materialized view named
     /// `<view>__alter_in_place_shadow` that holds the staging table. With `background_ddl`, the

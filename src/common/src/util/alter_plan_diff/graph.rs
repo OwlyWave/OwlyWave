@@ -59,8 +59,20 @@ pub(super) struct DispatchSig {
 
 /// Identity of the `Merge` node that a switch-over installs in place of a chain of operators of
 /// one fragment, when it rebuilds the fragment of the consumer of a high cut (see
-/// [`super::RebuiltConsumer`]). The fingerprints treat that edge as a chain.
+/// [`super::RebuiltConsumer`]), and of the `Exchange` and `Merge` nodes inserted in the shadow
+/// where a cut falls between chained operators
+/// ([`super::AlterPlanDiff::apply_no_shuffle_insertions`]). The fingerprints treat that edge as a
+/// chain, and the clean-up that follows the switch-over removes it (see `fuse.rs`).
 pub const CHAIN_MERGE_IDENTITY: &str = "MergeExecutor (in place of a chain)";
+
+/// The identity of the `Merge` that replaces the node `exchange` when its fragment is deployed.
+pub fn merge_identity_of_exchange(exchange: &StreamNode) -> &'static str {
+    if exchange.identity == CHAIN_MERGE_IDENTITY {
+        CHAIN_MERGE_IDENTITY
+    } else {
+        "MergeExecutor"
+    }
+}
 
 /// Signature of an edge between two operators: the properties of the stream that the consumer
 /// was planned on (section 4.2 of the design). Column names are not included: operators of
@@ -512,7 +524,7 @@ pub fn simulate_deployment(
                 upstream_dispatcher_type: *r#type,
                 ..Default::default()
             })));
-            node.identity = "MergeExecutor".to_owned();
+            node.identity = merge_identity_of_exchange(node).to_owned();
             return;
         }
         crate::util::stream_graph_visitor::visit_stream_node_tables_inner(

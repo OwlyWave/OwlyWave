@@ -18,7 +18,7 @@
 //! (global ids, `Merge` nodes, dispatchers, as the meta service stores it), then compares it
 //! with a new plan built the same way.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use risingwave_pb::catalog::PbTable;
 use risingwave_pb::catalog::table::PbTableType;
@@ -4099,4 +4099,187 @@ fn test_refuse_rebuilding_some_sinks() {
     assert!(err.0.contains("coordinator"), "{err}");
     let err = switch("jdbc", SinkLogStoreType::InMemoryLogStore).unwrap_err();
     assert!(err.0.contains("SET sink_decouple = true"), "{err}");
+}
+
+/// Fragments deployed with a marked `Merge` in place of each `Exchange` of `marked` (upstream,
+/// downstream): nodes by fragment id, and edges.
+fn deployed_with_marks(
+    graph: &PbStreamFragmentGraph,
+    marked: &[(u32, u32)],
+) -> (BTreeMap<u32, StreamNode>, Vec<FusionEdge>) {
+    fn mark(node: &mut StreamNode, upstream: u32) {
+        if let Some(NodeBody::Merge(m)) = node.node_body.as_ref()
+            && m.upstream_fragment_id.as_raw_id() == upstream
+        {
+            node.identity = CHAIN_MERGE_IDENTITY.to_owned();
+        }
+        for input in &mut node.input {
+            mark(input, upstream);
+        }
+    }
+    let deployed = simulate_deployment(graph, Some(&mv_table(4)), 100, 1000);
+    let mut nodes: BTreeMap<u32, StreamNode> = deployed
+        .fragments
+        .iter()
+        .map(|f| (f.id.as_raw_id(), f.actors[0].node.clone().unwrap()))
+        .collect();
+    for (upstream, downstream) in marked {
+        mark(nodes.get_mut(&(downstream + 100)).unwrap(), upstream + 100);
+    }
+    let edges = graph
+        .edges
+        .iter()
+        .map(|e| FusionEdge {
+            upstream: e.upstream_id.as_raw_id() + 100,
+            downstream: e.downstream_id.as_raw_id() + 100,
+            output_mapping: e
+                .dispatch_strategy
+                .as_ref()
+                .unwrap()
+                .output_mapping
+                .clone()
+                .unwrap(),
+        })
+        .collect();
+    (nodes, edges)
+}
+
+fn by_ref(nodes: &BTreeMap<u32, StreamNode>) -> BTreeMap<u32, &StreamNode> {
+    nodes.iter().map(|(id, node)| (*id, node)).collect()
+}
+
+/// materialize <- join <- (filter <- scan, scan), cut under the materialize and above the left
+/// filter. `other_reader`: another fragment reads the left filter.
+fn cut_twice(other_reader: bool) -> PbStreamFragmentGraph {
+    let mut b = Builder::default();
+    let s = b.scan(T1, 2);
+    let filter = b.filter_gt(s, 10);
+    b.fragment(2, filter);
+    let s = b.scan(T2, 2);
+    b.fragment(3, s);
+    let left = b.exchange(2, 1, DispatcherType::Hash, 2);
+    let right = b.exchange(3, 1, DispatcherType::Hash, 2);
+    let join = b.hash_join(left, right);
+    b.fragment(1, join);
+    let x = b.exchange(1, 0, DispatcherType::Hash, 4);
+    let mat = b.materialize(x);
+    b.fragment(0, mat);
+    if other_reader {
+        let x = b.exchange(2, 4, DispatcherType::Hash, 2);
+        let agg = b.hash_agg(x, None);
+        b.fragment(4, agg);
+    }
+    b.build()
+}
+
+#[test]
+fn test_fuse_fragments_linked_by_marked_exchanges() {
+    let (mut nodes, edges) = deployed_with_marks(&cut_twice(false), &[(1, 0), (2, 1)]);
+    // The operators of the fragments come from two plans, whose local ids collide.
+    let collision = nodes[&100].operator_id;
+    nodes.get_mut(&102).unwrap().operator_id = collision;
+
+    let plan = FusionPlan::compute(&by_ref(&nodes), &edges);
+    assert!(plan.left.is_empty(), "{:?}", plan.left);
+    assert_eq!(
+        plan.fusions,
+        vec![FragmentFusion {
+            root: 100,
+            merged: BTreeSet::from([101, 102]),
+        }]
+    );
+    let fused = plan.fusions[0].fused_node(&by_ref(&nodes)).unwrap();
+    assert_eq!(
+        super::switch::shape(&fused),
+        [
+            "Materialize",
+            "HashJoin",
+            "Filter",
+            "StreamScan",
+            "Merge",
+            "BatchPlan",
+            "Merge"
+        ]
+    );
+    // The exchange that the plan has stays, and still reads its fragment.
+    let Some(NodeBody::Merge(right)) = &fused.input[0].input[1].node_body else {
+        panic!("the right input of the join is an exchange");
+    };
+    assert_eq!(right.upstream_fragment_id.as_raw_id(), 103);
+    // Same operators and tables, distinct local ids, every table in the fused fragment.
+    let mut ids = HashSet::new();
+    crate::util::stream_graph_visitor::visit_stream_node(&fused, |n| {
+        assert!(ids.insert(n.operator_id));
+    });
+    let tables = |node: &StreamNode| {
+        let mut tables = BTreeMap::new();
+        crate::util::stream_graph_visitor::visit_stream_node_internal_tables(
+            &mut node.clone(),
+            |table, _| {
+                tables.insert(table.id, table.fragment_id.as_raw_id());
+            },
+        );
+        tables
+    };
+    let before: BTreeSet<_> = [100, 101, 102]
+        .iter()
+        .flat_map(|id| tables(&nodes[id]).into_keys())
+        .collect();
+    let after = tables(&fused);
+    assert_eq!(after.keys().copied().collect::<BTreeSet<_>>(), before);
+    assert!(
+        after
+            .values()
+            .all(|fragment| ![101, 102].contains(fragment))
+    );
+}
+
+#[test]
+fn test_fusion_leaves_other_exchanges() {
+    // Without mark, the exchange belongs to the plan.
+    let (nodes, edges) = deployed_with_marks(&cut_twice(false), &[]);
+    let plan = FusionPlan::compute(&by_ref(&nodes), &edges);
+    assert!(plan.fusions.is_empty() && plan.left.is_empty());
+
+    // A fragment with another consumer stays; the other marked exchange still goes.
+    let (nodes, edges) = deployed_with_marks(&cut_twice(true), &[(1, 0), (2, 1)]);
+    let plan = FusionPlan::compute(&by_ref(&nodes), &edges);
+    assert_eq!(plan.fusions.len(), 1);
+    assert_eq!(plan.fusions[0].merged, BTreeSet::from([101]));
+    assert!(plan.left[0].contains("2 consumers"), "{:?}", plan.left);
+
+    // An exchange that reorders its columns stays.
+    let (nodes, mut edges) = deployed_with_marks(&cut_twice(false), &[(1, 0)]);
+    let edge = edges.iter_mut().find(|e| e.downstream == 100).unwrap();
+    edge.output_mapping.indices.swap(0, 1);
+    let plan = FusionPlan::compute(&by_ref(&nodes), &edges);
+    assert!(plan.fusions.is_empty());
+    assert!(plan.left[0].contains("every column"), "{:?}", plan.left);
+
+    // An upstream fragment that feeds both sides would get two dispatchers to the fused one.
+    let (nodes, mut edges) = deployed_with_marks(&cut_twice(false), &[(1, 0)]);
+    for downstream in [100, 101] {
+        edges.push(FusionEdge {
+            upstream: 7,
+            downstream,
+            output_mapping: DispatchOutputMapping::identical(2),
+        });
+    }
+    let plan = FusionPlan::compute(&by_ref(&nodes), &edges);
+    assert!(plan.fusions.is_empty());
+    assert!(plan.left[0].contains("feeds several"), "{:?}", plan.left);
+}
+
+#[test]
+fn test_fusion_leaves_operators_that_are_not_recreated() {
+    let mut b = Builder::default();
+    let s = b.source(4);
+    b.fragment(1, s);
+    let x = b.exchange(1, 0, DispatcherType::Hash, 4);
+    let mat = b.materialize(x);
+    b.fragment(0, mat);
+    let (nodes, edges) = deployed_with_marks(&b.build(), &[(1, 0)]);
+    let plan = FusionPlan::compute(&by_ref(&nodes), &edges);
+    assert!(plan.fusions.is_empty());
+    assert!(plan.left[0].contains("Source"), "{:?}", plan.left);
 }

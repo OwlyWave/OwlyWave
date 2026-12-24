@@ -23,6 +23,11 @@ SET RW_IMPLICIT_FLUSH TO true;
 statement ok
 set alter_in_place = true;
 
+# The clean-up of the added exchanges is off, to keep the layout that this file is about; see
+# `exchange_cleanup.slt` for the successive alterations with it.
+statement ok
+set alter_in_place_cleanup = false;
+
 statement ok
 create table sq_t (k int, a int);
 

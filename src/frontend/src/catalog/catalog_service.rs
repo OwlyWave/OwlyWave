@@ -94,6 +94,8 @@ pub enum AlterInPlaceStep {
     Switch {
         shadow_job_id: JobId,
         test_failure: String,
+        /// Leave the exchanges that the switch-over adds.
+        skip_cleanup: bool,
     },
 }
 
@@ -519,13 +521,20 @@ impl CatalogWriter for CatalogWriterImpl {
         step: AlterInPlaceStep,
         bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
-        let (shadow_job_id, definition_only, dry_run, test_failure) = match step {
-            AlterInPlaceStep::DryRun => (None, false, true, String::new()),
-            AlterInPlaceStep::DefinitionOnly => (None, true, false, String::new()),
+        let (shadow_job_id, definition_only, dry_run, test_failure, skip_cleanup) = match step {
+            AlterInPlaceStep::DryRun => (None, false, true, String::new(), false),
+            AlterInPlaceStep::DefinitionOnly => (None, true, false, String::new(), false),
             AlterInPlaceStep::Switch {
                 shadow_job_id,
                 test_failure,
-            } => (Some(shadow_job_id), false, false, test_failure),
+                skip_cleanup,
+            } => (
+                Some(shadow_job_id),
+                false,
+                false,
+                test_failure,
+                skip_cleanup,
+            ),
         };
         let version = self
             .meta_client
@@ -546,6 +555,7 @@ impl CatalogWriter for CatalogWriterImpl {
                         converted_jobs: vec![],
                         views: vec![],
                         view_bound_catalogs: Default::default(),
+                        skip_cleanup,
                     }),
                 }),
             )

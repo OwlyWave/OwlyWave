@@ -61,6 +61,7 @@ use crate::barrier::info::BarrierInfo;
 use crate::barrier::partial_graph::PartialGraphBarrierInfo;
 use crate::barrier::rpc::{ControlStreamManager, to_partial_graph_id};
 use crate::barrier::utils::{collect_new_vector_index_info, collect_resp_info};
+use crate::controller::alter_in_place_cleanup::AlterInPlaceFusionPlan;
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::scale::LoadedFragmentContext;
 use crate::controller::utils::StreamingJobExtraInfo;
@@ -624,15 +625,18 @@ pub enum AlterInPlaceSwitchStep {
     /// Replaces each reconcile fragment of the rewiring with the direct edge from the new view
     /// to the consumer.
     RewireFinish(Box<AlterInPlaceRewirePlan>),
+    /// After the catalog commit of a switch-over: fuses the fragments linked by the exchanges
+    /// that it added (`controller/alter_in_place_cleanup.rs`).
+    CleanUp(Box<AlterInPlaceFusionPlan>),
 }
 
 impl AlterInPlaceSwitchStep {
     pub fn plans(&self) -> &[AlterInPlaceSwitchPlan] {
         match self {
             AlterInPlaceSwitchStep::Install(plans) | AlterInPlaceSwitchStep::Finish(plans) => plans,
-            AlterInPlaceSwitchStep::RewireInstall(_) | AlterInPlaceSwitchStep::RewireFinish(_) => {
-                &[]
-            }
+            AlterInPlaceSwitchStep::RewireInstall(_)
+            | AlterInPlaceSwitchStep::RewireFinish(_)
+            | AlterInPlaceSwitchStep::CleanUp(_) => &[],
         }
     }
 }
@@ -933,6 +937,13 @@ impl std::fmt::Display for Command {
                 AlterInPlaceSwitchStep::RewireFinish(plan) => {
                     write!(f, "AlterInPlaceRewire(finish): {}", plan.new_view_job_id)
                 }
+                AlterInPlaceSwitchStep::CleanUp(plan) => {
+                    write!(
+                        f,
+                        "AlterInPlaceCleanUp: {}",
+                        plan.fused.iter().map(|fused| fused.root).join(", ")
+                    )
+                }
             },
             Command::InjectSourceOffsets {
                 source_id,
@@ -989,6 +1000,11 @@ pub enum PostCollectCommand {
     ResumeBackfill {
         target: ResumeBackfillTarget,
     },
+    /// Fork: commits the clean-up of an in-place alteration in the catalog: job, fused fragment,
+    /// fragments merged into it.
+    AlterInPlaceCleanup {
+        fused: Vec<(JobId, FragmentId, Vec<FragmentId>)>,
+    },
 }
 
 impl PostCollectCommand {
@@ -1005,7 +1021,8 @@ impl PostCollectCommand {
             | PostCollectCommand::SourceChangeSplit { .. }
             | PostCollectCommand::CreateSubscription { .. }
             | PostCollectCommand::ConnectorPropsChange(_)
-            | PostCollectCommand::ResumeBackfill { .. } => true,
+            | PostCollectCommand::ResumeBackfill { .. }
+            | PostCollectCommand::AlterInPlaceCleanup { .. } => true,
             PostCollectCommand::Command(_) => false,
         }
     }
@@ -1021,6 +1038,7 @@ impl PostCollectCommand {
             PostCollectCommand::CreateSubscription { .. } => "CreateSubscription",
             PostCollectCommand::ConnectorPropsChange(_) => "ConnectorPropsChange",
             PostCollectCommand::ResumeBackfill { .. } => "ResumeBackfill",
+            PostCollectCommand::AlterInPlaceCleanup { .. } => "AlterInPlaceCleanup",
         }
     }
 }
