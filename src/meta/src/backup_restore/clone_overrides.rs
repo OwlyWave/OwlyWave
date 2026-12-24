@@ -551,7 +551,7 @@ pub async fn apply_clone_overrides(
         let name = qualified_name(&names, source_id.into(), &source.name);
         let mut changes = vec![];
         if let Some(props) = own.get(&owner) {
-            apply_source_props_in_txn(txn, source_id, props.clone(), BTreeMap::new(), true)
+            apply_source_props_in_txn(txn, source_id, props.clone(), BTreeMap::new(), true, true)
                 .await
                 .map_err(meta_err(format!(
                     "cannot override the properties of source `{name}`"

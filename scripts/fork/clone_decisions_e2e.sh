@@ -8,7 +8,8 @@
 #
 # 1. The parent: two sinks on a Kafka CONNECTION and two on a Postgres CONNECTION (of each pair,
 #    one reads a materialized view and one a plain view), a source and a table on the Kafka
-#    CONNECTION, two other Kafka sources, and a JDBC sink with its own address.
+#    CONNECTION, two other Kafka sources and a JDBC sink with their own addresses. These three have
+#    options in secrets, one as a file, which a restore cannot read.
 # 2. A restore without decisions lists every object at once and writes nothing. The template is
 #    filled in and used for the restore.
 # 3. The clone: both connections are redirected, one source is kept, one is redirected, the JDBC
@@ -180,6 +181,8 @@ KAFKA_KEPT="connector = 'kafka', properties.bootstrap.server = 'localhost:19194'
 KAFKA_MOVED="connector = 'kafka', properties.bootstrap.server = 'localhost:19192', scan.startup.mode = 'earliest'"
 "${PSQL[@]}" > "$OUT/parent-ddl.log" 2>&1 <<SQL || { cat "$OUT/parent-ddl.log"; fail "parent setup"; }
 create secret pg_password with (backend = 'meta') as 'parent-password';
+create secret kafka_client with (backend = 'meta') as 'parent-client';
+create secret kafka_ca with (backend = 'meta') as 'parent-ca';
 create connection kafka_conn with (type = 'kafka', properties.bootstrap.server = 'localhost:19192');
 create connection pg_conn with (type = 'postgres', host = 'localhost', port = '15432', user = 'postgres',
   password = secret pg_password, database = 'parent');
@@ -188,9 +191,11 @@ create source on_conn (id int, name varchar) with (connector = 'kafka', connecti
 create materialized view on_conn_mv as select id, name from on_conn;
 create table on_conn_table (id int, name varchar) with (connector = 'kafka', connection = kafka_conn,
   topic = 'on_conn', scan.startup.mode = 'earliest') format plain encode json;
-create source kept (id int, name varchar) with ($KAFKA_KEPT, topic = 'kept') format plain encode json;
+create source kept (id int, name varchar) with ($KAFKA_KEPT, properties.client.id = secret kafka_client,
+  properties.ssl.ca.location = secret kafka_ca as file, topic = 'kept') format plain encode json;
 create materialized view kept_mv as select id, name from kept;
-create source shorter (id int, name varchar) with ($KAFKA_MOVED, topic = 'shorter') format plain encode json;
+create source shorter (id int, name varchar) with ($KAFKA_MOVED, properties.client.id = secret kafka_client,
+  topic = 'shorter') format plain encode json;
 create materialized view shorter_mv as select id, name from shorter;
 create table t (id int primary key, name varchar);
 create materialized view m as select id, name from t;
@@ -203,7 +208,7 @@ create sink k_view from w with (connector = 'kafka', connection = kafka_conn, to
 create sink p_mv from m with (connector = 'postgres', connection = pg_conn, table = 'out_mv', type = 'upsert', primary_key = 'id');
 create sink p_view from w with (connector = 'postgres', connection = pg_conn, table = 'out_view', type = 'upsert', primary_key = 'id');
 create sink j_paused from m with (connector = 'jdbc', table.name = 'out_jdbc', type = 'upsert', primary_key = 'id',
-  jdbc.url = 'jdbc:postgresql://localhost:15434/parent?user=postgres&password=parent-password');
+  jdbc.url = 'jdbc:postgresql://localhost:15434/parent?user=postgres', password = secret pg_password);
 insert into t values (1, 'n1');
 flush;
 SQL

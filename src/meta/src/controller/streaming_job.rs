@@ -2890,6 +2890,7 @@ impl CatalogController {
             alter_props,
             alter_secret_refs,
             skip_alter_on_fly_check,
+            false,
         )
         .await?;
 
@@ -2969,9 +2970,15 @@ impl CatalogController {
                     properties[CDC_FENCE_DEADLINE_KEY].clone(),
                 ),
             ]);
-            let (options_with_secret, associate_table_id) =
-                apply_source_props_in_txn(&txn, source_id, alter_props, BTreeMap::new(), true)
-                    .await?;
+            let (options_with_secret, associate_table_id) = apply_source_props_in_txn(
+                &txn,
+                source_id,
+                alter_props,
+                BTreeMap::new(),
+                true,
+                false,
+            )
+            .await?;
             to_update_objs
                 .extend(source_objects_to_notify(&txn, source_id, associate_table_id).await?);
             lifted.push((source_id, options_with_secret));
@@ -3997,13 +4004,16 @@ pub struct FinishAutoRefreshSchemaSinkContext {
 /// (and the one of its associated table), its secret dependencies and the source nodes of its
 /// fragments. Returns the resolved properties and the associated table, if any.
 ///
-/// Also used offline, on a restored meta store (`restore-meta --clone-overrides`).
+/// Also used `offline`, on a restored meta store (`restore-meta --clone-overrides`), where nothing
+/// may use the secret manager. In a debug build `LocalSecretManager::global` never fails, so that
+/// only a source with a secret shows such a use.
 pub(crate) async fn apply_source_props_in_txn(
     txn: &DatabaseTransaction,
     source_id: SourceId,
     mut alter_props: BTreeMap<String, String>,
     alter_secret_refs: BTreeMap<String, PbSecretRef>,
     skip_alter_on_fly_check: bool,
+    offline: bool,
 ) -> MetaResult<(WithOptionsSecResolved, Option<TableId>)> {
     let (source, _obj) = Source::find_by_id(source_id)
         .find_also_related(Object)
@@ -4086,7 +4096,11 @@ pub(crate) async fn apply_source_props_in_txn(
             .collect_vec()
     );
     // check if the alter-ed props are valid for each Connector
-    let _ = ConnectorProperties::extract(options_with_secret.clone(), true)?;
+    if offline {
+        ConnectorProperties::check_without_secrets(options_with_secret.clone())?;
+    } else {
+        let _ = ConnectorProperties::extract(options_with_secret.clone(), true)?;
+    }
     // todo: validate via source manager
 
     let mut associate_table_id = None;

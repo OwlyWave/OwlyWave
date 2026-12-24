@@ -669,8 +669,23 @@ impl ConnectorProperties {
         deny_unknown_fields: bool,
     ) -> Result<Self> {
         let (options, secret_refs) = with_properties.into_parts();
-        let mut options_with_secret =
+        let options_with_secret =
             LocalSecretManager::global().fill_secrets(options, secret_refs)?;
+        Self::extract_filled(options_with_secret, deny_unknown_fields)
+    }
+
+    /// Fork: checks the options of a source where its secrets cannot be read: a restore has no
+    /// secret manager. They are supposed to have a valid value.
+    pub fn check_without_secrets(with_properties: WithOptionsSecResolved) -> Result<()> {
+        let (mut options, secret_refs) = with_properties.into_parts();
+        options.extend(secret_refs.into_keys().map(|key| (key, "0".to_owned())));
+        Self::extract_filled(options, true).map(|_| ())
+    }
+
+    fn extract_filled(
+        mut options_with_secret: BTreeMap<String, String>,
+        deny_unknown_fields: bool,
+    ) -> Result<Self> {
         let connector = options_with_secret
             .remove(UPSTREAM_SOURCE_KEY)
             .ok_or_else(|| anyhow!("Must specify 'connector' in WITH clause"))?
