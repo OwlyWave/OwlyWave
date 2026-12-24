@@ -268,10 +268,12 @@ def phase_create():
        "select ident, price, quantity from u_named where quantity > 0")
     rw("create materialized view u_group as select k, count(*) as c, sum(v) as s from u_num group by k")
     rw("create materialized view u_rows as select id, k, v from u_num")
-    rw("create index u_rows_k on u_rows (k)")
     rw("create materialized view u_by_key as select id, k, v from u_rows order by k")
     rw("create materialized view u_join as select a.id, m.n, a.k from u_rows a "
        "join u_dim m on a.k = m.k and a.v >= m.minv")
+    # After `u_join`: a view that reads `u_rows` through its index cannot follow a replacement of
+    # `u_rows` (refused, whatever the version that created it).
+    rw("create index u_rows_k on u_rows (k)")
     rw("create materialized view u_text as select k::text as p, count(*) as c from u_join group by k::text")
     rw("create view u_v as select id, k, v * 2 as w from u_num")
     rw("create materialized view u_v_mv as select k, sum(w) as s from u_v group by k")
