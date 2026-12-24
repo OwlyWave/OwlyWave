@@ -3765,9 +3765,7 @@ mod tests {
                 id,
                 name: name.to_owned(),
                 with_properties,
-                definition: format!(
-                    "CREATE SOURCE {name} (v INT) WITH ({with}) FORMAT PLAIN ENCODE JSON"
-                ),
+                definition: format!("CREATE SOURCE {name} WITH ({with}) FORMAT PLAIN ENCODE JSON"),
                 info: Some(StreamSourceInfo {
                     cdc_source_job: true,
                     ..Default::default()
