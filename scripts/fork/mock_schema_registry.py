@@ -6,14 +6,17 @@ serve <port> <schemas.json> <user> <password> <request log>
     Each request is logged as `<method> <path> <status>`. Any method but GET is refused.
 encode <schema id> <id> <name> [<extra>]
     A record {id int, name string[, extra ["null", "string"]]} in the wire format, in hexadecimal.
-decode <hex>
-    `<schema id>,<id>,<name>` of a record {id ["null", "int"], name ["null", "string"]}.
+count
+    Reads records `<key hex> <value hex>` from the standard input, and prints one line per distinct
+    record, sorted: `<count> <schema id of the key>,<id>=<schema id of the value>,<id>,<name>`. The key
+    is {id ["null", "int"]}, the value {id ["null", "int"], name ["null", "string"]}.
 """
 
 import base64
 import json
 import struct
 import sys
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -85,7 +88,7 @@ def encode(schema_id, key, name, extra=None):
     print(data.hex())
 
 
-def decode(text):
+def decode(text, with_name):
     data = bytes.fromhex(text)
     position = 5
 
@@ -101,12 +104,27 @@ def decode(text):
                 return n >> 1 if n % 2 == 0 else -(n >> 1) - 1
 
     key = read() if read() else None
-    name = None
-    if read():
-        length = read()
-        name = data[position:position + length].decode()
-    print(f"{struct.unpack('>i', data[1:5])[0]},{key},{name}")
+    fields = [struct.unpack(">i", data[1:5])[0], key]
+    if with_name:
+        name = None
+        if read():
+            length = read()
+            name = data[position:position + length].decode()
+            position += length
+        fields.append(name)
+    if data[0] != 0 or position != len(data):
+        raise ValueError(f"not a record of the expected schema: {text}")
+    return ",".join(map(str, fields))
+
+
+def count():
+    records = Counter()
+    for line in sys.stdin:
+        key, value = line.split()
+        records[f"{decode(key, False)}={decode(value, True)}"] += 1
+    for record, n in sorted(records.items()):
+        print(n, record)
 
 
 if __name__ == "__main__":
-    {"serve": serve, "encode": encode, "decode": decode}[sys.argv[1]](*sys.argv[2:])
+    {"serve": serve, "encode": encode, "count": count}[sys.argv[1]](*sys.argv[2:])
