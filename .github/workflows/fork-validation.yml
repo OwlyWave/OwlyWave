@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/fork-validation-setup
-      - run: sudo apt-get install -y gdb
+      - run: sudo --preserve-env=APT_MIRRORS bash scripts/fork/apt-install-with-mirrors.sh --rounds 3 gdb
       - uses: actions/download-artifact@v4
         if: ${{ matrix.target == 'failing-build' }}
         with:
