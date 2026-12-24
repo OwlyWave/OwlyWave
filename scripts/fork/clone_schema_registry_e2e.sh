@@ -106,12 +106,23 @@ produce() {
   "${REGISTRY[@]}" encode "$@" | rpk "$env" topic produce "$topic" -f '%v{hex}\n' >> "$OUT/produce.log" 2>&1 \
     || { tail -5 "$OUT/produce.log"; fail "produce into $topic of $env"; }
 }
-# The distinct records of the topic `out`: `<schema id>,<id>,<name>`, sorted. The sink may deliver a
-# record again after a recovery.
+# The records of the topic `out`, one line per distinct record: `<count> <schema id of the key>,<id>=
+# <schema id of the value>,<id>,<name>`. The raw records stay in the output directory.
 out_records() {
   timeout 30 docker exec "clone-registry-e2e-$1" rpk -X "brokers=localhost:$(port_of "$1")" \
-    topic consume out -o :end -f '%v{hex}\n' 2>/dev/null \
-    | while read -r record; do "${REGISTRY[@]}" decode "$record"; done | sort -u | paste -sd' '
+    topic consume out -o :end -f '%k{hex} %v{hex}\n' > "$OUT/out-$1.txt" 2> "$OUT/out-$1.err" \
+    || { cat "$OUT/out-$1.err"; return 1; }
+  "${REGISTRY[@]}" count < "$OUT/out-$1.txt" 2>&1
+}
+# The sink may deliver a record again after a recovery: the distinct records are compared, and
+# `check_out` logs how many times each one is there.
+distinct_out() { out_records "$1" | cut -d' ' -f2- | paste -sd' '; }
+check_out() {
+  # <step> <expected distinct records>: nothing missing, nothing else
+  local counts
+  wait_for "the redirected sink ($1)" 120 equals "$2" distinct_out clone
+  counts=$(out_records clone)
+  log "records of the sink ($1), with their count: $(paste -sd';' <<< "$counts")"
 }
 rows() { q "select string_agg(id || ':' || name, ' ' order by id) from $1"; }
 
@@ -193,7 +204,7 @@ EOF
 wait_for "the source of the parent" 120 equals "1:m1 2:m2 3:m3" rows moved_mv
 wait_for "the table of the parent" 120 equals "1:m1 2:m2 3:m3" rows moved_table
 wait_for "the other source of the parent" 120 equals "1:k1 2:k2 3:k3" rows kept_mv
-wait_for "the sink of the parent" 120 equals "4,1,a" out_records parent
+wait_for "the sink of the parent" 120 equals "1 3,1=4,1,a" out_records parent
 q flush || fail "flush"
 SNAPSHOT=$("$BIN" risectl meta backup-meta --protect-for registry-e2e-clone 2> "$OUT/backup.log" | tail -n 1)
 [ -n "$SNAPSHOT" ] || { cat "$OUT/backup.log"; fail "no backup id"; }
@@ -288,11 +299,11 @@ check_clone() {
   q flush || fail "flush ($1)"
   MOVED="$MOVED $2:m$2"
   KEPT="$KEPT $2:k$2"
-  WRITTEN="$WRITTEN 104,$2,c$2"
+  WRITTEN="$WRITTEN 103,$2=104,$2,c$2"
   wait_for "the redirected source ($1)" 120 equals "$MOVED" rows moved_mv
   wait_for "the redirected table ($1)" 120 equals "$MOVED" rows moved_table
   wait_for "the source kept as is ($1)" 120 equals "$KEPT" rows kept_mv
-  wait_for "the redirected sink ($1)" 120 equals "${WRITTEN# }" out_records clone
+  check_out "$1" "${WRITTEN# }"
   log "clone checked: $1"
 }
 MOVED="1:m1 2:m2 3:m3"
@@ -331,7 +342,11 @@ start_node "$C" clone2
 check_clone "after a restart" 8 111 x8
 stop_node
 
-[ "$(out_records parent)" = "4,1,a" ] || fail "the clone wrote into the topic of the parent"
+check_out "clone stopped" "${WRITTEN# }"
+# Exactly the record of the parent, once: the clone did not even deliver it again.
+PARENT_OUT=$(out_records parent)
+log "records in the topic of the parent, with their count: $PARENT_OUT"
+[ "$PARENT_OUT" = "1 3,1=4,1,a" ] || fail "the clone wrote into the topic of the parent"
 grep -v '^GET ' "$OUT/requests-parent.log" "$OUT/requests-clone.log" && fail "a registry received something else than a read"
 tail -n "+$((PARENT_REQUESTS + 1))" "$OUT/requests-parent.log" > "$OUT/requests-parent-after-restore.log"
 [ -s "$OUT/requests-parent-after-restore.log" ] || fail "the source kept as is did not read the registry of the parent"
