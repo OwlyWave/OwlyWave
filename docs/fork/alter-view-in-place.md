@@ -2038,6 +2038,11 @@ Voici ce qui en diffère aujourd'hui :
 5. ~~Plusieurs coupes hautes par modification~~ (fait le 2026-12-17 ; plusieurs coupes dans un
    même fragment reconstruit faites le 2026-12-22).
 6. Lots 7 à 9.
+7. Après la 1.1.0 : reprendre risingwavelabs/risingwave#27020 de l'amont. `backfill_rate_limit`
+   ne ralentit pas aujourd'hui le backfill de localité (`enable_locality_backfill`) : une
+   création de MV ne peut pas être freinée à cet endroit, et le test amont
+   `e2e_test/backfill/reschedule/locality_provider.slt` ne peut pas atteindre son scénario
+   ([correction concernée](corrections/backfill-reschedule-finished-vnodes.md)).
 
 Divers : Clippy n'est passé qu'en local, en autorisant les lints déjà en
 échec hors de la branche (`large_futures`, `manual_is_multiple_of`, `doc_markdown`, et cinq
@@ -4222,7 +4227,9 @@ Job : « Crash tests of in-place alterations (madsim) » de
   et reprend la ligne de résumé de chaque graine ; les journaux sont dans les artefacts
   `fv-alter-crash-tests-<graine>` (et `fork-validation`). En local :
   `MADSIM_TARGET_DIR=<répertoire> scripts/selective_barriers/ci_validate.sh madsim-compile`, puis
-  `madsim-alter 1 2 3`.
+  `madsim-alter 1 2 3`. Depuis le 2026-12-24, 117 tests par graine et deux runners par graine
+  (`MADSIM_PARTITION`, un test sur deux chacun, 59 et 58 au minimum) : une graine dure 46 min
+  sur un runner ordinaire, et un runner deux fois plus lent avait atteint la limite de 60 min.
 - **Exécutions GitHub** (`validate/alter-view-in-place-madsim-ci`). « Fork Validation »
   50355877586 (`d26ad25585`, un seul job pour les trois graines) : 59 tests verts sur chacune des
   graines 1 à 3, mais 62 min (compilation sans cache 13 min, environ 14,6 min par graine), d'où la
