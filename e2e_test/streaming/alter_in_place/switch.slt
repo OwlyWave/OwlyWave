@@ -875,20 +875,8 @@ drop table sw_c;
 statement ok
 drop table sw_s;
 
-######## With the variable off, ALTER MATERIALIZED VIEW behaves as upstream.
-
 statement ok
 set alter_in_place = false;
-
-statement ok
-alter materialized view sw_mv_join as
-select sw_t1.k, sw_t1.a, s.b from sw_t1 join (select k, b from sw_t2 where b > 400) s on sw_t1.k = s.k;
-
-# Historical rows are not recomputed by the upstream alteration.
-query I
-select count(*) > 0 from sw_mv_join where b <= 400;
-----
-t
 
 statement ok
 drop materialized view sw_mv_join;

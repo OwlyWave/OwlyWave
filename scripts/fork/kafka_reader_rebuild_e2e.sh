@@ -60,7 +60,9 @@ wait_for "the broker" 90 rpk cluster info
 rpk topic create events -p 4 > "$OUT/topic.log" 2>&1 || fail "topic"
 echo '{"id":1}' | rpk topic produce events > "$OUT/produce.log" 2>&1 || fail "produce"
 
-"$BIN" single-node --store-directory "$OUT/store" > "$OUT/node.log" 2>&1 &
+# The line counted below has the level `debug`, which a release build does not write by default.
+RUST_LOG=${RUST_LOG:-info,risingwave_connector::source::base=debug} \
+  "$BIN" single-node --store-directory "$OUT/store" > "$OUT/node.log" 2>&1 &
 NODE=$!
 wait_for "the node" 180 q flush
 q "create source events (id int) with (connector = 'kafka', properties.bootstrap.server = 'localhost:19192',

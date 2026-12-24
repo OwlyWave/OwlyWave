@@ -1,0 +1,126 @@
+# Tests of a published image, with its own release binary: nothing is built.
+#
+# The other validation (fork-validation.yml) runs a debug build, where some defects cannot show:
+# `cfg(debug_assertions)` code creates what is missing (the secret manager of `risectl`), and the
+# defaults differ. Here the binary and the connector node are copied out of the image.
+#
+# Left out, because they need the failures that only a debug build injects
+# (`alter_in_place_test_failure`): scripts/fork/clone_alter_in_place_e2e.sh, the crash tests under
+# madsim, and the files of e2e_test/streaming/alter_in_place that name this variable or
+# `alter_in_place_keep_shadow`, or that say DEBUG BUILD ONLY. The job "In-place alterations" lists these files.
+#
+# To run it:
+# - push the commit whose scripts are used to a branch named `validate-image/<tag of the image>`, or
+# - once this file is on the default branch: gh workflow run 'Image Validation' -f tag=<tag>
+name: Image Validation
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag of the image to test'
+        required: true
+        type: string
+      former_tag:
+        description: 'Tag of the image that the upgrade starts from'
+        required: false
+        type: string
+        default: ''
+  push:
+    branches:
+      - 'validate-image/**'
+
+concurrency:
+  group: image-validation-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/owlywave/risingwave
+  TAG: ${{ inputs.tag || github.ref_name }}
+  # The published image of OwlyWave 1.0.3.
+  FORMER_TAG: ${{ inputs.former_tag || '1.0.3-rc2' }}
+  OUT: ${{ github.workspace }}/image-out
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Clone of an environment
+            script: clone_env_e2e.sh
+          - name: Clone with copy-on-write storage
+            script: clone_storage_e2e.sh
+          - name: Clone with its own schema registry
+            script: clone_schema_registry_e2e.sh
+          - name: Clone with a decision for each external object
+            script: clone_decisions_e2e.sh
+          - name: Clone bootstrap on Postgres and MySQL meta stores
+            script: clone_meta_backends_e2e.sh
+          - name: Kafka readers replaced while their broker is down
+            script: kafka_reader_rebuild_e2e.sh
+          - name: In-place alterations (SLT)
+            slt: true
+          - name: Upgrade, selective barriers off
+            upgrade: 'false'
+          - name: Upgrade, selective barriers on
+            upgrade: 'true'
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install the libraries of the binary and psql
+        run: |
+          sudo --preserve-env=APT_MIRRORS bash scripts/fork/apt-install-with-mirrors.sh --rounds 5 \
+            postgresql-client python3-psycopg2 libssl-dev libsasl2-dev python3.12 python3.12-dev
+
+      - name: Copy the binary out of the image
+        run: |
+          copy() {
+            docker pull -q "$IMAGE:$1"
+            docker create --name "$2" "$IMAGE:$1" > /dev/null
+            docker cp "$2:/risingwave/bin" "$RUNNER_TEMP/$2" > /dev/null
+            docker rm "$2" > /dev/null
+            "$RUNNER_TEMP/$2/risingwave" --version
+          }
+          TAG=${TAG#validate-image/}
+          copy "$TAG" image
+          if [ -n '${{ matrix.upgrade }}' ]; then copy "$FORMER_TAG" former; fi
+          echo "BIN=$RUNNER_TEMP/image/risingwave" >> "$GITHUB_ENV"
+          echo "CONNECTOR_LIBS_PATH=$RUNNER_TEMP/image/connector-node/libs" >> "$GITHUB_ENV"
+          mkdir -p "$OUT"
+
+      - name: ${{ matrix.script || 'Script' }}
+        if: ${{ matrix.script }}
+        run: scripts/fork/${{ matrix.script }} "$BIN" "$OUT/run"
+
+      - name: Upgrade
+        if: ${{ matrix.upgrade }}
+        run: |
+          scripts/fork/image_upgrade_e2e.sh "$RUNNER_TEMP/former/risingwave" "$BIN" \
+            ${{ matrix.upgrade }} "$OUT/run"
+
+      - name: SLT of the in-place alterations
+        if: ${{ matrix.slt }}
+        run: scripts/fork/image_alter_slt.sh "$BIN" "$OUT/run"
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ strategy.job-index }}
+          path: |
+            image-out/**/*.log
+            image-out/**/*.json
+          if-no-files-found: warn
+          retention-days: 3
