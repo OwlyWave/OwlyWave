@@ -656,11 +656,61 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  # Resume of the native engine of Postgres CDC after a recovery, and the types of the extensions
+  # pgvector and PostGIS, which the Postgres of the other jobs does not have.
+  cdc-native-engine:
+    name: Native engine of Postgres CDC (recovery, extensions)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+
+      - name: Start Postgres with pgvector and PostGIS
+        run: |
+          docker run -d --name sb-postgres -p 5433:5432 -e POSTGRES_HOST_AUTH_METHOD=trust \
+            pgvector/pgvector:pg15 -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          for i in 1 2 3 4 5; do
+            docker exec sb-postgres sh -c \
+              'apt-get update -q && apt-get install -yq --no-install-recommends postgresql-15-postgis-3' && break
+            [ "$i" = 5 ] && exit 1
+            sleep $((i * 15))
+          done
+          psql -v ON_ERROR_STOP=1 -c 'create extension vector' -c 'create extension postgis' -c 'show wal_level'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-binaries
+          path: ${{ runner.temp }}
+
+      - name: Unpack the binaries
+        id: unpack
+        run: scripts/selective_barriers/ci_validate.sh unpack "$RUNNER_TEMP/fv-binaries.tar.zst"
+
+      - name: Native engine SLT, selective barriers off
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: scripts/selective_barriers/ci_validate.sh cdc-native-engine selbar
+
+      - name: Native engine SLT, selective barriers on
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: scripts/selective_barriers/ci_validate.sh cdc-native-engine selbar-on
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-cdc-native-engine
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
   # Joins the outputs of the test jobs into the artifacts of a whole run (`fork-validation`, and
   # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
   report:
     name: Summary
-    needs: [build, connectors, suite, giant-epoch, streaming, batch, alter-crash-tests, clone-storage, clone-env, clone-meta-backends]
+    needs: [build, connectors, cdc-native-engine, suite, giant-epoch, streaming, batch, alter-crash-tests, clone-storage, clone-env, clone-meta-backends]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -675,7 +725,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: fv-{build,connectors,suite,giant-epoch,alter-crash-tests-*,batch-*,clone-storage,clone-env,clone-meta-backends}
+          pattern: fv-{build,connectors,cdc-native-engine,suite,giant-epoch,alter-crash-tests-*,batch-*,clone-storage,clone-env,clone-meta-backends}
           path: selbar-out
           merge-multiple: true
 
@@ -701,6 +751,7 @@ jobs:
           MATRIX_OFF_CF12: ${{ needs.connectors.outputs.matrix_off_cf12 || 'skipped' }}
           SINK_INTO_TABLE: ${{ needs.connectors.outputs.sink_into_table || 'skipped' }}
           CDC_POSTGRES: ${{ needs.connectors.outputs.cdc_postgres || 'skipped' }}
+          CDC_NATIVE_ENGINE: ${{ needs.cdc-native-engine.result }}
           SINK_CHAOS: ${{ needs.connectors.outputs.sink_chaos || 'skipped' }}
           SINK_FINAL_DELETE: ${{ needs.connectors.outputs.sink_final_delete || 'skipped' }}
           CHANGELOG_RECOVERY: ${{ needs.connectors.outputs.changelog_recovery || 'skipped' }}
@@ -738,6 +789,7 @@ jobs:
             echo "| Connectors and sinks, off, checkpoint_frequency = 12 (reference) | $MATRIX_OFF_CF12 |"
             echo "| Sinks into tables (SLT) | $SINK_INTO_TABLE |"
             echo "| Postgres CDC with both engines (SLT) | $CDC_POSTGRES |"
+            echo "| Native engine of Postgres CDC (recovery, extensions) | $CDC_NATIVE_ENGINE |"
             echo "| Decoupled sink chaos | $SINK_CHAOS |"
             echo "| Final delete of a Postgres upsert sink | $SINK_FINAL_DELETE |"
             echo "| Changelog over a singleton input after a recovery | $CHANGELOG_RECOVERY |"

@@ -29,6 +29,9 @@
 #   sink-chaos            crash/restart test of decoupled sinks
 #   sink-final-delete     SLT of the final delete of a Postgres upsert sink that lags or recovers
 #   changelog-recovery    SLT of the changelog over a singleton input after a recovery
+#   cdc-native-engine <profile>   SLT of the native engine of Postgres CDC that run apart: its resume
+#                         after a recovery, and the types of pgvector and PostGIS (the Postgres of
+#                         PGHOST must have these extensions)
 #   sink-wal-cluster      SLT of the WAL limit of a Postgres sink held by the slot of a CDC source
 #   sink-alter-in-place   SLT of sinks downstream of the switch-over of an in-place alteration
 #                         that runs on another compute node, across a restart of the cluster
@@ -460,9 +463,8 @@ step_sink_into_table() {
   return $rc
 }
 
-# SLT files of Postgres CDC that need an upstream Postgres with wal_level = logical. Not listed:
-# `postgres_native_engine_extensions.slt` needs pgvector and PostGIS in the upstream database,
-# `postgres_native_engine_recovery.slt.serial` (`recover` statements) has not been run here yet.
+# SLT files of Postgres CDC that need an upstream Postgres with wal_level = logical. Not listed: the
+# files of `step_cdc_native_engine`.
 CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_primary_key_include.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_native_engine.slt
@@ -499,6 +501,22 @@ step_cdc_postgres() {
   echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
   [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
   save_logs cdc-postgres
+  no_panic || rc=1
+  return $rc
+}
+
+# `recover` acts on the whole cluster: the first file is alone on it while it runs. Without the label,
+# its `recover` statements would be skipped.
+step_cdc_native_engine() {
+  local profile=${1:?profile} rc=0
+  local log="$OUT/slt-cdc-native-engine-$profile.log"
+  fresh "$profile" || return 1
+  run_slt "cdc-native-engine-$profile" "$log" -p $PORT -d dev --label can-use-recover \
+    './e2e_test/source_inline/cdc/postgres/postgres_native_engine_recovery.slt.serial' \
+    './e2e_test/source_inline/cdc/postgres/postgres_native_engine_extensions.slt' || rc=1
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs "cdc-native-engine-$profile"
   no_panic || rc=1
   return $rc
 }
@@ -701,6 +719,7 @@ case "$step" in
   after-upgrade) step_after_upgrade "${1:?profile}" ;;
   sink-into-table) step_sink_into_table ;;
   cdc-postgres) step_cdc_postgres "$@" ;;
+  cdc-native-engine) step_cdc_native_engine "$@" ;;
   sink-chaos) step_sink_chaos ;;
   sink-final-delete) step_sink_final_delete ;;
   changelog-recovery) step_changelog_recovery ;;
