@@ -38,6 +38,9 @@ even to its current value, repairs it.
 
 - `test_altered_sink_options_are_not_duplicated` (`streaming_job.rs`): keywords, an option held as a
   secret, a definition that already has a duplicate.
+- `e2e_test/sink/alter_in_place_altered_sink_postgres.slt`: `ALTER SINK ... CONNECTOR WITH` changes the
+  user and the URL of a JDBC sink, then the view that it reads is altered in place. Each option is
+  once in the definition, and the target records that the new user writes the rows.
 - `scripts/fork/clone_alter_in_place_e2e.sh`: a view is altered in a clone whose overrides change the
   database, the user and the password of the sink. The definition keeps the overridden target, and
   nothing is written to the production one.

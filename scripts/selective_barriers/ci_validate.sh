@@ -554,9 +554,10 @@ step_sink_alter_in_place() {
   pid=$!
   local files=(./e2e_test/sink/alter_in_place_sinks.slt)
   if [[ -n "${PGHOST:-}" ]]; then
-    files+=(./e2e_test/sink/alter_in_place_view_sinks_postgres.slt)
+    files+=(./e2e_test/sink/alter_in_place_view_sinks_postgres.slt
+      ./e2e_test/sink/alter_in_place_altered_sink_postgres.slt)
   else
-    echo "no Postgres: alter_in_place_view_sinks_postgres.slt skipped"
+    echo "no Postgres: the SLT of Postgres targets are skipped"
   fi
   run_slt sink-alter-in-place "$log" -p $PORT -d dev "${files[@]}" || rc=1
   # The SIGTERM handler of the mock server can hang: kill it outright.

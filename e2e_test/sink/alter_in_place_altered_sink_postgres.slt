@@ -1,0 +1,136 @@
+# `ALTER SINK ... CONNECTOR WITH`, then `ALTER VIEW` in place on the view that the sink reads: the
+# alteration plans the sink again from its stored definition, where an altered option whose name is
+# a keyword (`user`) was once added a second time ("Duplicated option: user"). See
+# docs/fork/corrections/altered-sink-options-duplicated.md.
+#
+# A trigger of the target records the Postgres user that wrote each row last, i.e. the value of the
+# option that the sink really uses. Needs a Postgres reachable with the `PG*` variables of `psql`
+# (as `postgres_sink.slt`).
+
+control substitution on
+
+system ok
+PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS alter_view_altered_sink WITH (FORCE)" -c "DROP ROLE IF EXISTS writer_before" -c "DROP ROLE IF EXISTS writer_after"
+
+system ok
+PGDATABASE=postgres psql -v ON_ERROR_STOP=1 -c "CREATE DATABASE alter_view_altered_sink" -c "CREATE ROLE writer_before LOGIN PASSWORD 'pw'" -c "CREATE ROLE writer_after LOGIN PASSWORD 'pw'"
+
+system ok
+PGDATABASE=alter_view_altered_sink psql -v ON_ERROR_STOP=1 -c "CREATE TABLE target (id INT PRIMARY KEY, c INT, writer TEXT)" -c "CREATE FUNCTION set_writer() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.writer := current_user; RETURN NEW; END'" -c "CREATE TRIGGER set_writer BEFORE INSERT OR UPDATE ON target FOR EACH ROW EXECUTE FUNCTION set_writer()" -c "GRANT ALL ON target TO writer_before, writer_after"
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+set sink_decouple = true;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+create table pas_t (id int primary key, a int);
+
+statement ok
+insert into pas_t select x, x from generate_series(1, 100) t(x);
+
+statement ok
+create view pas_v as select id, a * 2 as c from pas_t where a > 10;
+
+statement ok
+create sink pas_s from pas_v with (
+  connector = 'jdbc',
+  jdbc.url = 'jdbc:postgresql://${PGHOST}:${PGPORT}/alter_view_altered_sink',
+  user = 'writer_before',
+  password = 'pw',
+  table.name = 'target',
+  type = 'upsert',
+  primary_key = 'id'
+);
+
+system ok retry 60 backoff 1s
+PGDATABASE=alter_view_altered_sink psql -Atc "select writer, count(*), sum(c) from target group by writer order by writer"
+----
+writer_before|90|9990
+
+
+statement ok
+alter sink pas_s connector with (
+  user = 'writer_after',
+  jdbc.url = 'jdbc:postgresql://${PGHOST}:${PGPORT}/alter_view_altered_sink?ApplicationName=altered'
+);
+
+# The options as written in the definition, quoted or not: each one once, with the new value.
+query IIII
+select
+  regexp_count(definition, '[( "]user"? = '),
+  regexp_count(definition, '[( "]user"? = ''writer_after'''),
+  regexp_count(definition, 'jdbc"?[.]"?url"? = '),
+  regexp_count(definition, 'jdbc"?[.]"?url"? = ''[^'']*ApplicationName=altered''')
+from rw_sinks where name = 'pas_s';
+----
+1 1 1 1
+
+statement ok
+insert into pas_t values (101, 101);
+
+system ok retry 60 backoff 1s
+PGDATABASE=alter_view_altered_sink psql -Atc "select writer, c from target where id = 101"
+----
+writer_after|202
+
+
+# Changes every row of the target and adds some.
+statement ok
+alter view pas_v as select id, a * 3 as c from pas_t where a > 5;
+
+query T
+select definition like '%a * 3%' from rw_views where name = 'pas_v';
+----
+t
+
+query IIII
+select
+  regexp_count(definition, '[( "]user"? = '),
+  regexp_count(definition, '[( "]user"? = ''writer_after'''),
+  regexp_count(definition, 'jdbc"?[.]"?url"? = '),
+  regexp_count(definition, 'jdbc"?[.]"?url"? = ''[^'']*ApplicationName=altered''')
+from rw_sinks where name = 'pas_s';
+----
+1 1 1 1
+
+# The sink planned again writes the new result as the new user only.
+system ok retry 60 backoff 1s
+PGDATABASE=alter_view_altered_sink psql -Atc "select writer, count(*), sum(c) from target group by writer order by writer"
+----
+writer_after|96|15408
+
+
+statement ok
+insert into pas_t values (102, 102);
+
+statement ok
+delete from pas_t where id = 50;
+
+system ok retry 60 backoff 1s
+PGDATABASE=alter_view_altered_sink psql -Atc "select writer, count(*), sum(c) from target group by writer order by writer"
+----
+writer_after|96|15564
+
+
+statement ok
+drop sink pas_s;
+
+statement ok
+drop view pas_v;
+
+statement ok
+drop table pas_t;
+
+statement ok
+set alter_in_place = default;
+
+statement ok
+set sink_decouple = default;
+
+system ok
+PGDATABASE=postgres psql -c "DROP DATABASE IF EXISTS alter_view_altered_sink WITH (FORCE)" -c "DROP ROLE IF EXISTS writer_before" -c "DROP ROLE IF EXISTS writer_after"
