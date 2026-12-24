@@ -26,7 +26,7 @@ Upgrading stops these errors. It does not repair rows that are already wrong.
 | CDC tables altered or rescaled **during their initial snapshot** | Updates and deletes received just before are missing | [Details](corrections/cdc-backfill-changes-lost-when-replaced.md) |
 | Sinks changed by `ALTER SINK ... CONNECTOR WITH`, then rescaled without a recovery | Rows went to the **previous** target | [Details](corrections/connector-properties-after-reschedule.md) |
 | Views over a shared source changed by `ALTER SOURCE ... CONNECTOR WITH` or `ALTER CONNECTION` | After a recovery, they read the previous system again | [Details](corrections/connector-properties-of-source-readers.md) |
-| Sinks where an option named like an SQL keyword (`database`, `user`) was altered | The stored definition holds the option twice, and the sink cannot be planned again | **Run the same `ALTER SINK` again after the upgrade**, even with the current value. The upgrade alone does not repair it. [Details](corrections/altered-sink-options-duplicated.md) |
+| Sinks where an option named like an SQL keyword was altered: `user` of a JDBC sink, some `properties.*` of a Kafka sink | The stored definition holds the option twice, and the sink cannot be planned again | **Run the same `ALTER SINK` again after the upgrade**, even with the current value. The upgrade alone does not repair it. [Details](corrections/altered-sink-options-duplicated.md) |
 
 ## Altering views in place
 
@@ -160,8 +160,7 @@ These apply without any setting:
 - **`SELECT *` views follow their table.** Adding a column no longer makes them unreadable
   ([details](corrections/star-view-after-table-change.md)).
 - **A Postgres CDC source refuses to start if its slot is ahead of its saved position.** It used to skip
-  the missing changes silently. Check any source whose slot was advanced by hand or read by another
-  consumer: it may now stop with an error.
+  the missing changes silently. See [below](#a-postgres-cdc-source-that-no-longer-advances).
 - **`changelog from`** works on a view with a global aggregate, instead of crashing the compute node
   ([details](corrections/changelog-singleton-input.md)).
 - **`ALTER SOURCE ... CONNECTOR WITH`** can also change `username`, `slot.name` and `publication.name` of a
@@ -169,6 +168,33 @@ These apply without any setting:
 - **`ALTER SINK ... SET SINK_RATE_LIMIT = n UNTIL '<time>'`** goes back to the previous limit by itself.
 - New configuration `sink_compaction_spill_threshold_bytes`, in the developer options of streaming
   (`0`: off).
+
+### A Postgres CDC source that no longer advances
+
+New in 1.1.0 (commit `4bb55ce2f1`, in no 1.0.x), for both engines, native and Debezium. It happens when the
+state of RisingWave comes from an older backup, when the source was moved to another slot, or when
+something else advanced the slot.
+
+**What you see**: the cluster runs and SQL statements succeed, but the tables of the source stop changing
+and the slot is inactive in Postgres. The source retries every second. No SQL statement shows the error: it is in the log of the
+compute node:
+
+```text
+replication slot `<slot>` starts at <slot position>, after the position up to which this source has
+consumed the changes (<saved position>). The transactions committed between these two positions would
+be skipped without any error.
+```
+
+**What to do**
+
+- If **no change** of the published tables was committed between the two positions, confirm it. The source
+  then starts without a restart:
+  `ALTER SOURCE <source> CONNECTOR WITH (cdc.resume.cut.lsn = '<slot position>');`
+- Otherwise, or if you are not sure, **recreate the source and its tables**. The missing changes are no
+  longer in the slot. Confirming anyway loses them without any other message.
+
+The confirmation is refused if the source stopped in the middle of a transaction, or if the slot has moved
+past the confirmed position. In the second case, check again before giving the new position.
 
 ## Upgrading from 1.0.x
 
@@ -199,5 +225,7 @@ both versions running together.
   next rewritten.
 - The errors listed in "Before you upgrade" come back.
 
-The more careful way is to restore the backup taken before the upgrade, with the 1.0.x image. That loses what
-was written since. **Unverified** too: no test goes from 1.1.0 back to 1.0.x this way.
+The other way is to restore the backup taken before the upgrade, with the 1.0.x image. That loses what was
+written since. **For Postgres CDC, it also skips changes without any error**: the slot has moved on since the
+backup, and 1.0.x does not compare it with the restored position. Recreate the Postgres CDC sources and
+their tables after such a restore. **Unverified** as a whole: no test restores a backup this way.
