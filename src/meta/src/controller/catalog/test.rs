@@ -3625,7 +3625,9 @@ mod tests {
         use risingwave_pb::catalog::{PbConnection, PbConnectionParams, PbSink, PbSource};
         use risingwave_pb::secret::PbSecretRef;
         use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-        use risingwave_pb::stream_plan::{PbSinkDesc, PbSinkLogStoreType, PbSinkNode};
+        use risingwave_pb::stream_plan::{
+            PbSinkDesc, PbSinkLogStoreType, PbSinkNode, PbSourceNode, PbStreamSource,
+        };
 
         use crate::backup_restore::clone_overrides::{
             CloneOverrides, apply_clone_overrides, check_clone_overrides, clone_overrides_template,
@@ -3735,6 +3737,26 @@ mod tests {
         ] {
             let id = new_object(ObjectType::Source).await?.as_source_id();
             insert_test_streaming_job_model(&txn, id.as_share_source_job_id(), None).await?;
+            // The job of a shared source has its own fragment.
+            let fragment_id = FragmentId::new(9600 + sources.len() as u32);
+            let job_id = id.as_share_source_job_id();
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                stream_node: Set(StreamNode::from(&PbStreamNode {
+                    node_body: Some(PbNodeBody::Source(Box::new(PbSourceNode {
+                        source_inner: Some(PbStreamSource {
+                            source_id: id,
+                            with_properties: with_properties.clone(),
+                            ..Default::default()
+                        }),
+                    }))),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
             let with = with_properties
                 .iter()
                 .map(|(k, v)| format!("{k} = '{v}'"))
@@ -4022,6 +4044,21 @@ mod tests {
         assert_eq!(events.with_properties.0[SERVER], "parent:9092");
         let pg = Source::find_by_id(sources["pg"]).one(&txn).await?.unwrap();
         assert_eq!(pg.with_properties.0["slot.name"], "clone_slot");
+        for (i, source) in [events, pg].into_iter().enumerate() {
+            let node = Fragment::find_by_id(FragmentId::new(9600 + i as u32))
+                .one(&txn)
+                .await?
+                .unwrap()
+                .stream_node
+                .to_protobuf();
+            let Some(PbNodeBody::Source(node)) = node.node_body else {
+                panic!("not a source node")
+            };
+            assert_eq!(
+                node.source_inner.unwrap().with_properties,
+                source.with_properties.0
+            );
+        }
         let used: HashSet<ObjectId> = ObjectDependency::find()
             .all(&txn)
             .await?

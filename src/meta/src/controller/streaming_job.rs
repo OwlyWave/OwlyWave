@@ -4332,10 +4332,13 @@ async fn update_connector_props_fragments(
             found.then_some((id, stream_node))
         })
         .collect_vec();
-    assert!(
-        !must_exist || !fragments.is_empty(),
-        "{owner:?} should be used by at least one fragment of the jobs {job_ids:?}"
-    );
+    if must_exist && fragments.is_empty() {
+        // An error and not a panic, which would bring down the restore of a clone or the meta node.
+        return Err(anyhow!(
+            "{owner:?} should be used by at least one fragment of the jobs {job_ids:?}"
+        )
+        .into());
+    }
 
     for (id, stream_node) in fragments {
         Fragment::update(fragment::ActiveModel {
