@@ -20,7 +20,8 @@
 use std::collections::BTreeMap;
 
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
-use risingwave_meta_model::{SinkId, SourceId};
+use risingwave_meta_model::{ConnectionId, SinkId, SourceId};
+use risingwave_pb::catalog::{PbSinkFormatDesc, PbStreamSourceInfo};
 use risingwave_pb::secret::PbSecretRef;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
 use risingwave_pb::stream_plan::{PbSinkDesc, PbStreamNode};
@@ -34,12 +35,44 @@ pub(crate) enum ConnectorOwner {
     Sink(SinkId),
 }
 
+/// The part of the FORMAT ... ENCODE options of a source or of a sink that says where its schemas
+/// are.
+pub(crate) struct FormatEncodeMut<'a> {
+    pub options: &'a mut BTreeMap<String, String>,
+    pub secret_refs: &'a mut BTreeMap<String, PbSecretRef>,
+    pub connection_id: &'a mut Option<ConnectionId>,
+    /// The second copy of the address, which the readers of a source use (empty for AWS Glue).
+    pub schema_location: Option<&'a mut String>,
+}
+
+impl<'a> FormatEncodeMut<'a> {
+    pub fn of_source(info: &'a mut PbStreamSourceInfo) -> Self {
+        Self {
+            options: &mut info.format_encode_options,
+            secret_refs: &mut info.format_encode_secret_refs,
+            connection_id: &mut info.connection_id,
+            schema_location: Some(&mut info.row_schema_location),
+        }
+    }
+
+    pub fn of_sink(desc: &'a mut PbSinkFormatDesc) -> Self {
+        Self {
+            options: &mut desc.options,
+            secret_refs: &mut desc.secret_refs,
+            connection_id: &mut desc.connection_id,
+            schema_location: None,
+        }
+    }
+}
+
 /// The connector properties embedded in a node.
 pub(crate) struct ConnectorPropsMut<'a> {
     pub owner: ConnectorOwner,
     pub properties: &'a mut BTreeMap<String, String>,
     pub secret_refs: &'a mut BTreeMap<String, PbSecretRef>,
     pub rate_limit: Option<&'a mut Option<u32>>,
+    /// The FORMAT ... ENCODE options, if the node embeds them.
+    pub format_encode: Option<FormatEncodeMut<'a>>,
     /// The backfill of a CDC table: a subset of the properties of its source, completed with those
     /// of the table, which only the overrides of a clone change.
     pub is_cdc_table: bool,
@@ -55,6 +88,7 @@ fn of_sink<'a>(
         properties: &mut desc.properties,
         secret_refs: &mut desc.secret_refs,
         rate_limit,
+        format_encode: desc.format_desc.as_mut().map(FormatEncodeMut::of_sink),
         is_cdc_table: false,
     })
 }
@@ -70,6 +104,7 @@ pub(crate) fn connector_props_mut(body: &mut PbNodeBody) -> Option<ConnectorProp
                 properties: &mut source.with_properties,
                 secret_refs: &mut source.secret_refs,
                 rate_limit: Some(&mut source.rate_limit),
+                format_encode: source.info.as_mut().map(FormatEncodeMut::of_source),
                 is_cdc_table: false,
             })
         }
@@ -80,6 +115,7 @@ pub(crate) fn connector_props_mut(body: &mut PbNodeBody) -> Option<ConnectorProp
                 properties: &mut source.with_properties,
                 secret_refs: &mut source.secret_refs,
                 rate_limit: Some(&mut source.rate_limit),
+                format_encode: source.info.as_mut().map(FormatEncodeMut::of_source),
                 is_cdc_table: false,
             })
         }
@@ -88,6 +124,7 @@ pub(crate) fn connector_props_mut(body: &mut PbNodeBody) -> Option<ConnectorProp
             properties: &mut node.with_properties,
             secret_refs: &mut node.secret_refs,
             rate_limit: Some(&mut node.rate_limit),
+            format_encode: node.info.as_mut().map(FormatEncodeMut::of_source),
             is_cdc_table: false,
         }),
         PbNodeBody::StreamCdcScan(node) => {
@@ -97,6 +134,7 @@ pub(crate) fn connector_props_mut(body: &mut PbNodeBody) -> Option<ConnectorProp
                 properties: &mut desc.connect_properties,
                 secret_refs: &mut desc.secret_refs,
                 rate_limit: Some(&mut node.rate_limit),
+                format_encode: None,
                 is_cdc_table: true,
             })
         }

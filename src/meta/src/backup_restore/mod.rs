@@ -16,6 +16,7 @@ mod backup_manager;
 mod bootstrap;
 pub use bootstrap::*;
 pub(crate) mod clone_overrides;
+mod clone_registry;
 pub use backup_manager::*;
 mod error;
 mod meta_snapshot_builder;

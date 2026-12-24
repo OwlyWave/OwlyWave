@@ -182,6 +182,10 @@ impl Display for MetadataV2 {
 }
 
 impl Metadata for MetadataV2 {
+    fn as_v2(&self) -> Option<&MetadataV2> {
+        Some(self)
+    }
+
     async fn encode_to_writer(&self, mut writer: SnapshotPayloadWriter) -> BackupResult<()> {
         encode_metadata_to_writer(self, &mut writer).await?;
         let snapshot_size_bytes = writer.finish().await?;

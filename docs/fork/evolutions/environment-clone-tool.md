@@ -56,6 +56,7 @@ rewrite is one transaction, after the restore of the snapshot.
   override (it would connect to production).
 - `pause_unlisted_sinks`: every other sink gets `SINK_RATE_LIMIT = 0` (sinks into tables
   excepted); the restore fails on a sink that is not decoupled (it cannot be paused).
+- `format_encode` (of a source or of a sink): its [schema registry](#schema-registries).
 - Unknown keys are refused, so a typo cannot silently keep production. The restore prints one
   `clone override:` line per object with the names of the properties, never their values.
 
@@ -67,6 +68,53 @@ recovery (found by the end-to-end check with both clusters running).
 `database.name` is not overridden by the tool: a Neon branch keeps the database names. Network
 isolation (Neon IP allow list of production without the clone hosts) remains the defence in depth
 against a mistake in the overrides.
+
+## Schema registries
+
+A source or a sink that reads its schemas from a registry (`schema.registry`), from a file
+(`schema.location`, http or s3) or from AWS Glue (`aws.glue.schema_arn`) follows one rule:
+
+- **The clone keeps the object as it is**: it keeps the registry of the parent. This is harmless:
+  RisingWave only reads registries (every request of `schema_registry/client.rs` is a `GET`, the
+  only call to Glue is `GetSchemaVersion`); it never registers a schema. The restore prints one
+  line per such object, with the address of the registry.
+- **The clone redirects the object** (the file changes one of its properties, `group.id.prefix`
+  excepted): it must have a registry of its own, given in `format_encode`. Otherwise the restore is
+  refused before anything is written, in the storage or in the meta store. The error lists every
+  such object with the address of its present registry, never its credentials.
+
+```json
+{
+  "sources": {"public.orders": {"properties.bootstrap.server": "clone-kafka:9092",
+                                "format_encode": {"schema.registry": "http://clone-registry:8081",
+                                                  "schema.registry.username": "u",
+                                                  "schema.registry.password": "p"}}},
+  "sinks": {"public.orders_out": {"properties": {"properties.bootstrap.server": "clone-kafka:9092"},
+                                  "format_encode": {"schema.registry": "http://clone-registry:8081"}}}
+}
+```
+
+- Giving the present address keeps the registry of the parent: a deliberate choice. An address held
+  by a secret cannot be compared, it counts as another one.
+- Another address drops the credentials and the endpoint of the parent (`schema.registry.username`,
+  `aws.credentials.*`, ...) unless the file gives new ones; the region, the CA file and the retry
+  settings stay. The restore names the dropped options.
+- Only the options of the registry are accepted, and of the same kind: a source cannot go from a
+  registry to a file, the messages are not encoded in the same way.
+- A table with a connector is listed in `sources`, under its name.
+- The registry of the clone must hold the same subjects before the clone starts. The ids may
+  differ: they are those of the messages in the topics of the clone.
+
+The options are rewritten in the definition, in the catalog and in every node of the running
+fragments, the readers of the shared sources included: a recovery, a rescale, `REFRESH SCHEMA` or
+another `ALTER` in the clone keeps its registry. A secret that is no longer used can be dropped.
+
+When the registry comes from a `CONNECTION`, its options were copied into the object at creation. A
+redirected object gets its own options and is detached from the connection, which stays as it is
+for the other objects.
+
+A source created before the `FORMAT ... ENCODE` options were stored apart (`ROW FORMAT ...`) can
+keep its registry but not get another one: the restore says so.
 
 ## The tool
 
@@ -128,6 +176,12 @@ Steps and checks:
    `CREATE SUBSCRIPTION clone_follow ... WITH (create_slot = false, slot_name = 'clone_feed',
    copy_data = false)`.
 
+### Sources that are not in the cut
+
+`restore --source-overrides <file>` adds the properties of other sources (Kafka, ...), with their
+schema registry: `{"public.orders": {"properties.bootstrap.server": "...", "format_encode": {...}}}`,
+as in the `sources` of the overrides file.
+
 ### Sink policies
 
 ```json
@@ -144,6 +198,8 @@ Steps and checks:
   `{port}`, `{user}`, `{password}`, `{database}` are substituted in explicit properties. Paused
   until `finish`, then resumed. A read sink paused by the cut kept its pending output in its log
   store, which is in the backup: the clone writes it into the branch, production into production.
+  A sink that uses a schema registry also needs `"format_encode": {"schema.registry": "..."}` next
+  to `properties`.
 - `disable` (fact sinks): kept paused (`SINK_RATE_LIMIT = 0`, set before the first start). Simple
   and reversible: the output accumulates in the log store; `ALTER SINK ... SET SINK_RATE_LIMIT =
   DEFAULT` after pointing the sink somewhere harmless. Decoupled sinks only. A long-lived clone
@@ -211,6 +267,16 @@ protected ([backup protection](environment-clone-backup-protection.md)).
   (`risingwave standalone` on distinct ports); `SEQUENTIAL=1` stops production while the clone
   runs, for a small machine.
 
+- Unit tests of the schema registries: `backup_restore::clone_registry::tests` (each kind of
+  registry, credentials in plaintext or in a secret, connection, refusals) and
+  `test_clone_registry_reaches_every_copy` (definition, catalog, each node).
+- `scripts/fork/clone_schema_registry_e2e.sh`, job `clone-env`: two Kafka brokers and two read-only
+  registries that log their requests (`mock_schema_registry.py`: not a real Confluent registry).
+  Checks: the refusal without a registry writes nothing; a redirected source, table (registry from
+  a connection) and sink use the registry of the clone, also after `RECOVER`, `SET PARALLELISM`,
+  `REFRESH SCHEMA` and a restart; the source kept as it is still works; the registry of the parent
+  only receives reads for this source.
+
 ## Limits
 
 - The Neon calls (`branch`) are not covered by CI (no credentials there); they follow the
@@ -219,6 +285,6 @@ protected ([backup protection](environment-clone-backup-protection.md)).
 - The tool does not deploy the clone nodes: `restore` writes the meta store, the operator starts
   the nodes (or `all --start-command`).
 - Sources of other connectors (Kafka, ...) are not overridden by default; list them in an
-  overrides file of your own if the clone must not read them.
+  `--source-overrides` if the clone must not read them.
 - A restore is all-or-nothing and records a completion marker; the meta node of the clone can
   also restore the backup itself ([bootstrap](environment-clone-bootstrap.md)).
