@@ -4922,7 +4922,9 @@ continuent de tourner et envoient les lignes retenues après la barrière, vers 
 **Résultats.** Un nœud, build debug : `exchange_cleanup.slt` 406 s en local. « Fork Validation »
 51442599201 : tests de panne des graines 1 à 3, suite des barrières sélectives et
 `exchange_cleanup.slt` avec barrières sélectives verts ; un seul job de tests rouge, à cause de deux
-attentes de `shadow.slt` et `switch.slt` qui comptaient l'échange en trop, corrigées ensuite.
+attentes de `shadow.slt` et `switch.slt` qui comptaient l'échange en trop. Corrigées dans
+`1d9ba67f21`, qui ne change que des tests et la doc : compilation et premier lot des SLT de streaming
+(99 fichiers, dont tous ceux d'`alter_in_place`) verts, exécution 51475387893.
 
 ### 14.4 Lot 0 : ce qui est en place
 
