@@ -652,8 +652,9 @@ construisent les lecteurs et les writers des sinks, pause ou non. Les connexions
 réécrites hors ligne dans le catalogue restauré, avant le premier démarrage :
 `risectl meta restore-meta … --clone-overrides <fichier JSON>` (sources et tables CDC : `hostname`,
 `port`, `username`, `password`, `slot.name`, `cdc.resume.cut.lsn`, `cdc.fence.lsn` ; sinks :
-propriétés et `SINK_RATE_LIMIT`). La restauration refuse un fichier qui laisse une source
-`postgres-cdc` sur la production, et met en pause tout sink non listé. Garde-fou du lecteur CDC :
+propriétés et `SINK_RATE_LIMIT` ; objets `CONNECTION`). La restauration exige une décision pour chaque
+source, sink et `CONNECTION` externe (rediriger, garder ou mettre en pause) et refuse avant toute
+écriture s'il en manque une ; l'outil met en pause tout sink non listé. Garde-fou du lecteur CDC :
 `cdc.resume.cut.lsn` (moteur natif et Debezium).
 
 | Risque | Conséquence | Protection |

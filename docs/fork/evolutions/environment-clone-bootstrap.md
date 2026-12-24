@@ -106,9 +106,9 @@ variable `RW_BOOTSTRAP_RESTORE_<NAME>`:
 The restore is always a clone restore (`--as-clone`, storage rewritten). The defaults of the
 clone's own storage are the node's own system parameters, so the restored meta store and the
 configuration of the node agree. The overrides file is the one of `restore-meta
---clone-overrides`: connection overrides of the sources and connector overrides of the sources and
-sinks (mock endpoints of an isolation profile) go through it. It cannot override `CONNECTION`
-objects, secrets or UDF endpoints.
+--clone-overrides`, with [a decision for each external source, sink and
+`CONNECTION`](environment-clone-tool.md#a-decision-for-each-external-object): the bootstrap is refused
+otherwise (exit code 78, the meta store stays empty). It cannot override secrets or UDF endpoints.
 
 Example (Docker, restart policy `no` during the bootstrap):
 

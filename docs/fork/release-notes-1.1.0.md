@@ -134,13 +134,27 @@ the parent until it has copied it, and never writes there. New commands and view
 
 - a cut of production at one exact position, with an optional deadline
   ([cut](evolutions/environment-clone-cut.md), [deadline](evolutions/environment-clone-cut-deadline.md));
-- the clone-side tool, which redirects sources and sinks before the first start
-  ([tool](evolutions/environment-clone-tool.md));
+- a restore that asks what the clone does with each external system before its first start (below), and
+  the clone-side tool ([tool](evolutions/environment-clone-tool.md));
 - a restore done by the meta node itself, complete or without effect on Postgres and SQLite; on MySQL,
   a half-done restore is refused at startup ([bootstrap](evolutions/environment-clone-bootstrap.md));
 - the copy of the parent's data in the background, with its progress
   ([repatriation](evolutions/environment-clone-repatriation-progress.md));
 - the protection of the parent's backup ([protection](evolutions/environment-clone-backup-protection.md)).
+
+**Before the first start, you decide for each external source, sink and `CONNECTION`**
+
+- Send it to a system of the clone, keep it on the one of the parent, or (sinks) pause it. The restore is
+  refused before it writes anything while a decision is missing, and lists them all.
+  `--clone-overrides-template` prints the file to fill in.
+- A kept sink writes into the target of the parent. Each one must be named.
+- A kept source can harm the parent: Postgres CDC consumes its replication slot, Pub/Sub and NATS take
+  its messages. These must be named, or get an identity of their own
+  ([what each connector does](evolutions/environment-clone-tool.md#what-a-kept-source-does-to-the-parent)).
+- A redirected source needs **the same history at the same positions**. A Kafka offset that is missing
+  stops the source with an error. A topic with the right offsets but other messages cannot be detected.
+- After the first start, moving a source means creating it again and reading it all again. Only a JDBC
+  sink can change its target.
 
 **Limits to know**
 
@@ -148,9 +162,10 @@ the parent until it has copied it, and never writes there. New commands and view
   overrides file; otherwise the restore is refused before it writes anything, and lists the objects
   concerned. A source or sink that is not redirected keeps the registry of the parent, which RisingWave
   only reads; the restore reports it. ([Schema registries](evolutions/environment-clone-tool.md#schema-registries))
-- Only Postgres CDC sources are checked for a redirection. List Kafka and other sources yourself, or the
-  clone reads those of production.
-- Secrets, `CONNECTION` objects and UDF endpoints are not redirected either.
+- Iceberg and Delta Lake sinks: the epochs that the parent had prepared but not committed are left to it.
+  The restore names them: check that a redirected target has them.
+- Secrets and UDF endpoints are not redirected.
+- **Unverified**: what a kept or redirected source of another connector than Kafka and Postgres CDC does.
 - The parent and the binary that restores must have the same schema version. Clone first, then upgrade
   the clone.
 - A parent refuses to delete a protected backup. Release the protection when the clone no longer needs
@@ -199,6 +214,11 @@ be skipped without any error.
 
 The confirmation is refused if the source stopped in the middle of a transaction, or if the slot has moved
 past the confirmed position. In the second case, check again before giving the new position.
+
+### A Kafka source can refuse to skip lost messages
+
+`scan.resume.require.saved.offset = 'true'` stops a source whose saved offset has left the topic, instead
+of going on silently from the oldest message. Off by default; a clone has it on every Kafka source.
 
 ## Upgrading from 1.0.x
 

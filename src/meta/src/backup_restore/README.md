@@ -52,6 +52,10 @@ meta store for a new cluster C, without copying P's Hummock objects.
   to change its backup storage. The restore refuses an unprotected snapshot, before any write;
   `--clone-base-allow-unprotected` accepts it with a warning. See
   `docs/fork/evolutions/environment-clone-backup-protection.md`.
+- **Every external source, sink and `CONNECTION` of P needs a decision** in `--clone-overrides`: go
+  elsewhere, stay, or (sinks) be paused. The restore is refused before any write otherwise.
+  `--clone-overrides-template` prints a file to fill in. See
+  `docs/fork/evolutions/environment-clone-tool.md`.
 - A cluster that still reads from a base layer cannot be cloned (at most one base layer). Copy the
   remaining base objects into its own directory first (repatriation), then clear the three
   parameters (no-base mode, the default).
