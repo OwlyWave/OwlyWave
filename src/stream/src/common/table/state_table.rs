@@ -270,7 +270,7 @@ struct RowConversion<SD> {
     old_types: Vec<DataType>,
     old_pk_serde: OrderedRowSerde,
     old_row_serde: Arc<SD>,
-    /// The columns stored in the value. The others are in the primary key.
+    /// All columns are stored in the value (`value_indices` covers every column).
     value_indices: Vec<usize>,
     /// A column of the distribution key widens: the vnode of a row may change, so every actor
     /// reads the whole table and keeps the rows of its own vnodes.
@@ -425,13 +425,10 @@ where
                     .deserialize(value)
                     .map_err(|e| anyhow!("conversion of table {}: {e}", self.table_id))?;
                 let mut row: Vec<risingwave_common::types::Datum> = vec![None; new_types.len()];
-                // The stored value comes last: the key encoding does not keep the representation
-                // of every value (`1.00` is decoded as `1`, `-0.0` as `0.0`, `30 days` as
-                // `1 month`), so the key only gives the columns that the value does not store.
-                for (&i, datum) in self.pk_indices.iter().zip(pk.into_inner().into_vec()) {
+                for (&i, datum) in conversion.value_indices.iter().zip(values) {
                     row[i] = datum;
                 }
-                for (&i, datum) in conversion.value_indices.iter().zip(values) {
+                for (&i, datum) in self.pk_indices.iter().zip(pk.into_inner().into_vec()) {
                     row[i] = datum;
                 }
                 for (i, datum) in row.iter_mut().enumerate() {
