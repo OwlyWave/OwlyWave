@@ -1198,7 +1198,9 @@ compare la version du plan à celle **de cette version de Hummock**. Si elles di
 - plan plus ancien que les données : `… planned with older column types than the data it reads …:
   retry the statement (a prepared statement must be prepared again)` ;
 - plan plus récent que les données : `… data older than that ALTER statement can no longer be read;
-  retry the statement, in a new transaction, with a snapshot taken after it`.
+  retry the statement, in a new transaction, with a snapshot taken after it. If the error comes
+  back, the cluster was started since with an earlier version, which does not know these
+  conversions: recreate the materialized view`.
 
 La vérification se fait sur la version même que la lecture utilise ensuite : il n'y a pas de fenêtre,
 même courte. Elle coûte une recherche dans une table de hachage par ouverture de lecture, déjà faite
@@ -1260,9 +1262,11 @@ version de Hummock porte déjà le nouveau numéro et la reprise mène le catalo
 dont Hummock change la version ne sont pas exactement celles dont le catalogue change les types.
 
 **Retour à une version antérieure.** Un meta plus ancien ne connaît pas ces champs et les efface de
-Hummock ou du catalogue. Après une nouvelle mise à niveau, les lectures d'une table convertie peuvent
-être refusées, les deux versions ne concordant plus : il faut recréer la MV. Un job déjà en place qui
+Hummock ou du catalogue. Après une nouvelle mise à niveau, les lectures d'une table convertie sont
+refusées, les deux versions ne concordant plus : il faut recréer la MV. Un job déjà en place qui
 la lit n'est pas arrêté (la table répliquée ne refuse qu'un plan plus ancien que les lignes).
+Observé le 2026-12-24 (14.3.2, retour à la version précédente) : contenus justes sur la 1.0.2, puis
+lectures refusées sur la 1.1.0, sans résultat faux.
 
 **Pourquoi pas autrement.**
 
@@ -4952,6 +4956,21 @@ continuent de tourner et envoient les lignes retenues après la barrière, vers 
 attentes de `shadow.slt` et `switch.slt` qui comptaient l'échange en trop. Corrigées dans
 `1d9ba67f21`, qui ne change que des tests et la doc : compilation et premier lot des SLT de streaming
 (99 fichiers, dont tous ceux d'`alter_in_place`) verts, exécution 51475387893.
+
+##### Lecteur qui passe par un index de la MV modifiée (2026-12-24)
+
+- **Problème.** L'optimiseur peut lire une MV par un de ses index. Le catalogue enregistre alors les
+  deux dépendances, la MV et l'index, alors que la définition ne nomme que la MV. Deux contrôles
+  comparaient ces dépendances à celles que donne une nouvelle liaison de la définition, sans l'index :
+  un `ALTER` qui change la sortie était refusé (« its definition would now read other objects »),
+  sans que rien ne soit faux.
+- **Correction** (frontend seulement). Les index choisis par l'optimiseur (index d'une relation que
+  l'objet lit aussi) ne comptent plus dans ces comparaisons (`without_chosen_indexes`). Un index que
+  la définition nomme elle-même compte toujours. Une MV qui lit la MV remplacée par un index est
+  **reconstruite**, jamais rebranchée : son index est reconstruit avec la nouvelle MV.
+- **Tests.** `e2e_test/streaming/alter_in_place/index_downstream.slt`, tests unitaires
+  `test_without_chosen_indexes` et `changed_relations`. Le test de mise à niveau
+  (`upgrade_views.py`) lit de nouveau la vue par son index.
 
 ### 14.4 Lot 0 : ce qui est en place
 
