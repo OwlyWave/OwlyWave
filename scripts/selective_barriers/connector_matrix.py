@@ -68,14 +68,13 @@ def sh(cmd, stdin=None, timeout=300):
 
 
 def rw(sql):
-    """Run statements on RisingWave, one at a time, and return the output of the last one."""
-    out = ""
+    """Run statements on RisingWave, one at a time in one session (a `SET` applies to the next
+    ones), and return their output."""
+    cmd = ["psql", "-h", "localhost", "-p", str(ARGS.port), "-d", "dev", "-U", "root", "-X", "-q",
+           "-At", "-v", "ON_ERROR_STOP=1"]
     for stmt in [s.strip() for s in sql.split(";") if s.strip()]:
-        out = sh(
-            ["psql", "-h", "localhost", "-p", str(ARGS.port), "-d", "dev", "-U", "root", "-X", "-q",
-             "-At", "-v", "ON_ERROR_STOP=1", "-c", stmt]
-        )
-    return out.strip()
+        cmd += ["-c", stmt]
+    return sh(cmd).strip()
 
 
 def pg(sql):
@@ -721,12 +720,12 @@ def while_recovering(action, timeout=180):
 
 def after_tables():
     expect_growth("table with connector", "select c from m_dgt_mv",
-                  lambda: while_recovering(lambda: rw("insert into m_dgt values (-100, 1)")))
+                  lambda: while_recovering(lambda: rw(f"insert into m_dgt values (-{ARGS.row_id}, 1)")))
     expect_growth("file source table", "select count(*) from m_fs_tab",
-                  lambda: while_recovering(lambda: rw("insert into m_fs_tab values (9000, 'after')")))
+                  lambda: while_recovering(lambda: rw(f"insert into m_fs_tab values ({ARGS.row_id}, 'after')")))
     expect_growth("join next to sinks", "select c from m_bh_mv",
-                  lambda: (while_recovering(lambda: rw("insert into m_bh values (9000, 1)")),
-                           while_recovering(lambda: rw("insert into m_bh2 values (9000, 1)"))))
+                  lambda: (while_recovering(lambda: rw(f"insert into m_bh values ({ARGS.row_id}, 1)")),
+                           while_recovering(lambda: rw(f"insert into m_bh2 values ({ARGS.row_id}, 1)"))))
 
 
 def after_webhook():
@@ -739,7 +738,7 @@ def after_webhook():
 
 
 def after_kafka():
-    rows = [{"id": i, "v": i} for i in range(9001, 9011)]
+    rows = [{"id": i, "v": i} for i in range(ARGS.row_id + 1, ARGS.row_id + 11)]
     before = {name: count(sql) for name, sql in (
         ("m_k_ns_mv", "select c from m_k_ns_mv"), ("m_k_sh_mv", "select c from m_k_sh_mv"),
         ("m_k_sh_mv2", "select c from m_k_sh_mv2"), ("m_k_tab", "select count(*) from m_k_tab"))}
@@ -750,48 +749,48 @@ def after_kafka():
                       ("m_k_tab", "select count(*) from m_k_tab")):
         eventually(name, lambda sql=sql: count(sql), before[name] + 10)
     expect_growth("kafka sink", "select count(*) from m_ks_up_back",
-                  lambda: rw("insert into m_ks values (9000, 9000)"))
+                  lambda: rw(f"insert into m_ks values ({ARGS.row_id}, {ARGS.row_id})"))
 
 
 def after_postgres_cdc():
     expect_growth("postgres cdc", "select count(*) from m_pgc_a",
-                  lambda: pg("insert into pgc_a values (9000, 1)"))
+                  lambda: pg(f"insert into pgc_a values ({ARGS.row_id}, 1)"))
     expect_growth("cdc to sink group", "select count(*) from m_grp_out",
-                  lambda: pg("insert into m_grp_in values (9000, 1)"), run=pg)
+                  lambda: pg(f"insert into m_grp_in values ({ARGS.row_id}, 1)"), run=pg)
     eventually("last sink", lambda: pg("select c from m_grp_last"),
                pg("select count(*) from m_grp_in"))
 
 
 def after_mysql_cdc():
     expect_growth("mysql cdc", "select count(*) from m_myc_a",
-                  lambda: mysql("insert into myc_a values (9000, 1)"))
+                  lambda: mysql(f"insert into myc_a values ({ARGS.row_id}, 1)"))
 
 
 def after_postgres_sinks():
     for t in ("m_pgs_t", "m_pgs_f"):
         expect_growth(f"{t} upsert sink", f"select count(*) from {t}_up",
-                      lambda t=t: rw(f"insert into {t} values (9000, 9000)"), run=pg)
+                      lambda t=t: rw(f"insert into {t} values ({ARGS.row_id}, {ARGS.row_id})"), run=pg)
         eventually(f"{t} append-only sink",
-                   lambda t=t: pg(f"select count(*) from {t}_ap where id = 9000"), "1")
+                   lambda t=t: pg(f"select count(*) from {t}_ap where id = {ARGS.row_id}"), "1")
     expect_growth("jdbc sink", "select count(*) from m_jdbc_up",
-                  lambda: rw("insert into m_jdbc values (9000, 9000)"), run=pg)
+                  lambda: rw(f"insert into m_jdbc values ({ARGS.row_id}, {ARGS.row_id})"), run=pg)
 
 
 def after_sink_into_table():
     expect_growth("sink into table", "select c from m_sit_mv",
-                  lambda: rw("insert into m_sit_src values (9000, 1)"))
+                  lambda: rw(f"insert into m_sit_src values ({ARGS.row_id}, 1)"))
 
 
 def after_subscription():
     # Well before the epoch that will hold the row.
     since = int(time.time() * 1000) - 10000
-    rw("insert into m_sub values (9000, 1)")
+    rw(f"insert into m_sub values ({ARGS.row_id}, 1)")
     rw("flush")
     out = sh(["psql", "-h", "localhost", "-p", str(ARGS.port), "-d", "dev", "-U", "root", "-X", "-q",
               "-At", "-v", "ON_ERROR_STOP=1"],
              stdin=f"declare m_cur_after subscription cursor for m_sub_s since {since};\n"
                    "fetch 20 from m_cur_after;\n")
-    if "9000|1|Insert" not in out:
+    if f"{ARGS.row_id}|1|Insert" not in out:
         raise CheckFailed(f"subscription after restart: {out.strip()[:300]}")
 
 
@@ -844,6 +843,9 @@ def main():
     parser.add_argument("--after-restart", action="store_true",
                         help="the scenarios already ran on this data and the cluster was restarted "
                              "(e.g. upgraded): check that every object still works")
+    parser.add_argument("--row-id", type=int, default=9000,
+                        help="identifier of the rows written by --after-restart: another one for "
+                             "each restart on the same data")
     parser.add_argument("--expect-version", help="substring expected in `select version()`")
     ARGS = parser.parse_args()
     available = {

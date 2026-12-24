@@ -11,7 +11,8 @@
 #                         (ENABLE_BUILD_RUST=false); `wasm` builds the WASM module of the UDF tests
 #   pack <file>           pack the binaries, the connector node and the WASM module into <file>
 #   unpack <file>         unpack them in this tree and make risedev use them instead of building
-#   matrix <profile>      source connectors and sinks (connector_matrix.py)
+#   matrix <profile>      source connectors and sinks (connector_matrix.py); with
+#                         UPGRADE_VIEWS=1, then the objects of `upgrade-views create`
 #   streaming [<shard> <shards>]   streaming SLT with selective barriers on: all of it, or the
 #                         files of one shard (slt_shards.py)
 #   batch [<shard> <shards>]       batch SLT with selective barriers on, likewise
@@ -19,7 +20,13 @@
 #                         run and apply the checks of a whole run (streaming: the known failures
 #                         and the minimum number of passed files)
 #   after-upgrade <profile>   restart the cluster of a previous `matrix <profile>` on the same
-#                         data with the binary of the current tree, and check every object
+#                         data with the binary of the current tree, and check every object (those
+#                         of `upgrade-views create` too, with changes made while it is stopped)
+#   upgrade-views <phase> [arg]   views, CDC tables and sinks across a change of version
+#                         (upgrade_views.py), on the running cluster
+#   restart <profile>, matrix-after <profile> [<row id>]   the parts of `after-upgrade`; like
+#                         `upgrade-views` and `fresh <profile>` (an empty cluster), they leave the
+#                         cluster running
 #   udf                   SLT of embedded user-defined functions and of their purity options
 #                         (needs a build with ENABLE_UDF=true and the WASM test module)
 #   sink-into-table       SLT of sinks into tables with selective barriers on
@@ -55,6 +62,7 @@
 #   KAFKA_BROKER, KAFKA_CONTAINER      Kafka API and the docker container that has `rpk`
 #   MYSQL_HOST, MYSQL_CONTAINER, MYSQL_PASSWORD   MySQL with row binlog and its container
 #   ROUNDS, SEED          chaos rounds (default 8) and seed (default 4242)
+#   UPSTREAM_CHANGES      0: `restart` makes no change to the upstream tables while it is stopped
 #   SLT_STALL_MINUTES     an SLT run whose output stays unchanged this long is stopped, with
 #                         the state of the cluster saved in $OUT/stall-<step> (default 40)
 #   MADSIM_TARGET_DIR     target directory of the simulation build (default: ./target/sim)
@@ -270,6 +278,10 @@ step_matrix() {
   timeout 3000 python3 -I -u scripts/selective_barriers/connector_matrix.py "${MATRIX_ARGS[@]}" 2>&1 \
     | tee "$OUT/matrix-$profile.log" | cut -c1-1200
   rc=${PIPESTATUS[0]}
+  # The objects of the upgrade test (upgrade_views.py), in the same cluster.
+  if [[ "${UPGRADE_VIEWS:-}" == 1 ]]; then
+    step_upgrade_views create || rc=1
+  fi
   save_logs "matrix-$profile"
   no_panic || rc=1
   return $rc
@@ -282,36 +294,66 @@ matrix_args() {
   return 0
 }
 
-# The data of the previous run is kept: only the binaries change.
-step_after_upgrade() {
-  local profile=$1 rc=0 version
+# Restarts the cluster on the data of the previous run, where only the binaries may have changed.
+step_restart() {
+  local profile=$1
   ./risedev k >/dev/null 2>&1 || true
   tmux -L risedev kill-server >/dev/null 2>&1 || true
   sleep 5
+  # Changes that the CDC sources read once restarted.
+  if [[ -f "$OUT/upgrade-views-state.json" && "${UPSTREAM_CHANGES:-1}" == 1 ]]; then
+    python3 -I -u scripts/selective_barriers/upgrade_views.py --port $PORT while-stopped || return 1
+  fi
   if ! ./risedev d "$profile" >"$OUT/dev-upgrade-$profile.log" 2>&1; then
-    echo "FAILED to restart profile $profile with the new binary"
+    echo "FAILED to restart profile $profile with the binary of the current tree"
     tail -40 "$OUT/dev-upgrade-$profile.log"
     return 1
   fi
-  version=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-  echo "restarted on the existing data, expecting version $version"
   # The cluster recovers its streaming jobs after a restart, and refuses DML and webhook rows
   # until then: wait for the end of the recovery before checking the objects.
   local status="" waited=0
   until [[ "$status" == "RUNNING" ]]; do
-    if ((waited >= 600)); then
+    if ((waited >= ${RESTART_TIMEOUT:-600})); then
       echo "FAILED: the cluster is not running ${waited}s after the restart (status: ${status:-unreachable})"
       return 1
     fi
     sleep 2
     waited=$((waited + 2))
-    status=$(psql -h localhost -p $PORT -d dev -U root -X -q -At -c "select rw_recovery_status()" 2>/dev/null)
+    status=$(timeout 20 psql -h localhost -p $PORT -d dev -U root -X -q -At -c "select rw_recovery_status()" 2>/dev/null)
   done
   echo "the cluster is running ${waited}s after the restart"
+}
+
+# The connectors after a restart; <id> identifies the rows written: another one for each restart
+# on the same data.
+step_matrix_after() {
+  local profile=$1 id=${2:-9000} rc version
+  version=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
   matrix_args
   timeout 1500 python3 -I -u scripts/selective_barriers/connector_matrix.py "${MATRIX_ARGS[@]}" \
-    --after-restart --expect-version "$version" 2>&1 | tee "$OUT/after-upgrade-$profile.log" | cut -c1-1200
+    --after-restart --row-id "$id" --expect-version "$version" 2>&1 \
+    | tee "$OUT/after-upgrade-$profile.log" | cut -c1-1200
   rc=${PIPESTATUS[0]}
+  return $rc
+}
+
+# One phase of upgrade_views.py.
+step_upgrade_views() {
+  local rc
+  timeout 3000 python3 -I -u scripts/selective_barriers/upgrade_views.py --port $PORT "$@" 2>&1 \
+    | tee -a "$OUT/upgrade-views-$1.log" | cut -c1-1200
+  rc=${PIPESTATUS[0]}
+  return $rc
+}
+
+step_after_upgrade() {
+  local profile=$1 rc=0
+  step_restart "$profile" || return 1
+  step_matrix_after "$profile" || rc=1
+  if [[ -f "$OUT/upgrade-views-state.json" ]]; then
+    step_upgrade_views check || rc=1
+    step_upgrade_views alter || rc=1
+  fi
   save_logs "after-upgrade-$profile"
   no_panic || rc=1
   return $rc
@@ -740,6 +782,11 @@ case "$step" in
   batch) step_batch "$@" ;;
   udf) step_udf ;;
   after-upgrade) step_after_upgrade "${1:?profile}" ;;
+  # These leave the cluster running for the next step.
+  fresh) fresh "${1:?profile}"; exit $? ;;
+  restart) step_restart "${1:?profile}"; exit $? ;;
+  matrix-after) step_matrix_after "$@"; exit $? ;;
+  upgrade-views) step_upgrade_views "$@"; exit $? ;;
   sink-into-table) step_sink_into_table ;;
   cdc-postgres) step_cdc_postgres "$@" ;;
   cdc-native-engine) step_cdc_native_engine "$@" ;;
@@ -753,7 +800,7 @@ case "$step" in
   suite) step_suite ;;
   madsim-compile) step_madsim_compile; exit $? ;;
   madsim-alter) step_madsim_alter "$@"; exit $? ;;
-  *) sed -n '2,58p' "$0"; exit 2 ;;
+  *) sed -n '2,65p' "$0"; exit 2 ;;
 esac
 rc=$?
 ./risedev k >/dev/null 2>&1 || true
