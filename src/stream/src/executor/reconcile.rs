@@ -67,6 +67,7 @@ use risingwave_common::array::stream_record::Record;
 use risingwave_common::hash::VnodeBitmapExt;
 use risingwave_common::row::RowExt;
 use risingwave_common::util::chunk_coalesce::DataChunkBuilder;
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_expr::expr::NonStrictExpression;
 use risingwave_hummock_sdk::HummockReadEpoch;
 use risingwave_storage::store::PrefetchOptions;
@@ -127,7 +128,7 @@ impl<S: StateStore> ReconcileSide<S> {
     fn widen_to(&mut self, types: Vec<DataType>) -> StreamResult<()> {
         let read = self.output_data_types();
         if read.len() != types.len()
-            || read.iter().zip(&types).any(|(from, to)| {
+            || read.iter().zip_eq_fast(&types).any(|(from, to)| {
                 from != to && !risingwave_common::util::widening::is_exact_widening(from, to)
             })
         {
@@ -151,8 +152,8 @@ impl<S: StateStore> ReconcileSide<S> {
             .into_inner()
             .into_vec()
             .into_iter()
-            .zip(types)
-            .zip(&self.output_indices)
+            .zip_eq_fast(types)
+            .zip_eq_fast(&self.output_indices)
             .map(|((datum, to), &i)| {
                 // Only the widened columns are converted: the others have any type.
                 if self.table.schema().fields()[i].data_type == *to {

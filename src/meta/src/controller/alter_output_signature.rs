@@ -35,6 +35,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use risingwave_common::id::JobId;
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node;
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::*;
@@ -872,7 +873,7 @@ async fn stage_replacement(
         if let (Some(PbNodeBody::Materialize(stored)), Some(PbNodeBody::Materialize(m))) =
             (stored.node_body.as_ref(), consumer_node.node_body.as_mut())
         {
-            m.eval_error_record = stored.eval_error_record.clone();
+            m.eval_error_record = stored.eval_error_record;
         }
         Fragment::update(fragment::ActiveModel {
             fragment_id: Set(rewire.consumer_fragment),
@@ -925,7 +926,7 @@ async fn stage_replacement(
             if let (Some(PbNodeBody::Materialize(stored)), Some(PbNodeBody::Materialize(m))) =
                 (stored.node_body.as_ref(), final_node.node_body.as_mut())
             {
-                m.eval_error_record = stored.eval_error_record.clone();
+                m.eval_error_record = stored.eval_error_record;
             }
             let mut n = final_node.clone();
             risingwave_common::util::stream_graph_visitor::visit_stream_node_tables_inner(
@@ -967,7 +968,7 @@ async fn stage_replacement(
             // the row format is the one committed with the converted rows
             // (`AlterInPlaceConversion::row_format_versions`): nothing else changes it.
             let mut columns = stored_columns;
-            for (column, new) in columns.iter_mut().zip(&pb_table.columns) {
+            for (column, new) in columns.iter_mut().zip_eq_fast(&pb_table.columns) {
                 if let (Some(desc), Some(new_desc)) =
                     (column.column_desc.as_mut(), new.column_desc.as_ref())
                 {

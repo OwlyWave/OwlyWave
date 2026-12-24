@@ -42,6 +42,7 @@ use risingwave_common::row::{self, OwnedRow, Row, RowExt};
 use risingwave_common::types::{DataType, ScalarImpl};
 use risingwave_common::util::column_index_mapping::ColIndexMapping;
 use risingwave_common::util::epoch::EpochPair;
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::row_serde::OrderedRowSerde;
 use risingwave_common::util::sort_util::{OrderType, cmp_datum};
 use risingwave_common::util::value_encoding::BasicSerde;
@@ -391,7 +392,7 @@ where
                     self.row_store.handle_mem_table_error(e);
                 }
                 deleted += 1;
-                if deleted % FLUSH_EVERY == 0 {
+                if deleted.is_multiple_of(FLUSH_EVERY) {
                     self.row_store.try_flush().await?;
                 }
             }
@@ -428,10 +429,14 @@ where
                 // The stored value comes last: the key encoding does not keep the representation
                 // of every value (`1.00` is decoded as `1`, `-0.0` as `0.0`, `30 days` as
                 // `1 month`), so the key only gives the columns that the value does not store.
-                for (&i, datum) in self.pk_indices.iter().zip(pk.into_inner().into_vec()) {
+                for (&i, datum) in self
+                    .pk_indices
+                    .iter()
+                    .zip_eq_fast(pk.into_inner().into_vec())
+                {
                     row[i] = datum;
                 }
-                for (&i, datum) in conversion.value_indices.iter().zip(values) {
+                for (&i, datum) in conversion.value_indices.iter().zip_eq_fast(values) {
                     row[i] = datum;
                 }
                 for (i, datum) in row.iter_mut().enumerate() {
@@ -465,7 +470,7 @@ where
                 }
                 self.insert(row);
                 inserted += 1;
-                if inserted % FLUSH_EVERY == 0 {
+                if inserted.is_multiple_of(FLUSH_EVERY) {
                     self.row_store.try_flush().await?;
                 }
             }
@@ -1149,7 +1154,7 @@ impl<S: StateStore, SD: ValueRowSerde, const IS_REPLICATED: bool>
             );
             let old_columns: Vec<ColumnDesc> = table_columns
                 .iter()
-                .zip(&old_types)
+                .zip_eq_fast(&old_types)
                 .map(|(c, t)| {
                     let mut c = c.clone();
                     c.data_type = t.clone();

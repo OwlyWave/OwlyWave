@@ -55,6 +55,7 @@ use risingwave_pb::stream_plan::{PbStreamFragmentGraph, StreamNode};
 use super::canonical::canonical_table;
 use crate::catalog::TableId;
 use crate::types::DataType;
+use crate::util::iter_util::ZipEqFast;
 use crate::util::stream_graph_visitor::visit_stream_node_tables_inner;
 use crate::util::value_encoding::{deserialize_datum, serialize_datum};
 use crate::util::widening::{is_exact_widening, is_float, widen_datum};
@@ -377,7 +378,7 @@ fn classify_expr(old: &ExprNode, new: &ExprNode, need: &mut Vec<Need>) -> Result
             let changed = old.return_type != new.return_type
                 || o.children
                     .iter()
-                    .zip(&n.children)
+                    .zip_eq_fast(&n.children)
                     .any(|(a, b)| a.return_type != b.return_type);
             if changed {
                 let decimal = n.children.iter().any(|c| {
@@ -435,7 +436,7 @@ fn classify_expr(old: &ExprNode, new: &ExprNode, need: &mut Vec<Need>) -> Result
                     }
                 }
             }
-            for (a, b) in o.children.iter().zip(&n.children) {
+            for (a, b) in o.children.iter().zip_eq_fast(&n.children) {
                 classify_expr(a, b, need)?;
             }
             Ok(())
@@ -453,7 +454,7 @@ fn classify_agg(old: &PbAggCall, new: &PbAggCall, need: &mut Vec<Need>) -> Resul
         || old
             .args
             .iter()
-            .zip(&new.args)
+            .zip_eq_fast(&new.args)
             .any(|(a, b)| a.r#type != b.r#type);
     if changed {
         match old.kind() {
@@ -485,7 +486,7 @@ fn classify_agg(old: &PbAggCall, new: &PbAggCall, need: &mut Vec<Need>) -> Resul
 fn classify_body(old: &StreamNode, new: &StreamNode, need: &mut Vec<Need>) -> Result<(), String> {
     match (old.node_body.as_ref(), new.node_body.as_ref()) {
         (Some(NodeBody::Project(o)), Some(NodeBody::Project(n))) => {
-            for (a, b) in o.select_list.iter().zip(&n.select_list) {
+            for (a, b) in o.select_list.iter().zip_eq_fast(&n.select_list) {
                 classify_expr(a, b, need)?;
             }
         }
@@ -500,17 +501,17 @@ fn classify_body(old: &StreamNode, new: &StreamNode, need: &mut Vec<Need>) -> Re
             }
         }
         (Some(NodeBody::HashAgg(o)), Some(NodeBody::HashAgg(n))) => {
-            for (a, b) in o.agg_calls.iter().zip(&n.agg_calls) {
+            for (a, b) in o.agg_calls.iter().zip_eq_fast(&n.agg_calls) {
                 classify_agg(a, b, need)?;
             }
         }
         (Some(NodeBody::SimpleAgg(o)), Some(NodeBody::SimpleAgg(n))) => {
-            for (a, b) in o.agg_calls.iter().zip(&n.agg_calls) {
+            for (a, b) in o.agg_calls.iter().zip_eq_fast(&n.agg_calls) {
                 classify_agg(a, b, need)?;
             }
         }
         (Some(NodeBody::StatelessSimpleAgg(o)), Some(NodeBody::StatelessSimpleAgg(n))) => {
-            for (a, b) in o.agg_calls.iter().zip(&n.agg_calls) {
+            for (a, b) in o.agg_calls.iter().zip_eq_fast(&n.agg_calls) {
                 classify_agg(a, b, need)?;
             }
         }
@@ -549,7 +550,7 @@ fn check_tables(
             old_tables.len()
         ));
     }
-    for ((old_role, old_t), (new_role, new_t)) in old_tables.iter().zip(&new_tables) {
+    for ((old_role, old_t), (new_role, new_t)) in old_tables.iter().zip_eq_fast(&new_tables) {
         if old_role != new_role
             || old_t.id != new_t.id
             || old_t.columns.len() != new_t.columns.len()
@@ -560,11 +561,11 @@ fn check_tables(
             ));
         }
         let mut changed = false;
-        for (column, (o, n)) in old_t
-            .columns
-            .iter()
-            .zip(column_types(old_t).into_iter().zip(column_types(new_t)))
-        {
+        for (column, (o, n)) in old_t.columns.iter().zip_eq_fast(
+            column_types(old_t)
+                .into_iter()
+                .zip_eq_fast(column_types(new_t)),
+        ) {
             if o == n {
                 continue;
             }
@@ -651,7 +652,7 @@ fn compare_trees(
             body_name(old)
         ));
     }
-    for (o, n) in old.input.iter().zip(&new.input) {
+    for (o, n) in old.input.iter().zip_eq_fast(&new.input) {
         compare_trees(o, n, check, need)?;
     }
     Ok(())
@@ -810,7 +811,7 @@ fn retype_table(old: &PbTable, planned: &PbTable) -> Result<PbTable, String> {
         ));
     }
     let mut t = old.clone();
-    for (&o, &p) in old_cols.iter().zip(&planned_cols) {
+    for (&o, &p) in old_cols.iter().zip_eq_fast(&planned_cols) {
         let planned_type = planned.columns[p]
             .column_desc
             .as_ref()
@@ -905,12 +906,21 @@ impl NodeBuilder<'_> {
                 // makes it read the new view. Only the types of its output change.
                 let mut node = old.clone();
                 node.fields = planned.fields.clone();
-                if node.input.len() == planned.input.len() {
-                    for (child, p) in node.input.iter_mut().zip(&planned.input) {
-                        if child.fields.len() == p.fields.len() {
-                            child.fields = p.fields.clone();
-                        }
+                if node.input.len() != planned.input.len() {
+                    return Err(format!(
+                        "its operator {} has another number of inputs in the new plan",
+                        body_name(old)
+                    ));
+                }
+                for (child, p) in node.input.iter_mut().zip_eq_fast(&planned.input) {
+                    if child.fields.len() != p.fields.len() {
+                        return Err(format!(
+                            "an input of its operator {} has another number of columns in the \
+                             new plan",
+                            body_name(old)
+                        ));
                     }
+                    child.fields = p.fields.clone();
                 }
                 Ok(node)
             }
@@ -926,7 +936,7 @@ impl NodeBuilder<'_> {
                     m.table = Some(retype_table(old_table, self.new_job_table)?);
                     m.table_id = old_m.table_id;
                     // Bookkeeping of the meta service, kept as it is.
-                    m.eval_error_record = old_m.eval_error_record.clone();
+                    m.eval_error_record = old_m.eval_error_record;
                 }
                 let old_tables = tables_of(old);
                 let mut planned_tables = vec![];
@@ -943,7 +953,8 @@ impl NodeBuilder<'_> {
                     ));
                 }
                 let mut retyped = Vec::with_capacity(old_tables.len());
-                for ((old_role, old_t), (new_role, new_t)) in old_tables.iter().zip(&planned_tables)
+                for ((old_role, old_t), (new_role, new_t)) in
+                    old_tables.iter().zip_eq_fast(&planned_tables)
                 {
                     if old_role != new_role {
                         return Err(format!(
@@ -972,7 +983,7 @@ impl NodeBuilder<'_> {
                     ));
                 }
                 let mut new_inputs = Vec::with_capacity(planned_inputs.len());
-                for (o, p) in old_inputs.into_iter().zip(&planned_inputs) {
+                for (o, p) in old_inputs.into_iter().zip_eq_fast(&planned_inputs) {
                     new_inputs.push(self.build(old_fragment, new_fragment, o, p)?);
                 }
                 node.input = new_inputs;
@@ -1307,7 +1318,7 @@ mod tests {
             conversion_install_node(&new, &old, &HashMap::from([(2.into(), 1), (3.into(), 4)]))
                 .unwrap();
         let mut marked = vec![];
-        let mut n = install.clone();
+        let mut n = install;
         visit_stream_node_tables_inner(&mut n, false, true, |t, _| {
             if let Some(c) = &t.alter_in_place_conversion {
                 marked.push((
