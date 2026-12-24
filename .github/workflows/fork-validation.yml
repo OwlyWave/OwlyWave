@@ -42,7 +42,7 @@ on:
         default: ''
   push:
     branches:
-      - 'validate/locality-reschedule-with-rate-limit'
+      - 'validate/locality-reschedule-control'
 
 concurrency:
   group: fork-validation-${{ github.ref }}
