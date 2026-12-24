@@ -353,3 +353,37 @@ tail -n "+$((PARENT_REQUESTS + 1))" "$OUT/requests-parent.log" > "$OUT/requests-
 grep -vE '^GET /(subjects/kept-value/|schemas/ids/2 )' "$OUT/requests-parent-after-restore.log" \
   && fail "the clone read the registry of the parent for a redirected object"
 log "PASSED: $(wc -l < "$OUT/requests-parent-after-restore.log") requests of the clone to the registry of the parent, all for the source kept as is; $(wc -l < "$OUT/requests-clone.log") to its own"
+
+# Temporary: does a recovery repeat a delivered record, or lose one? 8 recoveries right after the
+# delivery (before the next checkpoint), then 8 after more checkpoints, on the clone and on the parent
+# (an ordinary cluster).
+delivered() { out_records "$1" | grep -q "=[0-9]*,$2,d$2\$"; }
+recover_rounds() {
+  # <environment> <delay before RECOVER> <first key> <schema id of the key> <of the value>
+  local env=$1 delay=$2 first=$3 id expected= got repeated i
+  for id in $(seq "$first" $((first + 7))); do
+    q "insert into t values ($id, 'd$id')" || fail "insert ($env)"
+    q flush || fail "flush ($env)"
+    for i in $(seq 1 100); do delivered "$env" "$id" && break; done
+    delivered "$env" "$id" || fail "DIAG $env: record $id not delivered before the recovery"
+    sleep "$delay"
+    q recover || fail "recover ($env)"
+    wait_for "the recovery ($env)" 120 q flush
+    expected="$expected $4,$id=$5,$id,d$id"
+  done
+  sleep 5
+  got=$(out_records "$env" | grep ',d[0-9]*$')
+  repeated=$(grep -vc '^1 ' <<< "$got")
+  log "DIAG $env, RECOVER $delay s after the delivery: $repeated of 8 records repeated: $(paste -sd';' <<< "$got")"
+  [ "$(cut -d' ' -f2- <<< "$got" | grep -E ",($(seq -s'|' "$first" $((first + 7)))),d" | paste -sd' ')" = "${expected# }" ] \
+    || fail "DIAG $env: a record is missing or unexpected; expected:$expected"
+}
+start_node "$C" clone-diag
+recover_rounds clone 0 100 103 104
+recover_rounds clone 3 200 103 104
+stop_node
+start_node "$P" parent-diag
+recover_rounds parent 0 100 3 4
+recover_rounds parent 3 200 3 4
+stop_node
+log "DIAG finished: no record missing"
