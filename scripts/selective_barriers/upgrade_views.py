@@ -269,11 +269,10 @@ def phase_create():
     rw("create materialized view u_group as select k, count(*) as c, sum(v) as s from u_num group by k")
     rw("create materialized view u_rows as select id, k, v from u_num")
     rw("create materialized view u_by_key as select id, k, v from u_rows order by k")
+    # Before `u_join`, which then reads `u_rows` through its index.
+    rw("create index u_rows_k on u_rows (k)")
     rw("create materialized view u_join as select a.id, m.n, a.k from u_rows a "
        "join u_dim m on a.k = m.k and a.v >= m.minv")
-    # After `u_join`: a view that reads `u_rows` through its index cannot follow a replacement of
-    # `u_rows` (refused, whatever the version that created it).
-    rw("create index u_rows_k on u_rows (k)")
     rw("create materialized view u_text as select k::text as p, count(*) as c from u_join group by k::text")
     rw("create view u_v as select id, k, v * 2 as w from u_num")
     rw("create materialized view u_v_mv as select k, sum(w) as s from u_v group by k")
@@ -376,16 +375,18 @@ def phase_alter():
     compare_all("altered, same outputs, after writes")
 
     def converted():
-        ids = "select id from rw_materialized_views where name in ('u_by_key', 'u_join') order by name"
+        # `u_join` reads `u_rows` through its index: it is built again.
+        ids = "select id from rw_materialized_views where name = 'u_by_key'"
         before = rw(ids)
         alter("alter materialized view u_rows as select id, k, v::bigint as v from u_num")
         if rw(ids) != before:
-            raise CheckFailed("the views downstream were rebuilt instead of converted in place")
+            raise CheckFailed("the view downstream was rebuilt instead of converted in place")
         types = rw("select data_type from information_schema.columns "
                    "where table_name in ('u_rows', 'u_by_key') and column_name = 'v'").split()
         if types != ["bigint", "bigint"]:
             raise CheckFailed(f"types of the column: {types}")
-    step("widened column: views with NUMERIC keys converted in place", converted)
+    step("widened column: view with a NUMERIC key converted in place, reader through an index",
+         converted)
     compare_all("widened", fresh=True)
     write("widened")
     compare_all("widened, after writes", fresh=True)
@@ -428,6 +429,10 @@ def phase_unfinished(variant):
         start_new_session=True)
     eventually("the switch-over hangs",
                lambda: "simulated hang" in matrix.meta_log_since(offset), True, 300)
+    if variant == "switched-same-output":
+        # The next recovery finishes the alteration.
+        EXPECTED["u_group"] = "select k, count(*), sum(v * 2) from u_num where v <> 11 group by k"
+        save_state()
 
 
 def relations():

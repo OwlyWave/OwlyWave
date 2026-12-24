@@ -898,7 +898,7 @@ jobs:
         profile: [selbar-on, selbar]
     env:
       # The commit that the upgrade starts from: the previous release.
-      UPGRADE_BASE: ${{ inputs.upgrade_base || 'owlywave-v1.0.2' }}
+      UPGRADE_BASE: ${{ inputs.upgrade_base || 'owlywave-v1.0.3' }}
       PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@v5
