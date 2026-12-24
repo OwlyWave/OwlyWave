@@ -3001,8 +3001,7 @@ mod tests {
             }
 
             let (tx, mut executor) = create_new_cdc_backfill(memory_state_store.clone()).await;
-            // Each barrier restarts the snapshot, and first reads the current one once: the
-            // barrier after the rows sees its end.
+            // Each barrier restarts the snapshot, and first reads the current one once.
             executor.options.snapshot_barrier_interval = 1;
             let executor = executor.execute_inner();
             pin_mut!(executor);
@@ -3011,18 +3010,18 @@ mod tests {
                 tx.send_barrier(Barrier::new_test_barrier(test_epoch(epoch)));
                 assert!(rows_until_barrier(&mut executor, epoch).await.is_empty());
             }
-            let Message::Chunk(chunk) = executor.next().await.unwrap().unwrap() else {
-                panic!("expected the rows of the snapshot");
-            };
-            let ids: Vec<_> = chunk
-                .rows()
+            tx.send_barrier(Barrier::new_test_barrier(test_epoch(5)));
+            let ids: Vec<_> = rows_until_barrier(&mut executor, 5)
+                .await
+                .into_iter()
                 .map(|(op, row)| (op, row.datum_at(0).unwrap().into_int64()))
                 .collect();
             assert_eq!(ids, [1, 1, 2, 5, 6, 8].map(|id| (Op::Insert, id)));
 
-            tx.send_barrier(Barrier::new_test_barrier(test_epoch(5)));
-            assert!(rows_until_barrier(&mut executor, 5).await.is_empty());
-            let state = persisted_state(memory_state_store, 5).await;
+            // Nothing is left after these rows.
+            tx.send_barrier(Barrier::new_test_barrier(test_epoch(6)));
+            assert!(rows_until_barrier(&mut executor, 6).await.is_empty());
+            let state = persisted_state(memory_state_store, 6).await;
             assert!(state.is_finished);
             assert_eq!(state.row_count, 6);
         }
