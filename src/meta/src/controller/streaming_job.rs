@@ -4076,9 +4076,14 @@ pub(crate) async fn apply_source_props_in_txn(
         options_with_secret.handle_update(alter_props, alter_secret_refs)?;
 
     tracing::info!(
-        "applying new properties to source: source_id={}, options_with_secret={:?}",
+        "applying new properties to source: source_id={}, properties={:?}",
         source_id,
-        options_with_secret
+        // Only the names: the values may be credentials.
+        altered_options_with_secret
+            .as_plaintext()
+            .keys()
+            .chain(altered_options_with_secret.as_secret().keys())
+            .collect_vec()
     );
     // check if the alter-ed props are valid for each Connector
     let _ = ConnectorProperties::extract(options_with_secret.clone(), true)?;
