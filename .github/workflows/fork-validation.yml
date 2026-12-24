@@ -706,11 +706,49 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  # Backfills with locality providers and changes of the parallelism of a backfill, on three compute
+  # nodes: with the configuration of upstream, then with selective barriers.
+  backfill:
+    name: Backfill SLT on three compute nodes
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-binaries
+          path: ${{ runner.temp }}
+
+      - name: Unpack the binaries
+        id: unpack
+        run: scripts/selective_barriers/ci_validate.sh unpack "$RUNNER_TEMP/fv-binaries.tar.zst"
+
+      - name: Backfill SLT, configuration of upstream
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: scripts/selective_barriers/ci_validate.sh backfill backfill-3cn
+
+      - name: Backfill SLT, selective barriers on
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: scripts/selective_barriers/ci_validate.sh backfill selbar-on-3cn
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-backfill
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
   # Joins the outputs of the test jobs into the artifacts of a whole run (`fork-validation`, and
   # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
   report:
     name: Summary
-    needs: [build, connectors, cdc-native-engine, suite, giant-epoch, streaming, batch, alter-crash-tests, clone-storage, clone-env, clone-meta-backends]
+    needs: [build, connectors, cdc-native-engine, backfill, suite, giant-epoch, streaming, batch, alter-crash-tests, clone-storage, clone-env, clone-meta-backends]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -725,7 +763,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: fv-{build,connectors,cdc-native-engine,suite,giant-epoch,alter-crash-tests-*,batch-*,clone-storage,clone-env,clone-meta-backends}
+          pattern: fv-{build,connectors,cdc-native-engine,backfill,suite,giant-epoch,alter-crash-tests-*,batch-*,clone-storage,clone-env,clone-meta-backends}
           path: selbar-out
           merge-multiple: true
 
@@ -752,6 +790,7 @@ jobs:
           SINK_INTO_TABLE: ${{ needs.connectors.outputs.sink_into_table || 'skipped' }}
           CDC_POSTGRES: ${{ needs.connectors.outputs.cdc_postgres || 'skipped' }}
           CDC_NATIVE_ENGINE: ${{ needs.cdc-native-engine.result }}
+          BACKFILL: ${{ needs.backfill.result }}
           SINK_CHAOS: ${{ needs.connectors.outputs.sink_chaos || 'skipped' }}
           SINK_FINAL_DELETE: ${{ needs.connectors.outputs.sink_final_delete || 'skipped' }}
           CHANGELOG_RECOVERY: ${{ needs.connectors.outputs.changelog_recovery || 'skipped' }}
@@ -790,6 +829,7 @@ jobs:
             echo "| Sinks into tables (SLT) | $SINK_INTO_TABLE |"
             echo "| Postgres CDC with both engines (SLT) | $CDC_POSTGRES |"
             echo "| Native engine of Postgres CDC (recovery, extensions) | $CDC_NATIVE_ENGINE |"
+            echo "| Backfill SLT on three compute nodes | $BACKFILL |"
             echo "| Decoupled sink chaos | $SINK_CHAOS |"
             echo "| Final delete of a Postgres upsert sink | $SINK_FINAL_DELETE |"
             echo "| Changelog over a singleton input after a recovery | $CHANGELOG_RECOVERY |"
