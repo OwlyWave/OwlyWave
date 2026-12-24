@@ -5,7 +5,8 @@
 # from one run to the next). Streaming: the mean of the runs 51313486009 and 51295574460, except
 # star_views_of_tables, table_change_race, view_sinks_transaction and widening_reads of
 # alter_in_place, estimated from local runs, and sink_rate_limit_deadline and
-# clone_base_repatriation_status, estimated by reading them. Regenerate it from the logs of runs with:
+# clone_base_repatriation_status, estimated by reading them; exchange_cleanup comes from one later
+# run. Regenerate it from the logs of runs with:
 # slt_shards.py timings slt-streaming.log slt-batch.log
 158 e2e_test/batch/broadcast_cross_join.slt
 3 e2e_test/batch/cardinality_feedback.slt
@@ -119,6 +120,7 @@
 181 e2e_test/streaming/alter_in_place/create_race.slt
 36 e2e_test/streaming/alter_in_place/cross_db.slt
 122 e2e_test/streaming/alter_in_place/ddl_transaction.slt
+624 e2e_test/streaming/alter_in_place/exchange_cleanup.slt
 164 e2e_test/streaming/alter_in_place/multi_cut.slt
 62 e2e_test/streaming/alter_in_place/output_signature.slt
 48 e2e_test/streaming/alter_in_place/ownership.slt
