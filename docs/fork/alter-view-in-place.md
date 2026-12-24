@@ -2043,6 +2043,10 @@ Voici ce qui en diffère aujourd'hui :
    création de MV ne peut pas être freinée à cet endroit, et le test amont
    `e2e_test/backfill/reschedule/locality_provider.slt` ne peut pas atteindre son scénario
    ([correction concernée](corrections/backfill-reschedule-finished-vnodes.md)).
+8. CI de validation : installer `zx` dans le job du streaming SLT, puis retirer
+   `queryable_internal_state/group_agg.slt` et `row_id_cast.slt` de `KNOWN_STREAMING_FAILURES`
+   ([ci_validate.sh](../../scripts/selective_barriers/ci_validate.sh)). Le premier échoue
+   seulement parce que cette commande manque ; le second trouve ensuite la table `t` qu'il a laissée.
 
 Divers : Clippy n'est passé qu'en local, en autorisant les lints déjà en
 échec hors de la branche (`large_futures`, `manual_is_multiple_of`, `doc_markdown`, et cinq
