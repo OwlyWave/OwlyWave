@@ -1,6 +1,6 @@
 # OwlyWave 1.1.0: release notes (draft)
 
-For people who operate RisingWave. Base: upstream `v3.1.2`; previous version: OwlyWave 1.0.2.
+For people who operate RisingWave. Base: upstream `v3.1.2`; previous version: OwlyWave 1.0.3 (tag `owlywave-v1.0.3`).
 
 What is stated here comes from the code or from a test run. What nobody has run is marked
 **Unverified**. The validated code is commit `5a26dd9547` (GitHub run 51508896676, all jobs green,
@@ -13,12 +13,15 @@ debug build). No measurement on a production-size cluster is included.
   switch in one step. **Off by default.**
 - **Clone an environment.** A second cluster starts from a backup and reads the data of the first
   one without writing to it.
-- **Fixes of silent data errors** present in 1.0.0 to 1.0.2. See "Before you upgrade".
-- **Going back to 1.0.x is not tested**, and some objects may not survive it. Take a backup first.
+- **Fixes of silent data errors** present in 1.0.x (two of them already
+  fixed in 1.0.3). See "Before you upgrade".
+- **Going back to 1.0.x is not supported.** It worked in our tests only while no alteration was
+  unfinished, and not for everything. Take a backup first. See "Going back to 1.0.x".
 
 ## Before you upgrade: errors that 1.0.x may have left
 
-Upgrading stops these errors. It does not repair rows that are already wrong.
+Upgrading stops these errors. It does not repair rows that are already wrong. The first two are fixed
+since 1.0.3, but 1.0.3 does not repair the rows either.
 
 | Who is concerned | What may be wrong | What to do |
 |---|---|---|
@@ -141,9 +144,10 @@ the parent until it has copied it, and never writes there. New commands and view
 
 **Limits to know**
 
-- **A clone still uses the production schema registry.** The redirection does not cover the options of
-  `FORMAT ... ENCODE ...`, address and credentials included. Block that access on the network if the
-  clone must not reach it.
+- **A redirected source or sink needs its own schema registry.** Give it in `format_encode`, in the
+  overrides file; otherwise the restore is refused before it writes anything, and lists the objects
+  concerned. A source or sink that is not redirected keeps the registry of the parent, which RisingWave
+  only reads; the restore reports it. ([Schema registries](evolutions/environment-clone-tool.md#schema-registries))
 - Only Postgres CDC sources are checked for a redirection. List Kafka and other sources yourself, or the
   clone reads those of production.
 - Secrets, `CONNECTION` objects and UDF endpoints are not redirected either.
@@ -176,8 +180,8 @@ state of RisingWave comes from an older backup, when the source was moved to ano
 something else advanced the slot.
 
 **What you see**: the cluster runs and SQL statements succeed, but the tables of the source stop changing
-and the slot is inactive in Postgres. The source retries every second. No SQL statement shows the error: it is in the log of the
-compute node:
+and the slot is inactive in Postgres. The source retries every second. No SQL statement shows the error:
+it is in the log of the compute node:
 
 ```text
 replication slot `<slot>` starts at <slot position>, after the position up to which this source has
@@ -202,28 +206,41 @@ past the confirmed position. In the second case, check again before giving the n
 2. Let running creations and initial snapshots finish. This is a precaution, not a requirement found in
    the code.
 3. Stop every node, replace the image, start again. In a standalone deployment, that is one restart.
-4. Check that `SELECT rw_recovery_status()` returns `RUNNING`, then the CDC sources and the sinks.
+4. Check that `SELECT rw_recovery_status()` returns `RUNNING`, **then that a `FLUSH` succeeds**: the status
+   can say `RUNNING` before the database itself has recovered. Then check the CDC sources and the sinks.
 5. Run again the `ALTER SINK` statements listed in "Before you upgrade".
 
 1.1.0 adds no meta store migration compared with 1.0.2. The new variables keep the alterations off.
 
-**Tested**: an upgrade on existing data, with sources, sinks and functions. It starts from commit
-`952da7de22` (2026-11-23), which is **older than 1.0.0**.
-**Unverified**: an upgrade from the 1.0.0, 1.0.1 or 1.0.2 images themselves, and a rolling upgrade with
-both versions running together.
+**Tested** (GitHub runs 51533086071 and 51533087725, debug build): upgrades from 1.0.2 and from commit
+`34cb969371` (the code of 1.0.3), with selective barriers on and off. Sources, sinks, functions,
+`SELECT *` views, views with NUMERIC keys, CDC tables of both engines with changes made during the stop, and
+a sink with a damaged definition. After the restart, contents are right and the alterations in place work.
+The published 1.0.2 and 1.1.0-rc1 images were also run one after the other on the same data, with selective
+barriers off.
+**Unverified**: an upgrade from 1.0.0 or 1.0.1, and a rolling upgrade with both versions running together.
 
 ## Going back to 1.0.x
 
-**Unverified: no test covers it.** From reading the code:
+**Not supported.** This is what the tests above showed when the previous version was started again on the
+same data. No test gave wrong contents without an error.
 
-- 1.0.2 ignores the new system and session parameters, with a log message.
-- **Do not go back while an alteration is unfinished.** 1.0.x does not know how to finish or cancel it.
-- **A view converted in place** (widened column) loses its format version. After a later upgrade, reads of
-  it may be refused, and it must then be recreated.
+| State when 1.0.x starts | On 1.0.x | Back on 1.1.0 |
+|---|---|---|
+| Nothing altered in place | Contents identical, writes right | Works |
+| Alterations finished | Contents identical, writes right | A view **converted in place** (widened column) refuses every read ("row format 1, latest 0"). **Recreate it.** |
+| Alteration interrupted before its switch | Works | Works |
+| Alteration interrupted during its switch | **Does not start**: the recovery fails again and again ("has tables with different table ids"), or the meta node stops ("has different committed epoch") | The alteration is finished; same limit for converted views |
+
+If 1.0.x does not start for this reason, start 1.1.0 again: it finishes the alteration.
+
+Also, from reading the code:
+
+- 1.0.x ignores the new system and session parameters, with a log message.
 - **A clone that has not copied its parent's data cannot go back.** 1.0.x does not know where to read it.
 - **Protected backups** are no longer protected, and the protection is lost when the list of backups is
   next rewritten.
-- The errors listed in "Before you upgrade" come back.
+- The errors listed in "Before you upgrade" come back (the first two only before 1.0.3).
 
 The other way is to restore the backup taken before the upgrade, with the 1.0.x image. That loses what was
 written since. **For Postgres CDC, it also skips changes without any error**: the slot has moved on since the
