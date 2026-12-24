@@ -182,6 +182,9 @@ These apply without any setting:
   the missing changes silently. See [below](#a-postgres-cdc-source-that-no-longer-advances).
 - **`changelog from`** works on a view with a global aggregate, instead of crashing the compute node
   ([details](corrections/changelog-singleton-input.md)).
+- **A Kafka broker that is slow or down no longer crashes the compute node** when the readers of its
+  sources are replaced meanwhile, by a recovery or an `ALTER SOURCE`. Every earlier version is concerned
+  ([details](corrections/kafka-reader-dropped-during-build.md)).
 - **`ALTER SOURCE ... CONNECTOR WITH`** can also change `username`, `slot.name` and `publication.name` of a
   Postgres CDC source.
 - **`ALTER SINK ... SET SINK_RATE_LIMIT = n UNTIL '<time>'`** goes back to the previous limit by itself.

@@ -630,6 +630,14 @@ jobs:
           test -x target/debug/risingwave
           scripts/fork/clone_decisions_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-decisions"
 
+      # Not about clones: it needs a node of its own, and this job has no other one at this time.
+      - name: Kafka readers replaced while their broker is down
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          test -x target/debug/risingwave
+          scripts/fork/kafka_reader_rebuild_e2e.sh "$PWD/target/debug/risingwave" "$OUT/kafka-reader-rebuild"
+
       - name: Upload outputs and logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v4

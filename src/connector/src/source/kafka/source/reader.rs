@@ -14,7 +14,8 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::mem::swap;
+use std::mem::{ManuallyDrop, swap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -43,7 +44,7 @@ use crate::source::{
 };
 
 pub struct KafkaSplitReader {
-    consumer: StreamConsumer<RwConsumerContext>,
+    consumer: Arc<StreamConsumer<RwConsumerContext>>,
     offsets: HashMap<SplitId, (Option<i64>, Option<i64>)>,
     backfill_info: HashMap<SplitId, BackfillInfo>,
     /// The furthest inclusive offset that is known to exist when the reader observes EOF for a
@@ -109,6 +110,7 @@ impl SplitReader for KafkaSplitReader {
             .create_with_context(client_ctx)
             .await
             .context("failed to create kafka consumer")?;
+        let consumer = Arc::new(consumer);
 
         let mut tpl = TopicPartitionList::with_capacity(splits.len());
 
@@ -132,13 +134,9 @@ impl SplitReader for KafkaSplitReader {
                 tpl.add_partition(split.topic.as_str(), split.partition);
             }
 
-            let (low, high) = consumer
-                .fetch_watermarks(
-                    split.topic.as_str(),
-                    split.partition,
-                    properties.common.sync_call_timeout,
-                )
-                .await?;
+            let (low, high) =
+                Self::fetch_watermarks(&consumer, &split, properties.common.sync_call_timeout)
+                    .await?;
             tracing::info!("fetch kafka watermarks: low: {low}, high: {high}, split: {split:?}");
             if require_saved_offset
                 && let Some(offset) = split.start_offset
@@ -241,14 +239,8 @@ impl SplitReader for KafkaSplitReader {
         let mut tpl = TopicPartitionList::with_capacity(self.splits.len());
         for mut split in self.splits.clone() {
             // we can't get latest offset if we use Offset::End, so we just fetch watermark here.
-            let (_low, high) = self
-                .consumer
-                .fetch_watermarks(
-                    split.topic.as_str(),
-                    split.partition,
-                    self.sync_call_timeout,
-                )
-                .await?;
+            let (_low, high) =
+                Self::fetch_watermarks(&self.consumer, &split, self.sync_call_timeout).await?;
             tpl.add_partition_offset(split.topic.as_str(), split.partition, Offset::Offset(high))?;
             split.start_offset = Some(high - 1);
             latest_splits.push(split.into());
@@ -260,6 +252,32 @@ impl SplitReader for KafkaSplitReader {
 }
 
 impl KafkaSplitReader {
+    /// Fork: the build of a reader can be cancelled at any time (`ALTER SOURCE`, recovery, change of
+    /// the splits). `StreamConsumer::fetch_watermarks` runs in a blocking thread that then goes on
+    /// and keeps the native client alive, whereas dropping the consumer frees what the callback of
+    /// its queue points to: the next event of the client would use freed memory. The task here
+    /// keeps the consumer until the call has returned.
+    async fn fetch_watermarks(
+        consumer: &Arc<StreamConsumer<RwConsumerContext>>,
+        split: &KafkaSplit,
+        timeout: Duration,
+    ) -> Result<(i64, i64)> {
+        // Never dropped if the runtime shuts down before the end of the call.
+        let consumer = ManuallyDrop::new(consumer.clone());
+        let (topic, partition) = (split.topic.clone(), split.partition);
+        let watermarks = tokio::spawn(async move {
+            let result = consumer.fetch_watermarks(&topic, partition, timeout).await;
+            // Closing the consumer of a cancelled build waits for the group coordinator.
+            if let Some(consumer) = Arc::into_inner(ManuallyDrop::into_inner(consumer)) {
+                tokio::task::spawn_blocking(move || drop(consumer));
+            }
+            result
+        })
+        .await
+        .context("failed to wait for the watermarks")??;
+        Ok(watermarks)
+    }
+
     /// Fork: `offset` is the last one read, `low` the first one of the partition and `high` the
     /// next one to be written.
     fn check_saved_offset(split: &KafkaSplit, offset: i64, low: i64, high: i64) -> Result<()> {
