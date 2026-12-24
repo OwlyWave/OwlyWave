@@ -33,6 +33,8 @@
 #   sink-alter-in-place   SLT of sinks downstream of the switch-over of an in-place alteration
 #                         that runs on another compute node, across a restart of the cluster
 #                         (profile selbar-on-2cn)
+#   backfill <profile>    SLT of the fork on backfills with locality providers and on the change of
+#                         parallelism of a backfill (profiles backfill-3cn, selbar-on-3cn)
 #   alter-giant-epoch     SLT of a giant switch epoch of an in-place alteration on a compute
 #                         node of 1 GiB (profile alter-giant-epoch; GIANT_EPOCH_ROWS rows,
 #                         default 2500000 here, peak memory limit GIANT_EPOCH_MAX_RSS_MB)
@@ -569,6 +571,24 @@ step_sink_alter_in_place() {
   return $rc
 }
 
+# Backfills through joins and materialized aggregations, and changes of the parallelism of a
+# running backfill, on three compute nodes as in ci/scripts/run-backfill-tests.sh.
+step_backfill() {
+  local profile=${1:?profile} rc=0
+  local log="$OUT/slt-backfill-$profile.log"
+  fresh "$profile" || return 1
+  run_slt "backfill-$profile" "$log" -p $PORT -d dev \
+    './e2e_test/backfill/locality_backfill/materialized_agg.slt' \
+    './e2e_test/backfill/locality_backfill/through_joins.slt' \
+    './e2e_test/backfill/reschedule/arrangement_backfill.slt' \
+    './e2e_test/backfill/reschedule/locality_provider.slt' || rc=1
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs "backfill-$profile"
+  no_panic || rc=1
+  return $rc
+}
+
 # A switch epoch whose diff is larger than the memory of the compute node (1 GiB in the profile
 # alter-giant-epoch). The file runs for a long time without output: a longer stall limit.
 step_alter_giant_epoch() {
@@ -695,6 +715,7 @@ case "$step" in
   changelog-recovery) step_changelog_recovery ;;
   sink-wal-cluster) step_sink_wal_cluster ;;
   sink-alter-in-place) step_sink_alter_in_place ;;
+  backfill) step_backfill "$@" ;;
   alter-giant-epoch) step_alter_giant_epoch ;;
   suite) step_suite ;;
   madsim-compile) step_madsim_compile; exit $? ;;

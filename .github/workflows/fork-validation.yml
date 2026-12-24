@@ -653,11 +653,49 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  # Backfills with locality providers and changes of the parallelism of a backfill, on three compute
+  # nodes: with the configuration of upstream, then with selective barriers.
+  backfill:
+    name: Backfill SLT on three compute nodes
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/fork-validation-setup
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-binaries
+          path: ${{ runner.temp }}
+
+      - name: Unpack the binaries
+        id: unpack
+        run: scripts/selective_barriers/ci_validate.sh unpack "$RUNNER_TEMP/fv-binaries.tar.zst"
+
+      - name: Backfill SLT, configuration of upstream
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: scripts/selective_barriers/ci_validate.sh backfill backfill-3cn
+
+      - name: Backfill SLT, selective barriers on
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: scripts/selective_barriers/ci_validate.sh backfill selbar-on-3cn
+
+      - name: Upload outputs and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-backfill
+          path: selbar-out/
+          if-no-files-found: warn
+          retention-days: 3
+
   # Joins the outputs of the test jobs into the artifacts of a whole run (`fork-validation`, and
   # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
   report:
     name: Summary
-    needs: [build, connectors, suite, giant-epoch, streaming, batch, alter-crash-tests, clone-storage, clone-env, clone-meta-backends]
+    needs: [build, connectors, suite, giant-epoch, streaming, batch, backfill, alter-crash-tests, clone-storage, clone-env, clone-meta-backends]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -672,7 +710,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: fv-{build,connectors,suite,giant-epoch,alter-crash-tests-*,batch-*,clone-storage,clone-env,clone-meta-backends}
+          pattern: fv-{build,connectors,suite,giant-epoch,backfill,alter-crash-tests-*,batch-*,clone-storage,clone-env,clone-meta-backends}
           path: selbar-out
           merge-multiple: true
 
@@ -709,6 +747,7 @@ jobs:
           STREAMING_MERGE: ${{ steps.streaming.outcome }}
           BATCH_JOBS: ${{ needs.batch.result }}
           BATCH_MERGE: ${{ steps.batch.outcome }}
+          BACKFILL: ${{ needs.backfill.result }}
           UDF: ${{ needs.connectors.outputs.udf || 'skipped' }}
           SNAPSHOT_BACKFILL_RECOVERY: ${{ needs.connectors.outputs.snapshot_backfill_recovery || 'skipped' }}
           # Success when every seed is.
@@ -744,6 +783,7 @@ jobs:
             echo "| Giant switch epoch under constrained memory | $ALTER_GIANT_EPOCH |"
             echo "| Streaming SLT ($STREAMING_SHARDS shards) | $(joined "$STREAMING_JOBS" "$STREAMING_MERGE") |"
             echo "| Batch SLT ($BATCH_SHARDS shards) | $(joined "$BATCH_JOBS" "$BATCH_MERGE") |"
+            echo "| Backfill SLT on three compute nodes | $BACKFILL |"
             echo "| User-defined functions (SLT) | $UDF |"
             echo "| Recovery of a caught-up snapshot backfill job | $SNAPSHOT_BACKFILL_RECOVERY |"
             echo "| Crash tests of in-place alterations (madsim, seeds 1 to 3) | $ALTER_CRASH_TESTS |"

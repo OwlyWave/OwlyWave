@@ -132,3 +132,57 @@ alter-giant-epoch:
     - use: frontend
       port: 4577
     - use: compactor
+
+# Three compute nodes, for the backfill tests (`ci_validate.sh backfill`): the configuration of the
+# profile `ci-backfill-3cn-1fe`, with which upstream runs them, then with selective barriers.
+backfill-3cn:
+  config-path: src/config/ci-longer-streaming-upload-timeout.toml
+  env:
+    RUST_LOG: "info"
+  steps:
+    - use: opendal
+      engine: fs
+    - use: sqlite
+    - use: meta-node
+      meta-backend: sqlite
+    - use: compute-node
+      port: 5687
+      exporter-port: 1222
+      parallelism: 4
+    - use: compute-node
+      port: 5688
+      exporter-port: 1223
+      parallelism: 4
+    - use: compute-node
+      port: 5689
+      exporter-port: 1224
+      parallelism: 4
+    - use: frontend
+      port: 4577
+    - use: compactor
+
+selbar-on-3cn:
+  config-path: scripts/selective_barriers/selective-on.toml
+  env:
+    RUST_LOG: "info"
+  steps:
+    - use: opendal
+      engine: fs
+    - use: sqlite
+    - use: meta-node
+      meta-backend: sqlite
+    - use: compute-node
+      port: 5687
+      exporter-port: 1222
+      parallelism: 4
+    - use: compute-node
+      port: 5688
+      exporter-port: 1223
+      parallelism: 4
+    - use: compute-node
+      port: 5689
+      exporter-port: 1224
+      parallelism: 4
+    - use: frontend
+      port: 4577
+    - use: compactor
