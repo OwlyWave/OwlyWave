@@ -15,6 +15,8 @@ Links to design notes point to `docs/dev/src/design/`. Those notes live on the b
 the corresponding code (the `fork/*` branches and the integration branches), so the links resolve
 there, not on a branch that holds only this documentation.
 
+Release notes: [OwlyWave 1.1.0](release-notes-1.1.0.md) (draft).
+
 ## Organisation
 
 The branches are organised in two layers, described with the list of every branch in

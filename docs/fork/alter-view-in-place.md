@@ -1370,7 +1370,7 @@ et `CREATE OR REPLACE VIEW` non implémentés. Avec elle, les trois instructions
 sur un build de production.
 
 **Voir avant d'agir.** `EXPLAIN ALTER MATERIALIZED VIEW mv AS …` affiche le plan d'impact sans
-rien modifier, variable activée ou non. Il n'existe pas pour `ALTER VIEW`.
+rien modifier, variable activée ou non. `EXPLAIN ALTER VIEW` existe aussi (depuis le 2026-12-22).
 
 | Ligne affichée | Sens |
 |---|---|
@@ -1914,7 +1914,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `4d6a77d6a7` (« Fork Validation » 51295574460, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `5a26dd9547` (« Fork Validation » 51508896676, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Le 2026-12-17, les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -2098,6 +2098,15 @@ est poussée telle quelle.
 | 2026-12-22 | propriété des MV reconstruites, vues `SELECT *`, contrôle du `search_path` | `0df3eb994c` (fusionné dans la branche sans autre changement que la doc) | 51148779422, vert ; premier essai 51118655748 rouge sur « Upgrade in place » (fichiers de données locales ajoutés par erreur à un commit, retirés) | sans objet |
 | 2026-12-23 | chaînes de MV modifiées en une bascule, fragment dont la partie basse est reconstruite | `46fbe7bfd7` (fusionné dans la branche sans autre changement que la doc) | 51289594867, vert ; essais précédents 51135857992 et 51140529712 rouges sur les dix tests de crash des chaînes (seconde modification refusée, corrigé) | trois graines vertes |
 | 2026-12-23 | transactions DDL | `4d6a77d6a7` | 51295574460, vert ; essai précédent 51163459651 rouge sur les dix tests de panne des chaînes, corrigés dans le moteur | 88 tests de panne sur 88 avec chacune des graines 1, 2 et 3, dans le même run |
+| 2026-12-24 | assemblage 1.1.0 : clones d'environnement, corrections, fusion des échanges ajoutés | `d6bdaa695f` | 51490309396, tout vert sauf la graine 3 des tests de panne, coupée par la limite de 60 min (92 tests passés sur 117, aucun échec) ; d'où deux runners par graine | graines 1 et 2 : 117 tests verts chacune |
+| 2026-12-24 | **1.1.0, dernière validation** : la même chose, plus les valeurs de clé gardées par une conversion en place, les longueurs vérifiées dans les listes parcourues ensemble, et deux jobs de plus (backfill sur trois nœuds de calcul, moteur natif de Postgres CDC) | `5a26dd9547` (fusionné dans la branche en avance rapide : même arbre) | 51508896676, vert du premier coup, tous les jobs ; Clippy à part, 51508902107, vert | 117 tests verts sur chacune des graines 1, 2 et 3 |
+
+Détail de la 51508896676 : 2732 tests unitaires de bibliothèque, plus 207 et 50 dans les deux autres
+suites ; SLT de streaming, 554 résultats verts (fichiers inclus comptés à part) et 2 échecs connus (`group_agg.slt`, `row_id_cast.slt`,
+voir 14.3.1) ; SLT batch, 714 verts ; connecteurs, chaos, clones et montée de version verts. L'époque
+géante passe en 1390 s, avec un pic de 1174 Mio de mémoire résidente. La montée de version part de
+`952da7de22`, antérieur à la 1.0.0 : aucune exécution ne part d'une image 1.0.x, et aucune ne teste le
+retour à une version antérieure. Notes de version : [release-notes-1.1.0](release-notes-1.1.0.md).
 
 1. Le contrôle final de la reconstruction (« intégration du moteur identique à la fusion »)
    échouait forcément : la branche n'était pas dans le script de reconstruction.
