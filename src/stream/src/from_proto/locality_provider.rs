@@ -84,6 +84,7 @@ impl ExecutorBuilder for LocalityProviderBuilder {
                 .config
                 .developer
                 .locality_provider_wait_barrier_multiple_times,
+            node.rate_limit.into(),
         );
 
         Ok((params.info, exec).into())
