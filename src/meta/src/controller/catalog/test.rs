@@ -3743,6 +3743,7 @@ mod tests {
             insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
             fragment::ActiveModel {
                 fragment_id: Set(fragment_id),
+                fragment_type_mask: Set(FragmentTypeFlag::Source as i32),
                 stream_node: Set(StreamNode::from(&PbStreamNode {
                     node_body: Some(PbNodeBody::Source(Box::new(PbSourceNode {
                         source_inner: Some(PbStreamSource {
@@ -3827,6 +3828,7 @@ mod tests {
             insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
             fragment::ActiveModel {
                 fragment_id: Set(fragment_id),
+                fragment_type_mask: Set(FragmentTypeFlag::Sink as i32),
                 stream_node: Set(StreamNode::from(&PbStreamNode {
                     node_body: Some(PbNodeBody::Sink(Box::new(PbSinkNode {
                         sink_desc: Some(PbSinkDesc {
