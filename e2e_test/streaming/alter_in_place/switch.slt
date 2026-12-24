@@ -261,8 +261,8 @@ skipif madsim
 system ok
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('sw_mv_agg_down'))" | LC_ALL=C sort | diff /tmp/rw_alter_in_place_agg_down_before.txt -
 
-# The view has one more fragment: the split fragment kept its id, the recomputed aggregate is a
-# new fragment.
+# The recomputed aggregate was first a new fragment, behind an exchange: the clean-up that
+# follows the switch-over fused it back, so the view has as many fragments as before.
 skipif madsim
 system ok
 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select fragment_id from rw_fragments where table_id in (select id from rw_materialized_views where name = 'sw_mv_agg')" | LC_ALL=C sort > /tmp/rw_alter_in_place_agg_fragments_after.txt
@@ -271,7 +271,7 @@ skipif madsim
 system ok
 echo $(( $(wc -l < /tmp/rw_alter_in_place_agg_fragments_after.txt) - $(wc -l < /tmp/rw_alter_in_place_agg_fragments_before.txt) ))
 ----
-1
+0
 
 
 statement ok

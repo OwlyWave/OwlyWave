@@ -4560,7 +4560,20 @@ sur une MV, des MV avec index et une chaîne. Chacun vérifie que la fusion a bi
 fragments), puis force une reprise, modifie de nouveau et change le parallélisme, avec insertions,
 mises à jour et suppressions.
 
-@@RESULTS@@
+**Effet à connaître.** Avec `alter_in_place` désactivé, l'`ALTER MATERIALIZED VIEW` d'upstream refuse
+une MV qui a un échange ajouté (« graphs have different number of fragments »). Une fois l'échange
+fusionné, il l'accepte comme pour une MV jamais modifiée, donc **sans recalculer l'historique** (testé
+dans `shadow.slt`, par comparaison avec une telle MV).
+
+**Barrières sélectives.** Le nettoyage n'a pas besoin du `Flush` ajouté avant `ReplaceStreamJob` et
+`RescheduleIntent` : les seuls acteurs qui retiennent des lignes (DML, `CdcFilter`, backfill CDC) sont
+dans des opérateurs qu'il refuse, donc il n'en arrête aucun. Ceux d'une table lue par la MV
+continuent de tourner et envoient les lignes retenues après la barrière, vers les nouveaux acteurs.
+
+**Résultats.** Un nœud, build debug : `exchange_cleanup.slt` 406 s en local. « Fork Validation »
+51442599201 : tests de panne des graines 1 à 3, suite des barrières sélectives et
+`exchange_cleanup.slt` avec barrières sélectives verts ; un seul job de tests rouge, à cause de deux
+attentes de `shadow.slt` et `switch.slt` qui comptaient l'échange en trop, corrigées ensuite.
 
 ### 14.4 Lot 0 : ce qui est en place
 
