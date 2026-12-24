@@ -414,7 +414,9 @@ step_streaming() {
   fi
   [[ -n "$shard" ]] && echo "shard $shard of $shards: ${#targets[@]} files, ${targets[0]} to ${targets[-1]}"
   fresh selbar-on || return 1
-  run_slt "$name" "$log" -p $PORT -d dev "${targets[@]}"
+  # The label enables the statement `recover` of a few files (state read back after a recovery).
+  # It restarts the jobs of the whole cluster: the files run one at a time.
+  run_slt "$name" "$log" -p $PORT -d dev --label can-use-recover "${targets[@]}"
   local slt_rc=$?
   echo "slt exit=$slt_rc ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
   [[ $slt_rc -eq 124 ]] && rc=1
