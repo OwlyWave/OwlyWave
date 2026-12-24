@@ -56,6 +56,9 @@
 #   MADSIM_JOBS           simulation tests run at once, each in its own process (default 4)
 #   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 117): a filter that matches
 #                         nothing, or a stale binary, fails the step instead of passing it
+#   MADSIM_PARTITION      `i/n`: run only every n-th test of a seed, from the i-th one (default
+#                         1/1). The minimum is divided the same way: the parts of a seed add up
+#                         to MADSIM_ALTER_MIN_TESTS
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 OUT=${OUT:-$PWD/selbar-out}
@@ -645,11 +648,19 @@ step_madsim_compile() {
 
 step_madsim_alter() {
   local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-117}
+  local partition=${MADSIM_PARTITION:-1/1} part parts
+  if [[ ! "$partition" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+    echo "MADSIM_PARTITION: expected i/n, got $partition"
+    return 1
+  fi
+  part=${BASH_REMATCH[1]} parts=${BASH_REMATCH[2]}
+  # The tests i, i + n, i + 2n... out of $min.
+  min=$(((min - part + parts) / parts))
   for seed in $seeds; do
-    log="$OUT/madsim-alter-seed-$seed.log"
-    echo "== seed $seed"
+    log="$OUT/madsim-alter-seed-$seed-part-$part.log"
+    echo "== seed $seed, part $partition"
     MADSIM_TEST_SEED=$seed RUST_LOG=${RUST_LOG:-info} madsim_nextest --profile ci-sim \
-      --no-fail-fast -j "${MADSIM_JOBS:-4}" \
+      --no-fail-fast -j "${MADSIM_JOBS:-4}" --partition "count:$partition" \
       -E 'test(/^recovery::alter_/) + test(=sink::basic::test_coordinated_sink_with_singleton_input)' \
       >"$log" 2>&1 || rc=1
     # The lines of the tests (PASS, FAIL, SLOW...) and the summary; the output of the failed
@@ -657,10 +668,10 @@ step_madsim_alter() {
     sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -E '^ *(PASS|FAIL|SIGSEGV|SIGABRT|TIMEOUT|LEAK) |^ *Summary|^error' | cut -c1-200
     ran=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -oE '[0-9]+ tests? run' | tail -1 | grep -oE '^[0-9]+')
     if [[ "${ran:-0}" -lt "$min" ]]; then
-      echo "seed $seed: ${ran:-0} tests run, expected at least $min"
+      echo "seed $seed, part $partition: ${ran:-0} tests run, expected at least $min"
       rc=1
     fi
-    echo "seed $seed: tests run ${ran:-0}, failed $(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -cE '^ *(FAIL|SIGSEGV|SIGABRT|TIMEOUT) ')"
+    echo "seed $seed, part $partition: tests run ${ran:-0}, failed $(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -cE '^ *(FAIL|SIGSEGV|SIGABRT|TIMEOUT) ')"
   done
   return $rc
 }

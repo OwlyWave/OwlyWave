@@ -454,18 +454,21 @@ jobs:
   # (ci/scripts/build-simulation.sh, ci/scripts/deterministic-it-test.sh): the simulation crate
   # with `--cfg madsim`, cargo nextest with one process per test, the seed in MADSIM_TEST_SEED.
   # It compiles on its own runners (the build of the other jobs is not a simulation build), with a
-  # compiler cache of its own, in parallel with the build job. One runner per seed: a seed takes
-  # about 15 minutes (69 tests, 4 at once), the compilation 13 minutes without cache.
+  # compiler cache of its own, in parallel with the build job. Two runners per seed, each
+  # with every other test: a seed takes 46 minutes (117 tests, 4 at once) on a usual runner and
+  # twice as long on a slow one, the compilation 13 minutes without cache.
   alter-crash-tests:
-    name: Crash tests of in-place alterations (madsim, seed ${{ matrix.seed }})
+    name: Crash tests of in-place alterations (madsim, seed ${{ matrix.seed }}, part ${{ matrix.part }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         seed: [1, 2, 3]
+        part: [1, 2]
     env:
       MADSIM_SEEDS: ${{ matrix.seed }}
+      MADSIM_PARTITION: ${{ matrix.part }}/2
       MADSIM_JOBS: '4'
     steps:
       - uses: actions/checkout@v5
@@ -496,10 +499,10 @@ jobs:
 
       - name: Pack the compiler cache
         # The cache only saves time: failing to save it does not fail the job. The runners of
-        # the other seeds build the same thing: only the first one saves it.
+        # the other parts build the same thing: only the first one saves it.
         continue-on-error: true
         id: sccache_pack
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.seed == 1 }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.seed == 1 && matrix.part == 1 }}
         run: |
           sccache --show-stats | tee "$RUNNER_TEMP/sccache-stats.txt"
           {
@@ -522,7 +525,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Crash tests of in-place alterations, seed ${{ matrix.seed }}
+      - name: Crash tests of in-place alterations, seed ${{ matrix.seed }}, part ${{ matrix.part }}/2
         id: crash_tests
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         timeout-minutes: 60
@@ -532,7 +535,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: fv-alter-crash-tests-${{ matrix.seed }}
+          name: fv-alter-crash-tests-${{ matrix.seed }}-${{ matrix.part }}
           path: selbar-out/
           if-no-files-found: warn
           retention-days: 3
