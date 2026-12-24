@@ -35,7 +35,7 @@ on:
         type: string
         default: '8'
       upgrade_base:
-        description: 'Commit that the upgrade test starts from (default: the rc17 image)'
+        description: 'Commit that the upgrade test starts from (default: the previous release)'
         required: false
         type: string
         default: ''
@@ -887,14 +887,19 @@ jobs:
           retention-days: 14
 
   upgrade:
-    name: Upgrade in place
+    name: Upgrade in place (${{ matrix.profile }})
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        # Selective barriers on, then off.
+        profile: [selbar-on, selbar]
     env:
-      # The commit that the upgrade starts from: the one of the image deployed before this
-      # change. Default: integration-2026-w46-rc17.
-      UPGRADE_BASE: ${{ inputs.upgrade_base || '952da7de22' }}
+      # The commit that the upgrade starts from: the previous release.
+      UPGRADE_BASE: ${{ inputs.upgrade_base || 'owlywave-v1.0.2' }}
+      PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -966,7 +971,7 @@ jobs:
         # The cache only saves time: failing to save it does not fail the job.
         continue-on-error: true
         id: sccache_pack
-        if: ${{ !cancelled() && steps.build_base.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build_base.outcome == 'success' && matrix.profile == 'selbar-on' }}
         run: |
           sccache --show-stats | tee "$RUNNER_TEMP/sccache-stats.txt"
           {
@@ -995,7 +1000,9 @@ jobs:
       - name: Create objects with the base version
         id: populate
         continue-on-error: true
-        run: scripts/selective_barriers/ci_validate.sh matrix selbar-on
+        env:
+          UPGRADE_VIEWS: '1'
+        run: scripts/selective_barriers/ci_validate.sh matrix "$PROFILE"
 
       # The data directory stays; the binaries become those of the commit under test.
       - name: Check out the commit under test
@@ -1009,11 +1016,11 @@ jobs:
         id: after_upgrade
         run: |
           for attempt in 1 2 3; do
-            if scripts/selective_barriers/ci_validate.sh after-upgrade selbar-on; then
+            if scripts/selective_barriers/ci_validate.sh after-upgrade "$PROFILE"; then
               exit 0
             fi
             # Only a failed start is retried: once the checks ran, their result stands.
-            if [ -f "$OUT/after-upgrade-selbar-on.log" ]; then
+            if [ -f "$OUT/after-upgrade-$PROFILE.log" ]; then
               exit 1
             fi
             echo "::warning::restart attempt $attempt failed"
@@ -1032,7 +1039,7 @@ jobs:
             echo "| Build the base version | ${{ steps.build_base.outcome }} |"
             echo "| Create objects with the base version | ${{ steps.populate.outcome }} |"
             echo "| Restart with the new version and check every object | ${{ steps.after_upgrade.outcome }} |"
-            for f in "$OUT"/matrix-selbar-on.log "$OUT"/after-upgrade-selbar-on.log; do
+            for f in "$OUT/matrix-$PROFILE.log" "$OUT"/upgrade-views-*.log "$OUT/after-upgrade-$PROFILE.log"; do
               [ -f "$f" ] || continue
               echo ""
               echo "### $(basename "$f")"
@@ -1046,7 +1053,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: upgrade-in-place
+          name: upgrade-in-place-${{ matrix.profile }}
           path: selbar-out/
           if-no-files-found: warn
           retention-days: 14
