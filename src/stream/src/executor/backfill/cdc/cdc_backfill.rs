@@ -2819,10 +2819,10 @@ mod tests {
         );
     }
 
-    /// The first barrier of the backfill loop of a new table inserts the state row.
-    #[tokio::test]
-    async fn test_wake_up_barrier_does_not_insert_initial_state() {
-        let memory_state_store = MemoryStateStore::new();
+    /// The backfill of a new table, whose state is in the given store.
+    async fn create_new_cdc_backfill(
+        memory_state_store: MemoryStateStore,
+    ) -> (MessageSender, CdcBackfillExecutor<MemoryStateStore>) {
         let (tx, source) = MockSource::channel();
         let source = source.into_executor(
             Schema::new(vec![
@@ -2860,13 +2860,22 @@ mod tests {
             output_columns,
             None,
             StreamingMetrics::unused().into(),
-            create_cdc_state_table(memory_state_store.clone()).await,
+            create_cdc_state_table(memory_state_store).await,
             None,
             CdcScanOptions::default(),
             BTreeMap::default(),
-        )
-        .with_pending_input_reporter(LocalBarrierManager::for_test())
-        .execute_inner();
+        );
+        (tx, executor)
+    }
+
+    /// The first barrier of the backfill loop of a new table inserts the state row.
+    #[tokio::test]
+    async fn test_wake_up_barrier_does_not_insert_initial_state() {
+        let memory_state_store = MemoryStateStore::new();
+        let (tx, executor) = create_new_cdc_backfill(memory_state_store.clone()).await;
+        let executor = executor
+            .with_pending_input_reporter(LocalBarrierManager::for_test())
+            .execute_inner();
         pin_mut!(executor);
 
         tx.send_barrier(Barrier::new_test_barrier(test_epoch(1)));
@@ -2964,5 +2973,57 @@ mod tests {
             Some(OwnedRow::new(vec![Some(ScalarImpl::Int64(8))]))
         );
         assert_eq!(state.row_count, 11);
+    }
+
+    /// The actor is replaced before it read any row: it has no position to save. The actor that
+    /// takes over reads the whole snapshot. A position saved with NULL keys would make it read
+    /// nothing, and leave the table empty.
+    #[tokio::test]
+    async fn test_stop_barrier_before_first_snapshot_row() {
+        for snapshot_barrier_interval in [1, 10] {
+            let memory_state_store = MemoryStateStore::new();
+            {
+                let (mut tx, mut executor) =
+                    create_new_cdc_backfill(memory_state_store.clone()).await;
+                executor.options.snapshot_barrier_interval = snapshot_barrier_interval;
+                // No snapshot row is read.
+                executor.rate_limit_rps = Some(0);
+                let executor = executor.execute_inner();
+                pin_mut!(executor);
+                for epoch in 1..=2 {
+                    tx.send_barrier(Barrier::new_test_barrier(test_epoch(epoch)));
+                    assert!(rows_until_barrier(&mut executor, epoch).await.is_empty());
+                }
+                // Covered by the snapshot of the next actor.
+                tx.push_chunk(insert_event(2, 3));
+                tx.send_barrier(stop_barrier(3));
+                assert!(rows_until_barrier(&mut executor, 3).await.is_empty());
+            }
+
+            let (tx, mut executor) = create_new_cdc_backfill(memory_state_store.clone()).await;
+            // Each barrier restarts the snapshot, and first reads the current one once.
+            executor.options.snapshot_barrier_interval = 1;
+            let executor = executor.execute_inner();
+            pin_mut!(executor);
+            // The new actor starts with the barrier that stopped the previous one.
+            for epoch in 3..=4 {
+                tx.send_barrier(Barrier::new_test_barrier(test_epoch(epoch)));
+                assert!(rows_until_barrier(&mut executor, epoch).await.is_empty());
+            }
+            tx.send_barrier(Barrier::new_test_barrier(test_epoch(5)));
+            let ids: Vec<_> = rows_until_barrier(&mut executor, 5)
+                .await
+                .into_iter()
+                .map(|(op, row)| (op, row.datum_at(0).unwrap().into_int64()))
+                .collect();
+            assert_eq!(ids, [1, 1, 2, 5, 6, 8].map(|id| (Op::Insert, id)));
+
+            // Nothing is left after these rows.
+            tx.send_barrier(Barrier::new_test_barrier(test_epoch(6)));
+            assert!(rows_until_barrier(&mut executor, 6).await.is_empty());
+            let state = persisted_state(memory_state_store, 6).await;
+            assert!(state.is_finished);
+            assert_eq!(state.row_count, 6);
+        }
     }
 }

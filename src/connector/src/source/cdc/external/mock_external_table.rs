@@ -181,10 +181,14 @@ impl ExternalTableReader for MockExternalTableReader {
     fn snapshot_read(
         &self,
         _table_name: SchemaTableName,
-        _start_pk: Option<OwnedRow>,
+        start_pk: Option<OwnedRow>,
         _primary_keys: Vec<String>,
         _limit: u32,
     ) -> BoxStream<'_, ConnectorResult<OwnedRow>> {
+        // As in SQL, no key is greater than NULL. Any other start position is ignored.
+        if start_pk.is_some_and(|pk| pk.as_inner().iter().any(Option::is_none)) {
+            return Box::pin(futures::stream::empty());
+        }
         self.snapshot_read_inner()
     }
 
