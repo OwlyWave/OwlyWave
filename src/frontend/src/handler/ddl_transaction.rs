@@ -822,7 +822,7 @@ impl DdlTransaction {
                 .notice("the new definitions are those in place: nothing was changed or recomputed")
                 .into());
         }
-        alter_set_in_place(handler_args, set, StatementType::COMMIT).await
+        Box::pin(alter_set_in_place(handler_args, set, StatementType::COMMIT)).await
     }
 
     /// The current user may still alter the simple views; the in-place alteration checks the

@@ -97,6 +97,7 @@ pub async fn handle_create_view(
 /// secrets), the columns of the view, named after `columns` if given, the names that the query
 /// gives them if they are to be recorded (fork, see `ViewCatalog::query_column_names`), and what
 /// the binding read of the catalog (fork, see `PbBoundCatalogSnapshot`).
+#[expect(clippy::type_complexity)]
 pub(super) fn plan_view_query(
     handler_args: HandlerArgs,
     columns: Vec<Ident>,

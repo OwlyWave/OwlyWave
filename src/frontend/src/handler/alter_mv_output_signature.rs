@@ -671,7 +671,7 @@ fn plan_consumer_conversion(
             .iter()
             .filter_map(|f| f.actors.first().and_then(|a| a.node.as_ref()))
             .find_map(|n| match &n.node_body {
-                Some(PbNodeBody::Materialize(m)) => Some(m.eval_error_record.clone()),
+                Some(PbNodeBody::Materialize(m)) => Some(m.eval_error_record),
                 _ => None,
             })
             .flatten();
