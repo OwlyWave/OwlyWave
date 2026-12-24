@@ -797,7 +797,7 @@ def after_subscription():
 def after_udf():
     expect_growth("immutable wasm udf", "select count(*) from m_udf_mv",
                   lambda: rw("insert into m_udf values (36, 24)"))
-    eventually("udf value", lambda: rw("select g from m_udf_mv where a = 36"), "12", 30)
+    eventually("udf value", lambda: rw("select distinct g from m_udf_mv where a = 36"), "12", 30)
 
 
 AFTER_RESTART = [

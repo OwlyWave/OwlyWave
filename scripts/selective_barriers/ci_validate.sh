@@ -320,6 +320,10 @@ step_restart() {
     sleep 2
     waited=$((waited + 2))
     status=$(timeout 20 psql -h localhost -p $PORT -d dev -U root -X -q -At -c "select rw_recovery_status()" 2>/dev/null)
+    # The status is that of the global recovery: the database may still be recovering after it.
+    if [[ "$status" == "RUNNING" ]] && ! timeout 60 psql -h localhost -p $PORT -d dev -U root -X -q -c "flush" >/dev/null 2>&1; then
+      status="database recovering"
+    fi
   done
   echo "the cluster is running ${waited}s after the restart"
 }
