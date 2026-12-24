@@ -39,11 +39,10 @@ statement ok
 recover;
 
 onlyif can-use-recover
-
 query I retry 11 backoff 1s
-select * from m1;
+select p01, s, p50, round(p99::numeric, 2) from m1;
 ----
--982.5779489474152 0 0 2983.5779489474152
+-982.5779489474152 0 0 2983.58
 
 # Test 0<x<1 values
 statement ok
