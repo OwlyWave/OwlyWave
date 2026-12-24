@@ -230,7 +230,10 @@ impl StreamReaderBuilder {
 
     #[try_stream(ok = SourceReaderEventWithState, error = StreamExecutorError)]
     pub(crate) async fn into_retry_stream(mut self, state: ConnectorState, is_initial_build: bool) {
-        let (column_ids, source_ctx) = self.prepare_source_stream_build();
+        let (column_ids, mut source_ctx) = self.prepare_source_stream_build();
+        if !is_initial_build && let Some(splits) = &state {
+            source_ctx.saved_splits = splits.iter().map(|split| split.id()).collect();
+        }
         let source_ctx_ref = Arc::new(source_ctx);
 
         let mut latest_splits_info = {

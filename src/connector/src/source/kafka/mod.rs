@@ -41,6 +41,8 @@ use crate::source::SourceProperties;
 pub const KAFKA_CONNECTOR: &str = "kafka";
 pub const KAFKA_PROPS_BROKER_KEY: &str = "properties.bootstrap.server";
 pub const KAFKA_PROPS_BROKER_KEY_ALIAS: &str = "kafka.brokers";
+/// Fork: see [`KafkaProperties::require_saved_offset`].
+pub const REQUIRE_SAVED_OFFSET_KEY: &str = "scan.resume.require.saved.offset";
 pub const PRIVATELINK_CONNECTION: &str = "privatelink";
 
 /// Properties for the rdkafka library. Leave a field as `None` to use the default value.
@@ -159,6 +161,15 @@ pub struct KafkaProperties {
     #[serde(rename = "group.id.prefix")]
     #[with_option(allow_alter_on_fly)]
     pub group_id_prefix: Option<String>,
+
+    /// Whether a source refuses to resume when the topic does not have the saved offset anymore, or
+    /// not yet, instead of silently restarting from the oldest message. The restore of a clone sets
+    /// it to `true`.
+    ///
+    /// default: false
+    #[serde(rename = "scan.resume.require.saved.offset")]
+    #[with_option(allow_alter_on_fly)]
+    pub require_saved_offset: Option<String>,
 
     /// This parameter is used to tell `KafkaSplitReader` to produce `UpsertMessage`s, which
     /// combine both key and value fields of the Kafka message.

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -338,6 +338,9 @@ pub struct SourceContext {
         Option<mpsc::Sender<(SchemaChangeEnvelope, tokio::sync::oneshot::Sender<()>)>>,
     // callback function to report CDC auto schema change fail events
     pub on_cdc_auto_schema_change_failure: Option<CdcAutoSchemaChangeFailCallback>,
+    /// Fork: the splits whose start offset is a saved position, not an initial one. A reader may
+    /// refuse to start if the external system no longer has it.
+    pub saved_splits: HashSet<SplitId>,
 }
 
 impl SourceContext {
@@ -389,6 +392,7 @@ impl SourceContext {
             connector_props,
             schema_change_tx: schema_change_channel,
             on_cdc_auto_schema_change_failure,
+            saved_splits: HashSet::new(),
         }
     }
 

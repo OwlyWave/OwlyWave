@@ -24,6 +24,7 @@ use futures_async_stream::try_stream;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::error::KafkaError;
 use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
+use risingwave_common::bail;
 use risingwave_common::metrics::{LabelGuardedIntCounter, LabelGuardedIntGauge};
 use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColumnType;
 
@@ -32,7 +33,8 @@ use crate::error::ConnectorResult as Result;
 use crate::parser::ParserConfig;
 use crate::source::base::SourceMessage;
 use crate::source::kafka::{
-    KAFKA_ISOLATION_LEVEL, KafkaContextCommon, KafkaProperties, KafkaSplit, RwConsumerContext,
+    KAFKA_ISOLATION_LEVEL, KafkaContextCommon, KafkaProperties, KafkaSplit,
+    REQUIRE_SAVED_OFFSET_KEY, RwConsumerContext,
 };
 use crate::source::{
     BackfillInfo, BoxSourceChunkStream, BoxSourceReaderEventStream, Column, SourceContextRef,
@@ -113,6 +115,10 @@ impl SplitReader for KafkaSplitReader {
         let mut offsets = HashMap::new();
         let mut backfill_info = HashMap::new();
         let mut known_eof_offsets = HashMap::new();
+        let require_saved_offset = properties
+            .require_saved_offset
+            .as_ref()
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
         for split in splits.clone() {
             offsets.insert(split.id(), (split.start_offset, split.stop_offset));
 
@@ -134,6 +140,12 @@ impl SplitReader for KafkaSplitReader {
                 )
                 .await?;
             tracing::info!("fetch kafka watermarks: low: {low}, high: {high}, split: {split:?}");
+            if require_saved_offset
+                && let Some(offset) = split.start_offset
+                && source_ctx.saved_splits.contains(&split.id())
+            {
+                Self::check_saved_offset(&split, offset, low, high)?;
+            }
             // note: low is inclusive, high is exclusive, start_offset is exclusive
             let has_data_to_backfill =
                 low != high && split.start_offset.is_none_or(|offset| offset + 1 < high);
@@ -248,6 +260,27 @@ impl SplitReader for KafkaSplitReader {
 }
 
 impl KafkaSplitReader {
+    /// Fork: `offset` is the last one read, `low` the first one of the partition and `high` the
+    /// next one to be written.
+    fn check_saved_offset(split: &KafkaSplit, offset: i64, low: i64, high: i64) -> Result<()> {
+        let next = offset + 1;
+        let problem = if next < low {
+            "the messages in between are lost, probably deleted by the retention of the topic"
+        } else if next > high {
+            "the partition is shorter: it is not a copy of the one that was read"
+        } else {
+            return Ok(());
+        };
+        bail!(
+            "cannot resume topic `{}` partition {} at the saved offset {next}: the partition has \
+             the offsets {low} to {high} (not included), {problem}. To restart from the oldest \
+             message anyway: ALTER SOURCE ... CONNECTOR WITH ({} = 'false')",
+            split.topic,
+            split.partition,
+            REQUIRE_SAVED_OFFSET_KEY,
+        )
+    }
+
     fn offset_before(next_offset: i64) -> Option<i64> {
         next_offset.checked_sub(1).filter(|offset| *offset >= 0)
     }
@@ -594,6 +627,23 @@ mod tests {
 
     use super::KafkaSplitReader;
     use crate::source::SplitId;
+    use crate::source::kafka::KafkaSplit;
+
+    #[test]
+    fn test_check_saved_offset() {
+        let split = KafkaSplit::new(0, Some(9), None, "t".to_owned());
+        let check = |low, high| KafkaSplitReader::check_saved_offset(&split, 9, low, high);
+        // The next offset is 10: in the partition, at its end, at its beginning.
+        check(0, 20).unwrap();
+        check(0, 10).unwrap();
+        check(10, 20).unwrap();
+        let error = |low, high| check(low, high).unwrap_err().to_string();
+        assert!(error(11, 20).contains("the messages in between are lost"));
+        assert!(error(0, 9).contains("the partition is shorter"));
+        assert!(error(0, 0).contains("at the saved offset 10"));
+        // An initial offset of an empty partition.
+        KafkaSplitReader::check_saved_offset(&split, -1, 0, 0).unwrap();
+    }
 
     #[test]
     fn test_drain_stop_offsets_with_progress() {
