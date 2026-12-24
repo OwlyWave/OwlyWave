@@ -28,11 +28,23 @@
 #                         CDC_POSTGRES_SLT below)
 #   sink-chaos            crash/restart test of decoupled sinks
 #   sink-final-delete     SLT of the final delete of a Postgres upsert sink that lags or recovers
+#   changelog-recovery    SLT of the changelog over a singleton input after a recovery
 #   sink-wal-cluster      SLT of the WAL limit of a Postgres sink held by the slot of a CDC source
+#   sink-alter-in-place   SLT of sinks downstream of the switch-over of an in-place alteration
 #                         that runs on another compute node, across a restart of the cluster
 #                         (profile selbar-on-2cn)
+#   backfill <profile>    SLT of the fork on backfills with locality providers and on the change of
+#                         parallelism of a backfill (profiles backfill-3cn, selbar-on-3cn)
+#   alter-giant-epoch     SLT of a giant switch epoch of an in-place alteration on a compute
+#                         node of 1 GiB (profile alter-giant-epoch; GIANT_EPOCH_ROWS rows,
+#                         default 2500000 here, peak memory limit GIANT_EPOCH_MAX_RSS_MB)
 #   suite                 SLT and chaos tests with the feature off, on, and on with
 #                         checkpoint_frequency = 30 (run_tests.sh)
+#   madsim-compile        build the deterministic simulation tests (crate risingwave_simulation
+#                         with `--cfg madsim`, as upstream CI does) into MADSIM_TARGET_DIR
+#   madsim-alter [seed..] run the crash tests of in-place alterations (`recovery::alter_` of the
+#                         simulation tests) and the coordinated sink with a singleton input on
+#                         each seed (default: MADSIM_SEEDS, else 1 2 3); needs cargo-nextest
 #
 # Environment:
 #   OUT                   directory of the outputs and of the copied logs (default: ./selbar-out)
@@ -42,6 +54,10 @@
 #   ROUNDS, SEED          chaos rounds (default 8) and seed (default 4242)
 #   SLT_STALL_MINUTES     an SLT run whose output stays unchanged this long is stopped, with
 #                         the state of the cluster saved in $OUT/stall-<step> (default 40)
+#   MADSIM_TARGET_DIR     target directory of the simulation build (default: ./target/sim)
+#   MADSIM_JOBS           simulation tests run at once, each in its own process (default 4)
+#   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 117): a filter that matches
+#                         nothing, or a stale binary, fails the step instead of passing it
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 OUT=${OUT:-$PWD/selbar-out}
@@ -451,6 +467,11 @@ CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_native_engine.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_validate.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_primary_key_include.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_alter_table_keeps_rows.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_alter_table_during_backfill.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_auto_schema_change_keeps_rows.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_auto_schema_change_type_compat.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_corner_schema_change.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_backfill_key_collation.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_backfill_split_bounds.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_backfill_split_outside_ddl_lock.slt
@@ -460,8 +481,12 @@ CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_null_with_default.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_publication_reuse.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_quoted_column_identifier.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_schema_change_star_view.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_select_privilege.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_variant_reject.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_switch_slot.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_clone_cut.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_fence_deadline.slt
 )
 
 step_cdc_postgres() {
@@ -501,6 +526,83 @@ step_sink_final_delete() {
   echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
   [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
   save_logs sink-final-delete
+  no_panic || rc=1
+  return $rc
+}
+
+# Changelog over a singleton input. The file runs `recover`, which acts on the whole cluster:
+# alone on its node.
+step_changelog_recovery() {
+  local rc=0 log="$OUT/slt-changelog-recovery.log"
+  fresh selbar-on || return 1
+  run_slt changelog-recovery "$log" -p $PORT -d dev \
+    './e2e_test/streaming/changelog_singleton_recovery.slt.serial' || rc=1
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs changelog-recovery
+  no_panic || rc=1
+  return $rc
+}
+
+# Sinks downstream of the switch-over of an in-place alteration: an HTTP sink posts to a local
+# mock server, started here outside `risedev slt` and stopped after, so that nothing it keeps
+# open outlives the file.
+# Postgres sinks that read an altered view directly are tested when a Postgres is available.
+step_sink_alter_in_place() {
+  local rc=0 log="$OUT/slt-sink-alter-in-place.log" body=/tmp/rw_alter_in_place_sinks_body.txt pid
+  fresh selbar-on || return 1
+  : >"$body"
+  python3 e2e_test/sink/http_sink_mock_server.py "$body" 18093 </dev/null >"$OUT/http-mock-alter-in-place.log" 2>&1 &
+  pid=$!
+  local files=(./e2e_test/sink/alter_in_place_sinks.slt)
+  if [[ -n "${PGHOST:-}" ]]; then
+    files+=(./e2e_test/sink/alter_in_place_view_sinks_postgres.slt
+      ./e2e_test/sink/alter_in_place_altered_sink_postgres.slt)
+  else
+    echo "no Postgres: the SLT of Postgres targets are skipped"
+  fi
+  run_slt sink-alter-in-place "$log" -p $PORT -d dev "${files[@]}" || rc=1
+  # The SIGTERM handler of the mock server can hang: kill it outright.
+  kill -9 "$pid" 2>/dev/null || true
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs sink-alter-in-place
+  no_panic || rc=1
+  return $rc
+}
+
+# Backfills through joins and materialized aggregations, and changes of the parallelism of a
+# running backfill, on three compute nodes as in ci/scripts/run-backfill-tests.sh.
+step_backfill() {
+  local profile=${1:?profile} rc=0
+  local log="$OUT/slt-backfill-$profile.log"
+  fresh "$profile" || return 1
+  run_slt "backfill-$profile" "$log" -p $PORT -d dev \
+    './e2e_test/backfill/locality_backfill/materialized_agg.slt' \
+    './e2e_test/backfill/locality_backfill/through_joins.slt' \
+    './e2e_test/backfill/reschedule/arrangement_backfill.slt' \
+    './e2e_test/backfill/reschedule/locality_provider.slt' || rc=1
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs "backfill-$profile"
+  no_panic || rc=1
+  return $rc
+}
+
+# A switch epoch whose diff is larger than the memory of the compute node (1 GiB in the profile
+# alter-giant-epoch). The file runs for a long time without output: a longer stall limit.
+step_alter_giant_epoch() {
+  local rc=0 log="$OUT/slt-alter-giant-epoch.log" SLT_STALL_MINUTES=$((SLT_STALL_MINUTES > 90 ? SLT_STALL_MINUTES : 90))
+  export GIANT_EPOCH_ROWS=${GIANT_EPOCH_ROWS:-2500000}
+  fresh alter-giant-epoch || return 1
+  echo "rows: $GIANT_EPOCH_ROWS"
+  run_slt alter-giant-epoch "$log" -p $PORT -d dev './e2e_test/alter_in_place_giant_epoch/giant_epoch.slt' || rc=1
+  cat /tmp/rw_giant_epoch_report.txt 2>/dev/null
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs alter-giant-epoch
+  cp /tmp/rw_giant_epoch_report.txt "$OUT/" 2>/dev/null || true
+  rm -rf /tmp/rw_giant_epoch_sink
   no_panic || rc=1
   return $rc
 }
@@ -545,6 +647,44 @@ step_sink_wal_cluster() {
   return $rc
 }
 
+# The simulation tests are built and run as upstream CI does (ci/scripts/build-simulation.sh,
+# ci/scripts/deterministic-it-test.sh, `sit-test` in Makefile.toml): cargo nextest on the crate
+# risingwave_simulation with `--cfg madsim`, one process per test (the fail points are global to
+# a process), the seed in MADSIM_TEST_SEED. The dev profile of the other jobs is used instead of
+# `ci-sim`: the compiler cache of the other jobs keeps its settings and debug assertions stay on.
+MADSIM_TARGET_DIR=${MADSIM_TARGET_DIR:-$PWD/target/sim}
+madsim_nextest() {
+  CARGO_TARGET_DIR=$MADSIM_TARGET_DIR cargo nextest run \
+    --config "target.'cfg(all())'.rustflags = ['--cfg=madsim']" \
+    -p risingwave_simulation --test integration_tests "$@"
+}
+
+step_madsim_compile() {
+  madsim_nextest --no-run
+}
+
+step_madsim_alter() {
+  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-117}
+  for seed in $seeds; do
+    log="$OUT/madsim-alter-seed-$seed.log"
+    echo "== seed $seed"
+    MADSIM_TEST_SEED=$seed RUST_LOG=${RUST_LOG:-info} madsim_nextest --profile ci-sim \
+      --no-fail-fast -j "${MADSIM_JOBS:-4}" \
+      -E 'test(/^recovery::alter_/) + test(=sink::basic::test_coordinated_sink_with_singleton_input)' \
+      >"$log" 2>&1 || rc=1
+    # The lines of the tests (PASS, FAIL, SLOW...) and the summary; the output of the failed
+    # tests stays in the log.
+    sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -E '^ *(PASS|FAIL|SIGSEGV|SIGABRT|TIMEOUT|LEAK) |^ *Summary|^error' | cut -c1-200
+    ran=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -oE '[0-9]+ tests? run' | tail -1 | grep -oE '^[0-9]+')
+    if [[ "${ran:-0}" -lt "$min" ]]; then
+      echo "seed $seed: ${ran:-0} tests run, expected at least $min"
+      rc=1
+    fi
+    echo "seed $seed: tests run ${ran:-0}, failed $(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -cE '^ *(FAIL|SIGSEGV|SIGABRT|TIMEOUT) ')"
+  done
+  return $rc
+}
+
 step_suite() {
   local rc=0
   drop_slots
@@ -572,9 +712,15 @@ case "$step" in
   cdc-postgres) step_cdc_postgres "$@" ;;
   sink-chaos) step_sink_chaos ;;
   sink-final-delete) step_sink_final_delete ;;
+  changelog-recovery) step_changelog_recovery ;;
   sink-wal-cluster) step_sink_wal_cluster ;;
+  sink-alter-in-place) step_sink_alter_in_place ;;
+  backfill) step_backfill "$@" ;;
+  alter-giant-epoch) step_alter_giant_epoch ;;
   suite) step_suite ;;
-  *) sed -n '2,41p' "$0"; exit 2 ;;
+  madsim-compile) step_madsim_compile; exit $? ;;
+  madsim-alter) step_madsim_alter "$@"; exit $? ;;
+  *) sed -n '2,58p' "$0"; exit 2 ;;
 esac
 rc=$?
 ./risedev k >/dev/null 2>&1 || true
