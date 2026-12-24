@@ -67,7 +67,10 @@ wait_for() {
     "$@" > /dev/null 2>&1 && return 0
     sleep 1
   done
-  fail "timeout waiting for $what; last result: $("$@" 2>&1 | tail -5)"
+  # `equals` prints nothing: show the result that it compares.
+  local expected=
+  [ "$1" = equals ] && { expected=" (expected: $2)"; shift 2; }
+  fail "timeout waiting for $what; last result: $("$@" 2>&1 | tail -5)$expected"
 }
 start_node() {
   # <store dir> <log name>
@@ -103,11 +106,12 @@ produce() {
   "${REGISTRY[@]}" encode "$@" | rpk "$env" topic produce "$topic" -f '%v{hex}\n' >> "$OUT/produce.log" 2>&1 \
     || { tail -5 "$OUT/produce.log"; fail "produce into $topic of $env"; }
 }
-# The records of the topic `out`: `<schema id>,<id>,<name>`, sorted.
+# The distinct records of the topic `out`: `<schema id>,<id>,<name>`, sorted. The sink may deliver a
+# record again after a recovery.
 out_records() {
   timeout 30 docker exec "clone-registry-e2e-$1" rpk -X "brokers=localhost:$(port_of "$1")" \
     topic consume out -o :end -f '%v{hex}\n' 2>/dev/null \
-    | while read -r record; do "${REGISTRY[@]}" decode "$record"; done | sort | paste -sd' '
+    | while read -r record; do "${REGISTRY[@]}" decode "$record"; done | sort -u | paste -sd' '
 }
 rows() { q "select string_agg(id || ':' || name, ' ' order by id) from $1"; }
 
