@@ -4031,6 +4031,13 @@ Tests : [widening.slt](../../e2e_test/streaming/alter_in_place/widening.slt).
   `mc` lit `mx + 1` et est converti grâce au marqueur quand `mx` devient `BIGINT` ; panne du meta
   ou d'un nœud de calcul avant l'installation, entre les barrières, avant et après le commit du
   catalogue.
+- **Valeurs de la clé primaire (corrigé le 2026-12-24).** L'encodage de la clé garde la valeur mais
+  pas sa représentation : `1.00` est relu `1`, `-0.0` est relu `0.0`, `30 days` est relu
+  `1 month`. La conversion reprend donc chaque colonne dans la valeur stockée, et dans la clé
+  seulement si la valeur ne la contient pas. Sinon une suppression émise depuis un état converti
+  ne correspondait plus à l'insertion pour un opérateur en aval qui distingue les deux
+  (`GROUP BY prix::text`). Tests : `test_state_table_conversion_keeps_the_stored_key_values`,
+  [widening_key_values.slt](../../e2e_test/streaming/alter_in_place/widening_key_values.slt).
 - **Résultats locaux (2026-12-22, build debug, un nœud).** Tests unitaires : 61 `alter_plan_diff`
   et `widening` (common), 30 `alter_` (frontend), 15 `alter_` et `eval_error` (meta),
   `test_state_table_converts_widened_rows`, `reconcile` et `eval_error` (stream). Planificateur :

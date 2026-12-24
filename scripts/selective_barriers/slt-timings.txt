@@ -143,6 +143,7 @@
 122 e2e_test/streaming/alter_in_place/views.slt
 150 e2e_test/streaming/alter_in_place/views_more.slt
 91 e2e_test/streaming/alter_in_place/widening.slt
+50 e2e_test/streaming/alter_in_place/widening_key_values.slt
 52 e2e_test/streaming/alter_in_place/widening_reads.slt
 5 e2e_test/streaming/alter_mv/alter_mv_simple.slt
 16 e2e_test/streaming/append_only.slt
