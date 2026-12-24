@@ -206,6 +206,29 @@ impl BarrierScheduler {
         )
     }
 
+    /// Whether the command stops actors that may hold rows for a table: with selective barriers,
+    /// the rows inserted into a sleeping table wait in memory for the barrier that wakes it up,
+    /// and are emitted after this barrier. If the barrier also stops the actor, they are lost.
+    fn stops_actors_holding_rows(command: &Command) -> bool {
+        matches!(
+            command,
+            Command::ReplaceStreamJob(_) | Command::RescheduleIntent { .. }
+        )
+    }
+
+    /// With selective barriers, schedule a flush barrier before every command that stops such
+    /// actors. It wakes every fragment up and releases the rows they hold, so that the barrier of
+    /// the command finds none.
+    fn flush_rows_held_before_commands(
+        scheduleds: impl IntoIterator<Item = (Command, Notifier)>,
+    ) -> impl Iterator<Item = (Command, Notifier)> {
+        scheduleds.into_iter().flat_map(|(command, notifier)| {
+            let flush = Self::stops_actors_holding_rows(&command)
+                .then(|| (Command::Flush, Notifier::new().0));
+            flush.into_iter().chain([(command, notifier)])
+        })
+    }
+
     /// Push a scheduled barrier into the queue.
     fn push(
         &self,
@@ -213,7 +236,11 @@ impl BarrierScheduler {
         scheduleds: impl IntoIterator<Item = (Command, Notifier)>,
     ) -> MetaResult<()> {
         let mut queue = self.inner.queue.lock();
-        let scheduleds = scheduleds.into_iter().collect_vec();
+        let scheduleds = if self.hummock_manager.env.opts.enable_selective_barrier {
+            Self::flush_rows_held_before_commands(scheduleds).collect_vec()
+        } else {
+            scheduleds.into_iter().collect_vec()
+        };
         scheduleds
             .iter()
             .try_for_each(|(command, _)| queue.validate_item(command))?;
@@ -973,6 +1000,27 @@ mod tests {
             notifier,
             span: tracing::Span::none(),
         }
+    }
+
+    /// The barrier of a command that stops the actors of a table must not be the one that wakes
+    /// the table up: the rows held by its actors would be lost.
+    #[test]
+    fn test_flush_before_commands_that_stop_actors() {
+        let commands = vec![
+            (Command::Pause, Notifier::new().0),
+            (noop_reschedule_intent(1.into()).command, Notifier::new().0),
+        ];
+        let commands: Vec<_> = BarrierScheduler::flush_rows_held_before_commands(commands)
+            .map(|(command, _)| command)
+            .collect();
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                Command::Pause,
+                Command::Flush,
+                Command::RescheduleIntent { .. }
+            ]
+        ));
     }
 
     // Mock context for testing next_barrier

@@ -1,0 +1,88 @@
+# The rows written right after a change of an upstream table reach the table that follows it with
+# `auto.schema.change`. With selective barriers, the first one was lost
+# (docs/fork/corrections/selective-barriers-rows-lost-by-table-change.md).
+
+control substitution on
+
+system ok
+psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'auto_keeps_rows_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'auto_keeps_rows_slot';
+    DROP TABLE IF EXISTS auto_keeps_rows;
+    CREATE TABLE auto_keeps_rows (id int PRIMARY KEY, a varchar);
+    INSERT INTO auto_keeps_rows VALUES (1, 'x'), (2, 'y');
+"
+
+statement ok
+create source auto_keeps_rows_s with (
+  connector = 'postgres-cdc',
+  cdc.engine = 'debezium',
+  hostname = '${PGHOST:localhost}',
+  port = '${PGPORT:5432}',
+  username = '${PGUSER:$USER}',
+  password = '${PGPASSWORD:}',
+  database.name = '${PGDATABASE:postgres}',
+  schema.name = 'public',
+  slot.name = 'auto_keeps_rows_slot',
+  auto.schema.change = 'true'
+);
+
+statement ok
+create table auto_keeps_rows_t (*) from auto_keeps_rows_s table 'public.auto_keeps_rows';
+
+query IT rowsort retry 20 backoff 1s
+select * from auto_keeps_rows_t;
+----
+1 x
+2 y
+
+system ok
+psql -c "
+    ALTER TABLE auto_keeps_rows ADD COLUMN b int;
+    INSERT INTO auto_keeps_rows VALUES (3, 'z', 30);
+"
+
+query ITI rowsort retry 30 backoff 1s
+select * from auto_keeps_rows_t;
+----
+1 x NULL
+2 y NULL
+3 z 30
+
+sleep 4s
+
+# The first statement after the change is a delete, with rows written right before the change.
+system ok
+psql -c "
+    INSERT INTO auto_keeps_rows VALUES (4, 'before', 40);
+    ALTER TABLE auto_keeps_rows DROP COLUMN b;
+    DELETE FROM auto_keeps_rows WHERE id = 1;
+    UPDATE auto_keeps_rows SET a = 'updated' WHERE id = 2;
+"
+
+query IT rowsort retry 30 backoff 1s
+select * from auto_keeps_rows_t;
+----
+2 updated
+3 z
+4 before
+
+statement ok
+drop source auto_keeps_rows_s cascade;
+
+system ok
+psql -c "
+    SELECT pg_terminate_backend(active_pid)
+    FROM pg_replication_slots
+    WHERE slot_name = 'auto_keeps_rows_slot' AND active_pid IS NOT NULL;
+    SELECT pg_sleep(1);
+    SELECT pg_drop_replication_slot(slot_name)
+    FROM pg_replication_slots
+    WHERE slot_name = 'auto_keeps_rows_slot';
+    DROP TABLE auto_keeps_rows;
+"

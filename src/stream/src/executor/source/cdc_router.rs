@@ -71,7 +71,10 @@ pub struct CdcRouter {
 }
 
 struct HeldRow {
-    fragment: FragmentId,
+    /// `CdcFilter` fragment of the table of the row, updated with the routes: the fragment of a
+    /// table changes when the table is replaced (`ALTER TABLE`, automatic schema change). `None`
+    /// when the table has no route: the row is not gated.
+    fragment: Option<FragmentId>,
     /// Rows of the same chunk, hence possibly of the same transaction, are released together.
     /// Not persisted: the barriers that follow a recovery release every row.
     chunk_seq: u64,
@@ -125,9 +128,8 @@ impl CdcRouter {
         while let Some(stored) = iter.next().await {
             let stored = stored?;
             let key = stored.datum_at(0).unwrap().into_utf8();
-            let mut parts = key.split('/').skip(1);
-            let fragment: u32 = parts.next().unwrap().parse().unwrap();
-            let seq: u64 = parts.next().unwrap().parse().unwrap();
+            // The fragment of the key may no longer exist: the row is routed by its table name.
+            let seq: u64 = key.rsplit('/').next().unwrap().parse().unwrap();
             let encoded = stored
                 .datum_at(1)
                 .unwrap()
@@ -142,7 +144,7 @@ impl CdcRouter {
             self.held.insert(
                 seq,
                 HeldRow {
-                    fragment: fragment.into(),
+                    fragment: None,
                     chunk_seq: 0,
                     stored,
                     row,
@@ -156,6 +158,22 @@ impl CdcRouter {
         Ok(())
     }
 
+    /// Replace the routes, and route again the rows held with the previous ones: they were
+    /// committed with the offset that covers them, so nothing else would bring them back.
+    fn update_routes(&mut self, routes: &[CdcRoute]) {
+        self.routes = routes
+            .iter()
+            .filter(|route| route.source_fragment == self.source_fragment)
+            .map(|route| (route.table_name.clone(), route.fragment))
+            .collect();
+        for held in self.held.values_mut() {
+            held.fragment = held
+                .row
+                .datum_at(RW_TABLE_NAME_COLUMN_IDX)
+                .and_then(|name| self.routes.get(name.into_utf8()).copied());
+        }
+    }
+
     /// Update the routes and the released fragments from a barrier, before it is yielded.
     pub fn on_barrier(&mut self, barrier: &Barrier) {
         self.rang.clear();
@@ -166,16 +184,8 @@ impl CdcRouter {
             }
             Some(info) => {
                 self.selective = true;
-                let routes: Vec<&CdcRoute> = info
-                    .cdc_routes
-                    .iter()
-                    .filter(|route| route.source_fragment == self.source_fragment)
-                    .collect();
                 if !info.cdc_routes.is_empty() {
-                    self.routes = routes
-                        .into_iter()
-                        .map(|route| (route.table_name.clone(), route.fragment))
-                        .collect();
+                    self.update_routes(&info.cdc_routes);
                 }
                 self.open = self
                     .routes
@@ -190,7 +200,7 @@ impl CdcRouter {
         let closed: HashSet<FragmentId> = self
             .held
             .values()
-            .map(|held| held.fragment)
+            .filter_map(|held| held.fragment)
             .filter(|fragment| self.active() && !self.open.contains(fragment))
             .collect();
         for fragment in closed {
@@ -202,15 +212,15 @@ impl CdcRouter {
     /// when the router is inactive) and delete them from the state table, in the new epoch.
     /// Rows are emitted in the order of the source and a chunk is not split: a row whose fragment
     /// is not released keeps its chunk and the rows behind it held, including those of released
-    /// fragments. Rows held for a fragment that is no longer routed (dropped table) are
-    /// discarded.
+    /// fragments. Rows of a table that no longer has a route are emitted like any row without
+    /// route: either several tables now consume it, or it was dropped and no `CdcFilter` keeps
+    /// them.
     pub fn release<S: StateStore>(
         &mut self,
         state_table: &mut StateTable<S>,
         data_types: &[DataType],
     ) -> Vec<StreamChunk> {
         let active = self.active();
-        let routed: HashSet<FragmentId> = self.routes.values().copied().collect();
         let mut chunks = vec![];
         let mut batch: Vec<OwnedRow> = vec![];
         while let Some(chunk_seq) = self.held.values().next().map(|held| held.chunk_seq) {
@@ -218,9 +228,8 @@ impl CdcRouter {
                 .held
                 .values()
                 .take_while(|held| held.chunk_seq == chunk_seq)
-                .any(|held| {
-                    active && routed.contains(&held.fragment) && !self.open.contains(&held.fragment)
-                });
+                .filter_map(|held| held.fragment)
+                .any(|fragment| active && !self.open.contains(&fragment));
             if blocked {
                 break;
             }
@@ -229,12 +238,9 @@ impl CdcRouter {
             {
                 let held = entry.remove();
                 state_table.delete(&held.stored);
-                // A table dropped while its rows were held: nobody consumes them any more.
-                if !active || routed.contains(&held.fragment) {
-                    batch.push(held.row);
-                    if batch.len() == RELEASE_CHUNK_SIZE {
-                        chunks.push(Self::insert_chunk(&mut batch, data_types));
-                    }
+                batch.push(held.row);
+                if batch.len() == RELEASE_CHUNK_SIZE {
+                    chunks.push(Self::insert_chunk(&mut batch, data_types));
                 }
             }
         }
@@ -244,7 +250,11 @@ impl CdcRouter {
         // Rows still held behind a fragment that is not released: ring for their fragments too
         // (those that are not released have rung in `on_barrier`), so that the next barrier
         // releases them together.
-        let blocked: HashSet<FragmentId> = self.held.values().map(|held| held.fragment).collect();
+        let blocked: HashSet<FragmentId> = self
+            .held
+            .values()
+            .filter_map(|held| held.fragment)
+            .collect();
         for fragment in blocked {
             self.ring(fragment);
         }
@@ -318,7 +328,7 @@ impl CdcRouter {
             self.held.insert(
                 seq,
                 HeldRow {
-                    fragment,
+                    fragment: Some(fragment),
                     chunk_seq,
                     stored,
                     row,
@@ -359,6 +369,7 @@ mod tests {
     use risingwave_common::catalog::{ColumnDesc, ColumnId, TableId};
     use risingwave_common::util::epoch::{EpochPair, test_epoch};
     use risingwave_common::util::sort_util::OrderType;
+    use risingwave_pb::stream_plan::PbSelectiveBarrierInfo;
     use risingwave_storage::memory::MemoryStateStore;
 
     use super::*;
@@ -389,19 +400,35 @@ mod tests {
     /// Selective barrier at `epoch` releasing the given fragments, with routes `a` -> 11 and
     /// `b` -> 12 of source fragment 1 if `routes`.
     fn barrier(epoch: u64, released: &[u32], routes: bool) -> Barrier {
+        let routes = routes.then_some([("a", 11), ("b", 12)].as_slice());
+        barrier_with_routes(epoch, released, routes)
+    }
+
+    fn barrier_with_routes(
+        epoch: u64,
+        released: &[u32],
+        routes: Option<&[(&str, u32)]>,
+    ) -> Barrier {
         let mut barrier = Barrier::new_test_barrier(test_epoch(epoch));
-        let cdc_routes = if routes {
-            [("a", 11), ("b", 12)]
-                .into_iter()
+        let cdc_routes = routes.map_or_else(Vec::new, |routes| {
+            if routes.is_empty() {
+                // What meta sends when no route is left (`GraphView::cdc_routes_to_send`): an
+                // empty list means that the routes did not change.
+                return SelectiveBarrierInfo::from_protobuf(&PbSelectiveBarrierInfo {
+                    cdc_routes: vec![Default::default()],
+                    ..Default::default()
+                })
+                .cdc_routes;
+            }
+            routes
+                .iter()
                 .map(|(name, fragment)| CdcRoute {
                     source_fragment: 1.into(),
-                    fragment: fragment.into(),
-                    table_name: name.to_owned(),
+                    fragment: (*fragment).into(),
+                    table_name: (*name).to_owned(),
                 })
                 .collect()
-        } else {
-            vec![]
-        };
+        });
         barrier.selective = Some(Arc::new(SelectiveBarrierInfo {
             sleeping_fragments: Default::default(),
             waking_fragments: Default::default(),
@@ -569,5 +596,115 @@ mod tests {
         let released = router.release(&mut table, &TYPES);
         assert_eq!(released.len(), 1);
         assert_eq!(rows(&released[0]), rows(&chunk("+ 2 2 b\n+ 3 3 a")));
+    }
+
+    /// A table is replaced (`ALTER TABLE`, automatic schema change) while its rows are held: they
+    /// go to the new `CdcFilter` fragment of the table, also after a recovery.
+    #[tokio::test]
+    async fn test_held_rows_follow_the_replacement_of_their_table() {
+        for recover in [false, true] {
+            let store = MemoryStateStore::new();
+            let mut table = state_table(&store).await;
+            table
+                .init_epoch(EpochPair::new_test_epoch(test_epoch(1)))
+                .await
+                .unwrap();
+            let mut router = CdcRouter::new(1.into(), LocalBarrierManager::for_test());
+            router.on_barrier(&barrier(1, &[11, 12], true));
+
+            // The barrier of the command that replaces `a` carries no route and releases nothing.
+            router.on_barrier(&barrier(2, &[], false));
+            commit(&mut table, 2).await;
+            assert!(router.release(&mut table, &TYPES).is_empty());
+            // The first row after the schema change is held with the previous route.
+            let out = router.route(chunk("+ 1 1 a\n+ 2 2 b"), &mut table);
+            assert_eq!(out.cardinality(), 0);
+
+            let mut epoch = 3;
+            if recover {
+                router.on_barrier(&barrier(epoch, &[], false));
+                commit(&mut table, epoch).await;
+                epoch += 1;
+                drop(table);
+                table = state_table(&store).await;
+                table
+                    .init_epoch(EpochPair::new_test_epoch(test_epoch(epoch)))
+                    .await
+                    .unwrap();
+                epoch += 1;
+                router = CdcRouter::new(1.into(), LocalBarrierManager::for_test());
+                router.load(&table, &TYPES).await.unwrap();
+            }
+
+            // The next barrier brings the new route of `a`, not released yet: nothing is lost.
+            let routes = [("a", 21), ("b", 12)];
+            router.on_barrier(&barrier_with_routes(epoch, &[12], Some(&routes)));
+            commit(&mut table, epoch).await;
+            assert!(router.release(&mut table, &TYPES).is_empty());
+            // The source rang for the new fragment, so that a next barrier releases it.
+            assert!(router.rang.contains(&FragmentId::from(21)));
+            epoch += 1;
+            router.on_barrier(&barrier(epoch, &[21, 12], false));
+            commit(&mut table, epoch).await;
+            let released = router.release(&mut table, &TYPES);
+            assert_eq!(released.len(), 1);
+            assert_eq!(rows(&released[0]), rows(&chunk("+ 1 1 a\n+ 2 2 b")));
+            assert!(router.held.is_empty());
+        }
+    }
+
+    /// The last routed table loses its route (a second table now consumes the same upstream
+    /// table): its held rows are emitted, and nothing is held any more.
+    #[tokio::test]
+    async fn test_rows_of_a_table_without_route_are_not_held() {
+        let store = MemoryStateStore::new();
+        let mut table = state_table(&store).await;
+        table
+            .init_epoch(EpochPair::new_test_epoch(test_epoch(1)))
+            .await
+            .unwrap();
+        let mut router = CdcRouter::new(1.into(), LocalBarrierManager::for_test());
+        router.on_barrier(&barrier(1, &[], true));
+        assert_eq!(router.route(chunk("+ 1 1 a"), &mut table).cardinality(), 0);
+
+        router.on_barrier(&barrier_with_routes(2, &[], Some(&[])));
+        commit(&mut table, 2).await;
+        let released = router.release(&mut table, &TYPES);
+        assert_eq!(released.len(), 1);
+        assert_eq!(rows(&released[0]), rows(&chunk("+ 1 1 a")));
+        assert_eq!(router.route(chunk("+ 2 2 a"), &mut table).cardinality(), 1);
+    }
+
+    /// Rows held by an older version, stored under a fragment that no longer exists, are emitted
+    /// after an upgrade.
+    #[tokio::test]
+    async fn test_rows_held_for_an_old_fragment_survive_a_restart() {
+        let store = MemoryStateStore::new();
+        let mut table = state_table(&store).await;
+        table
+            .init_epoch(EpochPair::new_test_epoch(test_epoch(1)))
+            .await
+            .unwrap();
+        let held = rows(&chunk("+ 1 1 a")).remove(0);
+        // The key written by the versions 1.0.0 to 1.0.2: do not change its format.
+        table.insert(OwnedRow::new(vec![
+            Some(ScalarImpl::Utf8(
+                "__rw_held__/0000000007/00000000000000000042".into(),
+            )),
+            Some(ScalarImpl::Jsonb(JsonbVal::from(
+                serde_json::Value::String(encode_hex(&held.value_serialize())),
+            ))),
+        ]));
+        commit(&mut table, 2).await;
+
+        let mut router = CdcRouter::new(1.into(), LocalBarrierManager::for_test());
+        router.load(&table, &TYPES).await.unwrap();
+        router.on_barrier(&barrier(3, &[11, 12], true));
+        commit(&mut table, 3).await;
+        let released = router.release(&mut table, &TYPES);
+        assert_eq!(released.len(), 1);
+        assert_eq!(rows(&released[0]), vec![held]);
+        // New rows get a sequence number after the recovered one.
+        assert_eq!(router.next_seq, 43);
     }
 }
