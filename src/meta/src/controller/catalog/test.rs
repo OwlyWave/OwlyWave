@@ -3332,4 +3332,274 @@ mod tests {
         );
         Ok(())
     }
+
+    /// The schema registry given to a clone reaches the definition, the catalog and every node that
+    /// embeds the FORMAT ... ENCODE options, and the secrets and the connection of the parent are no
+    /// longer used.
+    #[tokio::test]
+    async fn test_clone_registry_reaches_every_copy() -> MetaResult<()> {
+        use std::collections::HashSet;
+
+        use risingwave_pb::catalog::{PbSink, PbSinkFormatDesc, PbSource};
+        use risingwave_pb::secret::PbSecretRef;
+        use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+        use risingwave_pb::stream_plan::{
+            PbSinkDesc, PbSinkNode, PbSourceBackfillNode, PbSourceNode, PbStreamFsFetch,
+            PbStreamFsFetchNode, PbStreamSource,
+        };
+
+        use crate::backup_restore::clone_overrides::{CloneOverrides, apply_clone_overrides};
+
+        const SERVER: &str = "properties.bootstrap.server";
+        const OLD: &str = "http://parent:8081";
+        const NEW: &str = "http://clone:8081";
+        const PASSWORD: &str = "schema.registry.password";
+        let props = BTreeMap::from([
+            ("connector".to_owned(), "kafka".to_owned()),
+            ("topic".to_owned(), "t".to_owned()),
+            (SERVER.to_owned(), "production:9092".to_owned()),
+        ]);
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let mut objects = vec![];
+        for object_type in [
+            ObjectType::Source,
+            ObjectType::Secret,
+            ObjectType::Connection,
+        ] {
+            let schema = Some(TEST_SCHEMA_ID.as_object_id());
+            let object =
+                CatalogController::create_object(&txn, object_type, TEST_OWNER_ID, schema).await?;
+            objects.push(object.oid);
+        }
+        let (source_id, secret, connection) = (objects[0].as_source_id(), objects[1], objects[2]);
+        insert_test_streaming_job_model(&txn, source_id.as_share_source_job_id(), None).await?;
+        let (sink_job_id, ..) = insert_test_streaming_job(&txn, "s", false, None).await?;
+
+        let options = BTreeMap::from([
+            ("schema.registry".to_owned(), OLD.to_owned()),
+            ("schema.registry.username".to_owned(), "parent".to_owned()),
+            ("message".to_owned(), "m".to_owned()),
+        ]);
+        let secret_refs = BTreeMap::from([(
+            PASSWORD.to_owned(),
+            PbSecretRef {
+                secret_id: secret.as_secret_id(),
+                ..Default::default()
+            },
+        )]);
+        let info = StreamSourceInfo {
+            cdc_source_job: true,
+            use_schema_registry: true,
+            row_schema_location: OLD.to_owned(),
+            format_encode_options: options.clone(),
+            format_encode_secret_refs: secret_refs.clone(),
+            ..Default::default()
+        };
+        source::ActiveModel::from(PbSource {
+            id: source_id,
+            name: "src".to_owned(),
+            with_properties: props.clone(),
+            definition: format!(
+                "CREATE SOURCE src WITH (connector = 'kafka', topic = 't', {SERVER} = \
+                 'production:9092') FORMAT PLAIN ENCODE PROTOBUF (schema.registry = '{OLD}', \
+                 schema.registry.username = 'parent', {PASSWORD} = secret pw, message = 'm')"
+            ),
+            info: Some(info.clone()),
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        // The options of the sink come from a connection.
+        let desc = PbSinkFormatDesc {
+            options: options.clone(),
+            secret_refs: secret_refs.clone(),
+            connection_id: Some(connection.as_connection_id()),
+            ..Default::default()
+        };
+        sink::ActiveModel::from(PbSink {
+            id: sink_job_id.as_sink_id(),
+            name: "s".to_owned(),
+            properties: props.clone(),
+            definition: format!(
+                "CREATE SINK s FROM mv WITH (connector = 'kafka', topic = 't', {SERVER} = \
+                 'production:9092') FORMAT PLAIN ENCODE PROTOBUF (connection = c, message = 'm')"
+            ),
+            sink_type: PbSinkType::AppendOnly as i32,
+            format_desc: Some(desc.clone()),
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        let sink_object_id = sink_job_id.as_object_id();
+        for (oid, used_by) in [
+            (secret, source_id.as_object_id()),
+            (secret, sink_object_id),
+            (connection, sink_object_id),
+        ] {
+            object_dependency::ActiveModel {
+                oid: Set(oid),
+                used_by: Set(used_by),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await?;
+        }
+
+        let source_job_id = source_id.as_share_source_job_id();
+        let nodes = [
+            (
+                source_job_id,
+                PbNodeBody::Source(Box::new(PbSourceNode {
+                    source_inner: Some(PbStreamSource {
+                        source_id,
+                        with_properties: props.clone(),
+                        info: Some(info.clone()),
+                        ..Default::default()
+                    }),
+                })),
+            ),
+            (
+                source_job_id,
+                PbNodeBody::StreamFsFetch(Box::new(PbStreamFsFetchNode {
+                    node_inner: Some(PbStreamFsFetch {
+                        source_id,
+                        with_properties: props.clone(),
+                        info: Some(info.clone()),
+                        ..Default::default()
+                    }),
+                })),
+            ),
+            (
+                source_job_id,
+                PbNodeBody::SourceBackfill(Box::new(PbSourceBackfillNode {
+                    upstream_source_id: source_id,
+                    with_properties: props.clone(),
+                    info: Some(info.clone()),
+                    ..Default::default()
+                })),
+            ),
+            (
+                sink_job_id,
+                PbNodeBody::Sink(Box::new(PbSinkNode {
+                    sink_desc: Some(PbSinkDesc {
+                        id: sink_job_id.as_sink_id(),
+                        properties: props.clone(),
+                        format_desc: Some(desc.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            ),
+        ];
+        let node_count = nodes.len() as u32;
+        for (i, (job_id, body)) in nodes.into_iter().enumerate() {
+            let fragment_id = FragmentId::new(9400 + i as u32);
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                stream_node: Set(StreamNode::from(&PbStreamNode {
+                    node_body: Some(body),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+        }
+
+        // Redirected without a registry: refused, and nothing changes.
+        let redirected = format!(r#""{SERVER}": "clone:9092""#);
+        let refused = CloneOverrides::from_json(&format!(
+            r#"{{"sources": {{"src": {{{redirected}}}}},
+                "sinks": {{"s": {{"properties": {{{redirected}}}}}}}}}"#
+        ))
+        .unwrap();
+        let err = apply_clone_overrides(&txn, &refused)
+            .await
+            .unwrap_err()
+            .to_string();
+        for line in [
+            format!("source public.src: schema.registry = {OLD} (redirected by {SERVER})"),
+            format!("sink public.s: schema.registry = {OLD} (redirected by {SERVER})"),
+        ] {
+            assert!(err.contains(&line), "{err}");
+        }
+        let source = Source::find_by_id(source_id).one(&txn).await?.unwrap();
+        assert_eq!(source.with_properties.0, props);
+
+        let registry = format!(
+            r#""format_encode": {{"schema.registry": "{NEW}", "{PASSWORD}": "clone-password"}}"#
+        );
+        let overrides = CloneOverrides::from_json(&format!(
+            r#"{{"sources": {{"src": {{{redirected}, {registry}}}}},
+                "sinks": {{"s": {{"properties": {{{redirected}}}, {registry}}}}}}}"#
+        ))
+        .unwrap();
+        let report = apply_clone_overrides(&txn, &overrides).await.unwrap();
+        assert_eq!(report.len(), 2);
+        assert!(!format!("{report:?}").contains("clone-password"));
+
+        // The user of the registry of the parent is dropped, the message name is kept.
+        let expected = BTreeMap::from([
+            ("schema.registry".to_owned(), NEW.to_owned()),
+            (PASSWORD.to_owned(), "clone-password".to_owned()),
+            ("message".to_owned(), "m".to_owned()),
+        ]);
+        let check_info = |info: &StreamSourceInfo| {
+            assert_eq!(info.format_encode_options, expected);
+            assert!(info.format_encode_secret_refs.is_empty());
+            assert_eq!(info.row_schema_location, NEW);
+        };
+        let check_desc = |desc: &PbSinkFormatDesc| {
+            assert_eq!(desc.options, expected);
+            assert!(desc.secret_refs.is_empty());
+            assert_eq!(desc.connection_id, None);
+        };
+        let source = Source::find_by_id(source_id).one(&txn).await?.unwrap();
+        check_info(&source.source_info.unwrap().to_protobuf());
+        let sink = Sink::find_by_id(sink_job_id.as_sink_id())
+            .one(&txn)
+            .await?
+            .unwrap();
+        check_desc(&sink.sink_format_desc.unwrap().to_protobuf());
+        for definition in [&source.definition, &sink.definition] {
+            assert!(definition.contains(NEW), "{definition}");
+            assert!(definition.contains("clone-password"), "{definition}");
+            assert!(definition.contains("message = 'm'"), "{definition}");
+            for old in [OLD, "'parent'", "secret", "connection = "] {
+                assert!(!definition.contains(old), "{definition}");
+            }
+        }
+        for i in 0..node_count {
+            let fragment_id = FragmentId::new(9400 + i);
+            let body = risingwave_meta_model::prelude::Fragment::find_by_id(fragment_id)
+                .one(&txn)
+                .await?
+                .unwrap()
+                .stream_node
+                .to_protobuf()
+                .node_body
+                .unwrap();
+            match body {
+                PbNodeBody::Source(node) => check_info(&node.source_inner.unwrap().info.unwrap()),
+                PbNodeBody::StreamFsFetch(node) => {
+                    check_info(&node.node_inner.unwrap().info.unwrap())
+                }
+                PbNodeBody::SourceBackfill(node) => check_info(&node.info.unwrap()),
+                PbNodeBody::Sink(node) => check_desc(&node.sink_desc.unwrap().format_desc.unwrap()),
+                _ => unreachable!(),
+            }
+        }
+        let used: HashSet<ObjectId> = ObjectDependency::find()
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|dependency| dependency.oid)
+            .collect();
+        assert!(!used.contains(&secret) && !used.contains(&connection));
+        Ok(())
+    }
 }

@@ -3907,7 +3907,10 @@ fn update_stmt_with_props(
 /// Replaces or adds options. The names are compared without their quotes: the name of an altered
 /// option is quoted if it is a keyword (`database`), the one of the definition may not be. Also
 /// removes the duplicates left by the versions that compared the quotes.
-fn merge_with_options(with_properties: &mut Vec<SqlOption>, altered_options: Vec<SqlOption>) {
+pub(crate) fn merge_with_options(
+    with_properties: &mut Vec<SqlOption>,
+    altered_options: Vec<SqlOption>,
+) {
     for altered_option in altered_options {
         let name = altered_option.name.real_value();
         let mut altered_option = Some(altered_option);

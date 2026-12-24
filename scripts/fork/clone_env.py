@@ -64,6 +64,7 @@ API key are never printed nor written to the state file.
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -464,7 +465,16 @@ def load_sink_policies(path):
     return policies
 
 
-def build_overrides(state, cut, conn, policies):
+def load_source_overrides(path):
+    """The sources that are not in the cut (Kafka, ...): properties, and the schema registry in
+    `format_encode`, as in the overrides file of the restore."""
+    if not path:
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def build_overrides(state, cut, conn, policies, source_overrides):
     lsn = state.data["clone_slot"]["lsn"]
     values = {
         "host": conn["host"],
@@ -485,9 +495,14 @@ def build_overrides(state, cut, conn, policies):
             # Still holding at the cut until `finish`.
             "cdc.fence.lsn": cut["cut_lsn"],
         }
+    for name, override in source_overrides.items():
+        same = next((s for s in sources if split_name(s) == split_name(name)), name)
+        sources[same] = {**sources.get(same, {}), **override}
     sinks = {}
     for name, sink in policies["sinks"].items():
         override = {"rate_limit": 0}
+        if sink.get("format_encode"):
+            override["format_encode"] = sink["format_encode"]
         if sink["policy"] == "redirect":
             template = sink.get("properties") or {
                 "host": "{host}",
@@ -518,7 +533,8 @@ def restore(args, state, cut):
         raise RuntimeError("the cut state has no object_id_floor (run the cut with --risectl)")
     conn = parse_dsn(branch_dsn(args, state))
     policies = load_sink_policies(args.sink_policies)
-    overrides = build_overrides(state, cut, conn, policies)
+    source_overrides = load_source_overrides(args.source_overrides)
+    overrides = build_overrides(state, cut, conn, policies, source_overrides)
     command = [
         *args.risectl.split(),
         "meta",
@@ -537,7 +553,7 @@ def restore(args, state, cut):
     redacted = {
         "sources": {n: redact_props(p) for n, p in overrides["sources"].items()},
         "sinks": {
-            n: {**o, "properties": redact_props(o.get("properties", {}))}
+            n: {**redact_props(o), "properties": redact_props(o.get("properties", {}))}
             for n, o in overrides["sinks"].items()
         },
     }
@@ -590,7 +606,20 @@ def restore(args, state, cut):
 
 
 def redact_props(props):
-    return {k: ("***" if "password" in k or "secret" in k else v) for k, v in props.items()}
+    """Hides the credentials, those of the nested `format_encode` and of the URLs included."""
+    hidden = ("password", "secret", "access_key", "access.key", "token")
+
+    def redact_value(key, value):
+        if isinstance(value, dict):
+            return redact_props(value)
+        if any(word in key for word in hidden):
+            return "***"
+        if isinstance(value, str) and key.startswith("schema."):
+            return ",".join(re.sub(r"[?#].*", "", re.sub(r"^(\w+://)?.*@", r"\1", url))
+                            for url in value.split(","))
+        return value
+
+    return {k: redact_value(k, v) for k, v in props.items()}
 
 
 def finish(args, state, cut):
@@ -728,6 +757,10 @@ def main():
                         "branch reaches it (or CLONE_FEED_DSN)")
     # RisingWave.
     parser.add_argument("--sink-policies", help="sink policy file (JSON)")
+    parser.add_argument("--source-overrides", help="restore: properties of other sources (JSON: "
+                        "{\"public.src\": {\"properties.bootstrap.server\": \"...\", \"format_encode\": "
+                        "{\"schema.registry\": \"...\"}}}); a redirected source or sink needs its own "
+                        "schema registry")
     parser.add_argument("--risectl", default="risingwave risectl")
     parser.add_argument("--restore-args", default="", help="restore-meta arguments of the new meta "
                         "store and storage: --meta-store-type, --sql-endpoint, --backup-storage-url, "

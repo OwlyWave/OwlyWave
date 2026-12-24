@@ -34,7 +34,9 @@ use risingwave_object_store::object::{CloneBaseLayer, build_remote_object_store}
 use risingwave_pb::hummock::{PbHummockVersionCheckpoint, PbHummockVersionCheckpointEnvelope};
 use thiserror_ext::AsReport;
 
-use crate::backup_restore::clone_overrides::{CloneOverrides, override_report_line};
+use crate::backup_restore::clone_overrides::{
+    CloneOverrides, check_schema_registries, override_report_line,
+};
 use crate::backup_restore::restore_impl::v2::{LoaderV2, WriterModelV2ToMetaStoreV2};
 use crate::backup_restore::restore_impl::{
     CloneBaseGuard, Loader, StorageOverwrite, WritePlan, Writer,
@@ -429,6 +431,11 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
 
     // Restore meta store.
     let target_snapshot = loader.load(target_id).await?;
+    if let Some(overrides) = &clone_overrides
+        && let Some(metadata) = target_snapshot.metadata.as_v2()
+    {
+        check_schema_registries(overrides, metadata)?;
+    }
     let clone_base = match plan_clone_base_location(opts, &target_snapshot.metadata)? {
         None => None,
         Some((url, data_directory)) => {

@@ -582,7 +582,7 @@ jobs:
     name: Clone of a Postgres + RisingWave environment
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v5
 
@@ -610,6 +610,14 @@ jobs:
         run: |
           test -x target/debug/risingwave
           scripts/fork/clone_alter_in_place_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-alter-in-place"
+
+      # Two Kafka brokers and two schema registries: what the clone redirects reads its own one.
+      - name: Clone with its own schema registry
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: |
+          test -x target/debug/risingwave
+          scripts/fork/clone_schema_registry_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-schema-registry"
 
       - name: Upload outputs and logs
         if: ${{ always() }}

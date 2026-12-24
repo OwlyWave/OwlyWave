@@ -30,6 +30,7 @@ use twox_hash::XxHash64;
 
 use crate::MetaSnapshotId;
 use crate::error::{BackupError, BackupResult};
+use crate::meta_snapshot_v2::MetadataV2;
 
 pub trait Metadata: Display + Send + Sync {
     fn encode_to_writer(
@@ -62,6 +63,11 @@ pub trait Metadata: Display + Send + Sync {
     /// Returns the names of the meta store schema migrations applied by the cluster the snapshot
     /// was taken from.
     fn migration_names(&self) -> Vec<String>;
+
+    /// The models of a snapshot that holds the catalog in this form (version 2).
+    fn as_v2(&self) -> Option<&MetadataV2> {
+        None
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
