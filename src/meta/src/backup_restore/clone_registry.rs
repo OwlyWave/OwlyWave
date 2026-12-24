@@ -30,6 +30,7 @@ use itertools::Itertools;
 use risingwave_backup::error::BackupResult;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_connector::WithOptionsSecResolved;
+use risingwave_connector::source::kafka::REQUIRE_SAVED_OFFSET_KEY;
 use risingwave_meta_model::prelude::{Fragment, ObjectDependency, Sink, Source, Table};
 use risingwave_meta_model::{
     ConnectionId, FragmentId, ObjectId, SecretId, SinkFormatDesc, SinkId, SourceId, StreamNode,
@@ -43,13 +44,13 @@ use risingwave_sqlparser::parser::Parser;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect};
 
-use super::clone_overrides::{CloneOverrides, meta_err, other};
+use super::clone_overrides::{meta_err, other};
 use crate::controller::connector_props::{ConnectorOwner, FormatEncodeMut, connector_props_mut};
 use crate::controller::streaming_job::merge_with_options;
 use crate::controller::utils::format_with_option_secret_resolved;
 
-type Options = BTreeMap<String, String>;
-type SecretRefs = BTreeMap<String, PbSecretRef>;
+pub(super) type Options = BTreeMap<String, String>;
+pub(super) type SecretRefs = BTreeMap<String, PbSecretRef>;
 
 /// The options that hold the address of the schemas: a Confluent registry, a file (http, s3), an
 /// AWS Glue schema.
@@ -87,7 +88,14 @@ const AWS_ALIASES: [&str; 14] = [
 
 /// Properties that do not say which external system is read or written: changing them does not
 /// redirect the object.
-const NOT_A_REDIRECTION: [&str; 1] = ["group.id.prefix"];
+const NOT_A_REDIRECTION: [&str; 5] = [
+    "group.id.prefix",
+    REQUIRE_SAVED_OFFSET_KEY,
+    // The identity of a source that stays on the same system.
+    "client_prefix",
+    "consumer.durable_name",
+    "subscription.name.prefix",
+];
 
 fn is_registry_key(key: &str) -> bool {
     ADDRESS_KEYS.contains(&key)
@@ -98,7 +106,7 @@ fn is_registry_key(key: &str) -> bool {
 }
 
 /// The address without anything that may be a credential (user, password, query of the URL).
-fn display_address(address: &str) -> String {
+pub(super) fn display_address(address: &str) -> String {
     address
         .split(',')
         .map(|url| {
@@ -342,10 +350,10 @@ pub(super) struct RegistryPlan {
 
 impl RegistryPlan {
     /// Refuses the restore if the clone redirects an object without giving its registry.
-    /// `resolved` holds the objects listed in `overrides`.
+    /// `new_properties` and `format_encode` hold the options given to each object.
     pub(super) fn new(
-        overrides: &CloneOverrides,
-        resolved: &HashMap<ConnectorOwner, &String>,
+        new_properties: &HashMap<ConnectorOwner, Options>,
+        format_encode: &HashMap<ConnectorOwner, &Options>,
         sources: &[source::Model],
         sinks: &[sink::Model],
         qualified_name: impl Fn(ObjectId, &str) -> String,
@@ -392,7 +400,6 @@ impl RegistryPlan {
         };
         for source in sources {
             let owner = ConnectorOwner::Source(source.source_id);
-            let o = resolved.get(&owner).map(|name| &overrides.sources[*name]);
             handle(
                 owner,
                 "source",
@@ -400,13 +407,12 @@ impl RegistryPlan {
                 source.source_info.as_ref().map(FormatEncode::of_source),
                 &source.with_properties.0,
                 secret_refs_of(&source.secret_ref),
-                o.map_or(&empty, |o| &o.properties),
-                o.map_or(&empty, |o| &o.format_encode),
+                new_properties.get(&owner).unwrap_or(&empty),
+                format_encode.get(&owner).copied().unwrap_or(&empty),
             )?;
         }
         for sink in sinks {
             let owner = ConnectorOwner::Sink(sink.sink_id);
-            let o = resolved.get(&owner).map(|name| &overrides.sinks[*name]);
             handle(
                 owner,
                 "sink",
@@ -414,8 +420,8 @@ impl RegistryPlan {
                 sink.sink_format_desc.as_ref().map(FormatEncode::of_sink),
                 &sink.properties.0,
                 secret_refs_of(&sink.secret_ref),
-                o.map_or(&empty, |o| &o.properties),
-                o.map_or(&empty, |o| &o.format_encode),
+                new_properties.get(&owner).unwrap_or(&empty),
+                format_encode.get(&owner).copied().unwrap_or(&empty),
             )?;
         }
         if !missing.is_empty() {
@@ -430,6 +436,11 @@ impl RegistryPlan {
             )));
         }
         Ok(plan)
+    }
+
+    /// The objects whose registry changes.
+    pub(super) fn changed(&self) -> impl Iterator<Item = ConnectorOwner> + '_ {
+        self.changes.keys().copied()
     }
 
     /// Rewrites the registries in the restored meta store.
@@ -643,7 +654,7 @@ async fn apply_to_sink(
     Ok(())
 }
 
-fn secret_refs_of(secret_ref: &Option<risingwave_meta_model::SecretRef>) -> SecretRefs {
+pub(super) fn secret_refs_of(secret_ref: &Option<risingwave_meta_model::SecretRef>) -> SecretRefs {
     secret_ref
         .as_ref()
         .map(|secret_ref| secret_ref.to_protobuf())

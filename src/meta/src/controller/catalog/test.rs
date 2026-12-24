@@ -3299,7 +3299,9 @@ mod tests {
                 "sinks": {{"s": {{"properties": {{"host": "clone"}}}}}}}}"#
         ))
         .unwrap();
-        apply_clone_overrides(&txn, &overrides).await.unwrap();
+        apply_clone_overrides(&txn, &overrides, false)
+            .await
+            .unwrap();
         let mut overridden = 0;
         for i in 0..node_count {
             let mut body = risingwave_meta_model::prelude::Fragment::find_by_id(9200 + i)
@@ -3324,7 +3326,9 @@ mod tests {
         // A copy in a job that is not known to read the source.
         let missed = nodes_with_properties(source_id.as_raw_id(), &source_props).swap_remove(2);
         insert_node(9300, sink_job_id, missed).await?;
-        let err = apply_clone_overrides(&txn, &overrides).await.unwrap_err();
+        let err = apply_clone_overrides(&txn, &overrides, false)
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("fragment 9300 still has the property"),
@@ -3517,7 +3521,7 @@ mod tests {
                 "sinks": {{"s": {{"properties": {{{redirected}}}}}}}}}"#
         ))
         .unwrap();
-        let err = apply_clone_overrides(&txn, &refused)
+        let err = apply_clone_overrides(&txn, &refused, false)
             .await
             .unwrap_err()
             .to_string();
@@ -3538,7 +3542,9 @@ mod tests {
                 "sinks": {{"s": {{"properties": {{{redirected}}}, {registry}}}}}}}"#
         ))
         .unwrap();
-        let report = apply_clone_overrides(&txn, &overrides).await.unwrap();
+        let report = apply_clone_overrides(&txn, &overrides, false)
+            .await
+            .unwrap();
         assert_eq!(report.len(), 2);
         assert!(!format!("{report:?}").contains("clone-password"));
 
@@ -3600,6 +3606,434 @@ mod tests {
             .map(|dependency| dependency.oid)
             .collect();
         assert!(!used.contains(&secret) && !used.contains(&connection));
+        Ok(())
+    }
+
+    /// A clone decides what it does with every external object of its parent; redirecting a
+    /// connection reaches every copy of its options and leaves the definitions alone.
+    #[tokio::test]
+    async fn test_clone_decisions_and_connections() -> MetaResult<()> {
+        use std::collections::HashSet;
+
+        use risingwave_backup::meta_snapshot_v2::MetadataV2;
+        use risingwave_connector::source::kafka::REQUIRE_SAVED_OFFSET_KEY;
+        use risingwave_meta_model::connection;
+        use risingwave_meta_model::prelude::{
+            Connection, Database, Fragment, Object, ObjectDependency, Schema,
+        };
+        use risingwave_pb::catalog::connection_params::PbConnectionType;
+        use risingwave_pb::catalog::{PbConnection, PbConnectionParams, PbSink, PbSource};
+        use risingwave_pb::secret::PbSecretRef;
+        use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+        use risingwave_pb::stream_plan::{PbSinkDesc, PbSinkLogStoreType, PbSinkNode};
+
+        use crate::backup_restore::clone_overrides::{
+            CloneOverrides, apply_clone_overrides, check_clone_overrides, clone_overrides_template,
+        };
+
+        const SERVER: &str = "properties.bootstrap.server";
+        let options = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let new_object = async |object_type: ObjectType| {
+            let schema = Some(TEST_SCHEMA_ID.as_object_id());
+            CatalogController::create_object(&txn, object_type, TEST_OWNER_ID, schema)
+                .await
+                .map(|object| object.oid)
+        };
+        let secret = new_object(ObjectType::Secret).await?;
+        let password = BTreeMap::from([(
+            "password".to_owned(),
+            PbSecretRef {
+                secret_id: secret.as_secret_id(),
+                ..Default::default()
+            },
+        )]);
+        let depends = async |oid: ObjectId, used_by: ObjectId| {
+            object_dependency::ActiveModel {
+                oid: Set(oid),
+                used_by: Set(used_by),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await
+        };
+
+        // Two connections.
+        let kafka_address = options(&[(SERVER, "parent:9092")]);
+        let pg_address = options(&[
+            ("host", "parent"),
+            ("port", "5432"),
+            ("user", "u"),
+            ("database", "d"),
+        ]);
+        let mut connections = vec![];
+        for (name, connection_type, properties, secret_refs) in [
+            (
+                "kafka_conn",
+                PbConnectionType::Kafka,
+                &kafka_address,
+                BTreeMap::new(),
+            ),
+            (
+                "pg_conn",
+                PbConnectionType::Postgres,
+                &pg_address,
+                password.clone(),
+            ),
+        ] {
+            let id = new_object(ObjectType::Connection).await?;
+            if !secret_refs.is_empty() {
+                depends(secret, id).await?;
+            }
+            connection::ActiveModel::from(PbConnection {
+                id: id.as_connection_id(),
+                name: name.to_owned(),
+                info: Some(risingwave_pb::catalog::connection::Info::ConnectionParams(
+                    PbConnectionParams {
+                        connection_type: connection_type as i32,
+                        properties: properties.clone().into_iter().collect(),
+                        secret_refs: secret_refs.into_iter().collect(),
+                    },
+                )),
+                ..Default::default()
+            })
+            .insert(&txn)
+            .await?;
+            connections.push(id);
+        }
+
+        // Sources: one that only reads, one that would take the changes of the parent, one that
+        // reads nothing outside.
+        let mut sources = HashMap::new();
+        for (name, with_properties) in [
+            (
+                "events",
+                options(&[
+                    ("connector", "kafka"),
+                    ("topic", "t"),
+                    (SERVER, "parent:9092"),
+                ]),
+            ),
+            (
+                "pg",
+                options(&[
+                    ("connector", "postgres-cdc"),
+                    ("hostname", "parent"),
+                    ("slot.name", "parent_slot"),
+                    ("password", "hidden"),
+                ]),
+            ),
+            ("gen", options(&[("connector", "datagen")])),
+        ] {
+            let id = new_object(ObjectType::Source).await?.as_source_id();
+            insert_test_streaming_job_model(&txn, id.as_share_source_job_id(), None).await?;
+            let with = with_properties
+                .iter()
+                .map(|(k, v)| format!("{k} = '{v}'"))
+                .join(", ");
+            source::ActiveModel::from(PbSource {
+                id,
+                name: name.to_owned(),
+                with_properties,
+                definition: format!(
+                    "CREATE SOURCE {name} (v INT) WITH ({with}) FORMAT PLAIN ENCODE JSON"
+                ),
+                info: Some(StreamSourceInfo {
+                    cdc_source_job: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .insert(&txn)
+            .await?;
+            sources.insert(name, id);
+        }
+
+        // Sinks: one on each connection, one with its own address, one that writes nothing.
+        let mut kafka_sink = options(&[("connector", "kafka"), ("topic", "out")]);
+        kafka_sink.extend(kafka_address.clone());
+        let mut pg_sink = options(&[("connector", "postgres"), ("table", "out")]);
+        pg_sink.extend(pg_address.clone());
+        let mut own_sink = pg_sink.clone();
+        own_sink.insert("password".to_owned(), "hidden".to_owned());
+        let mut sinks = HashMap::new();
+        for (i, (name, properties, connection, secret_refs)) in [
+            (
+                "on_kafka",
+                kafka_sink,
+                Some(connections[0]),
+                BTreeMap::new(),
+            ),
+            ("on_pg", pg_sink, Some(connections[1]), password.clone()),
+            ("own", own_sink, None, BTreeMap::new()),
+            (
+                "nowhere",
+                options(&[("connector", "blackhole")]),
+                None,
+                BTreeMap::new(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (job_id, ..) = insert_test_streaming_job(&txn, name, false, None).await?;
+            sink::ActiveModel::from(PbSink {
+                id: job_id.as_sink_id(),
+                name: name.to_owned(),
+                properties: properties.clone(),
+                secret_refs: secret_refs.clone(),
+                connection_id: connection.map(|id| id.as_connection_id()),
+                definition: format!("CREATE SINK {name} FROM mv WITH (connection = c)"),
+                sink_type: PbSinkType::Upsert as i32,
+                ..Default::default()
+            })
+            .insert(&txn)
+            .await?;
+            for oid in connection
+                .into_iter()
+                .chain((!secret_refs.is_empty()).then_some(secret))
+            {
+                depends(oid, job_id.as_object_id()).await?;
+            }
+            let fragment_id = FragmentId::new(9500 + i as u32);
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                stream_node: Set(StreamNode::from(&PbStreamNode {
+                    node_body: Some(PbNodeBody::Sink(Box::new(PbSinkNode {
+                        sink_desc: Some(PbSinkDesc {
+                            id: job_id.as_sink_id(),
+                            properties,
+                            secret_refs,
+                            ..Default::default()
+                        }),
+                        // `own` cannot be paused.
+                        log_store_type: if name == "own" {
+                            PbSinkLogStoreType::InMemoryLogStore as i32
+                        } else {
+                            PbSinkLogStoreType::KvLogStore as i32
+                        },
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+            sinks.insert(name, job_id.as_sink_id());
+        }
+
+        // The checks made on the backup, before anything is written.
+        let metadata = MetadataV2 {
+            databases: Database::find().all(&txn).await?,
+            schemas: Schema::find().all(&txn).await?,
+            objects: Object::find().all(&txn).await?,
+            sources: Source::find().all(&txn).await?,
+            sinks: Sink::find().all(&txn).await?,
+            connections: Connection::find().all(&txn).await?,
+            fragments: Fragment::find().all(&txn).await?,
+            ..Default::default()
+        };
+        let parse = |json: &str| CloneOverrides::from_json(json).unwrap();
+        let refused = |json: &str| {
+            let err = check_clone_overrides(&parse(json), &metadata, true)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("hidden"), "{err}");
+            err
+        };
+
+        // Nothing is decided: every object is listed at once, except the internal ones.
+        let err = refused("{}");
+        for line in [
+            "connection public.kafka_conn (kafka, properties.bootstrap.server = parent:9092)",
+            "connection public.pg_conn (postgres, host = parent, port = 5432, database = d)",
+            "source public.events (kafka, properties.bootstrap.server = parent:9092, topic = t)",
+            "source public.pg (postgres-cdc, hostname = parent, slot.name = parent_slot)",
+            "sink public.on_kafka",
+            "sink public.on_pg",
+            "sink public.own",
+            "`slot.name` with a value of its own avoids it",
+        ] {
+            assert!(err.contains(line), "{line} not in {err}");
+        }
+        assert!(
+            !err.contains("public.gen") && !err.contains("public.nowhere"),
+            "{err}"
+        );
+        // Outside of a clone, nothing is asked.
+        check_clone_overrides(&parse("{}"), &metadata, false).unwrap();
+
+        // The template lists the same objects, has no credentials, and decides nothing.
+        let template = clone_overrides_template(&metadata);
+        assert!(!template.contains("hidden"), "{template}");
+        assert_eq!(refused(&template), err);
+
+        // The global lines do not cover a source that would disturb the parent.
+        let kept_connections = r#""connections": {"kafka_conn": "keep", "pg_conn": "keep"}"#;
+        let err = refused(&format!(
+            r#"{{"keep_unlisted_sources": true, "sinks": {{"own": "keep"}},
+                "pause_unlisted_sinks": true, {kept_connections}}}"#
+        ));
+        assert!(err.contains("source public.pg "), "{err}");
+        assert!(
+            !err.contains("public.events") && !err.contains("sink public."),
+            "{err}"
+        );
+        // Its own slot is enough to stay on the server of the parent, and `keep` is accepted.
+        for pg in [r#"{"slot.name": "clone_slot"}"#, r#""keep""#] {
+            let json = format!(
+                r#"{{"keep_unlisted_sources": true, "sources": {{"pg": {pg}}},
+                    "sinks": {{"own": "keep"}}, "pause_unlisted_sinks": true, {kept_connections}}}"#
+            );
+            check_clone_overrides(&parse(&json), &metadata, true).unwrap();
+        }
+        // New credentials do not lead elsewhere.
+        let err = refused(&format!(
+            r#"{{"keep_unlisted_sources": true,
+                "sources": {{"pg": {{"password": "other"}}}},
+                "sinks": {{"own": {{"properties": {{"password": "other"}}}}}},
+                "pause_unlisted_sinks": true, {kept_connections}}}"#
+        ));
+        assert!(
+            err.contains("source public.pg ") && err.contains("sink public.own "),
+            "{err}"
+        );
+        // A sink without a log store cannot be paused.
+        let err = refused(&format!(
+            r#"{{"keep_unlisted_sources": true, "sources": {{"pg": "keep"}},
+                "pause_unlisted_sinks": true, {kept_connections}}}"#
+        ));
+        assert!(
+            err.contains("cannot be paused") && err.contains("public.own"),
+            "{err}"
+        );
+
+        // The options of a connection are not changed in one of its sinks, and such a sink cannot
+        // stay behind when the connection moves.
+        let redirected = format!(
+            r#""connections": {{"kafka_conn": {{"{SERVER}": "clone:9092"}},
+                "pg_conn": {{"host": "clone", "password": "clone-password"}}}},
+               "sources": {{"pg": {{"slot.name": "clone_slot"}}}}, "keep_unlisted_sources": true"#
+        );
+        let err = refused(&format!(
+            r#"{{{redirected}, "sinks": {{"own": "keep",
+                "on_kafka": {{"properties": {{"{SERVER}": "other:9092"}}}}}}}}"#
+        ));
+        assert!(
+            err.contains(
+                "sink public.on_kafka: `properties.bootstrap.server` comes from connection"
+            ),
+            "{err}"
+        );
+        let err = refused(&format!(
+            r#"{{{redirected}, "sinks": {{"own": "keep", "on_kafka": "keep"}}}}"#
+        ));
+        assert!(err.contains("its connection is redirected"), "{err}");
+        // Refused by the name of the option, not by its value.
+        let err = refused(r#"{"connections": {"kafka_conn": {"no.such.option": "hidden"}}}"#);
+        assert!(
+            err.contains("options of connection `public.kafka_conn`"),
+            "{err}"
+        );
+
+        // Paused, but meant to be resumed on a target of the clone.
+        let err = refused(&format!(
+            r#"{{{redirected}, "sinks": {{"own": {{"rate_limit": 0, "redirected": true}}}}}}"#
+        ));
+        assert!(
+            err.contains("sink public.own ") && err.contains("said to be redirected"),
+            "{err}"
+        );
+
+        // Accepted: the sinks follow their connections.
+        let overrides = parse(&format!(
+            r#"{{{redirected}, "sinks": {{"own": "keep", "on_pg": "pause"}}}}"#
+        ));
+        check_clone_overrides(&overrides, &metadata, true).unwrap();
+        let report = apply_clone_overrides(&txn, &overrides, true).await.unwrap();
+        assert!(!format!("{report:?}").contains("clone-password"));
+        let mut lines: Vec<_> = report
+            .iter()
+            .map(|o| format!("{} {}", o.object_type, o.name))
+            .collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                "connection public.kafka_conn",
+                "connection public.pg_conn",
+                "sink public.on_kafka",
+                "sink public.on_pg",
+                "sink public.own",
+                "source public.events",
+                "source public.pg",
+            ]
+        );
+
+        for connection in Connection::find().all(&txn).await? {
+            let params = connection.params.to_protobuf();
+            assert!(params.secret_refs.is_empty());
+            assert!(params.properties.values().any(|v| v.starts_with("clone")));
+        }
+        for (i, name) in ["on_kafka", "on_pg", "own"].into_iter().enumerate() {
+            let sink = Sink::find_by_id(sinks[name]).one(&txn).await?.unwrap();
+            assert!(
+                sink.definition.contains("connection = c"),
+                "{}",
+                sink.definition
+            );
+            assert!(sink.secret_ref.is_none(), "{name}");
+            let node = Fragment::find_by_id(FragmentId::new(9500 + i as u32))
+                .one(&txn)
+                .await?
+                .unwrap()
+                .stream_node
+                .to_protobuf();
+            let Some(PbNodeBody::Sink(node)) = node.node_body else {
+                panic!("not a sink node")
+            };
+            let desc = node.sink_desc.unwrap();
+            assert_eq!(desc.properties, sink.properties.0);
+            assert!(desc.secret_refs.is_empty());
+            let (key, expected) = match name {
+                "on_kafka" => (SERVER, "clone:9092"),
+                "on_pg" => ("password", "clone-password"),
+                _ => ("host", "parent"),
+            };
+            assert_eq!(desc.properties[key], expected);
+            assert_eq!(node.rate_limit, (name == "on_pg").then_some(0));
+        }
+        // A Kafka source never jumps silently, also when it is kept.
+        let events = Source::find_by_id(sources["events"])
+            .one(&txn)
+            .await?
+            .unwrap();
+        assert_eq!(events.with_properties.0[REQUIRE_SAVED_OFFSET_KEY], "true");
+        assert_eq!(events.with_properties.0[SERVER], "parent:9092");
+        let pg = Source::find_by_id(sources["pg"]).one(&txn).await?.unwrap();
+        assert_eq!(pg.with_properties.0["slot.name"], "clone_slot");
+        let used: HashSet<ObjectId> = ObjectDependency::find()
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|dependency| dependency.oid)
+            .collect();
+        assert!(!used.contains(&secret));
+        assert!(
+            connections
+                .iter()
+                .all(|connection| used.contains(connection))
+        );
         Ok(())
     }
 }

@@ -25,16 +25,15 @@
 //! fragments), without the restriction to the properties alterable on the fly. It can also pause
 //! sinks (`SINK_RATE_LIMIT = 0`) before they write anything.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use itertools::Itertools;
 use risingwave_backup::error::{BackupError, BackupResult};
 use risingwave_backup::meta_snapshot_v2::MetadataV2;
 use risingwave_common::system_param::restore_status::RestoreOverride;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
-use risingwave_connector::WithPropertiesExt;
 use risingwave_meta_model::prelude::{
-    Database, Fragment, Object, ObjectDependency, Schema, Sink, Source,
+    Connection, Database, Fragment, Object, ObjectDependency, Schema, Sink, Source,
 };
 use risingwave_meta_model::{
     FragmentId, JobId, ObjectId, SecretRef, SinkId, SourceId, StreamNode, database, fragment,
@@ -42,9 +41,11 @@ use risingwave_meta_model::{
 };
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 
-use super::clone_registry::{RegistryPlan, sync_dependencies};
+use super::clone_decisions::{Catalog, ClonePlan, check_paused_sinks, is_internal_sink, template};
+use super::clone_registry::sync_dependencies;
 use crate::MetaError;
 use crate::controller::connector_props::{ConnectorOwner, connector_props_mut};
 use crate::controller::streaming_job::{
@@ -63,17 +64,24 @@ use crate::controller::streaming_job::{
 ///     "public.kafka_src": {
 ///       "properties.bootstrap.server": "clone-kafka:9092",
 ///       "format_encode": {"schema.registry": "http://clone-registry:8081"}
-///     }
+///     },
+///     "public.shared_topic": "keep"
 ///   },
 ///   "sinks": {
 ///     "public.read_sink": {"properties": {"host": "branch-host"}, "rate_limit": 0},
-///     "public.fact_sink": {"rate_limit": 0}
+///     "public.fact_sink": "pause",
+///     "public.audit_sink": "keep"
 ///   },
-///   "require_all_postgres_cdc_sources": true,
+///   "connections": {
+///     "public.pg": {"host": "branch-host"},
+///     "public.lake": "keep"
+///   },
+///   "keep_unlisted_sources": true,
 ///   "pause_unlisted_sinks": true
 /// }
 /// ```
 ///
+/// A restore as a clone needs a decision for every external object (see `clone_decisions.rs`).
 /// `format_encode` gives the schema registry of a source or of a sink (see `clone_registry.rs`).
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,16 +89,72 @@ pub struct CloneOverrides {
     /// New connector properties per source (plaintext; a property held by a secret becomes
     /// plaintext). Also applied to the CDC tables created from the source.
     #[serde(default)]
-    pub sources: BTreeMap<String, SourceOverride>,
+    pub sources: BTreeMap<String, Decision<SourceOverride>>,
     #[serde(default)]
-    pub sinks: BTreeMap<String, SinkOverride>,
-    /// Refuse the restore when a `postgres-cdc` source is not listed in `sources`.
+    pub sinks: BTreeMap<String, Decision<SinkOverride>>,
+    /// New options per CONNECTION (plaintext), copied to the sources and to the sinks created on
+    /// it.
+    #[serde(default)]
+    pub connections: BTreeMap<String, Decision<BTreeMap<String, String>>>,
+    /// Keep every source not listed in `sources` on the system of the parent, except those that
+    /// would take something away from the parent.
+    #[serde(default)]
+    pub keep_unlisted_sources: bool,
+    /// Refuse the restore when a `postgres-cdc` source is not listed in `sources`. Always the case
+    /// for a clone.
     #[serde(default)]
     pub require_all_postgres_cdc_sources: bool,
-    /// Pause (`SINK_RATE_LIMIT = 0`) every sink not listed in `sinks`, except sinks into
-    /// tables. Refuses the restore if such a sink is not decoupled (it cannot be paused).
+    /// Pause (`SINK_RATE_LIMIT = 0`) every sink not listed in `sinks`, except those that write
+    /// nothing outside of RisingWave. Refuses the restore if such a sink is not decoupled (it
+    /// cannot be paused).
     #[serde(default)]
     pub pause_unlisted_sinks: bool,
+    /// What the template says about each object, for the reader of the file. Not used.
+    #[serde(default, rename = "objects_of_the_parent")]
+    pub _objects_of_the_parent: BTreeMap<String, String>,
+}
+
+/// What the clone does with an object of its parent.
+#[derive(Debug, Clone)]
+pub enum Decision<T> {
+    /// `""`, as in the template: still to be decided.
+    Undecided,
+    /// `"keep"`: it stays on the system of the parent.
+    Keep,
+    /// `"pause"`: a sink that stays on the system of the parent, and writes nothing until it is
+    /// resumed.
+    Pause,
+    /// An object: the new options.
+    Change(T),
+}
+
+impl<T> Decision<T> {
+    pub fn change(&self) -> Option<&T> {
+        match self {
+            Decision::Change(change) => Some(change),
+            _ => None,
+        }
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Decision<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(word) => match word.as_str() {
+                "" => Ok(Decision::Undecided),
+                "keep" => Ok(Decision::Keep),
+                "pause" => Ok(Decision::Pause),
+                _ => Err(D::Error::custom(
+                    "a decision is \"keep\", \"pause\" or an object with the new options",
+                )),
+            },
+            value => T::deserialize(value)
+                .map(Decision::Change)
+                .map_err(D::Error::custom),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -115,6 +179,10 @@ pub struct SinkOverride {
     /// New rate limit of the sink; absent keeps the current one. Only decoupled sinks.
     #[serde(default)]
     pub rate_limit: Option<u32>,
+    /// The sink will be resumed on a target of the clone: refuse the restore if it still leads to
+    /// the target of the parent, even paused.
+    #[serde(default)]
+    pub redirected: bool,
 }
 
 impl CloneOverrides {
@@ -145,9 +213,9 @@ pub(super) fn meta_err(context: String) -> impl FnOnce(MetaError) -> BackupError
 }
 
 /// The database and the schema of each object.
-type ObjectNames = HashMap<ObjectId, (String, String)>;
+pub(super) type ObjectNames = HashMap<ObjectId, (String, String)>;
 
-fn qualified_names(
+pub(super) fn qualified_names(
     databases: &[database::Model],
     schemas: &[schema::Model],
     objects: &[object::Model],
@@ -164,52 +232,41 @@ fn qualified_names(
         .collect()
 }
 
-/// Resolves the names of `overrides` and decides what happens to the schema registries, or refuses
-/// the restore.
-fn plan_registries(
-    overrides: &CloneOverrides,
-    sources: &[source::Model],
-    sinks: &[sink::Model],
-    names: &ObjectNames,
-) -> BackupResult<RegistryPlan> {
-    let mut resolved = HashMap::new();
-    let candidates = sources
-        .iter()
-        .map(|s| (s.source_id, s.name.clone()))
-        .collect_vec();
-    for name in overrides.sources.keys() {
-        let source_id = resolve("source", name, &candidates, names)?;
-        resolved.insert(ConnectorOwner::Source(source_id), name);
-    }
-    let candidates = sinks
-        .iter()
-        .map(|s| (s.sink_id, s.name.clone()))
-        .collect_vec();
-    for name in overrides.sinks.keys() {
-        let sink_id = resolve("sink", name, &candidates, names)?;
-        resolved.insert(ConnectorOwner::Sink(sink_id), name);
-    }
-    RegistryPlan::new(overrides, &resolved, sources, sinks, |id, name| {
-        qualified_name(names, id, name)
-    })
-}
-
 /// `schema.name`, or `name` alone if the schema is unknown.
-fn qualified_name(names: &ObjectNames, id: ObjectId, name: &str) -> String {
+pub(super) fn qualified_name(names: &ObjectNames, id: ObjectId, name: &str) -> String {
     match names.get(&id) {
         Some((_, schema)) => format!("{schema}.{name}"),
         None => name.to_owned(),
     }
 }
 
-/// Refuses a restore whose overrides redirect an object without giving its schema registry. On the
-/// snapshot, before anything is written; [`apply_clone_overrides`] makes the same decisions.
-pub fn check_schema_registries(
+fn catalog_of(metadata: &MetadataV2) -> Catalog<'_> {
+    Catalog {
+        databases: &metadata.databases,
+        schemas: &metadata.schemas,
+        objects: &metadata.objects,
+        sources: &metadata.sources,
+        sinks: &metadata.sinks,
+        connections: &metadata.connections,
+    }
+}
+
+/// Refuses a restore whose overrides cannot be accepted: with `as_clone`, a decision is missing;
+/// a redirected object has no schema registry of its own; a sink cannot be paused. On the snapshot,
+/// before anything is written; [`apply_clone_overrides`] makes the same decisions.
+pub fn check_clone_overrides(
     overrides: &CloneOverrides,
     metadata: &MetadataV2,
+    as_clone: bool,
 ) -> BackupResult<()> {
-    let names = qualified_names(&metadata.databases, &metadata.schemas, &metadata.objects);
-    plan_registries(overrides, &metadata.sources, &metadata.sinks, &names).map(|_| ())
+    let catalog = catalog_of(metadata);
+    ClonePlan::new(overrides, &catalog, as_clone)?;
+    check_paused_sinks(overrides, &catalog, &metadata.fragments)
+}
+
+/// An overrides file to fill in, for the snapshot.
+pub fn clone_overrides_template(metadata: &MetadataV2) -> String {
+    template(&catalog_of(metadata))
 }
 
 /// One line of the restore output per changed object, e.g.
@@ -225,7 +282,7 @@ pub fn override_report_line(o: &RestoreOverride) -> String {
 }
 
 /// Finds the only object named `name` among `candidates` (object id, name).
-fn resolve<T: Copy + Into<ObjectId>>(
+pub(super) fn resolve<T: Copy + Into<ObjectId>>(
     kind: &str,
     name: &str,
     candidates: &[(T, String)],
@@ -323,9 +380,14 @@ async fn apply_to_cdc_tables(
 /// sink and from its fragments.
 async fn drop_sink_secret_refs(
     txn: &DatabaseTransaction,
-    sink: &sink::Model,
+    sink_id: SinkId,
     keys: &[String],
 ) -> BackupResult<()> {
+    let sink = Sink::find_by_id(sink_id)
+        .one(txn)
+        .await
+        .map_err(other)?
+        .ok_or_else(|| other(format!("sink {sink_id} not found")))?;
     let Some(secret_ref) = &sink.secret_ref else {
         return Ok(());
     };
@@ -381,7 +443,7 @@ async fn drop_sink_secret_refs(
 /// restore is refused otherwise.
 async fn check_no_fragment_missed(
     txn: &DatabaseTransaction,
-    overridden: &HashMap<ConnectorOwner, &BTreeMap<String, String>>,
+    overridden: &HashMap<ConnectorOwner, BTreeMap<String, String>>,
 ) -> BackupResult<()> {
     let fragment_ids: Vec<FragmentId> = Fragment::find()
         .select_only()
@@ -430,70 +492,50 @@ async fn check_no_fragment_missed(
     Ok(())
 }
 
-/// Applies `overrides` to a restored meta store, in one transaction. Returns one line per change
-/// (property names only, never their values).
+/// Applies `overrides` to a restored meta store, in one transaction. Returns one line per object
+/// that they change, or that a clone (`as_clone`) keeps on a system of its parent (property names
+/// only, never their values).
 pub async fn apply_clone_overrides(
     txn: &DatabaseTransaction,
     overrides: &CloneOverrides,
+    as_clone: bool,
 ) -> BackupResult<Vec<RestoreOverride>> {
-    let names = qualified_names(
-        &Database::find().all(txn).await.map_err(other)?,
-        &Schema::find().all(txn).await.map_err(other)?,
-        &Object::find().all(txn).await.map_err(other)?,
-    );
     let source_models: Vec<source::Model> = Source::find().all(txn).await.map_err(other)?;
     let sinks: Vec<sink::Model> = Sink::find().all(txn).await.map_err(other)?;
-    let mut registries = plan_registries(overrides, &source_models, &sinks, &names)?;
-    let mut report = vec![];
-    let mut overridden = HashMap::new();
+    let ClonePlan {
+        names,
+        sources: source_decisions,
+        sinks: sink_decisions,
+        connections,
+        mut registries,
+        own,
+        properties: overridden,
+        mut kept,
+    } = ClonePlan::new(
+        overrides,
+        &Catalog {
+            databases: &Database::find().all(txn).await.map_err(other)?,
+            schemas: &Schema::find().all(txn).await.map_err(other)?,
+            objects: &Object::find().all(txn).await.map_err(other)?,
+            sources: &source_models,
+            sinks: &sinks,
+            connections: &Connection::find().all(txn).await.map_err(other)?,
+        },
+        as_clone,
+    )?;
+
+    // Connections first: the overrides of the objects add to the options that they inherit.
+    let mut report = connections.apply(txn, &source_models, &sinks).await?;
 
     // Sources.
-    let sources: Vec<(SourceId, String, Option<String>)> = source_models
-        .iter()
-        .map(|s| {
-            let connector = s.with_properties.0.get_connector();
-            (s.source_id, s.name.clone(), connector)
-        })
-        .collect();
-    let source_candidates = sources
-        .iter()
-        .map(|(id, name, _)| (*id, name.clone()))
-        .collect_vec();
-    let mut listed_sources = vec![];
-    for (name, o) in &overrides.sources {
-        let props = &o.properties;
-        let source_id = resolve("source", name, &source_candidates, &names)?;
-        listed_sources.push(source_id);
-        overridden.insert(ConnectorOwner::Source(source_id), props);
-        let mut changes = vec![];
-        if !props.is_empty() {
-            apply_source_props_in_txn(txn, source_id, props.clone(), BTreeMap::new(), true)
-                .await
-                .map_err(meta_err(format!(
-                    "cannot override the properties of source `{name}`"
-                )))?;
-            let cdc_fragments = apply_to_cdc_tables(txn, source_id, props).await?;
-            changes.push(props.keys().join(", "));
-            changes.push(format!("{cdc_fragments} CDC table fragment(s)"));
-        }
-        changes.extend(registries.report.remove(&ConnectorOwner::Source(source_id)));
-        if changes.is_empty() {
-            changes.push("unchanged".to_owned());
-        }
-        report.push(RestoreOverride {
-            object_type: "source".to_owned(),
-            name: name.clone(),
-            id: source_id.as_raw_id(),
-            changes,
-        });
-    }
     if overrides.require_all_postgres_cdc_sources {
-        let missing = sources
+        let missing = source_models
             .iter()
-            .filter(|(id, _, connector)| {
-                connector.as_deref() == Some("postgres-cdc") && !listed_sources.contains(id)
+            .filter(|s| {
+                s.with_properties.0.get("connector").map(String::as_str) == Some("postgres-cdc")
+                    && !source_decisions.contains_key(&s.source_id)
             })
-            .map(|(id, name, _)| format!("{name} (id {id})"))
+            .map(|s| format!("{} (id {})", s.name, s.source_id))
             .collect_vec();
         if !missing.is_empty() {
             return Err(other(format!(
@@ -503,29 +545,70 @@ pub async fn apply_clone_overrides(
             )));
         }
     }
+    for source in &source_models {
+        let source_id = source.source_id;
+        let owner = ConnectorOwner::Source(source_id);
+        let name = qualified_name(&names, source_id.into(), &source.name);
+        let mut changes = vec![];
+        if let Some(props) = own.get(&owner) {
+            apply_source_props_in_txn(txn, source_id, props.clone(), BTreeMap::new(), true)
+                .await
+                .map_err(meta_err(format!(
+                    "cannot override the properties of source `{name}`"
+                )))?;
+            let cdc_fragments = apply_to_cdc_tables(txn, source_id, props).await?;
+            changes.push(props.keys().join(", "));
+            changes.push(format!("{cdc_fragments} CDC table fragment(s)"));
+        }
+        if connections.inherited.contains_key(&owner) {
+            changes.push("redirected by its connection".to_owned());
+        }
+        changes.extend(kept.remove(&ObjectId::from(source_id)));
+        changes.extend(registries.report.remove(&owner));
+        if changes.is_empty() {
+            if !source_decisions.contains_key(&source_id) {
+                continue;
+            }
+            changes.push("unchanged".to_owned());
+        }
+        report.push(RestoreOverride {
+            object_type: "source".to_owned(),
+            name,
+            id: source_id.as_raw_id(),
+            changes,
+        });
+    }
 
     // Sinks.
-    let sink_candidates = sinks
-        .iter()
-        .map(|s| (s.sink_id, s.name.clone()))
-        .collect_vec();
-    let mut listed_sinks = vec![];
-    for (name, o) in &overrides.sinks {
-        let sink_id: SinkId = resolve("sink", name, &sink_candidates, &names)?;
-        listed_sinks.push(sink_id);
-        overridden.insert(ConnectorOwner::Sink(sink_id), &o.properties);
-        let sink = sinks.iter().find(|s| s.sink_id == sink_id).unwrap();
+    for sink in &sinks {
+        let sink_id = sink.sink_id;
+        let owner = ConnectorOwner::Sink(sink_id);
+        let name = qualified_name(&names, sink_id.into(), &sink.name);
+        let decision = sink_decisions.get(&sink_id);
         let mut changes = vec![];
-        if !o.properties.is_empty() {
-            apply_sink_props_in_txn(txn, sink_id, &o.properties, false)
+        if let Some(props) = own.get(&owner) {
+            apply_sink_props_in_txn(txn, sink_id, props, false)
                 .await
                 .map_err(meta_err(format!(
                     "cannot override the properties of sink `{name}`"
                 )))?;
-            drop_sink_secret_refs(txn, sink, &o.properties.keys().cloned().collect_vec()).await?;
-            changes.push(o.properties.keys().join(", "));
+            drop_sink_secret_refs(txn, sink_id, &props.keys().cloned().collect_vec()).await?;
+            changes.push(props.keys().join(", "));
         }
-        if let Some(rate_limit) = o.rate_limit {
+        if connections.inherited.contains_key(&owner) {
+            changes.push("redirected by its connection".to_owned());
+        }
+        let rate_limit = match decision {
+            Some(Decision::Pause) => Some(0),
+            Some(Decision::Change(o)) => o.rate_limit,
+            Some(_) => None,
+            None if overrides.pause_unlisted_sinks && !is_internal_sink(sink) => {
+                changes.push("not listed".to_owned());
+                Some(0)
+            }
+            None => None,
+        };
+        if let Some(rate_limit) = rate_limit {
             apply_sink_rate_limit_in_txn(txn, sink_id, Some(rate_limit))
                 .await
                 .map_err(meta_err(format!(
@@ -533,67 +616,42 @@ pub async fn apply_clone_overrides(
                 )))?;
             changes.push(format!("SINK_RATE_LIMIT = {rate_limit}"));
         }
-        changes.extend(registries.report.remove(&ConnectorOwner::Sink(sink_id)));
+        changes.extend(kept.remove(&ObjectId::from(sink_id)));
+        changes.extend(registries.report.remove(&owner));
         if changes.is_empty() {
+            if decision.is_none() {
+                continue;
+            }
             changes.push("unchanged".to_owned());
         }
         report.push(RestoreOverride {
             object_type: "sink".to_owned(),
-            name: name.clone(),
+            name,
             id: sink_id.as_raw_id(),
             changes,
         });
     }
-    if overrides.pause_unlisted_sinks {
-        for sink in &sinks {
-            if listed_sinks.contains(&sink.sink_id) || sink.target_table.is_some() {
-                continue;
-            }
-            apply_sink_rate_limit_in_txn(txn, sink.sink_id, Some(0))
-                .await
-                .map_err(meta_err(format!(
-                    "cannot pause sink `{}` (not listed in the overrides)",
-                    sink.name
-                )))?;
-            let mut changes = vec!["not listed".to_owned(), "SINK_RATE_LIMIT = 0".to_owned()];
-            changes.extend(
-                registries
-                    .report
-                    .remove(&ConnectorOwner::Sink(sink.sink_id)),
-            );
-            report.push(RestoreOverride {
-                object_type: "sink".to_owned(),
-                name: sink.name.clone(),
-                id: sink.sink_id.as_raw_id(),
-                changes,
-            });
-        }
-    }
 
-    // Schema registries. The objects still in the report are not listed in the file.
-    registries.apply(txn).await?;
-    sync_dependencies(txn, overridden.keys(), &source_models, &sinks).await?;
-    let unlisted = source_models
-        .iter()
-        .map(|s| {
-            let owner = ConnectorOwner::Source(s.source_id);
-            (owner, "source", ObjectId::from(s.source_id), &s.name)
-        })
-        .chain(sinks.iter().map(|s| {
-            let owner = ConnectorOwner::Sink(s.sink_id);
-            (owner, "sink", ObjectId::from(s.sink_id), &s.name)
-        }));
-    for (owner, object_type, id, name) in unlisted {
-        if let Some(line) = registries.report.remove(&owner) {
+    // The connections that stay on the systems of the parent.
+    for connection in Connection::find().all(txn).await.map_err(other)? {
+        let id: ObjectId = connection.connection_id.into();
+        if let Some(line) = kept.remove(&id) {
             report.push(RestoreOverride {
-                object_type: object_type.to_owned(),
-                name: qualified_name(&names, id, name),
+                object_type: "connection".to_owned(),
+                name: qualified_name(&names, id, &connection.name),
                 id: id.as_raw_id(),
-                changes: vec!["not redirected".to_owned(), line],
+                changes: vec!["kept".to_owned(), line],
             });
         }
     }
 
+    registries.apply(txn).await?;
+    let changed: HashSet<ConnectorOwner> = overridden
+        .keys()
+        .copied()
+        .chain(registries.changed())
+        .collect();
+    sync_dependencies(txn, changed.iter(), &source_models, &sinks).await?;
     check_no_fragment_missed(txn, &overridden).await?;
     Ok(report)
 }
@@ -608,27 +666,36 @@ mod tests {
             r#"{
                 "sources": {"public.pg_src": {"hostname": "h", "slot.name": "rw_clone"},
                             "k": {"topic": "t", "format_encode": {"schema.registry": "http://r"}}},
-                "sinks": {"read": {"properties": {"host": "h"}, "rate_limit": 0}, "fact": {}},
+                "sinks": {"read": {"properties": {"host": "h"}, "rate_limit": 0, "redirected": true},
+                          "fact": {},
+                          "a": "keep", "b": "pause", "c": ""},
+                "connections": {"conn": {"host": "h"}, "d": "keep"},
+                "objects_of_the_parent": {"sink a": "postgres, host = h"},
                 "require_all_postgres_cdc_sources": true
             }"#,
         )
         .unwrap();
-        assert_eq!(
-            o.sources["public.pg_src"].properties["slot.name"],
-            "rw_clone"
-        );
-        assert!(o.sources["public.pg_src"].format_encode.is_empty());
-        assert_eq!(o.sources["k"].properties.len(), 1);
-        assert_eq!(o.sources["k"].format_encode["schema.registry"], "http://r");
-        assert_eq!(o.sinks["read"].rate_limit, Some(0));
-        assert_eq!(o.sinks["fact"].rate_limit, None);
-        assert!(o.sinks["fact"].properties.is_empty());
+        let source = |name: &str| o.sources[name].change().unwrap();
+        assert_eq!(source("public.pg_src").properties["slot.name"], "rw_clone");
+        assert!(source("public.pg_src").format_encode.is_empty());
+        assert_eq!(source("k").properties.len(), 1);
+        assert_eq!(source("k").format_encode["schema.registry"], "http://r");
+        let sink = |name: &str| o.sinks[name].change().unwrap();
+        assert_eq!(sink("read").rate_limit, Some(0));
+        assert!(sink("read").redirected && !sink("fact").redirected);
+        assert_eq!(sink("fact").rate_limit, None);
+        assert!(sink("fact").properties.is_empty());
+        assert!(matches!(o.sinks["a"], Decision::Keep));
+        assert!(matches!(o.sinks["b"], Decision::Pause));
+        assert!(matches!(o.sinks["c"], Decision::Undecided));
+        assert_eq!(o.connections["conn"].change().unwrap()["host"], "h");
         assert!(o.require_all_postgres_cdc_sources);
-        assert!(!o.pause_unlisted_sinks);
+        assert!(!o.pause_unlisted_sinks && !o.keep_unlisted_sources);
         // A typo must not silently keep the upstream of the backup.
         assert!(CloneOverrides::from_json(r#"{"source": {}}"#).is_err());
         assert!(CloneOverrides::from_json(r#"{"sources": {"s": {"format": {}}}}"#).is_err());
         assert!(CloneOverrides::from_json(r#"{"sinks": {"s": {"rate-limit": 0}}}"#).is_err());
+        assert!(CloneOverrides::from_json(r#"{"sinks": {"s": "paused"}}"#).is_err());
     }
 
     #[test]

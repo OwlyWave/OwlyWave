@@ -35,7 +35,7 @@ use risingwave_pb::hummock::{PbHummockVersionCheckpoint, PbHummockVersionCheckpo
 use thiserror_ext::AsReport;
 
 use crate::backup_restore::clone_overrides::{
-    CloneOverrides, check_schema_registries, override_report_line,
+    CloneOverrides, check_clone_overrides, clone_overrides_template, override_report_line,
 };
 use crate::backup_restore::restore_impl::v2::{LoaderV2, WriterModelV2ToMetaStoreV2};
 use crate::backup_restore::restore_impl::{
@@ -142,12 +142,17 @@ pub struct RestoreOpts {
     #[clap(long, default_value_t = false)]
     pub clone_base_allow_unprotected: bool,
     /// JSON file of connector overrides applied to the restored catalog before the first start:
-    /// new properties of sources (and of the CDC tables created from them) and sinks, sink rate
-    /// limits. A clone uses it so that it never connects to the upstream systems of the cluster
-    /// it was taken from. See `src/meta/src/backup_restore/clone_overrides.rs` for the format.
+    /// new properties of sources (and of the CDC tables created from them), sinks and connections,
+    /// sink rate limits. With `as_clone`, the file must decide what the clone does with every
+    /// external object (redirect, keep, pause): the restore is refused before anything is written
+    /// otherwise. See `src/meta/src/backup_restore/clone_overrides.rs` for the format.
     /// The file may hold passwords: they are never printed.
     #[clap(long, required = false)]
     pub clone_overrides: Option<String>,
+    /// Print a file for `--clone-overrides` that lists every external object of the backup, with
+    /// its present address (no credentials) and an empty decision to fill in. Nothing is restored.
+    #[clap(long, default_value_t = false)]
+    pub clone_overrides_template: bool,
 }
 
 /// The base layer a cloned cluster reads from, decided at restore time.
@@ -269,7 +274,8 @@ async fn scan_max_object_id(url: &str, data_directory: &str) -> BackupResult<Opt
     Ok(max)
 }
 
-async fn restore_hummock_version(
+/// Writes the version checkpoint of the restored cluster, in its own data directory.
+pub(super) async fn restore_hummock_version(
     hummock_storage_url: &str,
     hummock_storage_directory: &str,
     hummock_version: &HummockVersion,
@@ -431,10 +437,20 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
 
     // Restore meta store.
     let target_snapshot = loader.load(target_id).await?;
+    if opts.clone_overrides_template {
+        let metadata = target_snapshot
+            .metadata
+            .as_v2()
+            .ok_or_else(|| BackupError::Other(anyhow!("no template for this format of backup")))?;
+        println!("{}", clone_overrides_template(metadata));
+        return Ok(None);
+    }
+    // Without a file, a clone has the default decisions: none.
+    let clone_overrides = clone_overrides.or_else(|| opts.as_clone.then(CloneOverrides::default));
     if let Some(overrides) = &clone_overrides
         && let Some(metadata) = target_snapshot.metadata.as_v2()
     {
-        check_schema_registries(overrides, metadata)?;
+        check_clone_overrides(overrides, metadata, opts.as_clone)?;
     }
     let clone_base = match plan_clone_base_location(opts, &target_snapshot.metadata)? {
         None => None,
@@ -516,15 +532,6 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
     }
     check_migrations(&target_snapshot.metadata)?;
 
-    // Restore object store first: it goes to the cluster's own data directory. The meta store is
-    // written last, in one transaction that ends with the completion marker.
-    restore_hummock_version(
-        &opts.hummock_storage_url,
-        &opts.hummock_storage_directory,
-        target_snapshot.metadata.hummock_version_ref(),
-    )
-    .await?;
-
     // Restore meta store.
     let storage = opts
         .overwrite_hummock_storage_endpoint
@@ -541,6 +548,7 @@ async fn dispatch<L: Loader<S>, W: Writer<S>, S: Metadata>(
         overrides: clone_overrides.as_ref(),
         backup_id: target_id,
         base_guard,
+        checkpoint_location: (&opts.hummock_storage_url, &opts.hummock_storage_directory),
     };
     let status = writer.write(target_snapshot, &plan).await?;
     for o in &status.overrides {

@@ -30,7 +30,8 @@ use sea_orm::{
 use thiserror_ext::AsReport;
 
 use crate::backup_restore::clone_overrides::apply_clone_overrides;
-use crate::backup_restore::restore::CloneBasePlan;
+use crate::backup_restore::clone_prepared_epochs::leave_to_parent;
+use crate::backup_restore::restore::{CloneBasePlan, restore_hummock_version};
 use crate::backup_restore::restore_impl::{Loader, StorageOverwrite, WritePlan, Writer};
 use crate::controller::SqlMetaStore;
 
@@ -161,11 +162,24 @@ pub(crate) async fn write_in_one_transaction(
             set_clone_base_in_meta_store(&txn, clone_base).await?;
         }
         if let Some(overrides) = plan.overrides {
-            status.overrides = apply_clone_overrides(&txn, overrides).await?;
+            let as_clone = plan.clone_base.is_some();
+            status.overrides = apply_clone_overrides(&txn, overrides, as_clone).await?;
+        }
+        if plan.clone_base.is_some() {
+            for (sink_id, line) in leave_to_parent(&txn, metadata).await? {
+                match (status.overrides.iter_mut())
+                    .find(|o| o.object_type == "sink" && o.id == sink_id.as_raw_id())
+                {
+                    Some(o) => o.changes.push(line),
+                    None => tracing::warn!(%sink_id, "{line}"),
+                }
+            }
         }
         if let Some(guard) = plan.base_guard {
             guard.check().await?;
         }
+        let (storage_url, data_directory) = plan.checkpoint_location;
+        restore_hummock_version(storage_url, data_directory, &metadata.hummock_version).await?;
         // The completion marker, last.
         set_system_param(&txn, RESTORE_STATUS_KEY, status.to_param_value()).await
     }

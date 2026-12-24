@@ -249,6 +249,7 @@ impl BootstrapRestoreOpts {
             clone_base_scan_object_ids: false,
             clone_base_allow_unprotected: self.allow_unprotected,
             clone_overrides: self.clone_overrides.clone(),
+            clone_overrides_template: false,
         })
     }
 }
@@ -814,8 +815,9 @@ mod tests {
         );
     }
 
-    /// A restore that fails at its last steps (overrides) rolls everything back, also the wipe
-    /// of the rows of the migrations, and the same meta store is restored on the next attempt.
+    /// A restore with refused overrides leaves the rows of the migrations, and the same meta store
+    /// is restored on the next attempt. `check_backup_protection` checks the rollback of a restore
+    /// that fails after its writes.
     async fn check_failed_restore_leaves_the_meta_store_empty(backend: Backend) {
         let Some(meta_store) = fresh_meta_store(backend).await else {
             return;
@@ -824,8 +826,7 @@ mod tests {
         let store = backup_store(snapshot(&parent).await).await;
         let migration_users = count::<user::Entity>(&meta_store).await;
         let migration_objects = count::<object::Entity>(&meta_store).await;
-        // The overrides name a source that the backup does not have: the restore fails after it
-        // has wiped the meta store and inserted the rows of the backup.
+        // The overrides name a source that the backup does not have.
         let path = std::env::temp_dir().join(format!(
             "bootstrap-overrides-{backend:?}-{}.json",
             std::process::id()
@@ -851,7 +852,7 @@ mod tests {
             "{}",
             failure.reason
         );
-        // Rolled back: the rows of the migrations are still there, nothing else.
+        // The rows of the migrations are still there, nothing else.
         assert!(is_empty(&meta_store).await.unwrap());
         assert_eq!(count::<cluster::Entity>(&meta_store).await, 1);
         assert_eq!(count::<user::Entity>(&meta_store).await, migration_users);
@@ -1038,6 +1039,7 @@ mod tests {
             overrides: None,
             backup_id: 1,
             base_guard: Some(&guard),
+            checkpoint_location: ("memory", "clone_dir"),
         };
         store.protect(1, "clone-a").await.unwrap();
         guard.check().await.unwrap();
@@ -1111,6 +1113,7 @@ mod tests {
             overrides: None,
             backup_id: 1,
             base_guard: None,
+            checkpoint_location: ("memory", "clone_dir"),
         };
         let status = write_in_one_transaction(&metadata, &plan, &meta_store.conn)
             .await

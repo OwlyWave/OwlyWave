@@ -45,6 +45,9 @@ pub struct WritePlan<'a> {
     pub backup_id: u64,
     /// Checked again right before the restore commits (see [`CloneBaseGuard`]).
     pub base_guard: Option<&'a CloneBaseGuard>,
+    /// The storage url and the data directory in which the version checkpoint is written, right
+    /// before the restore commits: a restore refused for any reason leaves the storage as it is.
+    pub checkpoint_location: (&'a str, &'a str),
 }
 
 /// A clone reads the objects pinned by its snapshot from the parent's data directory: the parent

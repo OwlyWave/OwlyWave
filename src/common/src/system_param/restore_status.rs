@@ -38,9 +38,9 @@ pub enum RestoreState {
 /// One object of the restored catalog changed by the clone overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreOverride {
-    /// `source` or `sink`.
+    /// `source`, `sink` or `connection`.
     pub object_type: String,
-    /// The name given in the overrides file.
+    /// `schema.name`.
     pub name: String,
     pub id: u32,
     /// The names of the rewritten properties, `SINK_RATE_LIMIT = <n>`, and the number of CDC
