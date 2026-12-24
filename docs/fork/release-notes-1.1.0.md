@@ -185,6 +185,10 @@ These apply without any setting:
 - **A Kafka broker that is slow or down no longer crashes the compute node** when the readers of its
   sources are replaced meanwhile, by a recovery or an `ALTER SOURCE`. Every earlier version is concerned
   ([details](corrections/kafka-reader-dropped-during-build.md)).
+- **`INSERT`, `UPDATE` and `DELETE` no longer fail after a restart** with "Streaming vnode mapping not found".
+  It happened when the frontend connected to the meta node during the recovery. A secret created
+  while a compute node starts is no longer missed by it either. Every earlier version is concerned
+  ([details](corrections/notifications-without-version-lost-at-startup.md)).
 - **`ALTER SOURCE ... CONNECTOR WITH`** can also change `username`, `slot.name` and `publication.name` of a
   Postgres CDC source.
 - **`ALTER SINK ... SET SINK_RATE_LIMIT = n UNTIL '<time>'`** goes back to the previous limit by itself.
