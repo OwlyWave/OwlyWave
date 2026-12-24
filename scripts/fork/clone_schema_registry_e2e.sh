@@ -263,8 +263,9 @@ registry = {
 def write(name, format_encode):
     source = {**broker, **format_encode}
     overrides = {
-        "sources": {"public.moved": source, "public.moved_table": source},
+        "sources": {"public.moved": source, "public.moved_table": source, "public.kept": "keep"},
         "sinks": {"public.out_sink": {"properties": broker, **format_encode}},
+        "connections": {"public.registry": "keep"},
     }
     with open(f"{sys.argv[1]}/{name}.json", "w") as f:
         json.dump(overrides, f)
@@ -287,7 +288,7 @@ log "restore without registries refused, nothing written"
 new_clone
 restore "$OUT/overrides.json" restore || { tail -30 "$OUT/restore.log"; fail "restore as clone"; }
 grep "^clone override:" "$OUT/restore.log" | tee -a "$OUT/events.log"
-grep -q "clone override: source public.kept .*not redirected; reads the schema registry of the parent (schema.registry = http://localhost:18181)" \
+grep -q "clone override: source public.kept .*kept on the system of the parent: .*; reads the schema registry of the parent (schema.registry = http://localhost:18181)" \
   "$OUT/restore.log" || fail "the report does not name the source that reads the registry of the parent"
 grep "^clone override:" "$OUT/restore.log" | grep -E "(parent|clone)-(user|password)" && fail "the report shows credentials"
 

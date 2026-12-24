@@ -32,6 +32,14 @@ Steps (each subcommand is idempotent and records its progress in the clone state
                 mode (`--follow`) subscribe the branch to `clone_feed` on the production database.
   all           branch, restore, `--start-command`, wait for the clone, finish.
 
+  template      print a file for `restore-meta --clone-overrides` that lists every source, sink and
+                connection of the backup, with its present address (no credentials) and an empty
+                decision to fill in. Restores nothing; needs `--cut-state` or `--backup-id`.
+
+The restore refuses to write anything while an external object of the backup has no decision. The
+CDC sources of the cut read the branch; the other sources are decided by `--source-overrides` or
+`--keep-unlisted-sources`, the sinks and the connections by the sink policy file.
+
 Sink policy file (JSON):
 
   {
@@ -40,7 +48,12 @@ Sink policy file (JSON):
       "public.read_counts": {"policy": "redirect"},
       "public.read_jdbc": {"policy": "redirect", "properties": {"jdbc.url": "jdbc:postgresql://{host}:{port}/{database}"}},
       "public.facts": {"policy": "disable"},
-      "public.debug": {"policy": "drop"}
+      "public.debug": {"policy": "drop"},
+      "public.on_connection": {"policy": "redirect", "properties": {}}
+    },
+    "connections": {
+      "public.pg_conn": {"host": "{host}", "port": "{port}", "user": "{user}", "password": "{password}"},
+      "public.registry": "keep"
     }
   }
 
@@ -48,14 +61,19 @@ Sink policy file (JSON):
             `postgres` sink properties `host`, `port`, `user` and `password` take the values of
             the branch. `{host}`, `{port}`, `{user}`, `{password}`, `{database}` are replaced by
             the values of the branch. Paused until `finish`, then resumed at the rate limit they
-            had before the cut.
+            had before the cut. A sink created on a CONNECTION that is redirected in
+            `connections` follows it: give it `"properties": {}`.
   disable   fact sinks: kept paused (`SINK_RATE_LIMIT = 0`, set before the first start): they
             keep their output in their log store and write nothing; reversible with
             `ALTER SINK ... SET SINK_RATE_LIMIT = DEFAULT` once they point somewhere harmless.
             Decoupled sinks only.
+  keep      writes into the PRODUCTION target, as the production cluster does. Paused until
+            `finish` if the cut had paused it.
   drop      paused before the first start, dropped by `finish`.
-  `default` applies to every sink not listed (`disable` or `keep`; `keep` leaves them as they are
-  in the backup, which lets them write into the production targets: avoid).
+  `default` applies to every sink not listed: only `disable`. A sink that writes into the
+  production target is always named.
+  `connections`: the new options of each CONNECTION (`{host}`, ... as above), or "keep": a sink
+  created on it in the clone then writes into the production system.
 
 Only needs `psql`, `risingwave risectl` and the Python standard library. Passwords and the Neon
 API key are never printed nor written to the state file.
@@ -449,32 +467,36 @@ def branch(args, state, cut):
 
 def load_sink_policies(path):
     if not path:
-        return {"default": "disable", "sinks": {}}
+        return {"default": "disable", "sinks": {}, "connections": {}}
     with open(path) as f:
         policies = json.load(f)
-    unknown = set(policies) - {"default", "sinks"}
+    unknown = set(policies) - {"default", "sinks", "connections"}
     if unknown:
         raise RuntimeError(f"unknown keys in the sink policy file: {sorted(unknown)}")
     policies.setdefault("default", "disable")
     policies.setdefault("sinks", {})
-    if policies["default"] not in ("disable", "keep"):
-        raise RuntimeError("the default sink policy must be `disable` or `keep`")
+    policies.setdefault("connections", {})
+    if policies["default"] != "disable":
+        raise RuntimeError("the default sink policy must be `disable`: give `keep` to each sink "
+                           "that the clone lets write into the production target")
     for name, sink in policies["sinks"].items():
-        if sink.get("policy") not in ("redirect", "disable", "drop"):
-            raise RuntimeError(f"sink {name}: policy must be redirect, disable or drop")
+        if sink.get("policy") not in ("redirect", "disable", "keep", "drop"):
+            raise RuntimeError(f"sink {name}: policy must be redirect, disable, keep or drop")
+        if sink["policy"] == "keep" and (sink.get("properties") or sink.get("format_encode")):
+            raise RuntimeError(f"sink {name}: a sink that is kept has no new options")
     return policies
 
 
 def load_source_overrides(path):
-    """The sources that are not in the cut (Kafka, ...): properties, and the schema registry in
-    `format_encode`, as in the overrides file of the restore."""
+    """The sources that are not in the cut (Kafka, ...): "keep", or the new properties, with the
+    schema registry in `format_encode`, as in the overrides file of the restore."""
     if not path:
         return {}
     with open(path) as f:
         return json.load(f)
 
 
-def build_overrides(state, cut, conn, policies, source_overrides):
+def build_overrides(state, cut, conn, policies, source_overrides, keep_unlisted_sources):
     lsn = state.data["clone_slot"]["lsn"]
     values = {
         "host": conn["host"],
@@ -497,19 +519,31 @@ def build_overrides(state, cut, conn, policies, source_overrides):
         }
     for name, override in source_overrides.items():
         same = next((s for s in sources if split_name(s) == split_name(name)), name)
-        sources[same] = {**sources.get(same, {}), **override}
+        if isinstance(override, str):
+            if same in sources:
+                raise RuntimeError(f"source {name} is in the cut: it reads the branch")
+            sources[same] = override
+        else:
+            sources[same] = {**sources.get(same, {}), **override}
     sinks = {}
+    paused = {split_name(s["name"]) for s in cut.get("paused_sinks", [])}
     for name, sink in policies["sinks"].items():
+        if sink["policy"] == "keep" and split_name(name) not in paused:
+            sinks[name] = "keep"
+            continue
+        # A kept sink that the cut had paused starts paused, and is resumed by `finish`.
         override = {"rate_limit": 0}
         if sink.get("format_encode"):
             override["format_encode"] = sink["format_encode"]
         if sink["policy"] == "redirect":
-            template = sink.get("properties") or {
+            # `finish` resumes it: it must not lead to the production target.
+            override["redirected"] = True
+            template = sink.get("properties", {
                 "host": "{host}",
                 "port": "{port}",
                 "user": "{user}",
                 "password": "{password}",
-            }
+            })
             override["properties"] = {k: v.format(**values) for k, v in template.items()}
         elif sink.get("properties"):
             override["properties"] = {k: v.format(**values) for k, v in sink["properties"].items()}
@@ -517,7 +551,13 @@ def build_overrides(state, cut, conn, policies, source_overrides):
     return {
         "sources": sources,
         "sinks": sinks,
+        "connections": {
+            name: decision if isinstance(decision, str)
+            else {k: v.format(**values) for k, v in decision.items()}
+            for name, decision in policies["connections"].items()
+        },
         "require_all_postgres_cdc_sources": True,
+        "keep_unlisted_sources": keep_unlisted_sources,
         "pause_unlisted_sinks": policies["default"] == "disable",
     }
 
@@ -534,7 +574,9 @@ def restore(args, state, cut):
     conn = parse_dsn(branch_dsn(args, state))
     policies = load_sink_policies(args.sink_policies)
     source_overrides = load_source_overrides(args.source_overrides)
-    overrides = build_overrides(state, cut, conn, policies, source_overrides)
+    overrides = build_overrides(
+        state, cut, conn, policies, source_overrides, args.keep_unlisted_sources
+    )
     command = [
         *args.risectl.split(),
         "meta",
@@ -551,11 +593,8 @@ def restore(args, state, cut):
     if args.allow_unprotected:
         command.append("--clone-base-allow-unprotected")
     redacted = {
-        "sources": {n: redact_props(p) for n, p in overrides["sources"].items()},
-        "sinks": {
-            n: {**redact_props(o), "properties": redact_props(o.get("properties", {}))}
-            for n, o in overrides["sinks"].items()
-        },
+        kind: {n: o if isinstance(o, str) else redact_props(o) for n, o in overrides[kind].items()}
+        for kind in ("sources", "sinks", "connections")
     }
     data["overrides"] = redacted
     state.save()
@@ -603,6 +642,26 @@ def restore(args, state, cut):
     data["restore"] = {"applied": applied}
     data["phase"] = "restored"
     state.save()
+
+
+def template(args, cut):
+    """Prints a file for `--clone-overrides`: every external object, with an empty decision."""
+    command = [
+        *args.risectl.split(),
+        "meta",
+        "restore-meta",
+        *shlex.split(args.restore_args),
+        "--meta-snapshot-id",
+        str(args.backup_id or cut["backup_id"]),
+        "--clone-overrides-template",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        tail = "\n".join((result.stdout + result.stderr).splitlines()[-30:])
+        raise RuntimeError(f"restore-meta failed:\n{tail}")
+    lines = result.stdout.splitlines()
+    # The log lines of risectl may surround the file.
+    print("\n".join(lines[lines.index("{"):lines.index("}") + 1]))
 
 
 def redact_props(props):
@@ -658,10 +717,13 @@ def finish(args, state, cut):
                 rw.run(f"DROP SINK {qualified(name)}")
         elif not exists:
             raise RuntimeError(f"sink {name} not found on the clone")
-        elif sink["policy"] == "redirect":
+        elif sink["policy"] == "keep" and split_name(name) not in previous:
+            log(f"sink {name} writes into the production target")
+        elif sink["policy"] in ("redirect", "keep"):
             value = previous.get(split_name(name))
             value = "DEFAULT" if value is None else str(value)
-            log(f"resuming the redirected sink {name} (SINK_RATE_LIMIT = {value})")
+            target = "redirected" if sink["policy"] == "redirect" else "production"
+            log(f"resuming the sink {name} on its {target} target (SINK_RATE_LIMIT = {value})")
             rw.run(f"ALTER SINK {qualified(name)} SET SINK_RATE_LIMIT = {value}")
         else:
             log(f"sink {name} stays paused")
@@ -727,8 +789,9 @@ def summary(state, cut):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("command", choices=["prepare-feed", "branch", "restore", "finish", "all"])
-    parser.add_argument("--state", required=True, help="state file of the clone (JSON)")
+    parser.add_argument("command", choices=["prepare-feed", "branch", "template", "restore", "finish", "all"])
+    parser.add_argument("--state", help="state file of the clone (JSON), needed except by template")
+    parser.add_argument("--backup-id", help="template: the backup, instead of --cut-state")
     parser.add_argument("--cut-state", help="state file of the cut (scripts/fork/clone_cut.py)")
     parser.add_argument("--dry-run", action="store_true", help="restore: print the overrides only")
     parser.add_argument("--force", action="store_true", help="restore again")
@@ -757,7 +820,10 @@ def main():
                         "branch reaches it (or CLONE_FEED_DSN)")
     # RisingWave.
     parser.add_argument("--sink-policies", help="sink policy file (JSON)")
-    parser.add_argument("--source-overrides", help="restore: properties of other sources (JSON: "
+    parser.add_argument("--keep-unlisted-sources", action="store_true",
+                        help="restore: the sources that are neither in the cut nor in "
+                        "--source-overrides stay on the production systems, if they only read them")
+    parser.add_argument("--source-overrides", help="restore: other sources, \"keep\" or new properties (JSON: "
                         "{\"public.src\": {\"properties.bootstrap.server\": \"...\", \"format_encode\": "
                         "{\"schema.registry\": \"...\"}}}); a redirected source or sink needs its own "
                         "schema registry")
@@ -781,6 +847,17 @@ def main():
     args.exclude_tables = [t for t in args.exclude_tables.split(",") if t]
     args.feed_tables = [t for t in args.feed_tables.split(",") if t]
 
+    if args.command == "template":
+        if not (args.cut_state or args.backup_id):
+            parser.error("template needs --cut-state or --backup-id")
+        try:
+            template(args, load_cut_state(args.cut_state) if args.cut_state else None)
+        except RuntimeError as e:
+            log(f"FAILED: {e}")
+            return 1
+        return 0
+    if not args.state:
+        parser.error(f"{args.command} needs --state")
     state = State(args.state)
     cut = None
     try:

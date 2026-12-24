@@ -619,6 +619,17 @@ jobs:
           test -x target/debug/risingwave
           scripts/fork/clone_schema_registry_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-schema-registry"
 
+      # What the clone does with each external system of its parent is decided before its first
+      # start: proxies check that it touches nothing of the parent outside of these decisions.
+      - name: Clone with a decision for each external object
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        env:
+          CONNECTOR_LIBS_PATH: ${{ github.workspace }}/.risingwave/bin/connector-node/libs/
+        run: |
+          test -x target/debug/risingwave
+          scripts/fork/clone_decisions_e2e.sh "$PWD/target/debug/risingwave" "$OUT/clone-decisions"
+
       - name: Upload outputs and logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v4

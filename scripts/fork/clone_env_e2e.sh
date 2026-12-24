@@ -298,16 +298,31 @@ restore_args() {
     --overwrite-hummock-storage-endpoint --overwrite-backup-storage-url fs://$2/state_store \
     --overwrite-backup-storage-directory hummock_001/backup"
 }
-# Overrides that leave the CDC source on production are refused.
+# A CDC source and two sinks without a decision: refused, and nothing is written.
 mkdir -p "$OUT/refused/meta_store" "$OUT/refused/state_store"
 new_meta_store "$OUT/refused/meta_store/single_node.db"
-echo '{"require_all_postgres_cdc_sources": true}' > "$OUT/refused-overrides.json"
+echo '{"keep_unlisted_sources": true}' > "$OUT/refused-overrides.json"
 # shellcheck disable=SC2046
 "$BIN" risectl meta restore-meta $(restore_args "$OUT/refused/meta_store/single_node.db" "$OUT/refused") \
   --meta-snapshot-id "$BACKUP_ID" --as-clone --clone-overrides "$OUT/refused-overrides.json" \
   > "$OUT/restore-refused.log" 2>&1 && fail "a restore leaving the CDC source on production succeeded"
-grep -q "postgres-cdc sources without overrides" "$OUT/restore-refused.log" \
-  || { tail -20 "$OUT/restore-refused.log"; fail "unexpected error of the refused restore"; }
+for object in "source public.pg_src (postgres-cdc" "sink public.read_sink (postgres" "sink public.fact_sink (postgres"; do
+  grep -qF "$object" "$OUT/restore-refused.log" \
+    || { tail -20 "$OUT/restore-refused.log"; fail "$object is not in the refusal"; }
+done
+[ -z "$(find "$OUT/refused/state_store" -type f)" ] || fail "the refused restore wrote into the storage"
+
+# The template of the clone tool lists the same objects, and decides nothing.
+python3 "$HERE/clone_env.py" template --cut-state "$OUT/cut.json" --risectl "$BIN risectl" \
+  --restore-args "$(restore_args "$OUT/refused/meta_store/single_node.db" "$OUT/refused")" \
+  > "$OUT/template.json" 2> "$OUT/template.log" || { cat "$OUT/template.log"; fail "template"; }
+python3 -I - "$OUT/template.json" <<'EOF' || { cat "$OUT/template.json"; fail "unexpected template"; }
+import json, sys
+template = json.load(open(sys.argv[1]))
+assert template["sources"] == {"public.pg_src": ""}, template
+assert template["sinks"] == {"public.fact_sink": "", "public.read_sink": ""}, template
+assert "slot.name = rw_prod" in template["objects_of_the_parent"]["source public.pg_src"], template
+EOF
 
 cat > "$OUT/sink-policies.json" <<'EOF'
 {"default": "disable", "sinks": {"public.read_sink": {"policy": "redirect"}, "public.fact_sink": {"policy": "disable"}}}
@@ -359,7 +374,7 @@ B="$OUT/bootstrap-only"
 meta_node "$B" boot-refused $(boot_opts "$OUT/refused-overrides.json") --bootstrap-restore-only
 CODE=$?
 [ "$CODE" = 78 ] || { tail -20 "$OUT/boot-refused.log"; fail "refused bootstrap: exit code $CODE, expected 78"; }
-result_line boot-refused | grep -q '"meta_store":"empty".*postgres-cdc sources without overrides' \
+result_line boot-refused | grep -q '"meta_store":"empty".*source public.pg_src (postgres-cdc' \
   || { tail -20 "$OUT/boot-refused.log"; fail "unexpected result line of the refused bootstrap"; }
 # The same meta store is restored on the next attempt, and restoring again is a no-op.
 # shellcheck disable=SC2046
@@ -367,7 +382,7 @@ meta_node "$B" boot-only $(boot_opts "$OVERRIDES") --bootstrap-restore-only
 CODE=$?
 [ "$CODE" = 0 ] || { tail -30 "$OUT/boot-only.log"; fail "restore-only: exit code $CODE"; }
 result_line boot-only | grep -q '"outcome":"restored"' || fail "restore-only did not restore"
-grep -q "clone override: source pg_src" "$OUT/boot-only.log" || fail "no override of the source in the bootstrap"
+grep -q "clone override: source public.pg_src" "$OUT/boot-only.log" || fail "no override of the source in the bootstrap"
 # shellcheck disable=SC2046
 meta_node "$B" boot-again $(boot_opts "$OVERRIDES") --bootstrap-restore-only
 CODE=$?
@@ -403,12 +418,12 @@ CLONE_NODE=$(start_cluster "$C" 100 clone1 "$(boot_opts "$OVERRIDES")")
 wait_cluster 4666 "$CLONE_NODE" clone1
 rm -f "$OVERRIDES"
 result_line clone1 | grep -q '"outcome":"restored"' || fail "the clone did not restore its meta store"
-grep -q "clone override: source pg_src" "$OUT/clone1.log" || fail "no override of the source"
+grep -q "clone override: source public.pg_src" "$OUT/clone1.log" || fail "no override of the source"
 grep -q "clone override: sink public.fact_sink (id [0-9]*): SINK_RATE_LIMIT = 0" "$OUT/clone1.log" \
   || fail "the fact sink is not paused by the restore"
 [ "$(clone_rw "select backup_id || ',' || state || ',' || as_clone from rw_catalog.rw_clone_bootstrap_status")" = "$BACKUP_ID,complete,true" ] \
   || fail "unexpected bootstrap status: $(clone_rw "select * from rw_catalog.rw_clone_bootstrap_status")"
-[ "$(clone_rw "select count(*) from rw_catalog.rw_clone_bootstrap_status s, jsonb_array_elements(s.overrides) o where o->>'object_type' = 'source' and o->>'name' = 'pg_src'")" = 1 ] \
+[ "$(clone_rw "select count(*) from rw_catalog.rw_clone_bootstrap_status s, jsonb_array_elements(s.overrides) o where o->>'object_type' = 'source' and o->>'name' = 'public.pg_src'")" = 1 ] \
   || fail "the bootstrap status does not list the override of the source"
 { clone_rw "select overrides::varchar from rw_catalog.rw_clone_bootstrap_status"; clone_rw "show parameters"; } \
   | grep -q "$BRANCH_SECRET" && fail "the bootstrap status shows the password of the branch"
@@ -485,7 +500,7 @@ fi
   || fail "the fact sink of the clone is no longer paused"
 
 grep -l "$BRANCH_SECRET" "$OUT"/clone.json "$OUT"/branch.log "$OUT"/restore.log "$OUT"/finish.log \
-  "$OUT"/events.log && fail "the password of the branch is printed or stored by the clone tool"
+  "$OUT"/events.log "$OUT"/boot-only.log "$OUT"/clone1.log && fail "the password of the branch is printed or stored by the clone tool or by the clone"
 
 # 10. The clone is deleted: production still refuses to delete the backup until the protection
 # is released, then deletes it.

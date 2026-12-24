@@ -287,8 +287,8 @@ run_backend() {
   result_line "$BACKEND-boot-filled" | grep -q '"meta_store":"filled"' || fail "unexpected result line on a filled meta store"
   [ "$(store_sql parent "select count(*) from object")" = "$before" ] || fail "the refused bootstrap changed the parent's meta store"
 
-  # 3. A restore that fails at its overrides rolls back, wipe included: the meta store keeps the
-  # rows its schema migrations inserted (one cluster, the default users and database).
+  # 3. A restore refused for its overrides leaves the meta store with the rows that its schema
+  # migrations inserted (one cluster, the default users and database).
   echo '{"sources": {"public.missing": {"hostname": "h"}}}' > "$OUT/missing-overrides.json"
   meta_node clone "$BACKEND-boot-rollback" "${boot[@]}" --bootstrap-restore-only \
     --bootstrap-restore-clone-overrides "$OUT/missing-overrides.json"
@@ -298,9 +298,9 @@ run_backend() {
     || { tail -20 "$OUT/$BACKEND-boot-rollback.log"; fail "unexpected result line of the failed restore"; }
   [ "$(store_sql clone "select count(*) from system_parameter")" = 0 ] || fail "the failed restore left system parameters"
   [ "$(store_sql clone "select count(*) from cluster")" = 1 ] \
-    || fail "the failed restore did not roll back the wipe of the migration rows"
+    || fail "the failed restore wiped the migration rows"
   [ "$(store_sql clone "select count(*) > 0 from ${USER_TABLE}")" = "$TRUE" ] \
-    || fail "the failed restore did not roll back the wipe of the migration rows"
+    || fail "the failed restore wiped the migration rows"
   [ "$(store_sql clone "select count(*) from object")" -lt "$before" ] \
     || fail "the failed restore left objects of the backup"
 
