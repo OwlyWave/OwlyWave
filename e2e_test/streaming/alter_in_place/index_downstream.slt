@@ -1,0 +1,266 @@
+# In-place alterations (`alter_in_place`, docs/fork/alter-view-in-place.md, section 8) of what a
+# materialized view reads through an index: the optimizer chose the index, the definition names
+# the table only. The view depends on both, and planned again without the index (that of a replaced
+# view is rebuilt after its readers) it reads the same relation. It was once refused, as in
+# a session with another search path, which must still be refused.
+#
+# Acceptance criterion: each result equals a materialized view created from scratch with the
+# definitions in force, before and after new writes.
+
+statement ok
+set rw_implicit_flush = true;
+
+statement ok
+create table ixd_t (id int primary key, k numeric, v int);
+
+statement ok
+insert into ixd_t select x, (x % 10)::numeric, x from generate_series(1, 200) t(x);
+
+statement ok
+create table ixd_dim (n int primary key, k numeric, minv int);
+
+statement ok
+insert into ixd_dim select x, x::numeric, x * 10 from generate_series(1, 12) t(x);
+
+statement ok
+create materialized view ixd_a as select id, k, v from ixd_t;
+
+# Created before its reader.
+statement ok
+create index ixd_ix on ixd_a (k);
+
+statement ok
+create materialized view ixd_j as select a.id, d.n, a.k from ixd_a a join ixd_dim d on a.k = d.k and a.v >= d.minv;
+
+statement ok
+create materialized view ixd_c as select k, count(*) as c from ixd_j group by k;
+
+# ixd_j reads the index.
+query T
+select i.name from rw_depend d join rw_indexes i on d.refobjid = i.id join rw_materialized_views m on d.objid = m.id where m.name = 'ixd_j';
+----
+ixd_ix
+
+statement ok
+set alter_in_place = true;
+
+######## A type widens: ixd_a is replaced, with its index and its readers.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view ixd_a as select id, k, v::bigint as v from ixd_t" | sed -n '/^Downstream/,$p'
+----
+Downstream:
+  materialized view "ixd_j": rebuilt with a new identifier: it reads "ixd_a" through its index "ixd_ix", which is rebuilt
+  materialized view "ixd_c": rebuilt with a new identifier: it reads a rebuilt materialized view
+  index "ixd_ix" on "ixd_a": rebuilt on the new materialized view
+
+
+statement ok
+alter materialized view ixd_a as select id, k, v::bigint as v from ixd_t;
+
+statement ok
+create materialized view ixd_fj as select a.id, d.n, a.k from ixd_t a join ixd_dim d on a.k = d.k and a.v::bigint >= d.minv;
+
+query I
+select count(*) from ixd_j x full join ixd_fj y on x.id = y.id and x.n = y.n and x.k = y.k where x.id is null or y.id is null;
+----
+0
+
+statement ok
+insert into ixd_t select x, (x % 7)::numeric, x from generate_series(201, 260) t(x);
+
+statement ok
+delete from ixd_t where id % 9 = 0;
+
+statement ok
+update ixd_dim set minv = 100 where n = 3;
+
+query I
+select count(*) from ixd_j x full join ixd_fj y on x.id = y.id and x.n = y.n and x.k = y.k where x.id is null or y.id is null;
+----
+0
+
+query I
+select count(*) from ixd_c x full join (select k, count(*) as c from ixd_fj group by k) y on x.k = y.k and x.c = y.c where x.k is null or y.k is null;
+----
+0
+
+# The rebuilt index has the rows of the view.
+query II
+select count(*), sum(v) from ixd_a where k = 3;
+----
+25 3354
+
+query T
+select t.name from rw_indexes i join rw_materialized_views t on i.primary_table_id = t.id where i.name = 'ixd_ix';
+----
+ixd_a
+
+######## The index exists now, ixd_j does not read it: replaced again.
+
+statement ok
+alter materialized view ixd_a as select id, k, v::bigint as v, v % 3 as m from ixd_t where v > 20;
+
+statement ok
+insert into ixd_t values (1001, 4.00, 500), (1002, 4, 5);
+
+statement ok
+drop materialized view ixd_fj;
+
+statement ok
+create materialized view ixd_fj as select a.id, d.n, a.k from (select * from ixd_t where v > 20) a join ixd_dim d on a.k = d.k and a.v >= d.minv;
+
+query I
+select count(*) from ixd_j x full join ixd_fj y on x.id = y.id and x.n = y.n and x.k = y.k where x.id is null or y.id is null;
+----
+0
+
+statement ok
+drop materialized view ixd_fj;
+
+######## ALTER VIEW of a simple view read together with an index, alone and in a transaction.
+
+statement ok
+create view ixd_v as select n, k from ixd_dim where n > 2;
+
+statement ok
+create materialized view ixd_jv as select a.id, v.n from ixd_v v join ixd_a a on a.k = v.k;
+
+query T
+select i.name from rw_depend d join rw_indexes i on d.refobjid = i.id join rw_materialized_views m on d.objid = m.id where m.name = 'ixd_jv';
+----
+ixd_ix
+
+statement ok
+alter view ixd_v as select n, k from ixd_dim where n > 5;
+
+query I
+select count(*) from ixd_jv x full join (select a.id, d.n from ixd_t a join ixd_dim d on a.k = d.k where d.n > 5 and a.v > 20) y on x.id = y.id and x.n = y.n where x.id is null or y.id is null;
+----
+0
+
+statement ok
+set ddl_transaction = true;
+
+statement ok
+begin;
+
+statement ok
+alter view ixd_v as select n, k from ixd_dim where n > 4;
+
+statement ok
+alter materialized view ixd_a as select id, k, v::numeric as v from ixd_t where v > 30;
+
+statement ok
+commit;
+
+statement ok
+set ddl_transaction = default;
+
+statement ok
+insert into ixd_t values (1003, 5.0, 501), (1004, 6, 29);
+
+query I
+select count(*) from ixd_jv x full join (select a.id, d.n from ixd_t a join ixd_dim d on a.k = d.k where d.n > 4 and a.v > 30) y on x.id = y.id and x.n = y.n where x.id is null or y.id is null;
+----
+0
+
+query I
+select count(*) from ixd_j x full join (select a.id, d.n from ixd_t a join ixd_dim d on a.k = d.k and a.v >= d.minv where a.v > 30) y on x.id = y.id and x.n = y.n where x.id is null or y.id is null;
+----
+0
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+######## Another search path: refused, with the index or without.
+
+statement ok
+create schema ixd_1;
+
+statement ok
+create schema ixd_2;
+
+statement ok
+create table ixd_1.d (n int primary key, k numeric);
+
+statement ok
+create table ixd_2.d (n int primary key, k numeric);
+
+statement ok
+create materialized view ixd_1.b as select id, k, v from public.ixd_t;
+
+statement ok
+create index b_ix on ixd_1.b (k);
+
+statement ok
+set search_path to ixd_1, public;
+
+statement ok
+create materialized view public.ixd_sp as select b.id, d.n from ixd_1.b b join d on b.k = d.k;
+
+query I
+select count(*) from rw_depend d join rw_indexes i on d.refobjid = i.id join rw_materialized_views m on d.objid = m.id where m.name = 'ixd_sp' and i.name = 'b_ix';
+----
+1
+
+statement ok
+set search_path to ixd_2, public;
+
+statement error (?s)the definition of "ixd_sp", downstream of "b", resolves to other relations in this session than when it was created
+alter materialized view ixd_1.b as select id, k, v::bigint as v from public.ixd_t;
+
+statement ok
+set search_path to ixd_1, public;
+
+statement ok
+insert into d select x, x from generate_series(1, 5) t(x);
+
+statement ok
+alter materialized view ixd_1.b as select id, k, v::bigint as v from public.ixd_t;
+
+query I
+select count(*) from public.ixd_sp x full join (select a.id, d.n from public.ixd_t a join ixd_1.d d on a.k = d.k) y on x.id = y.id and x.n = y.n where x.id is null or y.id is null;
+----
+0
+
+statement ok
+set search_path to default;
+
+statement ok
+drop schema ixd_2 cascade;
+
+statement ok
+drop materialized view ixd_sp;
+
+statement ok
+drop schema ixd_1 cascade;
+
+statement ok
+drop materialized view ixd_jv;
+
+statement ok
+drop view ixd_v;
+
+statement ok
+drop materialized view ixd_c;
+
+statement ok
+drop materialized view ixd_j;
+
+statement ok
+drop materialized view ixd_a;
+
+statement ok
+drop table ixd_dim;
+
+statement ok
+drop table ixd_t;
+
+statement ok
+set alter_in_place = default;
+
+statement ok
+set rw_implicit_flush = default;

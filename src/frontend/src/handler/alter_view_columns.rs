@@ -206,6 +206,21 @@ pub(super) fn other_relations_message(
     )
 }
 
+/// `relations` without the indexes that the optimizer chose to read one of the others with: a job
+/// depends on them as on what its definition names, but which one it reads, if any, depends on the
+/// indexes that exist when it is planned. `indexed_table` gives the table of an index, and `None`
+/// for any other relation.
+pub(super) fn without_chosen_indexes(
+    relations: &BTreeSet<ObjectId>,
+    indexed_table: impl Fn(ObjectId) -> Option<ObjectId>,
+) -> BTreeSet<ObjectId> {
+    relations
+        .iter()
+        .copied()
+        .filter(|oid| !indexed_table(*oid).is_some_and(|table| relations.contains(&table)))
+        .collect()
+}
+
 /// Checks that the query of the job `job_id` (`kind` and `name` for the messages), a materialized
 /// view or a sink, reads the same relations in this session as when it was created: another search path could resolve its names to other objects. The simple
 /// views `altered`, that the statement gives a new query, and what they read are left out: they
@@ -253,7 +268,11 @@ pub(super) fn check_same_relations(
                 .get_any_table_by_id(TableId::from(oid.as_raw_id()))
                 .is_ok()
     };
-    match changed_relations(&now, &recorded, &of_altered, is_relation) {
+    let indexed_table = |oid: ObjectId| {
+        let index = reader.get_index_by_id(&db_name, oid.as_raw_id()).ok()?;
+        Some(index.primary_table.id.as_object_id())
+    };
+    match changed_relations(&now, &recorded, &of_altered, is_relation, indexed_table) {
         None => Ok(()),
         Some((now, before)) => Err(other_relations_message(
             name,
@@ -266,17 +285,24 @@ pub(super) fn check_same_relations(
 
 /// What a definition reads `now` and what it read according to `recorded`, or `None` if they are
 /// the same relations. The recorded relations also have those read through the altered view
-/// (`of_altered`), whose query is not bound: they are not missing.
+/// (`of_altered`), whose query is not bound: they are not missing. Nor are the indexes that the
+/// optimizer chose (`indexed_table` gives the table of an index): binding does not find them.
 fn changed_relations(
     now: &HashSet<ObjectId>,
     recorded: &HashSet<ObjectId>,
     of_altered: &HashSet<ObjectId>,
     is_relation: impl Fn(ObjectId) -> bool,
+    indexed_table: impl Fn(ObjectId) -> Option<ObjectId>,
 ) -> Option<(BTreeSet<ObjectId>, BTreeSet<ObjectId>)> {
+    let chosen_index =
+        |oid: ObjectId| indexed_table(oid).is_some_and(|table| recorded.contains(&table));
     let before: BTreeSet<ObjectId> = recorded
         .iter()
         .copied()
-        .filter(|oid| now.contains(oid) || (!of_altered.contains(oid) && is_relation(*oid)))
+        .filter(|oid| {
+            now.contains(oid)
+                || (!of_altered.contains(oid) && is_relation(*oid) && !chosen_index(*oid))
+        })
         .collect();
     let now: BTreeSet<ObjectId> = now.iter().copied().filter(|oid| !is_system(*oid)).collect();
     (now != before).then_some((now, before))
@@ -894,11 +920,19 @@ mod tests {
     fn test_changed_relations() {
         let set =
             |ids: &[u32]| -> HashSet<ObjectId> { ids.iter().map(|id| (*id).into()).collect() };
-        // 1 is the altered view, which read 2; 3 and 4 are read by the definition; 9 is a function.
+        // 1 is the altered view, which read 2; 3 and 4 are read by the definition; 9 is a function;
+        // 20 is an index of 2 and 40 of 4, chosen by the optimizer; 50 is an index of 5.
         let changed = |now: &[u32]| {
-            changed_relations(&set(now), &set(&[1, 2, 3, 4, 9]), &set(&[2]), |oid| {
-                oid.as_raw_id() != 9
-            })
+            changed_relations(
+                &set(now),
+                &set(&[1, 2, 3, 4, 9, 20, 40]),
+                &set(&[2]),
+                |oid| oid.as_raw_id() != 9,
+                |oid| match oid.as_raw_id() {
+                    index @ (20 | 40 | 50) => Some((index / 10).into()),
+                    _ => None,
+                },
+            )
             .map(|(now, before)| {
                 let ids = |set: BTreeSet<ObjectId>| -> Vec<u32> {
                     set.into_iter().map(|oid| oid.as_raw_id()).collect()
@@ -912,8 +946,34 @@ mod tests {
         // Another relation instead of 4, unknown or already read through the altered view.
         assert_eq!(changed(&[1, 3, 5]), Some((vec![1, 3, 5], vec![1, 3, 4])));
         assert_eq!(changed(&[1, 2, 3]), Some((vec![1, 2, 3], vec![1, 2, 3, 4])));
+        // An index that the definition names itself.
+        assert_eq!(changed(&[1, 3, 4, 40]), None);
+        assert_eq!(
+            changed(&[1, 3, 4, 50]),
+            Some((vec![1, 3, 4, 50], vec![1, 3, 4]))
+        );
         // System relations are not recorded.
         assert_eq!(changed(&[1, 3, 4, SYS_CATALOG_START_ID as u32]), None);
+    }
+
+    #[test]
+    fn test_without_chosen_indexes() {
+        let set =
+            |ids: &[u32]| -> BTreeSet<ObjectId> { ids.iter().map(|id| (*id).into()).collect() };
+        // 10 is an index of 1, 20 of 2.
+        let indexed_table = |oid: ObjectId| match oid.as_raw_id() {
+            index @ (10 | 20) => Some((index / 10).into()),
+            _ => None,
+        };
+        assert_eq!(
+            without_chosen_indexes(&set(&[1, 3, 10]), indexed_table),
+            set(&[1, 3])
+        );
+        // The index of a relation that is not read.
+        assert_eq!(
+            without_chosen_indexes(&set(&[1, 20]), indexed_table),
+            set(&[1, 20])
+        );
     }
 
     #[test]
