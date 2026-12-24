@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 
 use anyhow::anyhow;
-use indexmap::IndexMap;
 use itertools::Itertools;
 use risingwave_common::catalog::{
     ColumnCatalog, FragmentTypeFlag, FragmentTypeMask, ICEBERG_SINK_PREFIX, ICEBERG_SOURCE_PREFIX,
@@ -3896,34 +3895,35 @@ fn update_stmt_with_props(
     with_properties: &mut Vec<SqlOption>,
     props: &BTreeMap<String, String>,
 ) -> MetaResult<()> {
-    let mut new_sql_options = with_properties
-        .iter()
-        .map(|sql_option| (&sql_option.name, sql_option))
-        .collect::<IndexMap<_, _>>();
-    let add_sql_options = props
+    let altered_options = props
         .iter()
         .map(|(k, v)| SqlOption::try_from((k, v)))
         .collect::<Result<Vec<SqlOption>, ParserError>>()
         .map_err(|e| SinkError::Config(anyhow!(e)))?;
-    new_sql_options.extend(
-        add_sql_options
-            .iter()
-            .map(|sql_option| (&sql_option.name, sql_option)),
-    );
-    *with_properties = new_sql_options.into_values().cloned().collect();
+    merge_with_options(with_properties, altered_options);
     Ok(())
 }
 
+/// Replaces or adds options. The names are compared without their quotes: the name of an altered
+/// option is quoted if it is a keyword (`database`), the one of the definition may not be. Also
+/// removes the duplicates left by the versions that compared the quotes.
 fn merge_with_options(with_properties: &mut Vec<SqlOption>, altered_options: Vec<SqlOption>) {
     for altered_option in altered_options {
-        if let Some(existing_option) = with_properties
-            .iter_mut()
-            .find(|option| option.name.real_value() == altered_option.name.real_value())
-        {
-            *existing_option = altered_option;
-        } else {
-            with_properties.push(altered_option);
-        }
+        let name = altered_option.name.real_value();
+        let mut altered_option = Some(altered_option);
+        with_properties.retain_mut(|option| {
+            if option.name.real_value() != name {
+                return true;
+            }
+            match altered_option.take() {
+                Some(altered_option) => {
+                    *option = altered_option;
+                    true
+                }
+                None => false,
+            }
+        });
+        with_properties.extend(altered_option);
     }
 }
 
@@ -4346,7 +4346,7 @@ async fn update_connector_props_fragments(
 mod tests {
     use risingwave_sqlparser::ast::{SqlOption, Statement};
 
-    use super::{Parser, merge_with_options};
+    use super::{Parser, merge_with_options, update_stmt_with_props};
 
     #[test]
     fn test_merge_with_options_normalizes_altered_option_name() {
@@ -4373,6 +4373,45 @@ mod tests {
             "properties.receive.\"message\".\"max\".bytes = 'new'"
         );
         assert_eq!(with_properties[1].to_string(), "connection = kafka_conn");
+    }
+
+    /// An option whose name is a keyword is replaced, not added a second time: a definition with a
+    /// duplicated option cannot be planned again. A plaintext value also replaces a secret.
+    #[test]
+    fn test_altered_sink_options_are_not_duplicated() {
+        for definition in [
+            "CREATE SINK s FROM v WITH (connector = 'postgres', database = 'old', \
+             password = secret p)",
+            // As left by the previous versions.
+            "CREATE SINK s FROM v WITH (connector = 'postgres', database = 'older', \
+             password = secret p, \"database\" = 'old')",
+        ] {
+            let mut statements = Parser::parse_sql(definition).unwrap();
+            let Statement::CreateSink { stmt } = &mut statements[0] else {
+                unreachable!()
+            };
+            let props = [("database", "new"), ("password", "x"), ("user", "u")];
+            let props = props.map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+            update_stmt_with_props(&mut stmt.with_properties.0, &props).unwrap();
+            // The definition as it is stored, then parsed again.
+            let mut statements = Parser::parse_sql(&statements[0].to_string()).unwrap();
+            let Statement::CreateSink { stmt } = statements.remove(0) else {
+                unreachable!()
+            };
+            let options: Vec<_> = stmt
+                .with_properties
+                .0
+                .iter()
+                .map(|option| (option.name.real_value(), option.value.to_string()))
+                .collect();
+            let expected = [
+                ("connector", "'postgres'"),
+                ("database", "'new'"),
+                ("password", "'x'"),
+                ("user", "'u'"),
+            ];
+            assert_eq!(options, expected.map(|(k, v)| (k.to_owned(), v.to_owned())));
+        }
     }
 }
 

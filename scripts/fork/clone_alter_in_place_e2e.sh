@@ -7,14 +7,15 @@
 # 2. `ALTER VIEW` switches both sinks and hangs after its two barriers, before its catalog commit
 #    (`alter_in_place_test_failure`, debug builds). A backup is taken there, and the parent stops.
 # 3. The backup is restored as a clone whose overrides send one sink to the database `branch`
-#    and pause the sinks that are not listed. The first recovery of the clone finishes the
+#    (with another user, and a password instead of a secret) and pause the sinks that are not listed. The first recovery of the clone finishes the
 #    alteration from its persisted intent. Checks: the clone has the new definition; the redirected
 #    sink writes the new result, then later changes, into `branch`; the other sink stays paused;
 #    `production` receives nothing.
 # 4. The parent restarts, finishes the same alteration, and writes into `production`.
 # 5. The clone starts again and copies its base layer into its own directory, slowly. While the
 #    job runs, a view and a materialized view are altered in place. Checks: right results during
-#    the job, after the switch to no-base mode, and after a restart without the parent's directory.
+#    the job, after the switch to no-base mode, and after a restart without the parent's directory;
+#    the sink planned again by the alteration keeps the overridden target, in its definition too.
 #
 # The two clusters run one after the other (single nodes use fixed ports).
 #
@@ -47,6 +48,8 @@ cleanup() {
 }
 
 export RW_META_ADDR=http://127.0.0.1:5690
+# For the password of the sinks, held as a secret.
+export RW_SECRET_STORE_PRIVATE_KEY_HEX=0123456789abcdef0123456789abcdef
 PSQL=(psql -h localhost -p 4566 -d dev -U root -v ON_ERROR_STOP=1 -X -q)
 log() { echo "$(date +%s) $*" | tee -a "$OUT/events.log"; }
 fail() { log "FAILED: $*"; exit 1; }
@@ -98,6 +101,7 @@ docker run -d --name "$PG" -p "$PG_PORT:5432" -e POSTGRES_HOST_AUTH_METHOD=trust
   > /dev/null || fail "start Postgres (is a container $PG left by another run?)"
 trap cleanup EXIT
 wait_for "Postgres" 60 pg postgres 'select 1'
+pg postgres 'create role branch_writer superuser login' || fail "create the user of the branch"
 pg postgres 'create database production' || fail "create the production database"
 pg production 'create table redirected (id int primary key, c bigint)' || fail "target table"
 pg production 'create table paused (id int primary key, c bigint)' || fail "target table"
@@ -105,7 +109,7 @@ start_node "$P" parent1
 sink_ddl() {
   # <sink> <target table>
   echo "create sink $1 from v with (connector = 'postgres', host = '$PG_HOST', port = '$PG_PORT',
-    user = 'postgres', password = '', database = 'production', table = '$2', type = 'upsert',
+    user = 'postgres', password = secret sink_password, database = 'production', table = '$2', type = 'upsert',
     primary_key = 'id');"
 }
 "${PSQL[@]}" > "$OUT/parent-ddl.log" 2>&1 <<EOF || { cat "$OUT/parent-ddl.log"; fail "parent setup"; }
@@ -114,6 +118,7 @@ insert into t select g, g from generate_series(1, $ROWS) g;
 flush;
 create view v as select id, (a * 2)::bigint as c from t where a > 100;
 create materialized view m as select id % 10 as k, sum(a)::bigint as s from t group by id % 10;
+create secret sink_password with (backend = 'meta') as 'production-password';
 set sink_decouple = true;
 $(sink_ddl s_redirected redirected)
 $(sink_ddl s_paused paused)
@@ -163,7 +168,7 @@ for (name,) in con.execute("select name from sqlite_master where type = 'table' 
 con.commit()
 EOF
 cat > "$OUT/overrides.json" <<'EOF'
-{"sinks": {"public.s_redirected": {"properties": {"database": "branch"}}}, "pause_unlisted_sinks": true}
+{"sinks": {"public.s_redirected": {"properties": {"database": "branch", "user": "branch_writer", "password": "branch-password"}}}, "pause_unlisted_sinks": true}
 EOF
 PARENT_SEQ=$(python3 -I -c '
 import sqlite3, sys
@@ -227,12 +232,21 @@ EOF
 [ "$(state)" = running,true ] || fail "the repatriation ended before the alterations: $(state)"
 check_clone() {
   # <when>
-  local of_view of_mv
+  local of_view of_mv definition option
   of_view=$(expected 'a * 5' 'a > 70')
   of_mv=$(q "select count(distinct id % 10) || ',' || sum(a)::bigint from t where a > 200")
   [ "$(view)" = "$of_view" ] || fail "wrong view $1"
   [ "$(q "select count(*) || ',' || sum(s)::bigint from m")" = "$of_mv" ] || fail "wrong materialized view $1"
   wait_for "the result of the view in the branch $1" 120 equals "$of_view" target branch redirected
+  [ "$(target branch paused)" = "$BRANCH_PAUSED" ] || fail "the paused sink wrote into the branch $1"
+  [ "$(pg production 'select count(*) from audit')" = 0 ] || fail "the clone wrote into production $1"
+  # The definition from which the next alteration plans the sink: each overridden option once.
+  definition=$(q "select definition from rw_sinks where name = 's_redirected'" | tr -d '"')
+  for option in "database = 'branch'" "user = 'branch_writer'" "password = 'branch-password'"; do
+    grep -qF "$option" <<< "$definition" || fail "no $option in the definition of the sink $1: $definition"
+    [ "$(grep -oE "\b${option%% *} = " <<< "$definition" | wc -l)" = 1 ] \
+      || fail "option ${option%% *} duplicated in the definition of the sink $1: $definition"
+  done
 }
 check_clone "during the repatriation"
 q "insert into t select g, g from generate_series($ROWS + 501, $ROWS + 1000) g" || fail "write in the clone"
