@@ -59,6 +59,7 @@ jobs:
           open(p, "w").write(s)
           PY
           git diff
-          cargo test -p risingwave_stream --lib -- backfill::cdc > "$RUNNER_TEMP/old.log" 2>&1 || true
+          cargo test -p risingwave_stream --lib --no-run
+          timeout 300 cargo test -p risingwave_stream --lib -- backfill::cdc > "$RUNNER_TEMP/old.log" 2>&1 || true
           grep -E "^test .*FAILED|test result|panicked at|^error|expected the rows" "$RUNNER_TEMP/old.log"
           grep "test_stop_barrier_before_first_snapshot_row ... FAILED" "$RUNNER_TEMP/old.log"
