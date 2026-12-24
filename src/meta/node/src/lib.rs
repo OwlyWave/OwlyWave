@@ -207,6 +207,10 @@ pub struct MetaNodeOpts {
     /// Feature disabled by default.
     #[clap(long, env = "RW_SBC_ADDR", default_value = "")]
     pub serverless_backfill_controller_addr: String,
+
+    /// Restore a meta backup as a clone into an empty meta store before the first start.
+    #[clap(flatten)]
+    pub bootstrap_restore: risingwave_meta::backup_restore::BootstrapRestoreOpts,
 }
 
 impl risingwave_common::opts::Opts for MetaNodeOpts {
@@ -616,6 +620,7 @@ pub fn start(
                 enable_legacy_table_migration: config.meta.enable_legacy_table_migration,
                 pause_on_next_bootstrap_offline: config.meta.pause_on_next_bootstrap_offline,
                 serverless_backfill_controller_addr: opts.serverless_backfill_controller_addr,
+                bootstrap_restore: opts.bootstrap_restore,
             },
             config.system.into_init_system_params(),
             config.session_init,
@@ -682,5 +687,34 @@ fn validate_config(config: &RwConfig) {
         let error_msg = "`in_flight_barrier_nums` times `snapshot_backfill_barrier_amplification_factor` must be at least 2";
         tracing::error!(error_msg);
         panic!("{}", error_msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn test_meta_node_opts() {
+        MetaNodeOpts::command().debug_assert();
+        let opts = MetaNodeOpts::parse_from([
+            "meta-node",
+            "--backup-storage-url",
+            "fs:///own",
+            "--bootstrap-restore-backup-id",
+            "7",
+            "--bootstrap-restore-backup-storage-url",
+            "fs:///parent",
+            "--bootstrap-restore-only",
+        ]);
+        assert_eq!(opts.backup_storage_url.as_deref(), Some("fs:///own"));
+        assert_eq!(opts.bootstrap_restore.backup_id, Some(7));
+        assert_eq!(
+            opts.bootstrap_restore.backup_storage_url.as_deref(),
+            Some("fs:///parent")
+        );
+        assert!(opts.bootstrap_restore.restore_only);
     }
 }

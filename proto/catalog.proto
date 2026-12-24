@@ -585,6 +585,25 @@ message Table {
   // tables and tests. Not to be confused with the global catalog version for
   // notification service.
   TableVersion version = 100;
+
+  // Fork (alter a view in place): only in the nodes of the actors created by the install barrier
+  // of a rewiring that converts the state of a consumer, never persisted. The table was written
+  // with these column types (one per column, in order): its state table converts every row to
+  // the column types of this catalog, at the epoch that the barrier opens, before anything else.
+  AlterInPlaceTableConversion alter_in_place_conversion = 1001;
+
+  // Fork (alter a view in place): how many times the rows of the table were converted in place to
+  // widened column types. The rows do not describe their types, so a reader planned with another
+  // version than that of the data at its epoch (`hummock.StateTableInfo`) must not decode them.
+  // Set in the catalogs read from the meta store; absent (unknown) in the nodes of the fragments.
+  optional uint32 row_format_version = 1002;
+}
+
+// Fork (alter a view in place): see `Table.alter_in_place_conversion`.
+message AlterInPlaceTableConversion {
+  repeated data.DataType old_column_types = 1;
+  // `Table.row_format_version` of the converted rows, for the readers of uncommitted data.
+  uint32 row_format_version = 2;
 }
 
 enum HandleConflictBehavior {

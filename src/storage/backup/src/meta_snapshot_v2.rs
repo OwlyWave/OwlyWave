@@ -182,6 +182,10 @@ impl Display for MetadataV2 {
 }
 
 impl Metadata for MetadataV2 {
+    fn as_v2(&self) -> Option<&MetadataV2> {
+        Some(self)
+    }
+
     async fn encode_to_writer(&self, mut writer: SnapshotPayloadWriter) -> BackupResult<()> {
         encode_metadata_to_writer(self, &mut writer).await?;
         let snapshot_size_bytes = writer.finish().await?;
@@ -249,6 +253,27 @@ impl Metadata for MetadataV2 {
                     .chain(old_value)
                     .map(|t| t.object_id.as_raw())
             })
+            .collect()
+    }
+
+    fn system_parameter(&self, name: &str) -> Option<String> {
+        self.system_parameters
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.value.clone())
+    }
+
+    fn hummock_sequence(&self, name: &str) -> Option<i64> {
+        self.hummock_sequences
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.seq)
+    }
+
+    fn migration_names(&self) -> Vec<String> {
+        self.seaql_migrations
+            .iter()
+            .map(|m| m.version.clone())
             .collect()
     }
 }

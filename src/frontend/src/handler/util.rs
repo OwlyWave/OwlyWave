@@ -443,6 +443,45 @@ impl LongRunningNotificationAction {
     }
 }
 
+/// Fork, for tests of `alter_in_place`: the value of `alter_in_place_test_failure` that holds the
+/// creation of a new object between its planning and the call to the meta service.
+pub const DELAY_CREATE_AFTER_PLANNING: &str = "delay_create_after_planning";
+
+/// Fork, for tests of `alter_in_place`: with `alter_in_place_test_failure =
+/// delay_create_after_planning`, a debug build waits 20 seconds between the planning of a new
+/// materialized view, sink (created or replaced), simple view, index or subscription and the
+/// call to the meta service, so that a test alters what the planning bound in between. Refused
+/// by release builds.
+pub async fn delay_creation_after_planning_for_test(session: &SessionImpl) -> RwResult<()> {
+    delay_after_planning_for_test(session, DELAY_CREATE_AFTER_PLANNING).await
+}
+
+/// Fork, for tests of `alter_in_place`: the value of `alter_in_place_test_failure` that holds an
+/// in-place alteration between its planning and its first shadow (or its meta call).
+pub const DELAY_ALTER_AFTER_PLANNING: &str = "delay_alter_after_planning";
+
+/// Fork, for tests of `alter_in_place`: with `alter_in_place_test_failure =
+/// delay_alter_after_planning`, a debug build waits 20 seconds between the planning of an
+/// in-place alteration and the creation of its first shadow, or its meta call when it builds no
+/// shadow, so that a test alters what the planning bound in between. Refused by release builds.
+pub async fn delay_alteration_after_planning_for_test(session: &SessionImpl) -> RwResult<()> {
+    delay_after_planning_for_test(session, DELAY_ALTER_AFTER_PLANNING).await
+}
+
+async fn delay_after_planning_for_test(session: &SessionImpl, value: &str) -> RwResult<()> {
+    if session.config().alter_in_place_test_failure() != value {
+        return Ok(());
+    }
+    if !cfg!(debug_assertions) {
+        return Err(ErrorCode::InvalidParameterValue(format!(
+            "alter_in_place_test_failure = {value} is only honored by debug builds"
+        ))
+        .into());
+    }
+    sleep(Duration::from_secs(20)).await;
+    Ok(())
+}
+
 pub async fn execute_with_long_running_notification<F, T>(
     operation_fut: F,
     session: &SessionImpl,

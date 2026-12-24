@@ -441,7 +441,19 @@ impl HummockManager {
             return self.filter_out_objects_by_time_travel_v1(objects).await;
         }
         let mut result: HashSet<_> = objects.collect();
+        self.for_each_time_travel_object_id(|object_id| {
+            result.remove(&object_id);
+        })
+        .await?;
+        Ok(result)
+    }
 
+    /// Calls `f` with every object id referenced by the time travel versions and version deltas
+    /// (an object may be passed several times).
+    pub(crate) async fn for_each_time_travel_object_id(
+        &self,
+        mut f: impl FnMut(HummockObjectId),
+    ) -> Result<()> {
         // filtered out object id pinned by time travel hummock version
         {
             let mut prev_version_id: Option<HummockVersionId> = None;
@@ -467,7 +479,7 @@ impl HummockManager {
                     let version =
                         HummockVersion::from_persisted_protobuf_owned(model.version.to_protobuf());
                     for object_id in version.get_object_ids() {
-                        result.remove(&object_id);
+                        f(object_id);
                     }
                     next_prev_version_id = Some(model.version_id);
                 }
@@ -505,7 +517,7 @@ impl HummockManager {
                         model.version_delta.to_protobuf(),
                     );
                     for object_id in version_delta.newly_added_object_ids() {
-                        result.remove(&object_id);
+                        f(object_id);
                     }
                     next_prev_version_id = Some(model.version_id);
                 }
@@ -517,7 +529,7 @@ impl HummockManager {
             }
         }
 
-        Ok(result)
+        Ok(())
     }
 
     pub(crate) async fn time_travel_pinned_object_count(&self) -> Result<u64> {

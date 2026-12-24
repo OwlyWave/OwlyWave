@@ -421,6 +421,11 @@ impl PostgresConnection {
             .map_err(Into::into)
     }
 
+    /// Checks the options, without connecting.
+    pub fn check_options(&self) -> ConnectorResult<()> {
+        self.pg_connection_config().map(|_| ())
+    }
+
     fn pg_connection_config(&self) -> ConnectorResult<PgConnectionConfig> {
         for key in self.0.keys() {
             if !Self::ALLOWED_PROPERTIES.contains(key.as_str()) {

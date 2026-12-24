@@ -18,7 +18,9 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use risingwave_backup::error::BackupError;
-use risingwave_backup::storage::{MetaSnapshotStorage, ObjectStoreMetaSnapshotStorage};
+use risingwave_backup::storage::{
+    MetaSnapshotStorage, ObjectStoreMetaSnapshotStorage, validate_protection_holder,
+};
 use risingwave_backup::{MetaBackupJobId, MetaSnapshotId, MetaSnapshotManifest};
 use risingwave_common::bail;
 use risingwave_common::config::ObjectStoreConfig;
@@ -207,6 +209,19 @@ impl BackupManager {
         self: &Arc<Self>,
         remarks: Option<String>,
     ) -> MetaResult<MetaBackupJobId> {
+        self.start_backup_job_with_protection(remarks, None).await
+    }
+
+    /// Like `start_backup_job`, and protects the new snapshot against deletion on behalf of
+    /// `protect_for` (see `protect_backup`) before the job reports its success.
+    pub async fn start_backup_job_with_protection(
+        self: &Arc<Self>,
+        remarks: Option<String>,
+        protect_for: Option<String>,
+    ) -> MetaResult<MetaBackupJobId> {
+        if let Some(holder) = &protect_for {
+            validate_protection_holder(holder)?;
+        }
         let mut guard = self.running_job_handle.lock().await;
         if let Some(job) = (*guard).as_ref() {
             bail!(format!(
@@ -245,7 +260,7 @@ impl BackupManager {
         // - It's likely meta store is deployed in the same node with meta node.
         // - IO volume of metadata snapshot is not expected to be large.
         // - Backup job is not expected to be frequent.
-        BackupWorker::new(self.clone()).start(job_id, remarks);
+        BackupWorker::new(self.clone()).start(job_id, remarks, protect_for);
         let job_handle = BackupJobHandle::new(job_id, hummock_version_safe_point);
         *guard = Some(job_handle);
         self.metrics.job_count.inc();
@@ -310,9 +325,66 @@ impl BackupManager {
         guard.take()
     }
 
-    /// Deletes existent backups from backup storage.
+    /// Deletes existent backups from backup storage. Refuses, deleting nothing, if one of them
+    /// is protected: every deletion path (RPC, `risectl meta delete-meta-snapshots`,
+    /// `DELETE META SNAPSHOTS`) ends here.
     pub async fn delete_backups(&self, ids: &[MetaSnapshotId]) -> MetaResult<()> {
         self.backup_store.load().0.delete(ids).await?;
+        self.notify_manifest_change().await;
+        Ok(())
+    }
+
+    /// Protects a backup against deletion on behalf of `holder`, typically a clone restored from
+    /// it that reads the objects it pins from this cluster's data directory (copy-on-write
+    /// storage). The protection is kept in the backup manifest, in the backup storage: it
+    /// survives a restart, a change of meta leader and a restore of this cluster's meta store.
+    /// Returns `false` if the holder already protected it.
+    pub async fn protect_backup(&self, id: MetaSnapshotId, holder: &str) -> MetaResult<bool> {
+        let added = self.backup_store.load().0.protect(id, holder).await?;
+        if added {
+            tracing::info!(snapshot_id = id, holder, "meta snapshot protected");
+            self.notify_manifest_change().await;
+        }
+        Ok(added)
+    }
+
+    /// Removes the protection of `holder` from a backup, or every protection if `holder` is
+    /// `None` (stale protections). Returns the holders removed and the holders left.
+    pub async fn release_backup(
+        &self,
+        id: MetaSnapshotId,
+        holder: Option<&str>,
+    ) -> MetaResult<(Vec<String>, Vec<String>)> {
+        let (released, remaining) = self.backup_store.load().0.release(id, holder).await?;
+        if !released.is_empty() {
+            tracing::info!(
+                snapshot_id = id,
+                ?released,
+                ?remaining,
+                "meta snapshot protection released"
+            );
+            self.notify_manifest_change().await;
+        }
+        Ok((released, remaining))
+    }
+
+    /// The protected backups of the current backup storage: `(snapshot id, holders)`.
+    pub async fn protected_backups(&self) -> Vec<(MetaSnapshotId, Vec<String>)> {
+        self.manifest()
+            .await
+            .snapshot_metadata
+            .iter()
+            .filter(|m| !m.protections.is_empty())
+            .map(|m| {
+                (
+                    m.id,
+                    m.protections.iter().map(|p| p.holder.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    async fn notify_manifest_change(&self) {
         self.env
             .notification_manager()
             .notify_hummock_without_version(
@@ -321,7 +393,6 @@ impl BackupManager {
                     id: self.backup_store.load().0.manifest().await.manifest_id,
                 }),
             );
-        Ok(())
     }
 
     /// List id of all objects required by backups.
@@ -352,7 +423,12 @@ impl BackupWorker {
         Self { backup_manager }
     }
 
-    fn start(self, job_id: u64, remarks: Option<String>) -> JoinHandle<()> {
+    fn start(
+        self,
+        job_id: u64,
+        remarks: Option<String>,
+        protect_for: Option<String>,
+    ) -> JoinHandle<()> {
         let backup_manager_clone = self.backup_manager.clone();
         let job = async move {
             let hummock_manager = backup_manager_clone.hummock_manager.clone();
@@ -383,6 +459,15 @@ impl BackupWorker {
                 .0
                 .create(&snapshot, remarks)
                 .await?;
+            if let Some(holder) = protect_for {
+                backup_manager_clone
+                    .backup_store
+                    .load()
+                    .0
+                    .protect(job_id, &holder)
+                    .await?;
+                tracing::info!(snapshot_id = job_id, holder, "meta snapshot protected");
+            }
             Ok(BackupJobResult::Succeeded)
         };
         tokio::spawn(async move {

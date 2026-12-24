@@ -32,7 +32,9 @@ use tonic::{Request as RpcRequest, Response as RpcResponse, Status};
 use crate::error::RwError;
 use crate::handler::create_source::SqlColumnStrategy;
 use crate::handler::kill_process::handle_kill_local;
-use crate::handler::{get_new_table_definition_for_cdc_table, get_replace_table_plan};
+use crate::handler::{
+    get_new_table_definition_for_cdc_table, get_replace_table_plan, views_following_table,
+};
 use crate::session::{SESSION_MANAGER, SessionMapRef};
 
 #[derive(Default)]
@@ -210,6 +212,9 @@ async fn get_new_table_plan(
     ))
     .await?;
 
+    // Fork: nobody to tell which views cannot follow, this is logged.
+    let dependent_views = views_following_table(&session, &table_catalog, &table).changes;
+
     // The dummy session may be created with a fixed super user, which can cause the generated
     // plan to carry an incorrect table owner. Restore it to the original owner.
     table.owner = original_owner;
@@ -223,6 +228,7 @@ async fn get_new_table_plan(
                 table: Some(table.to_prost()),
                 source: source.map(|s| s.to_prost()),
                 job_type: job_type as _,
+                dependent_views,
             },
         )),
         fragment_graph: Some(graph),

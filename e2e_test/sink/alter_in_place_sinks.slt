@@ -1,0 +1,209 @@
+# Sinks downstream of the switch-over of an in-place alteration (`alter_in_place`,
+# docs/fork/alter-view-in-place.md, sections 7.3 and 14.3). A sink must deliver nothing of the
+# switch epoch before that epoch is committed:
+#
+# - a decoupled sink (kv log store) is accepted: its reader holds the switch epoch until the
+#   commit, so after a rollback by the recovery nothing of the diff has been delivered;
+# - a sink that is neither decoupled nor transactional per checkpoint (here an HTTP sink, like a
+#   webhook) is refused before anything is built, with the way out in the reason;
+# - a blackhole sink, which delivers nothing, is accepted as before.
+#
+# The HTTP sink posts each row to a local mock server, which appends the bodies to a file. The
+# delivered rows are compared, as a set (the sink is at-least-once), with a materialized view
+# freshly created with the expected definition.
+#
+# The harness starts the mock server before this file and stops it after, outside `risedev slt`
+# (as ci/scripts/e2e-sink-test.sh does for http_sink.slt):
+#
+#   python3 e2e_test/sink/http_sink_mock_server.py /tmp/rw_alter_in_place_sinks_body.txt 18093 &
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+system ok
+for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:18093 && exit 0; sleep 0.5; done; echo "no mock server on port 18093: start it before this file" >&2; exit 1
+
+system ok
+: > /tmp/rw_alter_in_place_sinks_body.txt
+
+statement ok
+create table sk_t1 (k int primary key, a int);
+
+statement ok
+create table sk_t2 (k int, b int);
+
+statement ok
+insert into sk_t1 select x, x from generate_series(1, 100) t(x);
+
+statement ok
+insert into sk_t2 select x % 100, x from generate_series(1, 300) t(x);
+
+# A filter under a join: the high cut is a hash edge, the join is kept.
+statement ok
+create materialized view sk_mv as
+select sk_t1.k, sk_t1.a, s.b from sk_t1 join (select k, b from sk_t2 where b > 100) s on sk_t1.k = s.k;
+
+statement ok
+create materialized view sk_old as
+select sk_t1.k, sk_t1.a, s.b from sk_t1 join (select k, b from sk_t2 where b > 100) s on sk_t1.k = s.k;
+
+statement ok
+set sink_decouple = true;
+
+statement ok
+create sink sk_http as select k::varchar || ':' || a::varchar || ':' || b::varchar as payload
+from sk_mv with (
+  connector = 'http',
+  url = 'http://localhost:18093',
+  type = 'append-only',
+  force_append_only = 'true'
+);
+
+# A blackhole sink, not decoupled: it delivers nothing outside the database.
+statement ok
+set sink_decouple = false;
+
+statement ok
+create sink sk_blackhole from sk_mv with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+
+# The decoupled sink delivered the rows of the old definition.
+system ok
+for i in $(seq 1 120); do psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k::varchar || ':' || a::varchar || ':' || b::varchar from sk_old" | sort > /tmp/rw_alter_in_place_sinks_expected.txt; sort -u /tmp/rw_alter_in_place_sinks_body.txt > /tmp/rw_alter_in_place_sinks_got.txt; cmp -s /tmp/rw_alter_in_place_sinks_expected.txt /tmp/rw_alter_in_place_sinks_got.txt && break; sleep 0.5; done; diff /tmp/rw_alter_in_place_sinks_expected.txt /tmp/rw_alter_in_place_sinks_got.txt && wc -l < /tmp/rw_alter_in_place_sinks_got.txt
+----
+198
+
+
+######## 1. An HTTP sink that is not decoupled: refused before anything is built.
+
+statement ok
+create sink sk_http_coupled as select k::varchar || ':' || a::varchar || ':' || b::varchar as payload
+from sk_mv with (
+  connector = 'http',
+  url = 'http://localhost:18093',
+  type = 'append-only',
+  force_append_only = 'true'
+);
+
+statement ok
+set alter_in_place = true;
+
+statement error (?s)sink sk_http_coupled \(connector http\) is not decoupled.*SET sink_decouple = true
+alter materialized view sk_mv as
+select sk_t1.k, sk_t1.a, s.b from sk_t1 join (select k, b from sk_t2 where b > 50) s on sk_t1.k = s.k;
+
+query TT
+show create materialized view sk_mv;
+----
+public.sk_mv CREATE MATERIALIZED VIEW sk_mv AS SELECT sk_t1.k, sk_t1.a, s.b FROM sk_t1 JOIN (SELECT k, b FROM sk_t2 WHERE b > 100) AS s ON sk_t1.k = s.k
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from sk_mv group by k, a, b) x
+  full join (select k, a, b, count(*) as n from sk_old group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop sink sk_http_coupled;
+
+######## 2. Crash between the two barriers of the switch-over: rolled back, and the decoupled
+######## sink never delivered any row of the diff.
+
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement error (?s)rolled back by the recovery.*No shadow of the in-place alteration is left
+alter materialized view sk_mv as
+select sk_t1.k, sk_t1.a, s.b from sk_t1 join (select k, b from sk_t2 where b > 50) s on sk_t1.k = s.k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+sleep 3s
+
+query TT
+show create materialized view sk_mv;
+----
+public.sk_mv CREATE MATERIALIZED VIEW sk_mv AS SELECT sk_t1.k, sk_t1.a, s.b FROM sk_t1 JOIN (SELECT k, b FROM sk_t2 WHERE b > 100) AS s ON sk_t1.k = s.k
+
+statement ok
+insert into sk_t2 select x % 100, x from generate_series(301, 310) t(x);
+
+# Rows 51..99 of the new definition (b = k) were never delivered; the new rows were.
+system ok
+for i in $(seq 1 120); do psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k::varchar || ':' || a::varchar || ':' || b::varchar from sk_old" | sort > /tmp/rw_alter_in_place_sinks_expected.txt; sort -u /tmp/rw_alter_in_place_sinks_body.txt > /tmp/rw_alter_in_place_sinks_got.txt; cmp -s /tmp/rw_alter_in_place_sinks_expected.txt /tmp/rw_alter_in_place_sinks_got.txt && break; sleep 0.5; done; diff /tmp/rw_alter_in_place_sinks_expected.txt /tmp/rw_alter_in_place_sinks_got.txt && wc -l < /tmp/rw_alter_in_place_sinks_got.txt
+----
+208
+
+
+######## 3. The switch-over succeeds: the decoupled sink delivers the diff once committed, and the
+######## delivered rows are those of the new definition.
+
+statement ok
+create materialized view sk_new as
+select sk_t1.k, sk_t1.a, s.b from sk_t1 join (select k, b from sk_t2 where b > 50) s on sk_t1.k = s.k;
+
+statement ok
+alter materialized view sk_mv as
+select sk_t1.k, sk_t1.a, s.b from sk_t1 join (select k, b from sk_t2 where b > 50) s on sk_t1.k = s.k;
+
+query TT
+show create materialized view sk_mv;
+----
+public.sk_mv CREATE MATERIALIZED VIEW sk_mv AS SELECT sk_t1.k, sk_t1.a, s.b FROM sk_t1 JOIN (SELECT k, b FROM sk_t2 WHERE b > 50) AS s ON sk_t1.k = s.k
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from sk_mv group by k, a, b) x
+  full join (select k, a, b, count(*) as n from sk_new group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+insert into sk_t2 select x % 100, x from generate_series(311, 320) t(x);
+
+system ok
+for i in $(seq 1 120); do psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -Atc "select k::varchar || ':' || a::varchar || ':' || b::varchar from sk_new" | sort > /tmp/rw_alter_in_place_sinks_expected.txt; sort -u /tmp/rw_alter_in_place_sinks_body.txt > /tmp/rw_alter_in_place_sinks_got.txt; cmp -s /tmp/rw_alter_in_place_sinks_expected.txt /tmp/rw_alter_in_place_sinks_got.txt && break; sleep 0.5; done; diff /tmp/rw_alter_in_place_sinks_expected.txt /tmp/rw_alter_in_place_sinks_got.txt && wc -l < /tmp/rw_alter_in_place_sinks_got.txt
+----
+267
+
+
+######## Cleanup.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+drop sink sk_http;
+
+statement ok
+drop sink sk_blackhole;
+
+statement ok
+drop materialized view sk_new;
+
+statement ok
+drop materialized view sk_old;
+
+statement ok
+drop materialized view sk_mv;
+
+statement ok
+drop table sk_t1;
+
+statement ok
+drop table sk_t2;
+
+statement ok
+set sink_decouple = default;
+
+system ok
+rm -f /tmp/rw_alter_in_place_sinks_expected.txt /tmp/rw_alter_in_place_sinks_got.txt

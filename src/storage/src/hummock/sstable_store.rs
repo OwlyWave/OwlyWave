@@ -991,4 +991,112 @@ mod tests {
             HummockObjectId::Sstable(object_id.into())
         );
     }
+
+    /// The overlay object store of a cloned cluster recognizes Hummock object paths by suffix.
+    #[test]
+    fn test_overlay_object_suffixes_match_hummock() {
+        assert_eq!(
+            risingwave_object_store::object::OVERLAY_OBJECT_SUFFIXES,
+            risingwave_hummock_sdk::VALID_OBJECT_ID_SUFFIXES
+        );
+    }
+
+    /// A cloned cluster reads the SSTs of its parent through the base layer, and writes and
+    /// deletes in its own store only.
+    #[tokio::test]
+    async fn test_clone_base_layer() {
+        use risingwave_common::config::ObjectStoreConfig;
+        use risingwave_object_store::object::object_metrics::ObjectStoreMetrics;
+        use risingwave_object_store::object::{
+            CloneBaseLayer, InMemObjectStore, ObjectStore, ObjectStoreImpl, OverlayObjectStore,
+            ReadOnlyObjectStore,
+        };
+
+        use crate::hummock::iterator::test_utils::mock_sstable_store_with_object_store;
+
+        let wrap = |s: &InMemObjectStore| {
+            ObjectStoreImpl::InMem(s.clone().monitored(
+                Arc::new(ObjectStoreMetrics::unused()),
+                Arc::new(ObjectStoreConfig::default()),
+            ))
+        };
+        let parent_mem = InMemObjectStore::for_test();
+        let clone_mem = InMemObjectStore::for_test();
+        let writer_opts = || SstableWriterOptions {
+            capacity_hint: None,
+            tracker: None,
+            policy: CachePolicy::Disable,
+        };
+        let gen_data = |range: Range<usize>| {
+            gen_test_sstable_data(
+                default_builder_opt_for_test(),
+                range.map(|x| (iterator_test_key_of(x), get_hummock_value(x))),
+            )
+        };
+
+        // The parent writes SST 10.
+        let parent_store = mock_sstable_store_with_object_store(Arc::new(wrap(&parent_mem))).await;
+        let (data, base_meta) = gen_data(0..100).await;
+        let base_info = put_sst(
+            10,
+            data,
+            base_meta.clone(),
+            parent_store,
+            writer_opts(),
+            vec![0],
+        )
+        .await
+        .unwrap();
+
+        // The clone, restored with a threshold of 100.
+        let base = CloneBaseLayer::from_params("memory", "test", 100)
+            .unwrap()
+            .unwrap();
+        let overlay = ObjectStoreImpl::Overlay(Box::new(OverlayObjectStore::new(
+            wrap(&clone_mem),
+            "test".to_owned(),
+            ReadOnlyObjectStore::new(wrap(&parent_mem)),
+            &base,
+            false,
+        )));
+        let clone_store = mock_sstable_store_with_object_store(Arc::new(overlay)).await;
+
+        // Meta, blocks and streaming reads of the parent's SST.
+        validate_sst(clone_store.clone(), &base_info, base_meta.clone(), 0..100).await;
+        let mut stats = StoreLocalStatistic::default();
+        let holder = clone_store.sstable(&base_info, &mut stats).await.unwrap();
+        let mut stream = clone_store
+            .get_stream_for_blocks(base_info.object_id, &holder.meta.block_metas)
+            .await
+            .unwrap();
+        assert!(stream.next_block_impl().await.unwrap().is_some());
+
+        // The clone writes SST 101 in its own store.
+        let (data, own_meta) = gen_data(0..50).await;
+        let own_info = put_sst(
+            101,
+            data,
+            own_meta.clone(),
+            clone_store.clone(),
+            writer_opts(),
+            vec![0],
+        )
+        .await
+        .unwrap();
+        validate_sst(clone_store.clone(), &own_info, own_meta, 0..50).await;
+        assert!(clone_mem.metadata("test/101.data").await.is_ok());
+        assert!(parent_mem.metadata("test/101.data").await.is_err());
+
+        // An object id at or below the threshold cannot be written by the clone.
+        let (data, meta) = gen_data(0..10).await;
+        assert!(
+            put_sst(50, data, meta, clone_store.clone(), writer_opts(), vec![0])
+                .await
+                .is_err()
+        );
+
+        // Deleting the parent's SST from the clone never reaches the parent.
+        clone_store.delete(base_info.object_id).await.unwrap();
+        assert!(parent_mem.metadata("test/10.data").await.is_ok());
+    }
 }

@@ -1,0 +1,698 @@
+# In-place alteration of a simple view (`alter_in_place`, lot 5 of docs/fork/alter-view-in-place.md,
+# sections 5.3 and 10): `ALTER VIEW ... AS` and `CREATE OR REPLACE VIEW` replan every materialized
+# view that reads the view and switch all of them to their new plan in one atomic switch-over (one
+# pair of barriers); the view gets its new definition in the same catalog commit. The fragments
+# that the change does not reach, in these materialized views and in every other job, never
+# restart.
+#
+# Acceptance criterion: after the alteration, every materialized view holds what dropping and
+# recreating the whole downstream with the new definition would give, multiplicities included,
+# before and after new writes. A refusal leaves everything unchanged, with no shadow left.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+######## Example of section 5.3, across jobs. `vw_a` goes from one row per client to one row per
+######## active contract of a client. `vw_b` joins it to the sales aggregated by region (their own
+######## materialized view, read by a scan: the low cut) and counts by segment. The aggregate of
+######## the sales does not restart, nor does the job downstream of `vw_b`.
+
+statement ok
+create table vw_clients (id int primary key, segment varchar, region int);
+
+statement ok
+create table vw_contracts (id int primary key, client int, active boolean);
+
+statement ok
+create table vw_sales (id int primary key, region int, amount int);
+
+statement ok
+insert into vw_clients select x, 'seg' || (x % 7)::varchar, x % 10 from generate_series(1, 300) t(x);
+
+statement ok
+insert into vw_contracts select x, x % 300 + 1, x % 4 <> 0 from generate_series(1, 900) t(x);
+
+statement ok
+insert into vw_sales select x, x % 10, x % 97 from generate_series(1, 2000) t(x);
+
+statement ok
+create materialized view vw_sales_by_region as
+select region, sum(amount) as total from vw_sales group by region;
+
+statement ok
+create view vw_a as select c.id, c.segment, c.region from vw_clients c;
+
+statement ok
+create materialized view vw_b as
+select a.segment, count(*) as n, sum(s.total) as total
+from vw_a a join vw_sales_by_region s on a.region = s.region
+group by a.segment;
+
+statement ok
+create materialized view vw_c as select count(*) as segments, sum(n) as n, sum(total) as total from vw_b;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vw_sales_by_region', 'vw_c'))" | LC_ALL=C sort > /tmp/rw_alter_view_kept_before.txt
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+alter view vw_a as
+select c.id, c.segment, c.region from vw_clients c join vw_contracts k on k.client = c.id where k.active;
+
+query TT
+show create view vw_a;
+----
+public.vw_a CREATE VIEW vw_a AS SELECT c.id, c.segment, c.region FROM vw_clients AS c JOIN vw_contracts AS k ON k.client = c.id WHERE k.active
+
+# The definition of the materialized view names the view: it does not change.
+query TT
+show create materialized view vw_b;
+----
+public.vw_b CREATE MATERIALIZED VIEW vw_b AS SELECT a.segment, count(*) AS n, sum(s.total) AS total FROM vw_a AS a JOIN vw_sales_by_region AS s ON a.region = s.region GROUP BY a.segment
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# The aggregate of the sales and the downstream job did not restart.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vw_sales_by_region', 'vw_c'))" | LC_ALL=C sort | diff /tmp/rw_alter_view_kept_before.txt -
+
+# The downstream recreated from scratch with the new definition.
+statement ok
+create materialized view vw_fresh_b as
+select a.segment, count(*) as n, sum(s.total) as total
+from (select c.id, c.segment, c.region from vw_clients c join vw_contracts k on k.client = c.id where k.active) a
+join vw_sales_by_region s on a.region = s.region
+group by a.segment;
+
+statement ok
+create materialized view vw_fresh_c as select count(*) as segments, sum(n) as n, sum(total) as total from vw_fresh_b;
+
+query I
+select count(*) from vw_b x full join vw_fresh_b y on x.segment = y.segment and x.n = y.n and x.total = y.total
+where x.segment is null or y.segment is null;
+----
+0
+
+query BB
+select (select row(segments, n, total) from vw_c) = (select row(segments, n, total) from vw_fresh_c),
+       (select n from vw_c) > 300;
+----
+t t
+
+# New writes after the switch-over, on both sides of the join and on the sales.
+statement ok
+insert into vw_contracts select x, x % 300 + 1, true from generate_series(901, 1000) t(x);
+
+statement ok
+update vw_contracts set active = false where id between 1 and 50;
+
+statement ok
+insert into vw_sales select x, x % 10, 5 from generate_series(2001, 2200) t(x);
+
+statement ok
+insert into vw_clients values (301, 'seg_new', 3);
+
+statement ok
+insert into vw_contracts values (1001, 301, true), (1002, 301, true);
+
+query I
+select count(*) from vw_b x full join vw_fresh_b y on x.segment = y.segment and x.n = y.n and x.total = y.total
+where x.segment is null or y.segment is null;
+----
+0
+
+query B
+select (select row(segments, n, total) from vw_c) = (select row(segments, n, total) from vw_fresh_c);
+----
+t
+
+statement ok
+drop materialized view vw_fresh_c;
+
+statement ok
+drop materialized view vw_fresh_b;
+
+######## One simple view read by two materialized views (one of them through another simple
+######## view): both are switched by the same barriers. A third one, whose plan does not change,
+######## only gets its dependencies updated. The jobs downstream keep running.
+
+statement ok
+create table vw_t (k int, a int);
+
+statement ok
+create table vw_t2 (k int, b int);
+
+statement ok
+insert into vw_t select x % 40, x from generate_series(1, 600) t(x);
+
+statement ok
+insert into vw_t2 select x % 40, x from generate_series(1, 200) t(x);
+
+statement ok
+create view vw_f as select k, a from vw_t where a > 100;
+
+statement ok
+create view vw_g as select k, a, a % 3 as m from vw_f;
+
+statement ok
+create materialized view vw_x as select k, count(*) as n, sum(a) as sa from vw_f group by k;
+
+statement ok
+create materialized view vw_y as select g.k, g.a, g.m, vw_t2.b from vw_g g join vw_t2 on g.k = vw_t2.k;
+
+statement ok
+create materialized view vw_x_down as select count(*) as c, sum(sa) as s from vw_x;
+
+statement ok
+create materialized view vw_y_down as select m, count(*) as n from vw_y group by m;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vw_x_down', 'vw_y_down'))" | LC_ALL=C sort > /tmp/rw_alter_view_down_before.txt
+
+statement ok
+create or replace view vw_f as select k, a from vw_t where a > 350;
+
+query TT
+show create view vw_f;
+----
+public.vw_f CREATE VIEW vw_f AS SELECT k, a FROM vw_t WHERE a > 350
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vw_x_down', 'vw_y_down'))" | LC_ALL=C sort | diff /tmp/rw_alter_view_down_before.txt -
+
+statement ok
+create materialized view vw_fresh_x as select k, count(*) as n, sum(a) as sa from vw_t where a > 350 group by k;
+
+statement ok
+create materialized view vw_fresh_y as
+select g.k, g.a, g.a % 3 as m, vw_t2.b from (select k, a from vw_t where a > 350) g join vw_t2 on g.k = vw_t2.k;
+
+statement ok
+create materialized view vw_fresh_x_down as select count(*) as c, sum(sa) as s from vw_fresh_x;
+
+statement ok
+create materialized view vw_fresh_y_down as select m, count(*) as n from vw_fresh_y group by m;
+
+query I
+select count(*) from vw_x x full join vw_fresh_x y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, a, m, b, count(*) as n from vw_y group by k, a, m, b) x
+  full join (select k, a, m, b, count(*) as n from vw_fresh_y group by k, a, m, b) y
+  on x.k = y.k and x.a = y.a and x.m = y.m and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query BB
+select (select row(c, s) from vw_x_down) = (select row(c, s) from vw_fresh_x_down),
+       (select c from vw_x_down) > 0;
+----
+t t
+
+query I
+select count(*) from vw_y_down x full join vw_fresh_y_down y on x.m = y.m and x.n = y.n
+where x.m is null or y.m is null;
+----
+0
+
+statement ok
+insert into vw_t select x % 40, x from generate_series(601, 700) t(x);
+
+statement ok
+delete from vw_t where a between 351 and 380;
+
+statement ok
+insert into vw_t2 values (5, 1000), (6, 1001);
+
+query I
+select count(*) from vw_x x full join vw_fresh_x y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, a, m, b, count(*) as n from vw_y group by k, a, m, b) x
+  full join (select k, a, m, b, count(*) as n from vw_fresh_y group by k, a, m, b) y
+  on x.k = y.k and x.a = y.a and x.m = y.m and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from vw_y_down x full join vw_fresh_y_down y on x.m = y.m and x.n = y.n
+where x.m is null or y.m is null;
+----
+0
+
+# Only the text changes: same plans, no barrier, every actor stays.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vw_x', 'vw_y', 'vw_x_down', 'vw_y_down'))" | LC_ALL=C sort > /tmp/rw_alter_view_all_before.txt
+
+statement ok
+alter view vw_f as select vw_t.k, vw_t.a from vw_t where vw_t.a > 350;
+
+query TT
+show create view vw_f;
+----
+public.vw_f CREATE VIEW vw_f AS SELECT vw_t.k, vw_t.a FROM vw_t WHERE vw_t.a > 350
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vw_x', 'vw_y', 'vw_x_down', 'vw_y_down'))" | LC_ALL=C sort | diff /tmp/rw_alter_view_all_before.txt -
+
+statement ok
+drop materialized view vw_fresh_y_down;
+
+statement ok
+drop materialized view vw_fresh_x_down;
+
+statement ok
+drop materialized view vw_fresh_y;
+
+statement ok
+drop materialized view vw_fresh_x;
+
+# A column that no reader reads is added, then dropped: the readers keep their actors.
+statement ok
+alter view vw_f as select k, a, a + 1 as a1 from vw_t where a > 350;
+
+query T
+select string_agg(column_name, ', ' order by ordinal_position) from information_schema.columns where table_name = 'vw_f'
+----
+k, a, a1
+
+statement ok
+alter view vw_f as select vw_t.k, vw_t.a from vw_t where vw_t.a > 350;
+
+query T
+select string_agg(column_name, ', ' order by ordinal_position) from information_schema.columns where table_name = 'vw_f'
+----
+k, a
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('vw_x', 'vw_y', 'vw_x_down', 'vw_y_down'))" | LC_ALL=C sort | diff /tmp/rw_alter_view_all_before.txt -
+
+######## Refusals: nothing changes, no shadow is left.
+
+# A column that a reader names cannot change its type or disappear.
+statement error changes the columns of the view
+alter view vw_f as select k from vw_t where a > 350;
+
+statement error changes the columns of the view
+create or replace view vw_f as select k, a::bigint as a from vw_t where a > 350;
+
+# The new query cannot read an object that reads the view.
+statement error reads the view, or an object that reads the view
+alter view vw_f as select k, sa::int as a from vw_x;
+
+# An append-only sink reads the view: what it delivered could not be corrected (view_sinks.slt has
+# the sinks that are switched with the view).
+statement ok
+create sink vw_sink as select k, a from vw_f with (connector = 'blackhole', type = 'append-only', force_append_only = 'true');
+
+statement error sink "vw_sink" cannot be altered in place
+alter view vw_f as select k, a from vw_t where a > 400;
+
+statement ok
+drop sink vw_sink;
+
+# The meta service refuses the switch-over of one of the materialized views (a changelog
+# downstream), in its dry run before any shadow is built: nothing is created, which the
+# identifiers of tables created before and after show (a shadow and its internal tables would
+# take identifiers in between).
+statement ok
+create materialized view vw_y_changelog as
+with c as changelog from vw_y_down select m, changelog_op from c;
+
+statement ok
+create table vw_probe1 (k int);
+
+statement ok
+create table vw_probe2 (k int);
+
+statement error (?s)Changelog keeps the chunks of an epoch until the barrier.*Nothing was built
+alter view vw_f as select k, a from vw_t where a > 400;
+
+statement ok
+create table vw_probe3 (k int);
+
+query T
+select (select id from rw_tables where name = 'vw_probe3') - (select id from rw_tables where name = 'vw_probe2')
+     = (select id from rw_tables where name = 'vw_probe2') - (select id from rw_tables where name = 'vw_probe1');
+----
+t
+
+statement ok
+drop table vw_probe1;
+
+statement ok
+drop table vw_probe2;
+
+statement ok
+drop table vw_probe3;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query TT
+show create view vw_f;
+----
+public.vw_f CREATE VIEW vw_f AS SELECT vw_t.k, vw_t.a FROM vw_t WHERE vw_t.a > 350
+
+statement ok
+create materialized view vw_fresh_x as select k, count(*) as n, sum(a) as sa from vw_t where a > 350 group by k;
+
+query I
+select count(*) from vw_x x full join vw_fresh_x y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view vw_fresh_x;
+
+statement ok
+drop materialized view vw_y_changelog;
+
+######## Crash safety of the atomic switch-over of several materialized views: a failure of the
+######## finish barrier rolls both back; a crash before the catalog commit rolls both forward,
+######## with the new definition of the view.
+
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement error rolled back
+alter view vw_f as select k, a from vw_t where a > 400;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+sleep 3s
+
+query TT
+show create view vw_f;
+----
+public.vw_f CREATE VIEW vw_f AS SELECT vw_t.k, vw_t.a FROM vw_t WHERE vw_t.a > 350
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create materialized view vw_fresh_x as select k, count(*) as n, sum(a) as sa from vw_t where a > 350 group by k;
+
+statement ok
+create materialized view vw_fresh_y_down as
+select m, count(*) as n from (select g.k, g.a % 3 as m, vw_t2.b from (select k, a from vw_t where a > 350) g join vw_t2 on g.k = vw_t2.k) z group by m;
+
+statement ok
+insert into vw_t select x % 40, x from generate_series(701, 750) t(x);
+
+query I
+select count(*) from vw_x x full join vw_fresh_x y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vw_y_down x full join vw_fresh_y_down y on x.m = y.m and x.n = y.n
+where x.m is null or y.m is null;
+----
+0
+
+statement ok
+drop materialized view vw_fresh_y_down;
+
+statement ok
+drop materialized view vw_fresh_x;
+
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement ok
+alter view vw_f as select k, a from vw_t where a > 400;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+query TT
+show create view vw_f;
+----
+public.vw_f CREATE VIEW vw_f AS SELECT k, a FROM vw_t WHERE a > 400
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+statement ok
+create materialized view vw_fresh_x as select k, count(*) as n, sum(a) as sa from vw_t where a > 400 group by k;
+
+statement ok
+create materialized view vw_fresh_y_down as
+select m, count(*) as n from (select g.k, g.a % 3 as m, vw_t2.b from (select k, a from vw_t where a > 400) g join vw_t2 on g.k = vw_t2.k) z group by m;
+
+query I
+select count(*) from vw_x x full join vw_fresh_x y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vw_y_down x full join vw_fresh_y_down y on x.m = y.m and x.n = y.n
+where x.m is null or y.m is null;
+----
+0
+
+statement ok
+insert into vw_t select x % 40, x from generate_series(751, 800) t(x);
+
+query I
+select count(*) from vw_x x full join vw_fresh_x y on x.k = y.k and x.n = y.n and x.sa = y.sa
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vw_y_down x full join vw_fresh_y_down y on x.m = y.m and x.n = y.n
+where x.m is null or y.m is null;
+----
+0
+
+statement ok
+drop materialized view vw_fresh_y_down;
+
+statement ok
+drop materialized view vw_fresh_x;
+
+######## Concurrent inserts: a generated table keeps receiving rows while the shadows catch up
+######## and while the switch-over runs.
+
+statement ok
+create table vw_tg (k int, b int) with (
+  connector = 'datagen',
+  fields.k.kind = 'random',
+  fields.k.min = '0',
+  fields.k.max = '19',
+  fields.k.seed = '1',
+  fields.b.kind = 'sequence',
+  fields.b.start = '1',
+  fields.b.end = '1000000',
+  datagen.rows.per.second = '200'
+);
+
+statement ok
+create view vw_gen as select k, b from vw_tg where b % 3 = 0;
+
+statement ok
+create materialized view vw_gen_join as
+select vw_t.k, vw_t.a, g.b from vw_t join vw_gen g on vw_t.k = g.k where vw_t.a < 50;
+
+statement ok
+create materialized view vw_gen_agg as select k, count(*) as n, sum(b) as sb from vw_gen group by k;
+
+statement ok
+create materialized view vw_gen_down as select k, count(*) as n, sum(b) as sb from vw_gen_join group by k;
+
+statement ok
+set backfill_rate_limit = 300;
+
+statement ok
+alter view vw_gen as select k, b from vw_tg where b % 3 = 1;
+
+statement ok
+set backfill_rate_limit = default;
+
+# Stop the generator, then compare with the downstream recreated on the same rows.
+statement ok
+alter table vw_tg set source_rate_limit = 0;
+
+statement ok
+flush;
+
+statement ok
+create materialized view vw_fresh_gen_join as
+select vw_t.k, vw_t.a, g.b from vw_t join (select k, b from vw_tg where b % 3 = 1) g on vw_t.k = g.k where vw_t.a < 50;
+
+statement ok
+create materialized view vw_fresh_gen_agg as select k, count(*) as n, sum(b) as sb from vw_tg where b % 3 = 1 group by k;
+
+statement ok
+create materialized view vw_fresh_gen_down as select k, count(*) as n, sum(b) as sb from vw_fresh_gen_join group by k;
+
+query B
+select count(*) > 0 from vw_gen_join;
+----
+t
+
+query I
+select count(*) from
+  (select k, a, b, count(*) as n from vw_gen_join group by k, a, b) x
+  full join (select k, a, b, count(*) as n from vw_fresh_gen_join group by k, a, b) y
+  on x.k = y.k and x.a = y.a and x.b = y.b and x.n = y.n
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from vw_gen_agg x full join vw_fresh_gen_agg y on x.k = y.k and x.n = y.n and x.sb = y.sb
+where x.k is null or y.k is null;
+----
+0
+
+query I
+select count(*) from vw_gen_down x full join vw_fresh_gen_down y on x.k = y.k and x.n = y.n and x.sb = y.sb
+where x.k is null or y.k is null;
+----
+0
+
+statement ok
+drop materialized view vw_fresh_gen_down;
+
+statement ok
+drop materialized view vw_fresh_gen_agg;
+
+statement ok
+drop materialized view vw_fresh_gen_join;
+
+statement ok
+drop materialized view vw_gen_down;
+
+statement ok
+drop materialized view vw_gen_agg;
+
+statement ok
+drop materialized view vw_gen_join;
+
+statement ok
+drop view vw_gen;
+
+statement ok
+drop table vw_tg;
+
+######## A view that nothing reads: any new query, columns included.
+
+statement ok
+create view vw_alone as select k from vw_t where a < 10;
+
+statement ok
+alter view vw_alone as select k, a, a * 2 as a2 from vw_t where a < 5;
+
+query III rowsort
+select * from vw_alone;
+----
+1 1 2
+2 2 4
+3 3 6
+4 4 8
+
+# CREATE OR REPLACE VIEW creates a view that does not exist.
+statement ok
+create or replace view vw_new as select 1 as one;
+
+query I
+select * from vw_new;
+----
+1
+
+statement ok
+drop view vw_new;
+
+statement ok
+drop view vw_alone;
+
+######## With the variable off, the upstream behavior: not implemented.
+
+statement ok
+set alter_in_place = false;
+
+statement error not yet implemented: ALTER VIEW AS QUERY
+alter view vw_f as select k, a from vw_t where a > 500;
+
+statement error not yet implemented: CREATE OR REPLACE VIEW
+create or replace view vw_f as select k, a from vw_t where a > 500;
+
+statement ok
+drop materialized view vw_y_down;
+
+statement ok
+drop materialized view vw_x_down;
+
+statement ok
+drop materialized view vw_y;
+
+statement ok
+drop materialized view vw_x;
+
+statement ok
+drop view vw_g;
+
+statement ok
+drop view vw_f;
+
+statement ok
+drop table vw_t2;
+
+statement ok
+drop table vw_t;
+
+statement ok
+drop materialized view vw_c;
+
+statement ok
+drop materialized view vw_b;
+
+statement ok
+drop view vw_a;
+
+statement ok
+drop materialized view vw_sales_by_region;
+
+statement ok
+drop table vw_sales;
+
+statement ok
+drop table vw_contracts;
+
+statement ok
+drop table vw_clients;

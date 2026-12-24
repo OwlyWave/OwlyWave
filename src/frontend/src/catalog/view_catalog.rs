@@ -14,7 +14,9 @@
 
 use risingwave_common::catalog::{Field, SYS_CATALOG_START_ID};
 use risingwave_common::util::epoch::Epoch;
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::catalog::PbView;
+use risingwave_pb::plan_common::PbField;
 use risingwave_sqlparser::ast::Statement;
 use risingwave_sqlparser::parser::Parser;
 
@@ -33,6 +35,10 @@ pub struct ViewCatalog {
     pub properties: WithOptions,
     pub sql: String,
     pub columns: Vec<Field>,
+    /// Fork: for a view with a `SELECT *` created with a list of column names, the name that its
+    /// query gives to each of `columns`, which have the names of the list. Empty for the other
+    /// views, and for those created before this was recorded.
+    pub query_column_names: Vec<String>,
     pub created_at_epoch: Option<Epoch>,
     pub created_at_cluster_version: Option<String>,
 }
@@ -48,13 +54,42 @@ impl From<&PbView> for ViewCatalog {
             properties: WithOptions::new_with_options(view.properties.clone()),
             sql: view.sql.clone(),
             columns: view.columns.iter().map(|f| f.into()).collect(),
+            // All the columns have it, or none.
+            query_column_names: view
+                .columns
+                .iter()
+                .map(|f| f.view_query_name.clone())
+                .collect::<Option<_>>()
+                .unwrap_or_default(),
             created_at_epoch: view.created_at_epoch.map(Epoch::from),
             created_at_cluster_version: view.created_at_cluster_version.clone(),
         }
     }
 }
 
+/// The columns of a simple view as they are stored, see [`ViewCatalog::query_column_names`].
+pub fn view_columns_to_prost(columns: &[Field], query_column_names: &[String]) -> Vec<PbField> {
+    let mut stored: Vec<PbField> = columns.iter().map(|f| f.to_prost()).collect();
+    if !query_column_names.is_empty() {
+        for (column, name) in stored.iter_mut().zip_eq_fast(query_column_names) {
+            column.view_query_name = Some(name.clone());
+        }
+    }
+    stored
+}
+
 impl ViewCatalog {
+    /// Whether `query_columns`, that the query of the view gives now, are the columns that the
+    /// names given at its creation stand for. The types do not tell: one column may have taken
+    /// the place of another.
+    pub fn given_names_fit(&self, query_columns: &[Field]) -> bool {
+        self.query_column_names.is_empty()
+            || itertools::equal(
+                self.query_column_names.iter(),
+                query_columns.iter().map(|f| &f.name),
+            )
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

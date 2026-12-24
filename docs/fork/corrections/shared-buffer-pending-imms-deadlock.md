@@ -3,7 +3,9 @@
 - **Kind**: upstream bug. Found by the giant switch epoch test of the in-place `ALTER`
   (`e2e_test/alter_in_place_giant_epoch/giant_epoch.slt`) in the fork validation workflow: on a
   compute node of 1 GiB, the switch epoch stopped making progress after one minute and the test
-  stalled for 90 minutes until its inactivity limit.
+  stalled for 90 minutes until its inactivity limit (run 50240236906). With the fix, the same job
+  passes (run 50303456596): 42 waits for memory, all served, peak resident memory 1354 MiB.
+- **Fixed in**: OwlyWave 1.0.2.
 - **Affected versions**: upstream `v3.1.2` and upstream `main` (December 2026). The batching of
   imms in the local instances that causes it came with upstream #22342 and #24555.
 

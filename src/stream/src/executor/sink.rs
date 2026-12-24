@@ -53,6 +53,13 @@ use crate::common::compact_chunk::{
     InconsistencyBehavior, StreamChunkCompactor, compact_chunk_inline,
 };
 use crate::executor::prelude::*;
+
+mod compaction_spill;
+mod hold_until_committed;
+
+pub use hold_until_committed::WaitEpochCommitted;
+use hold_until_committed::{HeldEpochs, HoldUntilCommittedLogReader};
+
 pub struct SinkExecutor<F: LogStoreFactory> {
     actor_context: ActorContextRef,
     info: ExecutorInfo,
@@ -73,6 +80,9 @@ pub struct SinkExecutor<F: LogStoreFactory> {
     /// downstream, since only its `DELETE` is dropped.
     compact_before_ignore_delete: bool,
     rate_limit: Option<u32>,
+    /// Fork: set for a decoupled log store, which can then hold the switch epoch of an in-place
+    /// alteration until it is committed (`hold_until_committed`).
+    wait_epoch_committed: Option<WaitEpochCommitted>,
 }
 
 const SINK_RETRY_BACKOFF_RESET_INTERVAL: Duration = Duration::from_secs(60);
@@ -274,6 +284,24 @@ macro_rules! dispatch_output_kind {
     };
 }
 
+/// Holds the epoch that `barrier` starts until it is committed, if `barrier` is the install
+/// barrier of a switch-over upstream of the sink `sink_id` (see [`hold_until_committed`]).
+fn hold_switch_epoch(barrier: &Barrier, sink_id: SinkId, held_epochs: Option<&HeldEpochs>) {
+    if !barrier.holds_sink_epoch_until_committed(sink_id) {
+        return;
+    }
+    if let Some(held_epochs) = held_epochs {
+        info!(
+            %sink_id,
+            epoch = barrier.epoch.curr,
+            "sink holds the switch epoch until it is committed"
+        );
+        held_epochs.hold(barrier.epoch.curr);
+    } else {
+        warn!(%sink_id, "sink asked to hold the switch epoch without a decoupled log store");
+    }
+}
+
 impl<F: LogStoreFactory> SinkExecutor<F> {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -350,7 +378,16 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
             non_append_only_behavior,
             compact_before_ignore_delete,
             rate_limit,
+            wait_epoch_committed: None,
         })
+    }
+
+    /// Lets the log store reader hold the switch epoch of an in-place alteration until the epoch
+    /// is committed, as the install barrier of the switch-over asks. Only for a decoupled log
+    /// store: the in-memory one waits for the reader on each checkpoint barrier.
+    pub fn with_wait_epoch_committed(mut self, wait_epoch_committed: WaitEpochCommitted) -> Self {
+        self.wait_epoch_committed = Some(wait_epoch_committed);
+        self
     }
 
     fn execute_inner(self) -> BoxedMessageStream {
@@ -359,6 +396,11 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
         let fragment_id = self.actor_context.fragment_id;
 
         let stream_key = self.info.stream_key.clone();
+        // Spills the epochs that are reordered when they grow too large, if enabled.
+        let compaction_spill = compaction_spill::SpillConfig::new(
+            (self.actor_context.config.developer).sink_compaction_spill_threshold_bytes,
+            self.input.stream_kind(),
+        );
         let metrics = self.actor_context.streaming_metrics.new_sink_exec_metrics(
             sink_id,
             actor_id,
@@ -391,6 +433,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                 .get(SINK_USER_PRESERVE_ROW_LEVEL_CHANGES)
                 .is_some_and(|v| v.eq_ignore_ascii_case("true")),
             self.sink.is_blackhole(), // skip compact for blackhole for better benchmark results
+            compaction_spill,
         );
 
         let processed_input = if self.sink_param.ignore_delete {
@@ -435,9 +478,22 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
 
             let (rebuild_sink_tx, rebuild_sink_rx) = unbounded_channel();
 
+            // Epochs held until committed: filled by the writer side on the install barrier of
+            // a switch-over, if the log store can wait for commits.
+            let held_epochs = self
+                .wait_epoch_committed
+                .as_ref()
+                .map(|_| HeldEpochs::default());
+            let wait_epoch_committed = self.wait_epoch_committed;
+
             self.log_store_factory
                 .build()
                 .map(move |(log_reader, log_writer)| {
+                    let log_reader = HoldUntilCommittedLogReader::new(
+                        log_reader,
+                        held_epochs.clone().unwrap_or_default(),
+                        wait_epoch_committed,
+                    );
                     let write_log_stream = Self::execute_write_log(
                         processed_input,
                         log_writer.monitored(log_writer_metrics),
@@ -446,6 +502,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                         sink_id,
                         rate_limit_tx,
                         rebuild_sink_tx,
+                        held_epochs,
                     );
 
                     let consume_log_stream_future = dispatch_sink!(self.sink, sink, {
@@ -475,6 +532,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     #[try_stream(ok = Message, error = StreamExecutorError)]
     async fn execute_write_log<W: LogWriter>(
         input: impl MessageStream,
@@ -484,11 +542,14 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
         sink_id: SinkId,
         rate_limit_tx: UnboundedSender<RateLimit>,
         rebuild_sink_tx: UnboundedSender<RebuildSinkMessage>,
+        held_epochs: Option<HeldEpochs>,
     ) {
         pin_mut!(input);
         let barrier = expect_first_barrier(&mut input).await?;
         let epoch_pair = barrier.epoch;
         let is_pause_on_startup = barrier.is_pause_on_startup();
+        // The actors of a sink rebuilt by a switch-over start with its install barrier.
+        hold_switch_epoch(&barrier, sink_id, held_epochs.as_ref());
         // Propagate the first barrier
         yield Message::Barrier(barrier);
 
@@ -518,6 +579,9 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                     if wait_log_store_flush {
                         info!(%sink_id, "sink wait for log store flush");
                     }
+                    // The install barrier of a switch-over: the epoch it starts is held before
+                    // any chunk of it reaches the log store.
+                    hold_switch_epoch(&barrier, sink_id, held_epochs.as_ref());
                     let post_flush = log_writer
                         .flush_current_epoch(
                             barrier.epoch.curr,
@@ -611,6 +675,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
         sink_chunk_buffer_size_metrics: LabelGuardedIntGauge,
         preserve_row_level_changes: bool,
         skip_compact: bool,
+        compaction_spill: Option<compaction_spill::SpillConfig>,
     ) {
         // To reorder records, we need to buffer chunks of the entire epoch.
         if let Some(b) = non_append_only_behavior
@@ -620,6 +685,17 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
 
             let mut chunk_buffer = EstimatedVec::new();
             let mut watermark: Option<super::Watermark> = None;
+            let mut spill = compaction_spill.map(|config| {
+                compaction_spill::EpochSpill::new(
+                    config,
+                    sink_type,
+                    &stream_key,
+                    downstream_pk.as_deref(),
+                    chunk_size,
+                    &input_data_types,
+                    preserve_row_level_changes,
+                )
+            });
             #[for_await]
             for msg in input {
                 match msg? {
@@ -627,8 +703,26 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                     Message::Chunk(c) => {
                         chunk_buffer.push(c);
                         sink_chunk_buffer_size_metrics.set(chunk_buffer.estimated_size() as i64);
+                        if let Some(spill) = &mut spill {
+                            spill.on_chunk(&mut chunk_buffer).await?;
+                        }
                     }
                     Message::Barrier(barrier) => {
+                        // An epoch that went past the spill threshold is compacted from disk,
+                        // with the same output.
+                        if let Some(spill) = &mut spill
+                            && spill.is_spilling()
+                        {
+                            #[for_await]
+                            for chunk in spill.finish_epoch(&mut chunk_buffer) {
+                                yield Message::Chunk(chunk?);
+                            }
+                            if let Some(w) = mem::take(&mut watermark) {
+                                yield Message::Watermark(w)
+                            }
+                            yield Message::Barrier(barrier);
+                            continue;
+                        }
                         let chunks = mem::take(&mut chunk_buffer).into_inner();
 
                         // 1. Compact the chunk based on the **stream key**, so that we have at most 2 rows for each
@@ -868,6 +962,13 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
 
         let downstream_pk = sink_param.downstream_pk.clone();
 
+        // A decoupled sink (log store that can rewind) keeps its pending output while paused.
+        let (_pause_registration, pause_state) = super::sink_pause_status::register(
+            sink_writer_param.sink_id,
+            actor_context.id,
+            F::ALLOW_REWIND,
+        );
+
         let mut log_reader = log_reader
             .transform_chunk(move |chunk| {
                 let chunk = if let Some(b) = non_append_only_behavior
@@ -902,7 +1003,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
                 }
             })
             .monitored(metrics)
-            .rate_limited(rate_limit_rx);
+            .rate_limited(rate_limit_rx, pause_state);
 
         log_reader.init().await?;
         let mut retry_backoff = sink_retry_backoff();
@@ -993,7 +1094,7 @@ impl<F: LogStoreFactory> SinkExecutor<F> {
             drop(future);
             match message {
                 RebuildSinkMessage::RebuildSink(new_vnode, notify) => {
-                    sink_writer_param.vnode_bitmap = Some((*new_vnode).clone());
+                    sink_writer_param.vnode_bitmap = (*new_vnode).clone();
                     if notify.send(()).is_err() {
                         warn!("failed to notify rebuild sink");
                     }
@@ -2079,6 +2180,7 @@ mod test {
                     metrics.sink_chunk_buffer_size,
                     false,
                     false,
+                    None,
                 )
                 .try_collect::<Vec<_>>()
                 .await

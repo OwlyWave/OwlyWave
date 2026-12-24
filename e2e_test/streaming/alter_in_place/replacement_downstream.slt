@@ -1,0 +1,975 @@
+# Changing the output signature of a materialized view that other materialized views read
+# (`alter_in_place`, lot 6 of docs/fork/alter-view-in-place.md, section 8, second slice): the view
+# and its whole descendance are rebuilt as new materialized views under temporary names, each
+# downstream view planned on the new views it reads, then one catalog transaction replaces all of
+# them. Simple views are bound again; sinks, subscriptions and readers in other databases are
+# refused. Each result must equal objects created from scratch with the definitions in force,
+# multiplicities included, after the switch and after new writes.
+# A downstream view that reads only columns keeping their identifier and type is rewired onto
+# the new view instead (see replacement_rewire.slt): it keeps its identifier, and what
+# reads only it is not touched.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table rd_t (k int, a int, b int);
+
+statement ok
+insert into rd_t select x % 20, x, x % 7 from generate_series(1, 600) t(x);
+
+# A chain rd_a -> rd_b -> rd_c, a simple view and an index on rd_b.
+statement ok
+create materialized view rd_a as select k, sum(a) as sa, count(*) as n from rd_t group by k;
+
+statement ok
+create materialized view rd_b as select k, sa, n * 2 as n2 from rd_a where k % 2 = 0;
+
+statement ok
+create materialized view rd_c as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rd_b group by n2 % 3;
+
+statement ok
+create view rd_v as select k, n2 from rd_b;
+
+statement ok
+create index rd_bidx on rd_b(sa);
+
+statement ok
+comment on column rd_b.n2 is 'twice the count';
+
+statement ok
+create user rd_reader;
+
+statement ok
+grant select on materialized view rd_c to rd_reader;
+
+statement ok
+set alter_in_place = true;
+
+######## Column added: rd_a is replaced, rd_b rewired onto it, rd_c and the index untouched.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_0.txt
+
+statement ok
+alter materialized view rd_a as select k, sum(a) as sa, count(*) as n, max(b) as mb from rd_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_1.txt
+
+# rd_a has a new identifier and no fragment of the old one is left; rd_b reads only columns
+# that keep their identifier and type: it is rewired onto the new rd_a and keeps its identifier,
+# like rd_c and the index, which are not touched.
+skipif madsim
+system ok
+test "$(wc -l < /tmp/rw_rd_ids_0.txt)" = 4 && test "$(grep -v '^rd_a ' /tmp/rw_rd_ids_0.txt)" = "$(grep -v '^rd_a ' /tmp/rw_rd_ids_1.txt)" && test "$(grep '^rd_a ' /tmp/rw_rd_ids_0.txt)" != "$(grep '^rd_a ' /tmp/rw_rd_ids_1.txt)"
+
+skipif madsim
+system ok
+id=$(grep '^rd_a ' /tmp/rw_rd_ids_0.txt | cut -d' ' -f2); test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query T
+select name from rw_materialized_views where name like 'rd_%' union all select name from rw_indexes where name like 'rd_%' union all select name from rw_views where name like 'rd_%' order by name;
+----
+rd_a
+rd_b
+rd_bidx
+rd_c
+rd_v
+
+query TT
+show create materialized view rd_a;
+----
+public.rd_a CREATE MATERIALIZED VIEW rd_a AS SELECT k, sum(a) AS sa, count(*) AS n, max(b) AS mb FROM rd_t GROUP BY k
+
+query TT
+show create materialized view rd_b;
+----
+public.rd_b CREATE MATERIALIZED VIEW rd_b AS SELECT k, sa, n * 2 AS n2 FROM rd_a WHERE k % 2 = 0
+
+query TT
+show create materialized view rd_c;
+----
+public.rd_c CREATE MATERIALIZED VIEW rd_c AS SELECT n2 % 3 AS g, sum(sa) AS ssa, count(*) AS c FROM rd_b GROUP BY n2 % 3
+
+query TTTT
+show columns from rd_b;
+----
+k integer false NULL
+sa bigint false NULL
+n2 bigint false twice the count
+_rw_timestamp timestamp with time zone true NULL
+
+query T
+select has_table_privilege('rd_reader', 'rd_c', 'SELECT');
+----
+t
+
+query TTTTT
+show indexes from rd_b;
+----
+rd_bidx rd_b sa ASC, k ASC n2 sa
+
+statement ok
+create materialized view rd_fa as select k, sum(a) as sa, count(*) as n, max(b) as mb from rd_t group by k;
+
+statement ok
+create materialized view rd_fb as select k, sa, n * 2 as n2 from rd_fa where k % 2 = 0;
+
+statement ok
+create materialized view rd_fc as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rd_fb group by n2 % 3;
+
+query T
+select count(*) > 0 from rd_c;
+----
+t
+
+query I
+select count(*) from
+  (select k, sa, n, mb, count(*) as cnt from rd_a group by k, sa, n, mb) x
+  full join (select k, sa, n, mb, count(*) as cnt from rd_fa group by k, sa, n, mb) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.mb = y.mb and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rd_t select x % 23, x, x % 6 from generate_series(1000, 1199) t(x);
+
+statement ok
+delete from rd_t where a % 11 = 0;
+
+statement ok
+update rd_t set a = a + 1 where a % 13 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, mb, count(*) as cnt from rd_a group by k, sa, n, mb) x
+  full join (select k, sa, n, mb, count(*) as cnt from rd_fa group by k, sa, n, mb) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.mb = y.mb and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rd_fc;
+
+statement ok
+drop materialized view rd_fb;
+
+statement ok
+drop materialized view rd_fa;
+
+######## Column dropped, which no downstream view reads: rd_b is rewired again.
+
+statement ok
+alter materialized view rd_a as select k, sum(a) as sa, count(*) as n from rd_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_2.txt
+
+# rd_a has a new identifier and no fragment of the old one is left; rd_b reads only columns
+# that keep their identifier and type: it is rewired onto the new rd_a and keeps its identifier,
+# like rd_c and the index, which are not touched.
+skipif madsim
+system ok
+test "$(wc -l < /tmp/rw_rd_ids_1.txt)" = 4 && test "$(grep -v '^rd_a ' /tmp/rw_rd_ids_1.txt)" = "$(grep -v '^rd_a ' /tmp/rw_rd_ids_2.txt)" && test "$(grep '^rd_a ' /tmp/rw_rd_ids_1.txt)" != "$(grep '^rd_a ' /tmp/rw_rd_ids_2.txt)"
+
+skipif madsim
+system ok
+id=$(grep '^rd_a ' /tmp/rw_rd_ids_1.txt | cut -d' ' -f2); test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query T
+select name from rw_materialized_views where name like 'rd_%' union all select name from rw_indexes where name like 'rd_%' union all select name from rw_views where name like 'rd_%' order by name;
+----
+rd_a
+rd_b
+rd_bidx
+rd_c
+rd_v
+
+query TT
+show create materialized view rd_a;
+----
+public.rd_a CREATE MATERIALIZED VIEW rd_a AS SELECT k, sum(a) AS sa, count(*) AS n FROM rd_t GROUP BY k
+
+query TT
+show create materialized view rd_b;
+----
+public.rd_b CREATE MATERIALIZED VIEW rd_b AS SELECT k, sa, n * 2 AS n2 FROM rd_a WHERE k % 2 = 0
+
+query TT
+show create materialized view rd_c;
+----
+public.rd_c CREATE MATERIALIZED VIEW rd_c AS SELECT n2 % 3 AS g, sum(sa) AS ssa, count(*) AS c FROM rd_b GROUP BY n2 % 3
+
+statement ok
+create materialized view rd_fa as select k, sum(a) as sa, count(*) as n from rd_t group by k;
+
+statement ok
+create materialized view rd_fb as select k, sa, n * 2 as n2 from rd_fa where k % 2 = 0;
+
+statement ok
+create materialized view rd_fc as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rd_fb group by n2 % 3;
+
+query I
+select count(*) from
+  (select k, sa, n, count(*) as cnt from rd_a group by k, sa, n) x
+  full join (select k, sa, n, count(*) as cnt from rd_fa group by k, sa, n) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rd_t select x % 23, x, x % 6 from generate_series(1200, 1399) t(x);
+
+statement ok
+delete from rd_t where a % 12 = 0;
+
+statement ok
+update rd_t set a = a + 1 where a % 14 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, count(*) as cnt from rd_a group by k, sa, n) x
+  full join (select k, sa, n, count(*) as cnt from rd_fa group by k, sa, n) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rd_fc;
+
+statement ok
+drop materialized view rd_fb;
+
+statement ok
+drop materialized view rd_fa;
+
+######## Type changed: the change flows down to rd_b and rd_c, and the index is rebuilt.
+
+statement ok
+alter materialized view rd_a as select k, sum(a)::numeric as sa, count(*) as n from rd_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_3.txt
+
+# Every replaced object has a new identifier, and no fragment of an old one is left.
+skipif madsim
+system ok
+test "$(wc -l < /tmp/rw_rd_ids_2.txt)" = 4 && test "$(cut -d' ' -f1 /tmp/rw_rd_ids_2.txt)" = "$(cut -d' ' -f1 /tmp/rw_rd_ids_3.txt)" && cut -d' ' -f2 /tmp/rw_rd_ids_2.txt | sort > /tmp/rw_rd_old.txt && cut -d' ' -f2 /tmp/rw_rd_ids_3.txt | sort > /tmp/rw_rd_new.txt && test -z "$(comm -12 /tmp/rw_rd_old.txt /tmp/rw_rd_new.txt)"
+
+skipif madsim
+system ok
+for id in $(cut -d' ' -f2 /tmp/rw_rd_ids_2.txt); do test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0 || exit 1; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query T
+select name from rw_materialized_views where name like 'rd_%' union all select name from rw_indexes where name like 'rd_%' union all select name from rw_views where name like 'rd_%' order by name;
+----
+rd_a
+rd_b
+rd_bidx
+rd_c
+rd_v
+
+query TT
+select c.name, c.data_type from rw_columns c join rw_materialized_views m on c.relation_id = m.id where m.name in ('rd_a', 'rd_b', 'rd_c') and c.name in ('sa', 'ssa') order by 1;
+----
+sa numeric
+sa numeric
+ssa numeric
+
+statement ok
+create materialized view rd_fa as select k, sum(a)::numeric as sa, count(*) as n from rd_t group by k;
+
+statement ok
+create materialized view rd_fb as select k, sa, n * 2 as n2 from rd_fa where k % 2 = 0;
+
+statement ok
+create materialized view rd_fc as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rd_fb group by n2 % 3;
+
+query I
+select count(*) from
+  (select k, sa, n, count(*) as cnt from rd_a group by k, sa, n) x
+  full join (select k, sa, n, count(*) as cnt from rd_fa group by k, sa, n) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rd_t select x % 23, x, x % 6 from generate_series(1400, 1599) t(x);
+
+statement ok
+delete from rd_t where a % 13 = 0;
+
+statement ok
+update rd_t set a = a + 1 where a % 15 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, count(*) as cnt from rd_a group by k, sa, n) x
+  full join (select k, sa, n, count(*) as cnt from rd_fa group by k, sa, n) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rd_fc;
+
+statement ok
+drop materialized view rd_fb;
+
+statement ok
+drop materialized view rd_fa;
+
+######## Refusals: nothing is built, nothing changes.
+
+# A downstream view that no longer binds: rd_b reads the dropped column n.
+statement error (?s)the materialized view "rd_b" reads "rd_a", directly or not, and cannot be planned again
+alter materialized view rd_a as select k, sum(a)::numeric as sa from rd_t group by k;
+
+# A type that the downstream view cannot absorb: n * 2 on a string.
+statement error (?s)the materialized view "rd_b" reads "rd_a", directly or not, and cannot be planned again
+alter materialized view rd_a as select k, sum(a)::numeric as sa, count(*)::varchar as n from rd_t group by k;
+
+# A simple view whose columns would change (rd_b.sa back to bigint).
+statement ok
+create view rd_v2 as select k, sa from rd_b;
+
+statement error the view "rd_v2" reads "rd_b" and would no longer have the same columns
+alter materialized view rd_a as select k, sum(a) as sa, count(*) as n from rd_t group by k;
+
+statement ok
+drop view rd_v2;
+
+# A sink downstream: it would emit everything again.
+statement ok
+create sink rd_s from rd_c with (connector = 'blackhole');
+
+statement error is read by sink "rd_s", directly or through the objects downstream of it
+alter materialized view rd_a as select k, sum(a) as sa, count(*) as n from rd_t group by k;
+
+statement ok
+drop sink rd_s;
+
+# A subscription downstream: its change log would change schema.
+statement ok
+create subscription rd_sub from rd_b with (retention = '1D');
+
+statement error is read by subscription "rd_sub"
+alter materialized view rd_a as select k, sum(a) as sa, count(*) as n from rd_t group by k;
+
+statement ok
+drop subscription rd_sub;
+
+# A crash before the catalog commit: every shadow is dropped.
+statement ok
+set alter_in_place_test_failure = 'before_catalog_commit';
+
+statement error simulated crash before the catalog commit
+alter materialized view rd_a as select k, sum(a) as sa, count(*) as n from rd_t group by k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_4.txt
+
+skipif madsim
+system ok
+diff /tmp/rw_rd_ids_3.txt /tmp/rw_rd_ids_4.txt
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query T
+select name from rw_materialized_views where name like 'rd_%' union all select name from rw_indexes where name like 'rd_%' union all select name from rw_views where name like 'rd_%' order by name;
+----
+rd_a
+rd_b
+rd_bidx
+rd_c
+rd_v
+
+query TT
+show create materialized view rd_a;
+----
+public.rd_a CREATE MATERIALIZED VIEW rd_a AS SELECT k, CAST(sum(a) AS NUMERIC) AS sa, count(*) AS n FROM rd_t GROUP BY k
+
+query TT
+show create materialized view rd_b;
+----
+public.rd_b CREATE MATERIALIZED VIEW rd_b AS SELECT k, sa, n * 2 AS n2 FROM rd_a WHERE k % 2 = 0
+
+query TT
+show create materialized view rd_c;
+----
+public.rd_c CREATE MATERIALIZED VIEW rd_c AS SELECT n2 % 3 AS g, sum(sa) AS ssa, count(*) AS c FROM rd_b GROUP BY n2 % 3
+
+# The objects in place still follow new writes.
+statement ok
+create materialized view rd_fa as select k, sum(a)::numeric as sa, count(*) as n from rd_t group by k;
+
+statement ok
+create materialized view rd_fb as select k, sa, n * 2 as n2 from rd_fa where k % 2 = 0;
+
+statement ok
+create materialized view rd_fc as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rd_fb group by n2 % 3;
+
+statement ok
+insert into rd_t select x % 23, x, x % 6 from generate_series(1600, 1799) t(x);
+
+statement ok
+delete from rd_t where a % 14 = 0;
+
+statement ok
+update rd_t set a = a + 1 where a % 16 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, count(*) as cnt from rd_a group by k, sa, n) x
+  full join (select k, sa, n, count(*) as cnt from rd_fa group by k, sa, n) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rd_fc;
+
+statement ok
+drop materialized view rd_fb;
+
+statement ok
+drop materialized view rd_fa;
+
+######## A crash after the catalog commit: the recovery loads the new catalog, where the
+######## replaced jobs no longer exist.
+
+statement ok
+set alter_in_place_test_failure = 'after_catalog_commit';
+
+statement ok
+alter materialized view rd_a as select k, sum(a) as sa, count(*) as n, max(b) as mb from rd_t group by k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_5.txt
+
+# Every replaced object has a new identifier, and no fragment of an old one is left.
+skipif madsim
+system ok
+test "$(wc -l < /tmp/rw_rd_ids_4.txt)" = 4 && test "$(cut -d' ' -f1 /tmp/rw_rd_ids_4.txt)" = "$(cut -d' ' -f1 /tmp/rw_rd_ids_5.txt)" && cut -d' ' -f2 /tmp/rw_rd_ids_4.txt | sort > /tmp/rw_rd_old.txt && cut -d' ' -f2 /tmp/rw_rd_ids_5.txt | sort > /tmp/rw_rd_new.txt && test -z "$(comm -12 /tmp/rw_rd_old.txt /tmp/rw_rd_new.txt)"
+
+skipif madsim
+system ok
+for id in $(cut -d' ' -f2 /tmp/rw_rd_ids_4.txt); do test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0 || exit 1; done
+
+skipif madsim
+system ok
+for id in $(cut -d' ' -f2 /tmp/rw_rd_ids_4.txt); do test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id = $id")" = 0 || exit 1; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query T
+select name from rw_materialized_views where name like 'rd_%' union all select name from rw_indexes where name like 'rd_%' union all select name from rw_views where name like 'rd_%' order by name;
+----
+rd_a
+rd_b
+rd_bidx
+rd_c
+rd_v
+
+statement ok
+create materialized view rd_fa as select k, sum(a) as sa, count(*) as n, max(b) as mb from rd_t group by k;
+
+statement ok
+create materialized view rd_fb as select k, sa, n * 2 as n2 from rd_fa where k % 2 = 0;
+
+statement ok
+create materialized view rd_fc as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rd_fb group by n2 % 3;
+
+query I
+select count(*) from
+  (select k, sa, n, mb, count(*) as cnt from rd_a group by k, sa, n, mb) x
+  full join (select k, sa, n, mb, count(*) as cnt from rd_fa group by k, sa, n, mb) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.mb = y.mb and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rd_t select x % 23, x, x % 6 from generate_series(1800, 1999) t(x);
+
+statement ok
+delete from rd_t where a % 15 = 0;
+
+statement ok
+update rd_t set a = a + 1 where a % 17 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, mb, count(*) as cnt from rd_a group by k, sa, n, mb) x
+  full join (select k, sa, n, mb, count(*) as cnt from rd_fa group by k, sa, n, mb) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.mb = y.mb and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rd_fc;
+
+statement ok
+drop materialized view rd_fb;
+
+statement ok
+drop materialized view rd_fa;
+
+######## A second alteration afterwards.
+
+statement ok
+alter materialized view rd_a as select k, sum(a) as sa, count(*) as n, min(b) as mib from rd_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rd_a', 'rd_b', 'rd_c') union all select name || ' ' || id from rw_indexes where name = 'rd_bidx' order by 1" > /tmp/rw_rd_ids_6.txt
+
+# rd_a has a new identifier and no fragment of the old one is left; rd_b reads only columns
+# that keep their identifier and type: it is rewired onto the new rd_a and keeps its identifier,
+# like rd_c and the index, which are not touched.
+skipif madsim
+system ok
+test "$(wc -l < /tmp/rw_rd_ids_5.txt)" = 4 && test "$(grep -v '^rd_a ' /tmp/rw_rd_ids_5.txt)" = "$(grep -v '^rd_a ' /tmp/rw_rd_ids_6.txt)" && test "$(grep '^rd_a ' /tmp/rw_rd_ids_5.txt)" != "$(grep '^rd_a ' /tmp/rw_rd_ids_6.txt)"
+
+skipif madsim
+system ok
+id=$(grep '^rd_a ' /tmp/rw_rd_ids_5.txt | cut -d' ' -f2); test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query T
+select name from rw_materialized_views where name like 'rd_%' union all select name from rw_indexes where name like 'rd_%' union all select name from rw_views where name like 'rd_%' order by name;
+----
+rd_a
+rd_b
+rd_bidx
+rd_c
+rd_v
+
+query TT
+show create materialized view rd_a;
+----
+public.rd_a CREATE MATERIALIZED VIEW rd_a AS SELECT k, sum(a) AS sa, count(*) AS n, min(b) AS mib FROM rd_t GROUP BY k
+
+query TT
+show create materialized view rd_b;
+----
+public.rd_b CREATE MATERIALIZED VIEW rd_b AS SELECT k, sa, n * 2 AS n2 FROM rd_a WHERE k % 2 = 0
+
+query TT
+show create materialized view rd_c;
+----
+public.rd_c CREATE MATERIALIZED VIEW rd_c AS SELECT n2 % 3 AS g, sum(sa) AS ssa, count(*) AS c FROM rd_b GROUP BY n2 % 3
+
+statement ok
+create materialized view rd_fa as select k, sum(a) as sa, count(*) as n, min(b) as mib from rd_t group by k;
+
+statement ok
+create materialized view rd_fb as select k, sa, n * 2 as n2 from rd_fa where k % 2 = 0;
+
+statement ok
+create materialized view rd_fc as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rd_fb group by n2 % 3;
+
+query I
+select count(*) from
+  (select k, sa, n, mib, count(*) as cnt from rd_a group by k, sa, n, mib) x
+  full join (select k, sa, n, mib, count(*) as cnt from rd_fa group by k, sa, n, mib) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.mib = y.mib and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rd_t select x % 23, x, x % 6 from generate_series(2000, 2199) t(x);
+
+statement ok
+delete from rd_t where a % 16 = 0;
+
+statement ok
+update rd_t set a = a + 1 where a % 18 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, mib, count(*) as cnt from rd_a group by k, sa, n, mib) x
+  full join (select k, sa, n, mib, count(*) as cnt from rd_fa group by k, sa, n, mib) y
+  on x.k = y.k and x.sa = y.sa and x.n = y.n and x.mib = y.mib and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rd_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rd_fb group by k, sa, n2) y
+  on x.k = y.k and x.sa = y.sa and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rd_c group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rd_fc group by g, ssa, c) y
+  on x.g = y.g and x.ssa = y.ssa and x.c = y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rd_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rd_fb group by k, n2) y
+  on x.k = y.k and x.n2 = y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rd_fc;
+
+statement ok
+drop materialized view rd_fb;
+
+statement ok
+drop materialized view rd_fa;
+
+query T
+select has_table_privilege('rd_reader', 'rd_c', 'SELECT');
+----
+t
+
+######## Cleanup.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+drop view rd_v;
+
+statement ok
+drop materialized view rd_c;
+
+statement ok
+drop materialized view rd_b;
+
+statement ok
+drop materialized view rd_a;
+
+statement ok
+drop table rd_t;
+
+statement ok
+drop user rd_reader;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_rd_ids_*.txt /tmp/rw_rd_old.txt /tmp/rw_rd_new.txt

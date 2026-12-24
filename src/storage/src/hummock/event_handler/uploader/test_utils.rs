@@ -102,6 +102,7 @@ pub(super) fn test_hummock_version(epoch: HummockEpoch) -> HummockVersion {
             StateTableInfoDelta {
                 committed_epoch: epoch,
                 compaction_group_id: StaticCompactionGroupId::StateDefault,
+                ..Default::default()
             },
         )]),
         &HashSet::new(),

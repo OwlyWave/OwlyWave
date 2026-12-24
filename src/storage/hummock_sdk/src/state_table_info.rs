@@ -22,6 +22,10 @@ pub struct StateTableInfo {
     pub committed_epoch: u64,
     #[serde(default)]
     pub compaction_group_id: CompactionGroupId,
+    #[serde(default)]
+    pub row_format_version: u32,
+    #[serde(default)]
+    pub row_format_epoch: u64,
 }
 
 impl From<StateTableInfo> for PbStateTableInfo {
@@ -35,6 +39,8 @@ impl From<&StateTableInfo> for PbStateTableInfo {
         Self {
             committed_epoch: i.committed_epoch,
             compaction_group_id: i.compaction_group_id,
+            row_format_version: i.row_format_version,
+            row_format_epoch: i.row_format_epoch,
         }
     }
 }
@@ -50,6 +56,8 @@ impl From<&PbStateTableInfo> for StateTableInfo {
         Self {
             committed_epoch: i.committed_epoch,
             compaction_group_id: i.compaction_group_id,
+            row_format_version: i.row_format_version,
+            row_format_epoch: i.row_format_epoch,
         }
     }
 }

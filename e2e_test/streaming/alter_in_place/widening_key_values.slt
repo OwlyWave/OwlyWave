@@ -1,0 +1,176 @@
+# Conversion in place of a state table whose primary key holds values that several
+# representations equal: `1.00` and `1`, `-0` and `0`, `30 days` and `1 month`. The key encoding
+# keeps the value but not the representation: a converted row must keep the one stored in its
+# value, because an operator downstream may tell them apart (here, grouped by their text). See
+# widening.slt for the alteration itself.
+#
+# Acceptance criterion: each result equals a materialized view created from scratch with the
+# definitions in force, after deletions and updates of rows older than the alteration.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table wk_t (id int, price numeric, f double precision, d interval, v int, primary key (price, id));
+
+statement ok
+insert into wk_t values
+  (1, 1.00, '-0', '30 days', 10),
+  (2, 1.0, '0', '1 month', 20),
+  (3, 1, '-0', '24 hours', 30),
+  (4, 2.50, '1.5', '1 day', 40),
+  (5, 2.5, '1.5', '1 day', 50);
+
+statement ok
+create table wk_dim (n int primary key, price numeric, f double precision, d interval, minv int);
+
+statement ok
+insert into wk_dim values
+  (1, 1, '0', '1 month', 0),
+  (2, 1.000, '-0', '1 day', 0),
+  (3, 2.500, '1.5', '24 hours', 0),
+  (4, 1, '0', '1 month', 5);
+
+statement ok
+create materialized view wk_a as select id, price, f, d, v from wk_t;
+
+# Join on the three columns: they are in the key of both states. `v` is stored for the condition
+# but not returned, so the output keeps its types and other views may read it.
+statement ok
+create materialized view wk_j as select a.id, m.n, a.price, a.f, a.d from wk_a a join wk_dim m on a.price = m.price and a.f = m.f and a.d = m.d and a.v >= m.minv;
+
+statement ok
+create materialized view wk_c as select price::text as p, f::text as f, d::text as d, count(*) as c from wk_j group by price::text, f::text, d::text;
+
+# The three columns in the key of the table of the view, which widens too.
+statement ok
+create materialized view wk_o as select id, price, f, d, v from wk_a order by price, f, d;
+
+query TTTI rowsort
+select p, f, d, c from wk_c;
+----
+1 -0 24:00:00 1
+1.0 0 1 mon 2
+1.00 -0 30 days 2
+2.5 1.5 1 day 1
+2.50 1.5 1 day 1
+
+statement ok
+set alter_in_place = true;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view wk_a as select id, price, f, d, v::bigint as v from wk_t" | grep -oE '"wk_(j|c|o)": (rewired onto the new view and converted in place|rebuilt)'
+----
+"wk_j": rewired onto the new view and converted in place
+"wk_o": rewired onto the new view and converted in place
+
+
+statement ok
+alter materialized view wk_a as select id, price, f, d, v::bigint as v from wk_t;
+
+# The rows of the converted table.
+query ITTTI rowsort
+select id, price::text, f::text, d::text, v from wk_o;
+----
+1 1.00 -0 30 days 10
+2 1.0 0 1 mon 20
+3 1 -0 24:00:00 30
+4 2.50 1.5 1 day 40
+5 2.5 1.5 1 day 50
+
+# Rows of the other side of the join are deleted and updated: the changes carry the values of the
+# converted state.
+statement ok
+delete from wk_dim where n = 1;
+
+query TTTI rowsort
+select p, f, d, c from wk_c;
+----
+1 -0 24:00:00 1
+1.0 0 1 mon 1
+1.00 -0 30 days 1
+2.5 1.5 1 day 1
+2.50 1.5 1 day 1
+
+statement ok
+update wk_dim set price = 1.0, f = '-0', d = '720 hours' where n = 3;
+
+query TTTI rowsort
+select p, f, d, c from wk_c;
+----
+1 -0 24:00:00 1
+1.0 0 1 mon 2
+1.00 -0 30 days 2
+
+statement ok
+delete from wk_t where id = 2;
+
+statement ok
+update wk_t set f = '1.5', v = 3000000 where id = 1;
+
+statement ok
+insert into wk_t values (6, 1.0000, '0', '29 days 24 hours', 60);
+
+# Fresh views on the definitions in force.
+statement ok
+create materialized view wk_fa as select id, price, f, d, v::bigint as v from wk_t;
+
+statement ok
+create materialized view wk_fj as select a.id, m.n, a.price, a.f, a.d from wk_fa a join wk_dim m on a.price = m.price and a.f = m.f and a.d = m.d and a.v >= m.minv;
+
+statement ok
+create materialized view wk_fc as select price::text as p, f::text as f, d::text as d, count(*) as c from wk_fj group by price::text, f::text, d::text;
+
+query I
+select count(*) from wk_c x full join wk_fc y on x.p = y.p and x.f = y.f and x.d = y.d and x.c = y.c where x.c is null or y.c is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, n, price::text as p, f::text as f, d::text as d from wk_j) x
+  full join (select id, n, price::text as p, f::text as f, d::text as d from wk_fj) y
+  on x.id = y.id and x.n = y.n and x.p = y.p and x.f = y.f and x.d = y.d
+where x.id is null or y.id is null;
+----
+0
+
+query I
+select count(*) from
+  (select id, price::text as p, f::text as f, d::text as d, v from wk_o) x
+  full join (select id, price::text as p, f::text as f, d::text as d, v from wk_fa) y
+  on x.id = y.id and x.p = y.p and x.f = y.f and x.d = y.d and x.v = y.v
+where x.id is null or y.id is null;
+----
+0
+
+statement ok
+drop materialized view wk_fc;
+
+statement ok
+drop materialized view wk_fj;
+
+statement ok
+drop materialized view wk_fa;
+
+statement ok
+drop materialized view wk_o;
+
+statement ok
+drop materialized view wk_c;
+
+statement ok
+drop materialized view wk_j;
+
+statement ok
+drop materialized view wk_a;
+
+statement ok
+drop table wk_dim;
+
+statement ok
+drop table wk_t;
+
+statement ok
+set alter_in_place = false;

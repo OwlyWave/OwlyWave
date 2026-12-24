@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use assert_matches::assert_matches;
 use risingwave_common::bail;
 use risingwave_common::hash::{IsSingleton, VnodeCount, VnodeCountCompat};
+use risingwave_common::util::alter_plan_diff::merge_identity_of_exchange;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::stream_graph_visitor::visit_tables;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
@@ -74,7 +75,7 @@ impl FragmentActorBuilder {
                             ..Default::default()
                         }
                     }))),
-                    identity: "MergeExecutor".to_owned(),
+                    identity: merge_identity_of_exchange(stream_node).to_owned(),
                     ..stream_node.clone()
                 })
             }

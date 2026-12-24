@@ -16,10 +16,14 @@ use risingwave_common::cast::datetime_to_timestamp_millis;
 use risingwave_common::system_param::{OverrideValidate, Validate};
 use risingwave_common::util::epoch::Epoch;
 use risingwave_pb::common::PbObjectType;
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::meta::PbObjectDependency;
 
 use super::*;
 use crate::barrier::SnapshotBackfillInfo;
+use crate::controller::alter_in_place_guard::{
+    BoundCatalogSubject, check_bound_catalog_snapshot, check_read_objects_exist,
+};
 
 impl CatalogController {
     pub(crate) async fn create_object(
@@ -185,6 +189,23 @@ impl CatalogController {
         ensure_object_id(ObjectType::Database, pb_subscription.database_id, &txn).await?;
         ensure_object_id(ObjectType::Schema, pb_subscription.schema_id, &txn).await?;
         check_subscription_name_duplicate(pb_subscription, &txn).await?;
+        // Fork: no subscription may start on a materialized view being altered in place.
+        self.check_no_reader_of_object_altered_in_place(
+            &txn,
+            &pb_subscription.name,
+            pb_subscription.schema_id,
+            false,
+            &HashSet::from([pb_subscription.dependent_table_id.into()]),
+        )
+        .await?;
+        // Fork: nor on a table or materialized view dropped or replaced (in-place alteration,
+        // new id) since the statement was planned: refused with an invitation to retry.
+        check_read_objects_exist(
+            &txn,
+            &HashSet::from([pb_subscription.dependent_table_id.into()]),
+            BoundCatalogSubject::Creation,
+        )
+        .await?;
 
         let obj = Self::create_object(
             &txn,
@@ -597,6 +618,7 @@ impl CatalogController {
         &self,
         mut pb_view: PbView,
         dependencies: HashSet<ObjectId>,
+        bound_catalog: Option<&PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.write().await;
         let owner_id = pb_view.owner as _;
@@ -609,6 +631,20 @@ impl CatalogController {
         ensure_object_id(ObjectType::Schema, pb_view.schema_id, &txn).await?;
         check_relation_name_duplicate(&pb_view.name, pb_view.database_id, pb_view.schema_id, &txn)
             .await?;
+        // Fork: no simple view may start reading a simple view being altered in place, whose
+        // columns may change, nor a materialized view being altered in place.
+        self.check_no_view_altered_in_place(&dependencies)?;
+        self.check_no_relation_changing_columns(&dependencies)?;
+        self.check_no_reader_of_object_altered_in_place(
+            &txn,
+            &pb_view.name,
+            pb_view.schema_id,
+            false,
+            &dependencies,
+        )
+        .await?;
+        // Fork: nor one planned against a catalog that changed since.
+        check_bound_catalog_snapshot(&txn, &dependencies, bound_catalog).await?;
 
         let view_obj = Self::create_object(
             &txn,

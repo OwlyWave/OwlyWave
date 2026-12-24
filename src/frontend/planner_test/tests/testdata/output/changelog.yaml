@@ -248,3 +248,51 @@
 
     Table 4294967294 { columns: [ tenant, id, email, changelog_op, _changelog_row_id, _rw_timestamp ], primary key: [ $4 ASC ], value indices: [ 0, 1, 2, 3, 4 ], distribution key: [ 4 ], read pk prefix len hint: 1 }
 
+- name: changelog over a singleton input
+  sql: |
+    create table t (v int);
+    create materialized view mv as select count(*) as c from t;
+    with x as changelog from mv select * from x;
+  stream_plan: |-
+    StreamMaterialize { columns: [c, changelog_op, _changelog_row_id(hidden)], stream_key: [_changelog_row_id], pk_columns: [_changelog_row_id], pk_conflict: NoCheck }
+    └─StreamChangeLog
+      └─StreamTableScan { table: mv, columns: [mv.c], stream_scan_type: SnapshotBackfill, stream_key: [], pk: [], dist: Single }
+  stream_dist_plan: |+
+    Fragment 0
+    StreamMaterialize { columns: [c, changelog_op, _changelog_row_id(hidden)], stream_key: [_changelog_row_id], pk_columns: [_changelog_row_id], pk_conflict: NoCheck }
+    └── StreamChangeLog
+        └── StreamTableScan { table: mv, columns: [mv.c], stream_scan_type: SnapshotBackfill, stream_key: [], pk: [], dist: Single } { tables: [ StreamScan: 0 ] }
+            ├── Upstream
+            └── BatchPlanNode
+
+    Table 0
+    ├── columns: [ vnode, epoch, row_count, is_epoch_finished, _rw_timestamp ]
+    ├── primary key: [ $0 ASC ]
+    ├── value indices: [ 1, 2, 3 ]
+    ├── distribution key: [ 0 ]
+    ├── read pk prefix len hint: 1
+    └── vnode column idx: 0
+
+    Table 4294967294
+    ├── columns: [ c, changelog_op, _changelog_row_id, _rw_timestamp ]
+    ├── primary key: [ $2 ASC ]
+    ├── value indices: [ 0, 1, 2 ]
+    ├── distribution key: []
+    └── read pk prefix len hint: 1
+
+- name: aggregation and join over a singleton changelog
+  sql: |
+    create table t (v int);
+    create materialized view mv as select count(*) as c from t;
+    with x as changelog from mv select x.changelog_op, count(*) as n from x join t on x.c = t.v::bigint group by x.changelog_op;
+  stream_plan: |-
+    StreamMaterialize { columns: [changelog_op, n], stream_key: [changelog_op], pk_columns: [changelog_op], pk_conflict: NoCheck }
+    └─StreamHashAgg { group_key: [changelog_op], aggs: [count] }
+      └─StreamExchange { dist: HashShard(changelog_op) }
+        └─StreamHashJoin { type: Inner, predicate: mv.c = $expr1, output: [changelog_op, _changelog_row_id, mv.c, t._row_id] }
+          ├─StreamExchange { dist: HashShard(mv.c) }
+          │ └─StreamChangeLog
+          │   └─StreamTableScan { table: mv, columns: [mv.c], stream_scan_type: SnapshotBackfill, stream_key: [], pk: [], dist: Single }
+          └─StreamExchange { dist: HashShard($expr1) }
+            └─StreamProject { exprs: [t.v::Int64 as $expr1, t._row_id] }
+              └─StreamTableScan { table: t, columns: [t.v, t._row_id], stream_scan_type: SnapshotBackfill, stream_key: [t._row_id], pk: [_row_id], dist: UpstreamHashShard(t._row_id) }

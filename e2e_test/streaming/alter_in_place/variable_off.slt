@@ -1,0 +1,43 @@
+# DEBUG BUILD ONLY. With `alter_in_place` off, `ALTER MATERIALIZED VIEW ... AS` behaves as upstream:
+# a release build refuses it as not implemented.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table vo_t1 (k int, a int);
+
+statement ok
+create table vo_t2 (k int, b int);
+
+statement ok
+insert into vo_t1 select x % 20, x from generate_series(1, 200) t(x);
+
+statement ok
+insert into vo_t2 select x % 20, x * 10 from generate_series(1, 80) t(x);
+
+statement ok
+create materialized view vo_join as
+select vo_t1.k, vo_t1.a, s.b from vo_t1 join (select k, b from vo_t2 where b > 100) s on vo_t1.k = s.k;
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+alter materialized view vo_join as
+select vo_t1.k, vo_t1.a, s.b from vo_t1 join (select k, b from vo_t2 where b > 400) s on vo_t1.k = s.k;
+
+# Historical rows are not recomputed by the upstream alteration.
+query I
+select count(*) > 0 from vo_join where b <= 400;
+----
+t
+
+statement ok
+drop materialized view vo_join;
+
+statement ok
+drop table vo_t1;
+
+statement ok
+drop table vo_t2;

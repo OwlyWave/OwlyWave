@@ -61,6 +61,7 @@ use crate::barrier::info::BarrierInfo;
 use crate::barrier::partial_graph::PartialGraphBarrierInfo;
 use crate::barrier::rpc::{ControlStreamManager, to_partial_graph_id};
 use crate::barrier::utils::{collect_new_vector_index_info, collect_resp_info};
+use crate::controller::alter_in_place_cleanup::AlterInPlaceFusionPlan;
 use crate::controller::fragment::{InflightActorInfo, InflightFragmentInfo};
 use crate::controller::scale::LoadedFragmentContext;
 use crate::controller::utils::StreamingJobExtraInfo;
@@ -596,6 +597,236 @@ pub enum Command {
         /// Split ID -> offset (JSON-encoded based on connector type)
         split_offsets: HashMap<String, String>,
     },
+    /// Fork: a step of the switch-over of an in-place `ALTER MATERIALIZED VIEW`.
+    AlterInPlaceSwitch(AlterInPlaceSwitchStep),
+}
+
+/// Fork: one step of the switch-over of an in-place `ALTER MATERIALIZED VIEW` (lot 3 of
+/// `docs/fork/alter-view-in-place.md`). The ddl controller schedules `Install` then `Finish`,
+/// and commits the catalog once both are collected.
+///
+/// A step carries one plan per materialized view switched (several for an `ALTER VIEW` of a
+/// simple view read by several materialized views, lot 5): all of them are switched by the same
+/// barrier, so that the epochs committed in Hummock decide the fate of all of them at once. Some
+/// may read others (section 11.3): the diff of the upstream one reaches the recomputed fragments
+/// of the downstream one as live input, which its reconcile fragments read after their merge.
+#[derive(Debug, Clone)]
+pub enum AlterInPlaceSwitchStep {
+    /// Stops the replaced fragments of the view and the staging fragments of the shadow job,
+    /// moves the adopted fragments of the shadow job to the view, and puts a reconcile
+    /// fragment, never persisted, on the edge of each high cut.
+    Install(Vec<AlterInPlaceSwitchPlan>),
+    /// Replaces each reconcile fragment with the direct edge from the producer to the consumer.
+    Finish(Vec<AlterInPlaceSwitchPlan>),
+    /// Rewiring of the consumers of a materialized view replaced by a new one (section 7.2 of
+    /// the design): stops the replaced jobs, and puts a reconcile fragment, never persisted,
+    /// between the new view and each rewired consumer.
+    RewireInstall(Box<AlterInPlaceRewirePlan>),
+    /// Replaces each reconcile fragment of the rewiring with the direct edge from the new view
+    /// to the consumer.
+    RewireFinish(Box<AlterInPlaceRewirePlan>),
+    /// After the catalog commit of a switch-over: fuses the fragments linked by the exchanges
+    /// that it added (`controller/alter_in_place_cleanup.rs`).
+    CleanUp(Box<AlterInPlaceFusionPlan>),
+}
+
+impl AlterInPlaceSwitchStep {
+    pub fn plans(&self) -> &[AlterInPlaceSwitchPlan] {
+        match self {
+            AlterInPlaceSwitchStep::Install(plans) | AlterInPlaceSwitchStep::Finish(plans) => plans,
+            AlterInPlaceSwitchStep::RewireInstall(_)
+            | AlterInPlaceSwitchStep::RewireFinish(_)
+            | AlterInPlaceSwitchStep::CleanUp(_) => &[],
+        }
+    }
+}
+
+/// Fork: the rewiring of the consumers of a materialized view replaced by a new one whose output
+/// signature changed, with the global ids of the meta service. The install barrier stops every
+/// replaced job (the old view, the materialized views rebuilt downstream and their indexes):
+/// their tables stay committed up to the epoch it closes, which tells a recovery whether the
+/// rewiring passed its install barrier.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceRewirePlan {
+    /// The new view, created, which the reconcile fragments belong to while they run.
+    pub new_view_job_id: JobId,
+    /// The replaced jobs, stopped by the install barrier.
+    pub dropped_jobs: Vec<JobId>,
+    /// One per fragment of a consumer that scans the old view. Never empty.
+    pub cuts: Vec<AlterInPlaceRewireCut>,
+    /// Context of the new view, for the actors of the reconcile fragments.
+    pub ctx: crate::model::StreamContext,
+    /// For tests: the finish step fails its barrier, as a crash between the two barriers would.
+    pub fail_finish_for_test: bool,
+    /// The consumers converted in place: each fragment of each of them gets new actors, created
+    /// by the install barrier, whose state tables convert their rows to the widened types.
+    pub conversions: Vec<AlterInPlaceConversion>,
+}
+
+impl AlterInPlaceRewirePlan {
+    /// The converted consumers whose conversion holds only if they never had an evaluation
+    /// error: their records are checked again before the commit of the epoch that the install
+    /// barrier closes.
+    pub fn no_eval_error_jobs(&self) -> Vec<JobId> {
+        self.conversions
+            .iter()
+            .filter(|c| c.needs_no_eval_error)
+            .map(|c| c.job_id)
+            .collect()
+    }
+
+    /// The state tables converted by the install barrier, with the version of their row format
+    /// once converted.
+    pub fn row_format_versions(&self) -> HashMap<TableId, u32> {
+        self.conversions
+            .iter()
+            .flat_map(|c| &c.row_format_versions)
+            .map(|(table_id, version)| (*table_id, *version))
+            .collect()
+    }
+
+    /// The converted fragment `fragment_id`, if any.
+    pub fn converted_fragment(
+        &self,
+        fragment_id: FragmentId,
+    ) -> Option<&AlterInPlaceConvertedFragment> {
+        self.conversions
+            .iter()
+            .flat_map(|c| &c.fragments)
+            .find(|f| f.fragment_id == fragment_id)
+    }
+}
+
+/// Fork: a consumer converted in place by a rewiring (widened column types).
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceConversion {
+    pub job_id: JobId,
+    /// Context of the consumer, for its new actors.
+    pub ctx: crate::model::StreamContext,
+    /// The conversion is exact only if the consumer never had an evaluation error.
+    pub needs_no_eval_error: bool,
+    /// The state tables whose rows are converted, with their new `PbTable::row_format_version`.
+    pub row_format_versions: HashMap<TableId, u32>,
+    /// Every fragment of the consumer.
+    pub fragments: Vec<AlterInPlaceConvertedFragment>,
+}
+
+/// Fork: one fragment of a consumer converted in place. It keeps its id, state tables, workers
+/// and vnodes; its actors are replaced.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceConvertedFragment {
+    pub fragment_id: FragmentId,
+    /// Node of the actors created by the install barrier: the converted state tables carry their
+    /// old column types. For the fragment that scans the old view, its merge reads the old table
+    /// fragment, replaced by the reconcile fragment when the actors are built.
+    pub install_node: PbStreamNode,
+    /// Node of the fragment once the rewiring is finished, as the catalog stores it.
+    pub final_node: PbStreamNode,
+    pub fragment_type_mask: risingwave_common::catalog::FragmentTypeMask,
+    pub state_table_ids: HashSet<TableId>,
+    /// Edges into the fragment, from fragments of the consumer or not, except from the old view.
+    pub upstream_relations: Vec<(FragmentId, crate::model::DownstreamFragmentRelation)>,
+    /// Edges from the fragment to fragments of other jobs.
+    pub downstream_relations: Vec<crate::model::DownstreamFragmentRelation>,
+}
+
+/// Fork: the rewiring of one fragment of a consumer.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceRewireCut {
+    pub consumer_fragment: FragmentId,
+    /// The table fragment of the old view, which feeds the consumer before the rewiring.
+    pub old_upstream_fragment: FragmentId,
+    /// The table fragment of the new view.
+    pub new_upstream_fragment: FragmentId,
+    /// Id of the reconcile fragment, allocated by the ddl controller.
+    pub reconcile_fragment: FragmentId,
+    /// The new node of the consumer fragment, which reads the new view.
+    pub consumer_node: PbStreamNode,
+    /// Root node of the reconcile fragment.
+    pub reconcile_node: PbStreamNode,
+    /// Edge from the new table fragment to the reconcile fragment, aligned with it.
+    pub reconcile_input_strategy: risingwave_pb::stream_plan::DispatchStrategy,
+    /// Edge from the reconcile fragment to the consumer.
+    pub reconcile_output_strategy: risingwave_pb::stream_plan::DispatchStrategy,
+    /// Edge from the new table fragment to the consumer, once rewired.
+    pub strategy: risingwave_pb::stream_plan::DispatchStrategy,
+}
+
+/// The fragments and edges of the switch-over, with the global ids of the meta service.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceSwitchPlan {
+    pub view_job_id: JobId,
+    pub shadow_job_id: JobId,
+    pub replaced_fragments: Vec<FragmentId>,
+    pub adopted_fragments: Vec<FragmentId>,
+    /// The high cuts, all switched by the same barriers. Never empty.
+    pub cuts: Vec<AlterInPlaceCutSwitch>,
+    /// Context of the view, for the actors of the reconcile fragments.
+    pub ctx: crate::model::StreamContext,
+    /// For tests: the finish step fails its barrier, as a crash between the two barriers would.
+    pub fail_finish_for_test: bool,
+    /// Decoupled sinks downstream of the change: the install barrier makes their log store
+    /// reader hold the switch epoch until it is committed (`sinks_held_until_committed`).
+    pub held_sinks: Vec<risingwave_pb::id::SinkId>,
+}
+
+impl AlterInPlaceSwitchPlan {
+    /// The fragments that the install barrier stops: the replaced fragments of the view, and the
+    /// staging fragments of the shadow job.
+    pub fn stopped_fragments(&self) -> impl Iterator<Item = FragmentId> + '_ {
+        self.replaced_fragments
+            .iter()
+            .copied()
+            .chain(self.cuts.iter().map(|cut| cut.staging_fragment))
+    }
+
+    /// The rebuilt consumers of the high cuts, each once (all the high cuts into a rebuilt
+    /// fragment carry the same one).
+    pub fn rebuilt_consumers(
+        &self,
+    ) -> impl Iterator<Item = (FragmentId, &AlterInPlaceRebuiltConsumer)> + '_ {
+        let mut seen = HashSet::new();
+        self.cuts
+            .iter()
+            .filter_map(|cut| Some((cut.consumer_fragment, cut.rebuilt_consumer.as_ref()?)))
+            .filter(move |(fragment_id, _)| seen.insert(*fragment_id))
+    }
+}
+
+/// Fork: the switch-over of one high cut.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceCutSwitch {
+    pub staging_fragment: FragmentId,
+    pub producer_fragment: FragmentId,
+    pub consumer_fragment: FragmentId,
+    /// The replaced fragment that fed the consumer, when the high cut was an edge between
+    /// fragments in place.
+    pub old_producer_fragment: Option<FragmentId>,
+    /// Set when the consumer fragment is rebuilt with new actors (the high cut falls inside it
+    /// or on a `NoShuffle` edge).
+    pub rebuilt_consumer: Option<AlterInPlaceRebuiltConsumer>,
+    /// Id of the reconcile fragment, allocated by the ddl controller.
+    pub reconcile_fragment: FragmentId,
+    /// Root node of the reconcile fragment.
+    pub reconcile_node: PbStreamNode,
+    /// Edge from the producer to the reconcile fragment (that of the staging fragment).
+    pub staging_strategy: risingwave_pb::stream_plan::DispatchStrategy,
+    /// Edge of the high cut in the new plan.
+    pub high_cut_strategy: risingwave_pb::stream_plan::DispatchStrategy,
+}
+
+/// Fork: the consumer fragment of a switch-over, rebuilt with new actors placed like the old
+/// ones (same workers and vnodes), over the same state tables. It keeps its fragment id.
+#[derive(Debug, Clone)]
+pub struct AlterInPlaceRebuiltConsumer {
+    /// The new root node, which reads the producer of the high cut.
+    pub node: PbStreamNode,
+    pub fragment_type_mask: risingwave_common::catalog::FragmentTypeMask,
+    pub state_table_ids: HashSet<TableId>,
+    /// Edges from the kept fragments that feed the operators above the cut.
+    pub upstream_relations: Vec<(FragmentId, crate::model::DownstreamFragmentRelation)>,
+    /// Edges from the rebuilt fragment to its downstream fragments, in any job.
+    pub downstream_relations: Vec<crate::model::DownstreamFragmentRelation>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -685,6 +916,35 @@ impl std::fmt::Display for Command {
                     write!(f, "ResumeBackfill: fragment={fragment_id}")
                 }
             },
+            Command::AlterInPlaceSwitch(step) => match step {
+                AlterInPlaceSwitchStep::Install(plans) => {
+                    write!(
+                        f,
+                        "AlterInPlaceSwitch(install): {}",
+                        plans.iter().map(|p| p.view_job_id).join(", ")
+                    )
+                }
+                AlterInPlaceSwitchStep::Finish(plans) => {
+                    write!(
+                        f,
+                        "AlterInPlaceSwitch(finish): {}",
+                        plans.iter().map(|p| p.view_job_id).join(", ")
+                    )
+                }
+                AlterInPlaceSwitchStep::RewireInstall(plan) => {
+                    write!(f, "AlterInPlaceRewire(install): {}", plan.new_view_job_id)
+                }
+                AlterInPlaceSwitchStep::RewireFinish(plan) => {
+                    write!(f, "AlterInPlaceRewire(finish): {}", plan.new_view_job_id)
+                }
+                AlterInPlaceSwitchStep::CleanUp(plan) => {
+                    write!(
+                        f,
+                        "AlterInPlaceCleanUp: {}",
+                        plan.fused.iter().map(|fused| fused.root).join(", ")
+                    )
+                }
+            },
             Command::InjectSourceOffsets {
                 source_id,
                 split_offsets,
@@ -740,6 +1000,11 @@ pub enum PostCollectCommand {
     ResumeBackfill {
         target: ResumeBackfillTarget,
     },
+    /// Fork: commits the clean-up of an in-place alteration in the catalog: job, fused fragment,
+    /// fragments merged into it.
+    AlterInPlaceCleanup {
+        fused: Vec<(JobId, FragmentId, Vec<FragmentId>)>,
+    },
 }
 
 impl PostCollectCommand {
@@ -756,7 +1021,8 @@ impl PostCollectCommand {
             | PostCollectCommand::SourceChangeSplit { .. }
             | PostCollectCommand::CreateSubscription { .. }
             | PostCollectCommand::ConnectorPropsChange(_)
-            | PostCollectCommand::ResumeBackfill { .. } => true,
+            | PostCollectCommand::ResumeBackfill { .. }
+            | PostCollectCommand::AlterInPlaceCleanup { .. } => true,
             PostCollectCommand::Command(_) => false,
         }
     }
@@ -772,6 +1038,7 @@ impl PostCollectCommand {
             PostCollectCommand::CreateSubscription { .. } => "CreateSubscription",
             PostCollectCommand::ConnectorPropsChange(_) => "ConnectorPropsChange",
             PostCollectCommand::ResumeBackfill { .. } => "ResumeBackfill",
+            PostCollectCommand::AlterInPlaceCleanup { .. } => "AlterInPlaceCleanup",
         }
     }
 }
@@ -834,6 +1101,7 @@ fn sink_original_schema_fields(columns: &[PbColumnCatalog]) -> Vec<PbField> {
                         .clone(),
                 ),
                 name: column_desc.name.clone(),
+                ..Default::default()
             }
         })
         .collect()
@@ -867,7 +1135,9 @@ impl Command {
             vector_index_adds,
             truncate_tables,
             iceberg_pk_index_sink_metadata,
+            eval_error_fragment_ids,
         ) = collect_resp_info(resps);
+        task.eval_error_fragment_ids.extend(eval_error_fragment_ids);
 
         let new_table_fragment_infos = match &barrier_info.post_collect_command {
             PostCollectCommand::CreateStreamingJob { info, job_type, .. } => {
@@ -1382,6 +1652,7 @@ impl Command {
                     }),
                     sink_schema_change: Default::default(),
                     subscriptions_to_drop: vec![],
+                    sinks_held_until_committed: vec![],
                 });
                 tracing::debug!("update mutation: {mutation:?}");
                 Ok(Some(mutation))
@@ -1433,7 +1704,7 @@ impl Command {
         {
             {
                 let mut connector_props_infos = HashMap::default();
-                for (k, v) in config {
+                for (k, v) in &config.props {
                     connector_props_infos.insert(
                         k.as_raw_id(),
                         ConnectorPropsInfo {

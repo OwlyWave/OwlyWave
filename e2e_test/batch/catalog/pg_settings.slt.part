@@ -3,8 +3,12 @@ SELECT context, name FROM pg_catalog.pg_settings ORDER BY (context, name);
 ----
 internal block_size_kb
 internal bloom_false_positive
+internal clone_base_data_directory
+internal clone_base_max_object_id
+internal clone_base_state_store
 internal data_directory
 internal parallel_compact_size_mb
+internal restore_status
 internal sstable_size_mb
 internal state_store
 internal use_new_object_prefix_strategy
@@ -19,6 +23,10 @@ postmaster max_concurrent_creating_streaming_jobs
 postmaster pause_on_next_bootstrap
 postmaster per_database_isolation
 postmaster time_travel_retention_ms
+user alter_in_place
+user alter_in_place_cleanup
+user alter_in_place_keep_shadow
+user alter_in_place_test_failure
 user application_name
 user auto_locality_backfill_min_size
 user backfill_rate_limit
@@ -106,6 +114,7 @@ user client_min_messages
 user create_compaction_group_for_mv
 user datafusion_prefer_hash_join
 user datestyle
+user ddl_transaction
 user disable_purify_definition
 user dml_rate_limit
 user dml_wait_persistence
@@ -252,7 +261,7 @@ SELECT * FROM pg_catalog.pg_settings where name='dummy';
 query TT
 SELECT min(name) name, context FROM pg_catalog.pg_settings GROUP BY context;
 ----
-application_name	user
+alter_in_place	user
 backup_storage_directory	postmaster
 block_size_kb	internal
 

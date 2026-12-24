@@ -15,6 +15,7 @@
 pub use self::prost::*;
 
 pub mod addr;
+pub mod alter_plan_diff;
 pub mod batch_spill_config;
 pub mod chunk_coalesce;
 pub mod column_index_mapping;
@@ -43,6 +44,7 @@ pub mod stream_graph_visitor;
 pub mod tracing;
 pub mod value_encoding;
 pub mod version;
+pub mod widening;
 pub mod worker_util;
 pub use tokio_util;
 pub mod cluster_limit;

@@ -50,6 +50,7 @@ pub(super) fn collect_resp_info(
     HashMap<TableId, Vec<VectorIndexAdd>>,
     HashSet<TableId>,
     Vec<IcebergPkIndexSinkMetadata>,
+    Vec<u32>,
 ) {
     let mut sst_to_worker: HashMap<HummockSstableObjectId, _> = HashMap::new();
     let mut synced_ssts: Vec<LocalSstableInfo> = vec![];
@@ -58,6 +59,7 @@ pub(super) fn collect_resp_info(
     let mut vector_index_adds = HashMap::new();
     let mut truncate_tables: HashSet<TableId> = HashSet::new();
     let mut iceberg_pk_index_sink_metadata = Vec::new();
+    let mut eval_error_fragment_ids = Vec::new();
 
     for resp in resps {
         let ssts_iter = resp.synced_sstables.into_iter().map(|local_sst| {
@@ -86,6 +88,7 @@ pub(super) fn collect_resp_info(
         }
         truncate_tables.extend(resp.truncate_tables);
         iceberg_pk_index_sink_metadata.extend(resp.iceberg_pk_index_sink_metadata);
+        eval_error_fragment_ids.extend(resp.eval_error_fragment_ids);
     }
 
     (
@@ -108,6 +111,7 @@ pub(super) fn collect_resp_info(
         vector_index_adds,
         truncate_tables,
         iceberg_pk_index_sink_metadata,
+        eval_error_fragment_ids,
     )
 }
 
@@ -147,8 +151,10 @@ pub(super) fn collect_independent_job_commit_epoch_info(
         vector_index_adds,
         truncate_tables,
         iceberg_pk_index_sink_metadata,
+        eval_error_fragment_ids,
     ) = collect_resp_info(resps);
     assert!(old_value_sst.is_empty());
+    task.eval_error_fragment_ids.extend(eval_error_fragment_ids);
     let commit_info = &mut task.commit_info;
     commit_info.sst_to_context.extend(sst_to_context);
     commit_info.sstables.extend(sstables);

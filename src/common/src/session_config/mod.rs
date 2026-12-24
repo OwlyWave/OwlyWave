@@ -1698,6 +1698,93 @@ pub struct SessionConfig {
     /// - `DELETE` will only include key columns and pad the rest with NULL, instead of emitting complete rows.
     #[parameter(default = false)]
     upsert_dml: bool,
+
+    /// Alter materialized views and simple views in place, recomputing only the fragments that
+    /// the new definition modifies (fork, experimental). When enabled,
+    /// `ALTER MATERIALIZED VIEW ... AS` builds the recomputed fragments next to the running ones
+    /// (the shadow), waits until they catch up, then switches the view to them atomically,
+    /// without restarting the jobs downstream; when the output signature of the view changes,
+    /// the view is replaced by a new materialized view under the same name. `ALTER VIEW ... AS`
+    /// and `CREATE OR REPLACE VIEW` switch every materialized view that reads the view at once.
+    /// An alteration that cannot be done safely is refused and changes nothing. Also allowed on
+    /// production builds. Defaults to false, which keeps the upstream behavior.
+    #[parameter(default = false)]
+    alter_in_place: bool,
+
+    /// After an alteration with `alter_in_place`, fuse back the fragments that the switch-over
+    /// had to separate, so that the job runs with as many fragments as if it had just been
+    /// created. This takes one more checkpoint, and the operators of these fragments restart with
+    /// cold caches. When false, or when the clean-up cannot be done, the exchanges added stay,
+    /// with the same results, and the next alteration of the view tries again. Defaults to true.
+    #[parameter(default = true)]
+    alter_in_place_cleanup: bool,
+
+    /// For tests of `alter_in_place`: keep the shadow of an in-place alteration instead of
+    /// dropping it once it has caught up, as a materialized view named
+    /// `<view>__alter_in_place_shadow` that holds the staging table. With `background_ddl`, the
+    /// alteration then returns as soon as the shadow is created. Defaults to false.
+    #[parameter(default = false)]
+    alter_in_place_keep_shadow: bool,
+
+    /// For tests of `alter_in_place`: simulate a crash of the meta service at a point of the
+    /// switch-over, followed by a recovery. One of `before_install` (the intent is persisted,
+    /// no barrier runs), `hang_before_install` (same point, then the statement never returns,
+    /// for a test that restarts the cluster), `missing_staging_before_install` (same point as
+    /// `before_install`, and the recovery treats the staging table as missing from Hummock),
+    /// `delay_before_install` (`ALTER VIEW` only: same
+    /// point, then the switch-over goes on after 20 seconds), `between_barriers` (the second barrier fails),
+    /// `before_catalog_commit` (both barriers are committed, the catalog is not), or
+    /// `hang_before_catalog_commit` (same point, then the statement never returns). A change of
+    /// the output signature also accepts `delay_before_catalog_commit` (same point, then the
+    /// alteration goes on after 20 seconds), `after_catalog_commit` (the catalog is committed, the old
+    /// jobs are not dropped yet) and `error_after_catalog_commit` (the catalog is committed, but
+    /// the statement gets an error and the frontends see the new catalog 5 seconds later, as
+    /// after a lost connection to the meta service). Honored by debug builds of the meta service
+    /// only. Apart from these, `delay_create_after_planning` makes a debug build of the frontend
+    /// wait 20 seconds between the planning of a new materialized view, sink (created or
+    /// replaced), simple view, index or subscription and its creation by the meta service (the
+    /// alterations of the session ignore it), and `delay_alter_after_planning` makes it wait 20
+    /// seconds between the planning of an in-place alteration and its first shadow, or its meta
+    /// call when it builds no shadow. Defaults to empty: no failure.
+    #[parameter(default = "", check_hook = check_alter_in_place_test_failure)]
+    alter_in_place_test_failure: String,
+
+    /// DDL transactions: `BEGIN` opens a transaction that gathers `ALTER VIEW ... AS`, `CREATE OR
+    /// REPLACE VIEW` of an existing view and `ALTER MATERIALIZED VIEW ... AS`, and `COMMIT`
+    /// applies all of them in one in-place alteration, or none. Several of these statements sent
+    /// in one simple query, without `BEGIN`, are one transaction too. Requires `alter_in_place`.
+    /// Read when the transaction begins. Defaults to false, which keeps the upstream behavior:
+    /// `BEGIN` without `READ ONLY` has no effect.
+    #[parameter(default = false)]
+    ddl_transaction: bool,
+}
+
+/// Values of the session variable `alter_in_place_test_failure`, the empty string included.
+pub const ALTER_IN_PLACE_TEST_FAILURES: [&str; 13] = [
+    "",
+    "before_install",
+    "hang_before_install",
+    "missing_staging_before_install",
+    "delay_before_install",
+    "between_barriers",
+    "before_catalog_commit",
+    "hang_before_catalog_commit",
+    "delay_before_catalog_commit",
+    "after_catalog_commit",
+    "error_after_catalog_commit",
+    "delay_create_after_planning",
+    "delay_alter_after_planning",
+];
+
+fn check_alter_in_place_test_failure(val: &str) -> Result<(), String> {
+    if ALTER_IN_PLACE_TEST_FAILURES.contains(&val) {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected one of {:?}",
+            &ALTER_IN_PLACE_TEST_FAILURES[1..]
+        ))
+    }
 }
 
 fn check_iceberg_engine_connection(val: &str) -> Result<(), String> {

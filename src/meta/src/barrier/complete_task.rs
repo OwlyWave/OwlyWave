@@ -30,12 +30,14 @@ use risingwave_pb::stream_service::barrier_complete_response::{
 use tokio::task::JoinHandle;
 
 use crate::barrier::checkpoint::CheckpointControl;
+use crate::barrier::command::PostCollectCommand;
 use crate::barrier::context::GlobalBarrierWorkerContext;
 use crate::barrier::info::BarrierInfo;
 use crate::barrier::partial_graph::{PartialGraphBarrierInfo, PartialGraphManager};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::rpc::from_partial_graph_id;
 use crate::barrier::schedule::PeriodicBarriers;
+use crate::controller::alter_in_place::test_pause_at;
 use crate::hummock::CommitEpochInfo;
 use crate::manager::MetaSrvEnv;
 use crate::rpc::metrics::GLOBAL_META_METRICS;
@@ -73,6 +75,12 @@ pub(super) struct CompleteBarrierTask {
     pub(super) refresh_finished_table_job_ids: Vec<JobId>,
     /// Iceberg pk-index sink reports collected during this barrier
     pub(super) iceberg_pk_index_sink_metadata: Vec<PbIcebergPkIndexSinkMetadata>,
+    /// Fork: fragments whose actors reported an evaluation error in the epochs committed by
+    /// this task. Persisted in the records of their materialized views before the commit.
+    pub(super) eval_error_fragment_ids: Vec<u32>,
+    /// Fork: materialized views converted in place on the condition that no evaluation error
+    /// was ever recorded, whose install barrier closes an epoch committed by this task.
+    pub(super) alter_in_place_no_eval_error_jobs: Vec<JobId>,
 }
 
 impl CompleteBarrierTask {
@@ -111,6 +119,20 @@ impl CompleteBarrierTask {
             //   2. commit_epoch: advance hummock.
             //   3. commit: drive iceberg overwrite_files for queued epochs.
             //   4. advance_committed_epochs: advance the per-partial-graph committed epoch cursor.
+            // Fork: the evaluation errors are recorded before the commit of the epochs whose
+            // effects they explain; a conversion conditioned on none fails the commit (the
+            // recovery then undoes it, its epoch not being committed).
+            if !self.eval_error_fragment_ids.is_empty()
+                || !self.alter_in_place_no_eval_error_jobs.is_empty()
+            {
+                context
+                    .record_eval_errors(
+                        self.eval_error_fragment_ids,
+                        self.alter_in_place_no_eval_error_jobs,
+                    )
+                    .await?;
+            }
+
             let mut iceberg_pk_index_commit_sink_ids = Vec::new();
             if !self.iceberg_pk_index_sink_metadata.is_empty() {
                 let res = context
@@ -119,6 +141,14 @@ impl CompleteBarrierTask {
                 iceberg_pk_index_commit_sink_ids = res;
             }
 
+            if self.epoch_infos.values().any(|info| {
+                matches!(
+                    info.post_collect_command,
+                    PostCollectCommand::AlterInPlaceCleanup { .. }
+                )
+            }) {
+                test_pause_at("alter_in_place_before_cleanup_epoch_commit").await;
+            }
             let version_stats = context.commit_epoch(self.commit_info).await?;
 
             if !iceberg_pk_index_commit_sink_ids.is_empty() {

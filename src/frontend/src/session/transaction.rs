@@ -52,6 +52,10 @@ pub enum AccessMode {
     /// All reads (except for the system table) are performed on a consistent snapshot acquired at
     /// the first read operation in the transaction.
     ReadOnly,
+
+    /// Fork: DDL transaction (`ddl_transaction`). Its statements are recorded in the session, and
+    /// only its `COMMIT`, which runs in an implicit transaction, writes.
+    Ddl,
 }
 
 /// Transaction context.
@@ -169,7 +173,7 @@ impl SessionImpl {
             }
             State::Explicit(ctx) => match ctx.access_mode {
                 AccessMode::ReadWrite => unimplemented!(),
-                AccessMode::ReadOnly => *txn = State::Initial,
+                AccessMode::ReadOnly | AccessMode::Ddl => *txn = State::Initial,
             },
         }
     }
@@ -187,9 +191,37 @@ impl SessionImpl {
             }
             State::Explicit(ctx) => match ctx.access_mode {
                 AccessMode::ReadWrite => unimplemented!(),
-                AccessMode::ReadOnly => *txn = State::Initial,
+                AccessMode::ReadOnly | AccessMode::Ddl => *txn = State::Initial,
             },
         }
+    }
+
+    /// Whether an explicit transaction is in progress.
+    pub fn txn_is_explicit(&self) -> bool {
+        matches!(&*self.txn.lock(), State::Explicit(_))
+    }
+
+    /// Fork: starts a DDL transaction, whose statements are recorded by the caller.
+    pub(crate) fn txn_begin_ddl(&self) {
+        *self.txn.lock() = State::Explicit(Context {
+            id: Id::new(),
+            access_mode: AccessMode::Ddl,
+            snapshot: None,
+        });
+    }
+
+    /// Fork: ends a DDL transaction. With `commit`, the statement in progress (`COMMIT`) goes on
+    /// in an implicit transaction, which may write.
+    pub(crate) fn txn_end_ddl(&self, commit: bool) {
+        *self.txn.lock() = if commit {
+            State::Implicit(Context {
+                id: Id::new(),
+                access_mode: AccessMode::ReadWrite,
+                snapshot: None,
+            })
+        } else {
+            State::Initial
+        };
     }
 
     /// Returns the transaction context.
@@ -237,7 +269,9 @@ impl SessionImpl {
                 if let Some(query_epoch) = query_epoch {
                     ReadSnapshot::Other(query_epoch)
                 } else if self.is_barrier_read() {
-                    ReadSnapshot::ReadUncommitted
+                    ReadSnapshot::ReadUncommitted {
+                        snapshots: self.env().hummock_snapshot_manager().clone(),
+                    }
                 } else {
                     // Acquire hummock snapshot for execution.
                     let hummock_snapshot_manager = self.env().hummock_snapshot_manager();
@@ -269,6 +303,9 @@ impl SessionImpl {
             AccessMode::ReadOnly => Err(ErrorCode::PermissionDenied(
                 "cannot execute in a read-only transaction".into(),
             ))?,
+            AccessMode::Ddl => Err(ErrorCode::PermissionDenied(
+                "cannot execute in a DDL transaction before COMMIT".into(),
+            ))?,
         }
     }
 
@@ -276,6 +313,12 @@ impl SessionImpl {
     pub fn catalog_writer(&self) -> Result<&dyn CatalogWriter> {
         self.txn_write_guard()
             .map(|guard| self.env().catalog_writer(guard))
+    }
+
+    /// Fork: the catalog writer for a request that writes nothing (the dry run of an in-place
+    /// alteration), permitted in any transaction.
+    pub(crate) fn catalog_writer_for_dry_run(&self) -> &dyn CatalogWriter {
+        self.env().catalog_writer(WriteGuard { _private: () })
     }
 
     /// Returns the user info writer, if write operations are permitted in the current transaction.

@@ -50,6 +50,7 @@ pub async fn list_kv(
             NewReadSnapshotOptions {
                 table_id,
                 table_option: TableOption::default(),
+                row_format_version: None,
             },
         )
         .await?;

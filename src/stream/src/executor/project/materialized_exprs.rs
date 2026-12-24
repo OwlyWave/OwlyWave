@@ -232,6 +232,10 @@ impl<S: StateStore> Inner<S> {
                             .into_iter()
                             .map(|builder| builder.finish().into()),
                     );
+                    // Bound the memory of a large epoch: flush the mem table past its spill
+                    // threshold, and evict the cache, which is write-through.
+                    self.state_table.inner.try_flush().await?;
+                    self.state_table.cache.evict();
                     yield Message::Chunk(StreamChunk::with_visibility(ops, columns, vis));
                 }
                 Message::Barrier(barrier) => {
@@ -261,5 +265,88 @@ impl<S: StateStore> Inner<S> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use risingwave_common::catalog::{ColumnDesc, ColumnId, Field, TableId};
+    use risingwave_common::test_prelude::StreamChunkTestExt;
+    use risingwave_common::util::epoch::test_epoch;
+    use risingwave_common::util::sort_util::OrderType;
+    use risingwave_storage::memory::MemoryStateStore;
+
+    use super::*;
+    use crate::common::table::test_utils::gen_pbtable;
+    use crate::executor::test_utils::MockSource;
+    use crate::executor::test_utils::expr::build_from_pretty;
+
+    /// The cache is evicted after each chunk, within the epoch: deletions still get the results
+    /// stored by the insertions of the same epoch.
+    #[tokio::test]
+    async fn test_evict_cache_within_epoch() {
+        let column_descs = (0..3)
+            .map(|i| ColumnDesc::unnamed(ColumnId::new(i), DataType::Int64))
+            .collect();
+        let state_table = StateTable::from_table_catalog(
+            &gen_pbtable(
+                TableId::new(1),
+                column_descs,
+                vec![OrderType::ascending()],
+                vec![0],
+                0,
+            ),
+            MemoryStateStore::new(),
+            None,
+        )
+        .await;
+
+        let (mut tx, source) = MockSource::channel();
+        let source = source.into_executor(
+            Schema::new(vec![
+                Field::unnamed(DataType::Int64),
+                Field::unnamed(DataType::Int64),
+            ]),
+            vec![0],
+        );
+        let mut executor = MaterializedExprsExecutor::new(MaterializedExprsArgs {
+            actor_ctx: ActorContext::for_test(123),
+            input: source,
+            exprs: vec![build_from_pretty("(add:int8 $1:int8 1:int8)")],
+            state_table,
+            state_clean_col_idx: None,
+            // Every cache entry is evictable.
+            watermark_epoch: Arc::new(AtomicU64::new(u64::MAX)),
+        })
+        .boxed()
+        .execute();
+
+        tx.push_barrier(test_epoch(1), false);
+        executor.next().await.unwrap().unwrap();
+
+        let mut next_chunk = async |input: &str| {
+            tx.push_chunk(StreamChunk::from_pretty(input));
+            executor
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_chunk()
+                .unwrap()
+        };
+        assert_eq!(
+            next_chunk(" I I\n + 1 10\n + 2 20").await,
+            StreamChunk::from_pretty(" I I I\n + 1 10 11\n + 2 20 21")
+        );
+        assert_eq!(
+            next_chunk("  I I\n - 1 10\n U- 2 20\n U+ 2 30").await,
+            StreamChunk::from_pretty("  I I I\n - 1 10 11\n U- 2 20 21\n U+ 2 30 31")
+        );
+        assert_eq!(
+            next_chunk(" I I\n - 2 30").await,
+            StreamChunk::from_pretty(" I I I\n - 2 30 31")
+        );
     }
 }

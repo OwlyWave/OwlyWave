@@ -602,6 +602,9 @@ fn is_input_driven(body: &NodeBody) -> bool {
         | NodeBody::IcebergWithPkIndexWriter(_)
         | NodeBody::IcebergWithPkIndexPositionDeleteMerger(_)
         | NodeBody::CompactionResolver(_) => false,
+        // The reconcile node of an in-place ALTER only lives during the switch-over;
+        // its output depends on its stored snapshot, not only on its input.
+        NodeBody::Reconcile(_) => false,
     }
 }
 

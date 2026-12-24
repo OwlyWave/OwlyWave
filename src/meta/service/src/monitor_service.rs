@@ -118,4 +118,11 @@ impl MonitorService for MonitorServiceImpl {
     ) -> Result<Response<monitor_service::GetTableCacheRefillStatsResponse>, Status> {
         Err(Status::unimplemented("not implemented in meta node"))
     }
+
+    async fn get_sink_pause_status(
+        &self,
+        _request: Request<monitor_service::GetSinkPauseStatusRequest>,
+    ) -> Result<Response<monitor_service::GetSinkPauseStatusResponse>, Status> {
+        Err(Status::unimplemented("not implemented in meta node"))
+    }
 }

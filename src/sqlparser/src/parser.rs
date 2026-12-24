@@ -337,7 +337,8 @@ impl Parser<'_> {
                 // standard `START TRANSACTION` statement. It is supported
                 // by at least PostgreSQL and MySQL.
                 Keyword::BEGIN => Ok(self.parse_begin()?),
-                Keyword::COMMIT => Ok(self.parse_commit()?),
+                // `END` is a synonym of `COMMIT` in PostgreSQL.
+                Keyword::COMMIT | Keyword::END => Ok(self.parse_commit()?),
                 Keyword::ROLLBACK => Ok(self.parse_rollback()?),
                 // `PREPARE`, `EXECUTE` and `DEALLOCATE` are Postgres-specific
                 // syntaxes. They are used for Postgres prepared statement.
@@ -3525,9 +3526,15 @@ impl Parser<'_> {
         ] {
             if self.parse_word(rate_limit_type.as_str()) {
                 let rate_limit = self.parse_rate_limit_value()?;
+                let until = if self.parse_word("UNTIL") {
+                    Some(self.parse_literal_string()?)
+                } else {
+                    None
+                };
                 return Ok(Some(AlterRateLimit {
                     rate_limit_type,
                     rate_limit,
+                    until,
                 }));
             }
         }
@@ -4145,6 +4152,7 @@ impl Parser<'_> {
             return Ok(AlterRateLimit {
                 rate_limit_type: AlterRateLimitType::Backfill,
                 rate_limit,
+                until: None,
             });
         }
         if let Some(rate_limit) = self.parse_alter_rate_limit()? {

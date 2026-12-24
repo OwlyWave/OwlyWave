@@ -54,14 +54,15 @@ use risingwave_pb::catalog::{
 };
 use risingwave_pb::ddl_service::alter_owner_request::Object;
 use risingwave_pb::ddl_service::{
-    DdlProgress, TableJobType, WaitVersion, alter_name_request, alter_set_schema_request,
-    alter_swap_rename_request, streaming_job_resource_type,
+    DdlProgress, PbBoundCatalogSnapshot, TableJobType, WaitVersion, alter_name_request,
+    alter_set_schema_request, alter_swap_rename_request, streaming_job_resource_type,
 };
 use risingwave_pb::meta::table_fragments::fragment::FragmentDistributionType as PbFragmentDistributionType;
 use risingwave_pb::plan_common::{PbColumnCatalog, PbExternalTableDesc};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
-    PbDispatchOutputMapping, PbStreamFragmentGraph, PbStreamNode, PbUpstreamSinkInfo,
+    PbAlterInPlaceViewColumns, PbDependentViewColumns, PbDispatchOutputMapping,
+    PbStreamFragmentGraph, PbStreamNode, PbUpstreamSinkInfo,
     StreamFragmentGraph as StreamFragmentGraphProto,
 };
 use risingwave_pb::telemetry::{PbTelemetryDatabaseObject, PbTelemetryEventStage};
@@ -72,6 +73,7 @@ use tokio::time::sleep;
 use tracing::Instrument;
 
 use crate::barrier::{BarrierManagerRef, Command};
+use crate::controller::alter_in_place_guard::planned_row_format_versions;
 use crate::controller::catalog::{DropTableConnectorContext, ReleaseContext};
 use crate::controller::streaming_job::{FinishAutoRefreshSchemaSinkContext, SinkIntoTableContext};
 use crate::controller::utils::build_select_node_list;
@@ -149,6 +151,8 @@ impl StreamingJobId {
 pub struct ReplaceStreamJobInfo {
     pub streaming_job: StreamingJob,
     pub fragment_graph: StreamFragmentGraphProto,
+    /// Fork: the simple views that read the job, set when its visible columns change.
+    pub dependent_views: Option<PbDependentViewColumns>,
 }
 
 #[derive(Display)]
@@ -162,7 +166,9 @@ pub enum DdlCommand {
     ResetSource(SourceId),
     CreateFunction(Function),
     DropFunction(FunctionId, DropMode),
-    CreateView(View, HashSet<ObjectId>),
+    /// Fork: the last field is what the frontend bound the view against (see
+    /// `PbBoundCatalogSnapshot`).
+    CreateView(View, HashSet<ObjectId>, Option<PbBoundCatalogSnapshot>),
     DropView(ViewId, DropMode),
     CreateStreamingJob {
         stream_job: StreamingJob,
@@ -173,6 +179,11 @@ pub enum DdlCommand {
         refresh_interval_sec: Option<u64>,
         replace_sink: Option<SinkId>,
         since_timestamp_epoch: Option<u64>,
+        /// Fork: what the frontend bound the job against (see `PbBoundCatalogSnapshot`).
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
+        /// Fork: the job that this job replaces (an in-place alteration), whose settings it
+        /// takes (see [`DdlController::inherit_alter_in_place_settings`]).
+        settings_of_job_id: Option<JobId>,
     },
     DropStreamingJob {
         job_id: StreamingJobId,
@@ -181,7 +192,8 @@ pub enum DdlCommand {
     AlterName(alter_name_request::Object, String),
     AlterSwapRename(alter_swap_rename_request::Object),
     ReplaceStreamJob(ReplaceStreamJobInfo),
-    AlterNonSharedSource(Source),
+    /// The new catalog of the source, and the simple views that read it if its columns change.
+    AlterNonSharedSource(Source, Option<PbDependentViewColumns>),
     AlterObjectOwner(Object, UserId),
     AlterSetSchema(alter_set_schema_request::Object, SchemaId),
     CreateConnection(Connection),
@@ -200,6 +212,42 @@ pub enum DdlCommand {
     AlterDatabaseParam(DatabaseId, AlterDatabaseParam),
     AlterDatabaseResourceGroup(DatabaseId, Option<String>, bool),
     AlterStreamingJobConfig(JobId, HashMap<String, String>, Vec<String>),
+    /// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW` to its shadow job.
+    AlterMaterializedViewInPlace {
+        view: PbTable,
+        fragment_graph: StreamFragmentGraphProto,
+        /// `None` when only the definition changes: the plan is the same.
+        shadow_job_id: Option<JobId>,
+        dependencies: HashSet<ObjectId>,
+        /// For tests: a simulated crash during the switch-over, empty for none.
+        test_failure: String,
+        /// Leave the exchanges that the switch-over adds (session variable `alter_in_place_cleanup`).
+        skip_cleanup: bool,
+        /// Only check, before the shadow job is built, that the switch-over would be accepted.
+        dry_run: bool,
+        /// When not empty, the output signature of the view changes: each object (the view
+        /// first) is replaced by its shadow under its name, and dropped. The last field is what
+        /// the planning of a shadow materialized view bound (see `PbBoundCatalogSnapshot`).
+        replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
+        /// Only drop the shadow of the first replacement, if it is still the shadow of the view
+        /// (cleanup of a failed replacement).
+        drop_shadow: bool,
+        /// What the planning of the new definition bound (see `PbBoundCatalogSnapshot`).
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
+        /// The jobs that read the replaced view and are rewired onto its new definition
+        /// instead of being rebuilt.
+        rewired_jobs: Vec<JobId>,
+        /// Fork: among `rewired_jobs`, those converted in place to widened column types, with
+        /// the new node of each of their fragments.
+        converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
+        /// The simple views whose columns, query or dependencies change with the replacement.
+        views: Vec<PbAlterInPlaceViewColumns>,
+        /// What the planning of the new queries of these views bound, by view.
+        view_bound_catalogs: HashMap<ObjectId, PbBoundCatalogSnapshot>,
+    },
+    /// Fork: in-place alteration of a set of simple views and materialized views, with one atomic
+    /// switch-over of the materialized views whose plan changes.
+    AlterSetInPlace(AlterInPlaceSet),
 }
 
 impl DdlCommand {
@@ -216,14 +264,14 @@ impl DdlCommand {
             DdlCommand::ResetSource(id) => Right(id.as_object_id()),
             DdlCommand::CreateFunction(function) => Left(function.name.clone()),
             DdlCommand::DropFunction(id, _) => Right(id.as_object_id()),
-            DdlCommand::CreateView(view, _) => Left(view.name.clone()),
+            DdlCommand::CreateView(view, _, _) => Left(view.name.clone()),
             DdlCommand::DropView(id, _) => Right(id.as_object_id()),
             DdlCommand::CreateStreamingJob { stream_job, .. } => Left(stream_job.name()),
             DdlCommand::DropStreamingJob { job_id, .. } => Right(job_id.id().as_object_id()),
             DdlCommand::AlterName(object, _) => Left(format!("{object:?}")),
             DdlCommand::AlterSwapRename(object) => Left(format!("{object:?}")),
             DdlCommand::ReplaceStreamJob(info) => Left(info.streaming_job.name()),
-            DdlCommand::AlterNonSharedSource(source) => Left(source.name.clone()),
+            DdlCommand::AlterNonSharedSource(source, _) => Left(source.name.clone()),
             DdlCommand::AlterObjectOwner(object, _) => Left(format!("{object:?}")),
             DdlCommand::AlterSetSchema(object, _) => Left(format!("{object:?}")),
             DdlCommand::CreateConnection(connection) => Left(connection.name.clone()),
@@ -240,6 +288,16 @@ impl DdlCommand {
             DdlCommand::AlterDatabaseParam(id, _) => Right(id.as_object_id()),
             DdlCommand::AlterDatabaseResourceGroup(id, _, _) => Right(id.as_object_id()),
             DdlCommand::AlterStreamingJobConfig(job_id, _, _) => Right(job_id.as_object_id()),
+            DdlCommand::AlterMaterializedViewInPlace { view, .. } => Left(view.name.clone()),
+            DdlCommand::AlterSetInPlace(set) => Left(
+                set.views
+                    .iter()
+                    .map(|v| v.view.name.as_str())
+                    .chain(set.jobs.iter().map(|job| job.table.name.as_str()))
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
         }
     }
 
@@ -260,7 +318,7 @@ impl DdlCommand {
             | DdlCommand::CreateDatabase(_)
             | DdlCommand::CreateSchema(_)
             | DdlCommand::CreateFunction(_)
-            | DdlCommand::CreateView(_, _)
+            | DdlCommand::CreateView(_, _, _)
             | DdlCommand::CreateConnection(_)
             | DdlCommand::CommentOn(_)
             | DdlCommand::CreateSecret(_)
@@ -273,7 +331,9 @@ impl DdlCommand {
             DdlCommand::CreateStreamingJob { .. }
             | DdlCommand::CreateNonSharedSource(_, _)
             | DdlCommand::ReplaceStreamJob(_)
-            | DdlCommand::AlterNonSharedSource(_)
+            | DdlCommand::AlterMaterializedViewInPlace { .. }
+            | DdlCommand::AlterSetInPlace(_)
+            | DdlCommand::AlterNonSharedSource(_, _)
             | DdlCommand::ResetSource(_)
             | DdlCommand::CreateSubscription(_) => false,
         }
@@ -471,8 +531,8 @@ impl DdlController {
                 DdlCommand::DropFunction(function_id, drop_mode) => {
                     ctrl.drop_function(function_id, drop_mode).await
                 }
-                DdlCommand::CreateView(view, dependencies) => {
-                    ctrl.create_view(view, dependencies).await
+                DdlCommand::CreateView(view, dependencies, bound_catalog) => {
+                    ctrl.create_view(view, dependencies, bound_catalog).await
                 }
                 DdlCommand::DropView(view_id, drop_mode) => {
                     ctrl.drop_view(view_id, drop_mode).await
@@ -486,6 +546,8 @@ impl DdlController {
                     refresh_interval_sec,
                     replace_sink,
                     since_timestamp_epoch,
+                    bound_catalog,
+                    settings_of_job_id,
                 } => {
                     ctrl.create_streaming_job(
                         stream_job,
@@ -496,6 +558,8 @@ impl DdlController {
                         refresh_interval_sec,
                         replace_sink,
                         since_timestamp_epoch,
+                        bound_catalog,
+                        settings_of_job_id,
                     )
                     .await
                 }
@@ -505,7 +569,11 @@ impl DdlController {
                 DdlCommand::ReplaceStreamJob(ReplaceStreamJobInfo {
                     streaming_job,
                     fragment_graph,
-                }) => ctrl.replace_job(streaming_job, fragment_graph).await,
+                    dependent_views,
+                }) => {
+                    ctrl.replace_job(streaming_job, fragment_graph, dependent_views)
+                        .await
+                }
                 DdlCommand::AlterName(relation, name) => ctrl.alter_name(relation, &name).await,
                 DdlCommand::AlterObjectOwner(object, owner_id) => {
                     ctrl.alter_owner(object, owner_id).await
@@ -524,8 +592,8 @@ impl DdlController {
                     ctrl.drop_secret(secret_id, drop_mode).await
                 }
                 DdlCommand::AlterSecret(secret) => ctrl.alter_secret(secret).await,
-                DdlCommand::AlterNonSharedSource(source) => {
-                    ctrl.alter_non_shared_source(source).await
+                DdlCommand::AlterNonSharedSource(source, dependent_views) => {
+                    ctrl.alter_non_shared_source(source, dependent_views).await
                 }
                 DdlCommand::CommentOn(comment) => ctrl.comment_on(comment).await,
                 DdlCommand::CreateSubscription(subscription) => {
@@ -558,6 +626,69 @@ impl DdlController {
                     ctrl.alter_streaming_job_config(job_id, entries_to_add, keys_to_remove)
                         .await
                 }
+                DdlCommand::AlterMaterializedViewInPlace {
+                    view,
+                    fragment_graph,
+                    shadow_job_id,
+                    dependencies,
+                    test_failure,
+                    skip_cleanup,
+                    dry_run,
+                    replacements,
+                    drop_shadow,
+                    bound_catalog,
+                    rewired_jobs,
+                    converted_jobs,
+                    views,
+                    view_bound_catalogs,
+                } => {
+                    if drop_shadow {
+                        let Some(&(_, shadow_id, _)) = replacements.first() else {
+                            return Err(MetaError::invalid_parameter("no shadow to drop"));
+                        };
+                        ctrl.drop_alter_in_place_replacement_shadow(
+                            view.id.as_object_id(),
+                            shadow_id,
+                        )
+                        .await
+                    } else if dry_run {
+                        Box::pin(ctrl.check_alter_materialized_view_in_place(view, fragment_graph))
+                            .await
+                    } else if replacements.is_empty() {
+                        Box::pin(ctrl.alter_materialized_view_in_place(
+                            view,
+                            fragment_graph,
+                            shadow_job_id,
+                            dependencies,
+                            test_failure,
+                            skip_cleanup,
+                            bound_catalog,
+                        ))
+                        .await
+                    } else {
+                        let mut bound_catalogs = view_bound_catalogs;
+                        let replacements = replacements
+                            .into_iter()
+                            .map(|(old, new, bound_catalog)| {
+                                if let Some(bound_catalog) = bound_catalog {
+                                    bound_catalogs.insert(new, bound_catalog);
+                                }
+                                (old, new)
+                            })
+                            .collect();
+                        Box::pin(ctrl.alter_materialized_view_by_replacement(
+                            view,
+                            replacements,
+                            bound_catalogs,
+                            rewired_jobs,
+                            converted_jobs,
+                            views,
+                            test_failure,
+                        ))
+                        .await
+                    }
+                }
+                DdlCommand::AlterSetInPlace(set) => Box::pin(ctrl.alter_set_in_place(set)).await,
             }
         })
         .in_current_span();
@@ -762,10 +893,22 @@ impl DdlController {
 
     /// This replaces the source in the catalog.
     /// Note: `StreamSourceInfo` in downstream MVs' `SourceExecutor`s are not updated.
-    async fn alter_non_shared_source(&self, source: Source) -> MetaResult<NotificationVersion> {
-        self.metadata_manager
-            .catalog_controller
-            .alter_non_shared_source(source)
+    async fn alter_non_shared_source(
+        &self,
+        source: Source,
+        dependent_views: Option<PbDependentViewColumns>,
+    ) -> MetaResult<NotificationVersion> {
+        let catalog = &self.metadata_manager.catalog_controller;
+        let Some(dependent_views) = dependent_views else {
+            return catalog.alter_non_shared_source(source, &[]).await;
+        };
+        // Fork: keeps the in-place alterations of the views that read the source out.
+        let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
+        let _views_guard = catalog
+            .start_relation_columns_change(source.id.as_object_id(), &dependent_views)
+            .await?;
+        catalog
+            .alter_non_shared_source(source, &dependent_views.views)
             .await
     }
 
@@ -789,10 +932,11 @@ impl DdlController {
         &self,
         view: View,
         dependencies: HashSet<ObjectId>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> MetaResult<NotificationVersion> {
         self.metadata_manager
             .catalog_controller
-            .create_view(view, dependencies)
+            .create_view(view, dependencies, bound_catalog.as_ref())
             .await
     }
 
@@ -1128,6 +1272,7 @@ impl DdlController {
 
     /// For [`CreateType::Foreground`], the function will only return after backfilling finishes
     /// ([`crate::manager::MetadataManager::wait_streaming_job_finished`]).
+    #[expect(clippy::too_many_arguments)]
     #[await_tree::instrument(boxed, "create_streaming_job({streaming_job})")]
     pub async fn create_streaming_job(
         &self,
@@ -1139,6 +1284,8 @@ impl DdlController {
         refresh_interval_sec: Option<u64>,
         replace_sink: Option<SinkId>,
         since_timestamp_epoch: Option<u64>,
+        bound_catalog: Option<PbBoundCatalogSnapshot>,
+        settings_of_job_id: Option<JobId>,
     ) -> MetaResult<NotificationVersion> {
         let replace_sink_info = if let Some(old_sink_id) = replace_sink {
             let StreamingJob::Sink(sink, _) = &streaming_job else {
@@ -1156,6 +1303,20 @@ impl DdlController {
                 self.validate_table_for_sink(target_table).await?;
             }
             None
+        };
+        // Fork: a job built by an in-place alteration takes the settings of the job it replaces.
+        let mut fragment_graph = fragment_graph;
+        let mut resource_type = resource_type;
+        let parallelism_override = match settings_of_job_id {
+            Some(job_id) => Some(
+                self.inherit_alter_in_place_settings(
+                    job_id,
+                    &mut fragment_graph,
+                    &mut resource_type,
+                )
+                .await?,
+            ),
+            None => None,
         };
         self.validate_serverless_backfill_enabled(&resource_type)?;
         let ctx = StreamContext::from_protobuf(fragment_graph.get_ctx().unwrap());
@@ -1210,6 +1371,9 @@ impl DdlController {
                 backfill_adaptive_parallelism_strategy,
                 replace_sink_info.as_ref(),
                 refresh_interval_sec,
+                bound_catalog.as_ref(),
+                &planned_row_format_versions(&fragment_graph),
+                parallelism_override,
             )
             .await
         {
@@ -1504,6 +1668,11 @@ impl DdlController {
         // cannot race with dropped fragments.
         let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
         let _source_tick_pause_guard = self.source_manager.pause_tick().await;
+        // Fork: the shadow job and the view of a switch-over that a recovery must resolve stay.
+        if object_type == ObjectType::Table {
+            self.refuse_drop_during_alter_in_place_switch(object_id)
+                .await?;
+        }
 
         let (release_ctx, version) = self
             .metadata_manager
@@ -1649,6 +1818,7 @@ impl DdlController {
         &self,
         mut streaming_job: StreamingJob,
         fragment_graph: StreamFragmentGraphProto,
+        dependent_views: Option<PbDependentViewColumns>,
     ) -> MetaResult<NotificationVersion> {
         match &streaming_job {
             StreamingJob::Table(..)
@@ -1662,6 +1832,18 @@ impl DdlController {
         let job_id = streaming_job.id();
 
         let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
+        // Fork: the simple views that read the job must be as they were when their new columns
+        // were planned, until the catalog commit.
+        let _views_guard = match &dependent_views {
+            Some(dependent_views) => Some(
+                self.metadata_manager
+                    .catalog_controller
+                    .start_relation_columns_change(job_id.as_object_id(), dependent_views)
+                    .await?,
+            ),
+            None => None,
+        };
+        let view_changes = dependent_views.map(|views| views.views).unwrap_or_default();
         let ctx = StreamContext::from_protobuf(fragment_graph.get_ctx().unwrap());
 
         // Ensure the max parallelism unchanged before replacing table.
@@ -1673,6 +1855,8 @@ impl DdlController {
             max_parallelism: original_max_parallelism as _,
             ..fragment_graph
         };
+
+        let planned_row_formats = planned_row_format_versions(&fragment_graph);
 
         // 1. build fragment graph.
         let fragment_graph = StreamFragmentGraph::new(&self.env, fragment_graph, &streaming_job)?;
@@ -1763,7 +1947,13 @@ impl DdlController {
                     let tmp_sink_model = self
                         .metadata_manager
                         .catalog_controller
-                        .create_job_catalog_for_replace(&streaming_job, None, None, None)
+                        .create_job_catalog_for_replace(
+                            &streaming_job,
+                            None,
+                            None,
+                            None,
+                            &HashMap::new(),
+                        )
                         .await?;
                     let tmp_sink_id = tmp_sink_model.job_id.as_sink_id();
                     let StreamingJob::Sink(sink, _) = streaming_job else {
@@ -1804,6 +1994,7 @@ impl DdlController {
                 Some(&ctx),
                 fragment_graph.specified_parallelism().as_ref(),
                 Some(fragment_graph.max_parallelism()),
+                &planned_row_formats,
             )
             .await?;
         let tmp_id = streaming_job_model.job_id;
@@ -1898,20 +2089,22 @@ impl DdlController {
 
         match result {
             Ok((replace_upstream, auto_refresh_schema_sink_finish_ctx)) => {
-                let version = self
-                    .metadata_manager
-                    .catalog_controller
-                    .finish_replace_streaming_job(
-                        tmp_id,
-                        streaming_job,
-                        replace_upstream,
-                        SinkIntoTableContext {
-                            updated_sink_catalogs,
-                        },
-                        drop_table_connector_ctx.as_ref(),
-                        auto_refresh_schema_sink_finish_ctx,
-                    )
-                    .await?;
+                let version = Box::pin(
+                    self.metadata_manager
+                        .catalog_controller
+                        .finish_replace_streaming_job(
+                            tmp_id,
+                            streaming_job,
+                            replace_upstream,
+                            SinkIntoTableContext {
+                                updated_sink_catalogs,
+                            },
+                            drop_table_connector_ctx.as_ref(),
+                            auto_refresh_schema_sink_finish_ctx,
+                            &view_changes,
+                        ),
+                )
+                .await?;
                 if let Some(drop_table_connector_ctx) = &drop_table_connector_ctx {
                     self.source_manager
                         .apply_source_change(SourceChange::DropSource {
@@ -2697,3 +2890,10 @@ mod tests {
         ));
     }
 }
+
+/// Fork: switch-over of an in-place `ALTER MATERIALIZED VIEW`.
+mod alter_in_place;
+mod alter_in_place_cleanup;
+mod alter_output_signature;
+mod alter_view_in_place;
+pub use alter_view_in_place::{AlterInPlaceSet, AlterInPlaceSetView, AlterViewInPlaceJob};

@@ -36,15 +36,19 @@ async fn read_rw_rate_limit(reader: &SysCatalogReaderImpl) -> Result<Vec<RwRateL
 
     Ok(rate_limits
         .into_iter()
-        .map(|info| RwRateLimit {
-            fragment_id: info.fragment_id,
-            fragment_type: extract_fragment_type_flag(info.fragment_type_mask)
-                .into_iter()
-                .map(|t| t.as_str_name().to_owned())
-                .collect(),
-            table_id: info.job_id,
-            rate_limit: info.rate_limit as i32,
-            node_name: info.node_name,
+        // A sink whose temporary rate limit expired without a rate limit to restore is listed
+        // for `rw_sink_pause_status` only.
+        .filter_map(|info| {
+            Some(RwRateLimit {
+                fragment_id: info.fragment_id,
+                fragment_type: extract_fragment_type_flag(info.fragment_type_mask)
+                    .into_iter()
+                    .map(|t| t.as_str_name().to_owned())
+                    .collect(),
+                table_id: info.job_id,
+                rate_limit: info.rate_limit? as i32,
+                node_name: info.node_name,
+            })
         })
         .collect())
 }

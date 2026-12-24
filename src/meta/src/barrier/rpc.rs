@@ -190,6 +190,35 @@ impl ControlStreamManager {
         }
     }
 
+    /// A manager connected to `node`: the requests that the node would receive go to the receiver.
+    #[cfg(test)]
+    pub(super) fn for_test(
+        env: MetaSrvEnv,
+        node: WorkerNode,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<StreamingControlStreamRequest>,
+    ) {
+        let (request_sender, request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let control_stream = ControlStreamNode {
+            worker_id: node.id,
+            host: node.host.clone().unwrap(),
+            handle: StreamingControlHandle {
+                request_sender,
+                response_stream: futures::stream::pending().boxed(),
+            },
+        };
+        let state = WorkerNodeState::Connected {
+            control_stream,
+            removed: false,
+        };
+        let manager = Self {
+            workers: HashMap::from([(node.id, (node, state))]),
+            env,
+        };
+        (manager, request_rx)
+    }
+
     pub(super) fn host_addr(&self, worker_id: WorkerId) -> HostAddress {
         self.workers[&worker_id].0.host.clone().unwrap()
     }

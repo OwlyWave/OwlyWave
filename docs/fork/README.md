@@ -15,6 +15,8 @@ Links to design notes point to `docs/dev/src/design/`. Those notes live on the b
 the corresponding code (the `fork/*` branches and the integration branches), so the links resolve
 there, not on a branch that holds only this documentation.
 
+Release notes: [OwlyWave 1.1.0](release-notes-1.1.0.md).
+
 ## Organisation
 
 The branches are organised in two layers, described with the list of every branch in
@@ -40,9 +42,11 @@ tooling (`fork/ci-multiarch-image`, `fork/ci-validation`), and this documentatio
 last. Between two upstream versions, a change is committed on the `fork/*` branch concerned and
 merged again into the integration branch.
 
-Two workflows (see [ci-validation](evolutions/ci-validation.md)) check each branch alone
-(`fork-branches-check.yml`, push to `check/**`) and validate the integration branch end to end
-(`fork-validation.yml`, push to `validate/**`).
+Three workflows (see [ci-validation](evolutions/ci-validation.md)) check each branch alone
+(`fork-branches-check.yml`, push to `check/**`), validate the integration branch end to end with a debug
+build (`fork-validation.yml`, push to `validate/**`), and test a published image with its release binary
+(`fork-image-validation.yml`, push to `validate-image/<tag of the image>`). A release needs the last two green
+on the same product code: some errors only exist in a release build.
 
 ### Plan-reduction prototype line
 
@@ -237,6 +241,12 @@ in any image), **in progress** (no published code).
 |---|---|---|---|---|
 | [Selective barriers](evolutions/selective-barriers.md) | engine | `fork/selective-barriers` | integrated | `[meta.developer] enable_selective_barrier` (false) |
 | [Native Postgres CDC engine](evolutions/pg-cdc-native-engine.md) | feature | `fork/pg-cdc-native-engine` | integrated | source option `cdc.engine` (`native` for new sources, written at creation; `debezium` for sources without it) |
+| [Cut of an environment clone](evolutions/environment-clone-cut.md) | operations | `work/env-clone-cut` | candidate | source option `cdc.fence.lsn` (none), `rw_catalog.rw_sink_pause_status`, `scripts/fork/clone_cut.py` |
+| [Deadline of the fence and of the sink pause of a clone cut](evolutions/environment-clone-cut-deadline.md) | operations | `work/clone-cut-deadline` | candidate | source option `cdc.fence.deadline` (none), `SINK_RATE_LIMIT ... UNTIL`, `rw_catalog.rw_cdc_fence_status`, `scripts/fork/clone_cut.py --deadline-seconds` (0) |
+| [Clone of an environment, clone side](evolutions/environment-clone-tool.md) | operations | `work/env-clone-tool` | candidate | `restore-meta --clone-overrides`, `--clone-overrides-template`, source option `scan.resume.require.saved.offset` (none), `scripts/fork/clone_env.py` |
+| [Clone of an environment, bootstrap of the meta node](evolutions/environment-clone-bootstrap.md) | operations | `work/clone-meta-bootstrap` | candidate | meta node `--bootstrap-restore-*` (none), system parameter `restore_status` (empty), `rw_catalog.rw_clone_bootstrap_status` |
+| [Clone of an environment, protection of the parent's backup](evolutions/environment-clone-backup-protection.md) | operations | `work/clone-backup-protection` | candidate | `risectl meta protect-meta-snapshot`, `risectl meta release-meta-snapshot [--all-holders]`, `risectl meta backup-meta --protect-for`, `rw_catalog.rw_meta_snapshot.protected_by`, `restore-meta --clone-base-allow-unprotected` / `--bootstrap-restore-allow-unprotected` (false: a restore as a clone refuses an unprotected backup), `clone_cut.py --clone-name`, `clone_cut.py release` |
+| [Clone of an environment, progress of the repatriation of the base layer](evolutions/environment-clone-repatriation-progress.md) | operations | `work/clone-repatriation-progress` | candidate | `risectl hummock repatriate-clone-base --background --max-bytes-per-second` (0), `risectl hummock clone-base-repatriation-status [--wait]`, `rw_catalog.rw_clone_base_repatriation_status` |
 | [Postgres sink groups](evolutions/postgres-sink-group.md) | feature | `fork/postgres-sink-group` | integrated | `postgres` connection, `sink_order = 'last'`, `pool.max_size` (4), `log_function` (none) |
 | [Sooner confirmation of CDC slots](evolutions/postgres-sink-wal-retention-budget.md#new-defaults-forkcdc-slot-advance-defaults) | feature | `fork/cdc-slot-advance-defaults` | candidate | source options `debezium.heartbeat.interval.ms` (Postgres: 60000, upstream 300000), `debezium.offset.flush.interval.ms` (30000, upstream 60000 and not settable) |
 | [Budget of retained WAL for Postgres sinks](evolutions/postgres-sink-wal-retention-budget.md) | feature | `fork/postgres-sink-wal-retention-budget` | candidate | threshold 95 % of `max_slot_wal_keep_size` of the target server (none when `-1`; not applied to non-decoupled sinks); sink or connection options `wal_retention.max_bytes` (stricter threshold, none by default; `off` or `0` disables), `wal_retention.resume_bytes` (80 % of the threshold), `wal_retention.poll_interval` (`5s`) |

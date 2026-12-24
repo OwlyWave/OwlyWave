@@ -50,6 +50,7 @@ use risingwave_connector::{
     SINK_TARGET_TABLE_NAME, WithPropertiesExt,
 };
 use risingwave_pb::catalog::connection_params::PbConnectionType;
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_pb::telemetry::TelemetryDatabaseObject;
 use risingwave_sqlparser::ast::{
     CreateSink, CreateSinkStatement, EmitMode, Encode, ExplainOptions, Format, FormatEncodeOptions,
@@ -73,9 +74,9 @@ use crate::handler::create_mv::{
 };
 use crate::handler::util::{
     LongRunningNotificationAction, check_connector_match_connection_type,
-    ensure_connection_type_allowed, ensure_local_fs_connector_allowed,
-    execute_with_long_running_notification, get_table_catalog_by_table_name,
-    reject_internal_table_dependencies,
+    delay_creation_after_planning_for_test, ensure_connection_type_allowed,
+    ensure_local_fs_connector_allowed, execute_with_long_running_notification,
+    get_table_catalog_by_table_name, reject_internal_table_dependencies,
 };
 use crate::optimizer::backfill_order_strategy::plan_backfill_order;
 use crate::optimizer::plan_node::{
@@ -109,7 +110,7 @@ static SINK_ALLOWED_CONNECTION_SCHEMA_REGISTRY: LazyLock<HashSet<PbConnectionTyp
         }
     });
 
-const SINK_SINCE_TIMESTAMP_OPTION: &str = "since_timestamp";
+pub(super) const SINK_SINCE_TIMESTAMP_OPTION: &str = "since_timestamp";
 
 // used to store result of `gen_sink_plan`
 pub struct SinkPlanContext {
@@ -119,6 +120,8 @@ pub struct SinkPlanContext {
     pub target_table_catalog: Option<Arc<TableCatalog>>,
     pub dependencies: HashSet<ObjectId>,
     pub since_timestamp_epoch: Option<u64>,
+    /// Fork: what the binding read of the catalog, sent with the creation of the sink.
+    pub bound_catalog: PbBoundCatalogSnapshot,
 }
 
 pub async fn gen_sink_plan(
@@ -354,6 +357,7 @@ pub async fn gen_sink_plan(
         dependent_relations,
         dependent_udfs,
         dependent_secrets,
+        bound_catalog,
         bound,
         auto_refresh_schema_from_table,
     ) = {
@@ -401,6 +405,7 @@ pub async fn gen_sink_plan(
             binder.included_relations().clone(),
             binder.included_udfs().clone(),
             binder.included_secrets().clone(),
+            binder.bound_catalog_snapshot(),
             bound,
             auto_refresh_schema_from_table,
         )
@@ -589,6 +594,7 @@ pub async fn gen_sink_plan(
         target_table_catalog,
         dependencies,
         since_timestamp_epoch,
+        bound_catalog,
     })
 }
 
@@ -739,7 +745,7 @@ async fn create_sink_or_replace(
     let resource_type =
         resolve_streaming_job_resource_type(session.as_ref(), &mut handle_args.with_options)?;
 
-    let (sink, graph, dependencies, since_timestamp_epoch) = {
+    let (sink, graph, dependencies, since_timestamp_epoch, bound_catalog) = {
         let backfill_order_strategy = handle_args.with_options.backfill_order_strategy();
         let SinkPlanContext {
             query,
@@ -748,6 +754,7 @@ async fn create_sink_or_replace(
             target_table_catalog,
             dependencies,
             since_timestamp_epoch,
+            bound_catalog,
         } = gen_sink_plan(handle_args, stmt, None, is_iceberg_engine_internal).await?;
 
         let has_order_by = !query.order_by.is_empty();
@@ -785,7 +792,13 @@ async fn create_sink_or_replace(
         let graph =
             build_graph_with_strategy(plan, Some(GraphJobType::Sink), Some(backfill_order))?;
 
-        (sink, graph, dependencies, since_timestamp_epoch)
+        (
+            sink,
+            graph,
+            dependencies,
+            since_timestamp_epoch,
+            bound_catalog,
+        )
     };
 
     let statement_name = mode.statement_name();
@@ -801,6 +814,7 @@ async fn create_sink_or_replace(
                 ),
             );
 
+            delay_creation_after_planning_for_test(&session).await?;
             execute_with_long_running_notification(
                 catalog_writer.create_sink(
                     sink.to_proto(),
@@ -809,6 +823,7 @@ async fn create_sink_or_replace(
                     resource_type,
                     if_not_exists,
                     since_timestamp_epoch,
+                    Some(bound_catalog),
                 ),
                 &session,
                 statement_name,
@@ -818,6 +833,7 @@ async fn create_sink_or_replace(
         }
         SinkCreateMode::Replace { original_sink } => {
             let original_sink_id = original_sink.id;
+            delay_creation_after_planning_for_test(&session).await?;
             execute_with_long_running_notification(
                 catalog_writer.replace_sink(
                     original_sink_id,
@@ -825,6 +841,7 @@ async fn create_sink_or_replace(
                     graph,
                     dependencies,
                     resource_type,
+                    Some(bound_catalog),
                 ),
                 &session,
                 statement_name,

@@ -50,8 +50,9 @@ use risingwave_pb::common::{PbObjectType, WorkerNode};
 use risingwave_pb::ddl_service::alter_owner_request::Object;
 use risingwave_pb::ddl_service::create_iceberg_table_request::{PbSinkJobInfo, PbTableJobInfo};
 use risingwave_pb::ddl_service::{
-    DdlProgress, PbTableJobType, TableJobType, alter_name_request, alter_set_schema_request,
-    alter_swap_rename_request, create_connection_request, streaming_job_resource_type,
+    DdlProgress, PbBoundCatalogSnapshot, PbTableJobType, TableJobType, alter_name_request,
+    alter_set_schema_request, alter_swap_rename_request, create_connection_request,
+    streaming_job_resource_type,
 };
 use risingwave_pb::hummock::rise_ctl_update_compaction_config_request::mutable_config::MutableConfig as PbMutableConfig;
 use risingwave_pb::hummock::write_limits::WriteLimit;
@@ -409,6 +410,24 @@ pub struct MockCatalogWriter {
     table_id_to_schema_id: RwLock<HashMap<u32, SchemaId>>,
     schema_id_to_database_id: RwLock<HashMap<SchemaId, DatabaseId>>,
     hummock_snapshot_manager: HummockSnapshotManagerRef,
+    job_fragments: MockJobFragments,
+}
+
+/// Fragments of the materialized views created through the mock catalog writer, as the meta
+/// service would deploy them. Shared with [`MockFrontendMetaClient`] to serve
+/// `list_table_fragments` (used by `EXPLAIN ALTER MATERIALIZED VIEW`).
+pub type MockJobFragments = Arc<RwLock<HashMap<JobId, TableFragmentInfo>>>;
+
+/// Simulates the deployment of a materialized view graph by the meta service. Global fragment
+/// ids are `1000 * job id + local id`, internal table ids `1000 * job id + 500 + local id`.
+fn mock_deploy_job(graph: &StreamFragmentGraph, table: &PbTable) -> TableFragmentInfo {
+    let base = table.id.as_raw_id() * 1000;
+    risingwave_common::util::alter_plan_diff::simulate_deployment(
+        graph,
+        Some(table),
+        base,
+        base + 500,
+    )
 }
 
 #[async_trait::async_trait]
@@ -459,15 +478,20 @@ impl CatalogWriter for MockCatalogWriter {
     async fn create_materialized_view(
         &self,
         mut table: PbTable,
-        _graph: StreamFragmentGraph,
+        graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
         _resource_type: streaming_job_resource_type::ResourceType,
         _if_not_exists: bool,
         _refresh_interval_sec: Option<u64>,
+        _bound_catalog: Option<PbBoundCatalogSnapshot>,
+        _settings_of_job_id: Option<JobId>,
     ) -> Result<()> {
         table.id = self.gen_id();
         table.stream_job_status = PbStreamJobStatus::Created as _;
         table.maybe_vnode_count = VnodeCount::for_test().to_protobuf();
+        self.job_fragments
+            .write()
+            .insert(table.id.as_job_id(), mock_deploy_job(&graph, &table));
         self.catalog.write().create_table(&table);
         self.add_table_or_source_id(table.id.as_raw_id(), table.schema_id, table.database_id);
         self.insert_object_dependencies(table.id.as_object_id(), dependencies);
@@ -475,18 +499,65 @@ impl CatalogWriter for MockCatalogWriter {
         Ok(())
     }
 
+    async fn alter_materialized_view_in_place(
+        &self,
+        _table: PbTable,
+        _graph: StreamFragmentGraph,
+        _dependencies: HashSet<ObjectId>,
+        _step: crate::catalog::catalog_service::AlterInPlaceStep,
+        _bound_catalog: Option<PbBoundCatalogSnapshot>,
+    ) -> Result<()> {
+        unreachable!()
+    }
+
+    async fn replace_materialized_view_in_place(
+        &self,
+        _table: PbTable,
+        _replacements: Vec<(ObjectId, ObjectId, Option<PbBoundCatalogSnapshot>)>,
+        _rewired_jobs: Vec<JobId>,
+        _converted_jobs: Vec<risingwave_pb::ddl_service::PbAlterInPlaceConvertedJob>,
+        _views: Vec<(
+            risingwave_pb::stream_plan::PbAlterInPlaceViewColumns,
+            Option<PbBoundCatalogSnapshot>,
+        )>,
+        _test_failure: String,
+    ) -> Result<()> {
+        unreachable!()
+    }
+
+    async fn drop_replacement_shadow(&self, _table: PbTable, _shadow: ObjectId) -> Result<()> {
+        unreachable!()
+    }
+
+    async fn alter_view_in_place(
+        &self,
+        request: risingwave_pb::ddl_service::AlterViewInPlaceRequest,
+    ) -> Result<()> {
+        // `EXPLAIN` in a DDL transaction asks the meta service to check the switch-over.
+        assert!(request.dry_run);
+        Ok(())
+    }
+
     async fn replace_materialized_view(
         &self,
         mut table: PbTable,
-        _graph: StreamFragmentGraph,
+        graph: StreamFragmentGraph,
     ) -> Result<()> {
         table.stream_job_status = PbStreamJobStatus::Created as _;
         assert_eq!(table.vnode_count(), VirtualNode::COUNT_FOR_TEST);
+        self.job_fragments
+            .write()
+            .insert(table.id.as_job_id(), mock_deploy_job(&graph, &table));
         self.catalog.write().update_table(&table);
         Ok(())
     }
 
-    async fn create_view(&self, mut view: PbView, dependencies: HashSet<ObjectId>) -> Result<()> {
+    async fn create_view(
+        &self,
+        mut view: PbView,
+        dependencies: HashSet<ObjectId>,
+        _bound_catalog: Option<PbBoundCatalogSnapshot>,
+    ) -> Result<()> {
         view.id = self.gen_id();
         self.catalog.write().create_view(&view);
         self.add_table_or_source_id(view.id.as_raw_id(), view.schema_id, view.database_id);
@@ -514,6 +585,8 @@ impl CatalogWriter for MockCatalogWriter {
             streaming_job_resource_type::ResourceType::Regular(true),
             if_not_exists,
             None,
+            None,
+            None,
         )
         .await?;
         Ok(())
@@ -525,6 +598,7 @@ impl CatalogWriter for MockCatalogWriter {
         mut table: PbTable,
         _graph: StreamFragmentGraph,
         _job_type: TableJobType,
+        _dependent_views: Option<risingwave_pb::stream_plan::PbDependentViewColumns>,
     ) -> Result<()> {
         table.stream_job_status = PbStreamJobStatus::Created as _;
         assert_eq!(table.vnode_count(), VirtualNode::COUNT_FOR_TEST);
@@ -532,7 +606,12 @@ impl CatalogWriter for MockCatalogWriter {
         Ok(())
     }
 
-    async fn replace_source(&self, source: PbSource, _graph: StreamFragmentGraph) -> Result<()> {
+    async fn replace_source(
+        &self,
+        source: PbSource,
+        _graph: StreamFragmentGraph,
+        _dependent_views: Option<risingwave_pb::stream_plan::PbDependentViewColumns>,
+    ) -> Result<()> {
         self.catalog.write().update_source(&source);
         Ok(())
     }
@@ -554,6 +633,7 @@ impl CatalogWriter for MockCatalogWriter {
         _resource_type: streaming_job_resource_type::ResourceType,
         _if_not_exists: bool,
         _since_timestamp_epoch: Option<u64>,
+        _bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         let sink_id = self.create_sink_inner(sink, graph)?;
         self.insert_object_dependencies(sink_id.as_object_id(), dependencies);
@@ -567,6 +647,7 @@ impl CatalogWriter for MockCatalogWriter {
         graph: StreamFragmentGraph,
         _dependencies: HashSet<ObjectId>,
         _resource_type: streaming_job_resource_type::ResourceType,
+        _bound_catalog: Option<PbBoundCatalogSnapshot>,
     ) -> Result<()> {
         let (database_id, schema_id) = self.drop_table_or_sink_id(old_sink_id.as_raw_id());
         self.catalog
@@ -587,6 +668,7 @@ impl CatalogWriter for MockCatalogWriter {
         _graph: StreamFragmentGraph,
         _resource_type: streaming_job_resource_type::ResourceType,
         _if_not_exists: bool,
+        _settings_of_job_id: Option<JobId>,
     ) -> Result<()> {
         index_table.id = self.gen_id();
         index_table.stream_job_status = PbStreamJobStatus::Created as _;
@@ -836,7 +918,11 @@ impl CatalogWriter for MockCatalogWriter {
         }
     }
 
-    async fn alter_source(&self, source: PbSource) -> Result<()> {
+    async fn alter_source(
+        &self,
+        source: PbSource,
+        _dependent_views: Option<risingwave_pb::stream_plan::PbDependentViewColumns>,
+    ) -> Result<()> {
         self.catalog.write().update_source(&source);
         Ok(())
     }
@@ -1021,6 +1107,7 @@ impl MockCatalogWriter {
     pub fn new(
         catalog: Arc<RwLock<Catalog>>,
         hummock_snapshot_manager: HummockSnapshotManagerRef,
+        job_fragments: MockJobFragments,
     ) -> Self {
         catalog.write().create_database(&PbDatabase {
             id: 0.into(),
@@ -1058,6 +1145,7 @@ impl MockCatalogWriter {
             table_id_to_schema_id: Default::default(),
             schema_id_to_database_id: RwLock::new(map),
             hummock_snapshot_manager,
+            job_fragments,
         }
     }
 
@@ -1354,7 +1442,16 @@ impl MockUserInfoWriter {
     }
 }
 
-pub struct MockFrontendMetaClient {}
+#[derive(Default)]
+pub struct MockFrontendMetaClient {
+    job_fragments: MockJobFragments,
+}
+
+impl MockFrontendMetaClient {
+    pub fn new(job_fragments: MockJobFragments) -> Self {
+        Self { job_fragments }
+    }
+}
 
 #[async_trait::async_trait]
 impl FrontendMetaClient for MockFrontendMetaClient {
@@ -1370,9 +1467,13 @@ impl FrontendMetaClient for MockFrontendMetaClient {
 
     async fn list_table_fragments(
         &self,
-        _table_ids: &[JobId],
+        table_ids: &[JobId],
     ) -> RpcResult<HashMap<JobId, TableFragmentInfo>> {
-        Ok(HashMap::default())
+        let job_fragments = self.job_fragments.read();
+        Ok(table_ids
+            .iter()
+            .filter_map(|id| job_fragments.get(id).map(|info| (*id, info.clone())))
+            .collect())
     }
 
     async fn list_streaming_job_states(&self) -> RpcResult<Vec<StreamingJobState>> {
@@ -1515,6 +1616,7 @@ impl FrontendMetaClient for MockFrontendMetaClient {
         _throttle_type: risingwave_pb::common::PbThrottleType,
         _id: u32,
         _rate_limit: Option<u32>,
+        _deadline_ms: Option<u64>,
     ) -> RpcResult<()> {
         unimplemented!()
     }
@@ -1537,6 +1639,12 @@ impl FrontendMetaClient for MockFrontendMetaClient {
 
     async fn list_rate_limits(&self) -> RpcResult<Vec<RateLimitInfo>> {
         Ok(vec![])
+    }
+
+    async fn get_clone_base_repatriation_status(
+        &self,
+    ) -> RpcResult<risingwave_pb::hummock::CloneBaseRepatriationStatus> {
+        Ok(Default::default())
     }
 
     async fn list_cdc_progress(&self) -> RpcResult<HashMap<JobId, PbCdcProgress>> {

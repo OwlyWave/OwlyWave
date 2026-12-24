@@ -1443,6 +1443,7 @@ mod tests {
                     StateTableInfo {
                         committed_epoch: epoch0,
                         compaction_group_id: StaticCompactionGroupId::StateDefault,
+                        ..Default::default()
                     },
                 )]),
                 ..Default::default()
@@ -1600,6 +1601,7 @@ mod tests {
                     StateTableInfo {
                         committed_epoch: epoch0,
                         compaction_group_id: StaticCompactionGroupId::StateDefault,
+                        ..Default::default()
                     },
                 )]),
                 ..Default::default()
@@ -1715,6 +1717,7 @@ mod tests {
                         StateTableInfo {
                             committed_epoch: epoch0,
                             compaction_group_id: StaticCompactionGroupId::StateDefault,
+                            ..Default::default()
                         },
                     ),
                     (
@@ -1722,6 +1725,7 @@ mod tests {
                         StateTableInfo {
                             committed_epoch: epoch0,
                             compaction_group_id: StaticCompactionGroupId::StateDefault,
+                            ..Default::default()
                         },
                     ),
                 ]),

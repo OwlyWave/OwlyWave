@@ -62,8 +62,13 @@ sinks and indexes whose backfill was rescheduled or recovered while it was runni
   cannot reach its scenario on `v3.1.2`: it slows the locality provider down with
   `backfill_rate_limit`, which only applies to it since risingwavelabs/risingwave#27020 (not
   backported). It stops while waiting for "one provider actor finished, another one not", before
-  any check of the data. The locality provider half of the fix is the same one-line predicate
-  and has no test of its own here.
+  any check of the data, and is left out of the validation workflow of the fork for that reason.
+- The locality provider half of the fix was therefore proven once, on 2026-12-24, on temporary
+  branches that also had risingwavelabs/risingwave#27020, with three compute nodes and selective
+  barriers off and on. With the fix (GitHub run 51496757442) both files pass. Without it (run
+  51496757815, same branch, the `src` part of the fix reverted) both fail on lost rows, the same
+  way in both configurations: 80 missing rows for the arrangement backfill, 72 wrong groups for
+  the locality provider.
 - GitHub runs of 2026-11-30: 46397956593 (`fork/upstream-backports` alone on `v3.1.2`) and
   46419125659 (merged into the plan reduction pre-assembly): `arrangement_backfill.slt` passed on a
   single node in both.

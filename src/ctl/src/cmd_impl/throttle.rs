@@ -32,7 +32,7 @@ pub async fn apply_throttle(
     };
 
     meta_client
-        .apply_throttle(kind, throttle_type, params.id, params.rate)
+        .apply_throttle(kind, throttle_type, params.id, params.rate, None)
         .await?;
     Ok(())
 }

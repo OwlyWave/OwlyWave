@@ -1,0 +1,53 @@
+# With `visibility_mode = all`, a read-only transaction reads a table created after its first
+# query: nothing is pinned, and a table that the first query did not know is not a dropped one.
+
+statement ok
+create table ru_t1 (v int);
+
+statement ok
+insert into ru_t1 values (1), (2);
+
+statement ok
+flush;
+
+connection txn
+statement ok
+SET VISIBILITY_MODE TO all;
+
+connection txn
+statement ok
+start transaction read only;
+
+connection txn
+query I
+select count(*) from ru_t1;
+----
+2
+
+connection other
+statement ok
+create table ru_t2 (v int);
+
+connection other
+statement ok
+insert into ru_t2 values (1), (2), (3);
+
+connection other
+statement ok
+flush;
+
+connection txn
+query I retry 10 backoff 1s
+select count(*) from ru_t2;
+----
+3
+
+connection txn
+statement ok
+commit;
+
+statement ok
+drop table ru_t1;
+
+statement ok
+drop table ru_t2;

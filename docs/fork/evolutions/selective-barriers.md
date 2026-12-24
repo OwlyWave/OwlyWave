@@ -106,7 +106,12 @@ From the design note, section "Current limitations":
 - a gated DML executor keeps the data of an epoch in memory until its table wakes up;
 - a sleeping table becomes visible about one barrier later than without the feature;
 - with `checkpoint_frequency = N > 1`, a woken fragment stays awake until the barrier after the
-  next checkpoint, so fewer barriers are saved.
+  next checkpoint, so fewer barriers are saved;
+- a barrier with a command releases no `Now`, while a job being created with snapshot backfill
+  advances its `Now` at every barrier it replays: it may lead the other jobs by one barrier for
+  one epoch, before it can be read (design note, section "`now()`"). Two jobs may also see
+  different values of `now()` in the same epoch without the feature, when one `NowExecutor`
+  handles several queued barriers at once (upstream behavior, checked on 2026-12-18).
 
 The feature touches the barrier protocol, the uploader of the state store and several executors:
 it is the largest change of the fork and stays experimental (off by default).

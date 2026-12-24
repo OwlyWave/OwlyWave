@@ -20,10 +20,12 @@ use thiserror_ext::AsReport;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
+use super::fence::fence_lsn;
 use super::pgoutput::{self, LogicalMessage, Lsn, Oid, RelationBody};
 use super::protocol::{
     ReplicationConnection, ReplicationMessage, format_lsn, parse_lsn, quote_literal,
 };
+use super::resume_guard::{ResumeCheck, check_resume_position, resume_cut_lsn};
 use super::translator::{Relation, ResumePosition, Translator};
 use super::value::{PgValueKind, builtin_value_kind};
 use super::{AckRegistration, primary_key_columns_query, register_ack_channel};
@@ -57,14 +59,14 @@ const SQLSTATE_OBJECT_IN_USE: &str = " 55006:";
 
 /// Where to start the stream, decoded from the offset persisted in the state of the source.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct StartPosition {
+pub(super) struct StartPosition {
     /// The end of the last completely consumed transaction. `None` to start from the
     /// position of the slot.
-    commit_lsn: Option<Lsn>,
-    resume: Option<ResumePosition>,
+    pub commit_lsn: Option<Lsn>,
+    pub resume: Option<ResumePosition>,
 }
 
-fn parse_start_position(start_offset: Option<&str>) -> anyhow::Result<StartPosition> {
+pub(super) fn parse_start_position(start_offset: Option<&str>) -> anyhow::Result<StartPosition> {
     let Some(offset) = start_offset.filter(|offset| !offset.trim().is_empty()) else {
         return Ok(StartPosition::default());
     };
@@ -119,17 +121,18 @@ pub async fn start_postgres_cdc_stream(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_START_TIMEOUT_SECS);
     let start = parse_start_position(start_offset)?;
+    let cut = resume_cut_lsn(properties)?;
+    let fence = fence_lsn(properties)?;
 
     // Registering takes over from a previous reader of the same source, if any, which then
     // closes its connection and releases the slot.
-    let (registration, ack_rx) =
-        register_ack_channel(source_id, start.commit_lsn.unwrap_or_default());
+    let (registration, ack_rx) = register_ack_channel(source_id);
 
     let init = async {
         let mut conn =
             ReplicationConnection::connect(&config, &format!("risingwave-cdc-{}", source_id))
                 .await?;
-        let slot_lsn = prepare_slot(&mut conn, &config, &slot, &publication, &start).await?;
+        let slot_lsn = prepare_slot(&mut conn, &config, &slot, &publication, &start, cut).await?;
         loop {
             match conn
                 .start_replication(&slot, &publication, start.commit_lsn.unwrap_or_default())
@@ -171,6 +174,7 @@ pub async fn start_postgres_cdc_stream(
         %publication,
         start_lsn = %format_lsn(commit_position),
         resume = ?start.resume,
+        fence = fence.map(format_lsn),
         "native postgres cdc reader started"
     );
 
@@ -180,6 +184,7 @@ pub async fn start_postgres_cdc_stream(
         transactional,
         commit_position,
         start.resume,
+        fence,
     );
     let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
     let task = ReaderTask {
@@ -206,12 +211,16 @@ pub async fn start_postgres_cdc_stream(
 
 /// Check the publication and the slot, creating the slot on the first start of the source.
 /// Returns the confirmed flush LSN of the slot.
+///
+/// An existing slot must not be ahead of the resume position, unless within the certified cut
+/// `cut`, see [`super::resume_guard`].
 async fn prepare_slot(
     conn: &mut ReplicationConnection,
     config: &PgConnectionConfig,
     slot: &str,
     publication: &str,
     start: &StartPosition,
+    cut: Option<Lsn>,
 ) -> anyhow::Result<Lsn> {
     let rows = conn
         .simple_query(&format!(
@@ -252,7 +261,30 @@ async fn prepare_slot(
                     config.database
                 );
             }
-            row.get(2).cloned().flatten()
+            let lsn = row
+                .get(2)
+                .cloned()
+                .flatten()
+                .as_deref()
+                .and_then(parse_lsn)
+                .with_context(|| {
+                    format!(
+                        "failed to get the position of the replication slot `{}`",
+                        slot
+                    )
+                })?;
+            if let Some(resume_lsn) = start.commit_lsn
+                && check_resume_position(slot, lsn, resume_lsn, start.resume.is_some(), cut)?
+                    == ResumeCheck::CertifiedCut
+            {
+                tracing::warn!(
+                    %slot,
+                    slot_lsn = %format_lsn(lsn),
+                    resume_lsn = %format_lsn(resume_lsn),
+                    "the replication slot is ahead of the source, accepted by the certified cut"
+                );
+            }
+            return Ok(lsn);
         }
         None => {
             if let Some(commit_lsn) = start.commit_lsn {
@@ -310,11 +342,19 @@ impl ReaderTask {
         let mut last_heartbeat = Instant::now();
         let mut received_lsn: Lsn = 0;
         let mut batch: Vec<SourceMessage> = vec![];
+        // Whether the stream is held at the fence: the stream is no longer read, the status
+        // is still reported so that the upstream keeps the connection.
+        let mut held = false;
 
         loop {
+            if !held && self.translator.is_held() {
+                held = true;
+                self.on_held(&mut batch);
+            }
+
             // Hand over the batch when there is nothing more to read without waiting.
             if !batch.is_empty()
-                && (batch.len() >= MAX_BATCH_SIZE || !self.conn.has_buffered_message())
+                && (batch.len() >= MAX_BATCH_SIZE || held || !self.conn.has_buffered_message())
             {
                 // Keep reporting the progress while waiting for the consumer, which can be
                 // paused for long, otherwise the upstream terminates the connection.
@@ -345,7 +385,7 @@ impl ReaderTask {
             }
 
             let event = tokio::select! {
-                message = self.conn.next_replication_message() => Event::Message(message?),
+                message = self.conn.next_replication_message(), if !held => Event::Message(message?),
                 _ = status_interval.tick() => Event::StatusTick,
                 changed = self.ack_rx.changed() => match changed {
                     Ok(()) => Event::Acked,
@@ -360,7 +400,7 @@ impl ReaderTask {
                     // advances the commit position when the captured tables are idle.
                     let flushed = *self.ack_rx.borrow_and_update();
                     self.conn
-                        .send_standby_status(received_lsn, flushed, true)
+                        .send_standby_status(received_lsn, flushed, !held)
                         .await?;
                 }
                 Event::Acked => {
@@ -426,6 +466,23 @@ impl ReaderTask {
 
 /// Resolves how to convert the values of the user-defined types (enums, domains, arrays of
 /// them, extension types), which are only identified by their OID in the replication stream.
+impl ReaderTask {
+    /// The stream is held at the fence: persist the fence position with a heartbeat, so that
+    /// the offset of the source tells that the fence is reached.
+    fn on_held(&mut self, batch: &mut Vec<SourceMessage>) {
+        if self.translator.commit_position() > self.translator.emitted_commit_position()
+            && let Some(heartbeat) = self.translator.heartbeat()
+        {
+            batch.push(heartbeat);
+        }
+        tracing::info!(
+            source_id = self.source_id,
+            commit_lsn = %format_lsn(self.translator.commit_position()),
+            "native postgres cdc reader holds at the fence"
+        );
+    }
+}
+
 struct TypeResolver {
     config: PgConnectionConfig,
     cache: HashMap<Oid, PgValueKind>,

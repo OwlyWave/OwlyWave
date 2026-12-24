@@ -165,6 +165,10 @@ pub struct Translator {
     last_xid: u32,
     transaction: Option<Transaction>,
     resume: Option<ResumePosition>,
+    /// The fence of the source, see [`super::fence`].
+    fence: Option<Lsn>,
+    /// Whether the stream is held at the fence: nothing more is emitted.
+    held: bool,
 }
 
 impl Translator {
@@ -174,9 +178,13 @@ impl Translator {
         transactional: bool,
         commit_position: Lsn,
         resume: Option<ResumePosition>,
+        fence: Option<Lsn>,
     ) -> Self {
         let mut database_json = b"\"db\":".to_vec();
         write_json_string(&mut database_json, database);
+        // A resume position at or after the fence: every transaction committed before the fence
+        // has been emitted, or the source already passed the fence.
+        let held = fence.is_some_and(|fence| commit_position >= fence);
         Self {
             split_id: source_id.to_string().into(),
             server_name: format!("RW_CDC_{}", source_id),
@@ -188,6 +196,24 @@ impl Translator {
             last_xid: resume.map(|r| r.xid).unwrap_or_default(),
             transaction: None,
             resume,
+            fence,
+            held,
+        }
+    }
+
+    /// Whether the stream is held at the fence. The reader must stop reading the stream, any
+    /// further message is ignored.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// Hold the stream at the fence, once every transaction committed before it is emitted.
+    fn hold_at_fence(&mut self, fence: Lsn) {
+        self.held = true;
+        // The position moves to the fence, unless a transaction is partially emitted: its
+        // position must be kept for the next reader, see [`super::fence`].
+        if self.transaction.is_none() && self.resume.is_none() && self.commit_position < fence {
+            self.commit_position = fence;
         }
     }
 
@@ -209,8 +235,18 @@ impl Translator {
     /// server. All the transactions committed before it have been sent, so when no transaction
     /// is being received, the stream can be restarted from it. This is what keeps the slot
     /// moving when the captured tables are idle.
+    ///
+    /// With a fence, the position does not go beyond the fence, and reaching it holds the
+    /// stream.
     pub fn advance_idle(&mut self, wal_end: Lsn) {
-        if self.transaction.is_none() && wal_end > self.commit_position {
+        if self.held || self.transaction.is_some() {
+            return;
+        }
+        if let Some(fence) = self.fence
+            && wal_end >= fence
+        {
+            self.hold_at_fence(fence);
+        } else if wal_end > self.commit_position {
             self.commit_position = wal_end;
         }
     }
@@ -245,6 +281,10 @@ impl Translator {
         message: LogicalMessage,
         out: &mut Vec<SourceMessage>,
     ) -> anyhow::Result<()> {
+        if self.held {
+            // The stream is restarted from the commit position by the next reader.
+            return Ok(());
+        }
         match message {
             LogicalMessage::Begin {
                 final_lsn,
@@ -253,6 +293,14 @@ impl Translator {
             } => {
                 if self.transaction.is_some() {
                     bail!("received BEGIN of transaction {} inside a transaction", xid);
+                }
+                // The transactions are streamed in commit order: this one and all the next ones
+                // are committed at or after the fence.
+                if let Some(fence) = self.fence
+                    && final_lsn >= fence
+                {
+                    self.hold_at_fence(fence);
+                    return Ok(());
                 }
                 // Only the first transaction after a restart can be partially emitted.
                 let skip_before = self
@@ -565,7 +613,24 @@ mod tests {
     const TS: i64 = 1_700_000_000_123_456;
 
     fn translator(transactional: bool, resume: Option<ResumePosition>) -> Translator {
-        let mut t = Translator::new(7, "mydb", transactional, 1000, resume);
+        translator_with_fence(transactional, resume, None)
+    }
+
+    fn translator_with_fence(
+        transactional: bool,
+        resume: Option<ResumePosition>,
+        fence: Option<Lsn>,
+    ) -> Translator {
+        translator_at(1000, transactional, resume, fence)
+    }
+
+    fn translator_at(
+        commit_position: Lsn,
+        transactional: bool,
+        resume: Option<ResumePosition>,
+        fence: Option<Lsn>,
+    ) -> Translator {
+        let mut t = Translator::new(7, "mydb", transactional, commit_position, resume, fence);
         // id int4 primary key, v text, tags text[]
         let body = test_utils::relation(
             REL,
@@ -904,6 +969,172 @@ mod tests {
             test_utils::insert(REL, &[Some("2"), None, None]),
         );
         assert_eq!(positions(&out[0]), (2100, 2000, 2100));
+    }
+
+    fn insert_ids(messages: &[SourceMessage]) -> Vec<i64> {
+        messages
+            .iter()
+            .filter(|m| m.payload.is_some())
+            .map(|m| payload(m)["payload"]["after"]["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    /// Feed a transaction `xid` of one insert of `id`, whose commit record is at
+    /// `[final_lsn, final_lsn + 40)`.
+    fn feed_transaction(
+        t: &mut Translator,
+        xid: u32,
+        final_lsn: Lsn,
+        id: &str,
+    ) -> Vec<SourceMessage> {
+        let mut out = vec![];
+        out.extend(feed(
+            t,
+            final_lsn - 50,
+            test_utils::begin(final_lsn, TS, xid),
+        ));
+        out.extend(feed(
+            t,
+            final_lsn - 50,
+            test_utils::insert(REL, &[Some(id), None, None]),
+        ));
+        out.extend(feed(
+            t,
+            final_lsn + 40,
+            test_utils::commit(final_lsn, final_lsn + 40, TS),
+        ));
+        out
+    }
+
+    #[test]
+    fn test_fence_between_transactions() {
+        let mut t = translator_with_fence(false, None, Some(1500));
+        assert!(!t.is_held());
+        // committed before the fence
+        let out = feed_transaction(&mut t, 1, 1300, "1");
+        assert_eq!(insert_ids(&out), vec![1]);
+        // the commit record ends one byte before the fence (the fence, the consistent point of
+        // a slot, is at a record boundary)
+        let out = feed_transaction(&mut t, 2, 1459, "2");
+        assert_eq!(insert_ids(&out), vec![2]);
+        assert_eq!(t.commit_position(), 1499);
+        assert!(!t.is_held());
+
+        // the first transaction whose commit record starts at the fence is not emitted
+        let out = feed(&mut t, 1450, test_utils::begin(1500, TS, 3));
+        assert!(out.is_empty());
+        assert!(t.is_held());
+        assert_eq!(t.commit_position(), 1500);
+        // the reader persists the fence position with a heartbeat
+        let heartbeat = t.heartbeat().unwrap();
+        assert_eq!(positions(&heartbeat), (1500, 1500, 1500));
+        // anything else is ignored, the position does not move any more
+        let out = feed(
+            &mut t,
+            1450,
+            test_utils::insert(REL, &[Some("3"), None, None]),
+        );
+        assert!(out.is_empty());
+        assert!(feed(&mut t, 1540, test_utils::commit(1500, 1540, TS)).is_empty());
+        assert!(feed_transaction(&mut t, 4, 1600, "4").is_empty());
+        t.advance_idle(5000);
+        assert_eq!(t.commit_position(), 1500);
+
+        // Lifting the fence restarts the stream at the fence: the upstream streams again the
+        // transactions whose commit record starts at or after it, and they are all emitted.
+        let mut t = translator_at(1500, false, None, None);
+        let mut out = feed_transaction(&mut t, 3, 1500, "3");
+        out.extend(feed_transaction(&mut t, 4, 1600, "4"));
+        assert_eq!(insert_ids(&out), vec![3, 4]);
+    }
+
+    #[test]
+    fn test_fence_reached_by_keepalive() {
+        let mut t = translator_with_fence(false, None, Some(1500));
+        t.advance_idle(1200);
+        assert_eq!(t.commit_position(), 1200);
+        assert!(!t.is_held());
+        // not while a transaction is being received
+        feed(&mut t, 1250, test_utils::begin(1400, TS, 1));
+        t.advance_idle(1800);
+        assert!(!t.is_held());
+        feed(
+            &mut t,
+            1250,
+            test_utils::insert(REL, &[Some("1"), None, None]),
+        );
+        let out = feed(&mut t, 1440, test_utils::commit(1400, 1440, TS));
+        assert_eq!(insert_ids(&out), vec![1]);
+        // the idle position stops at the fence
+        t.advance_idle(1800);
+        assert!(t.is_held());
+        assert_eq!(t.commit_position(), 1500);
+        assert_eq!(positions(&t.heartbeat().unwrap()), (1500, 1500, 1500));
+
+        // exactly at the fence
+        let mut t = translator_with_fence(false, None, Some(1500));
+        t.advance_idle(1500);
+        assert!(t.is_held());
+        assert_eq!(t.commit_position(), 1500);
+    }
+
+    #[test]
+    fn test_fence_at_start() {
+        // the source resumes at the fence: held, nothing to persist
+        let t = translator_with_fence(false, None, Some(1000));
+        assert!(t.is_held());
+        assert_eq!(t.commit_position(), t.emitted_commit_position());
+        // the source already passed the fence: held where it is
+        let mut t = translator_with_fence(false, None, Some(0));
+        assert!(t.is_held());
+        assert_eq!(t.commit_position(), 1000);
+        assert!(feed_transaction(&mut t, 1, 1300, "1").is_empty());
+        t.advance_idle(2000);
+        assert_eq!(t.commit_position(), 1000);
+        // the source is before the fence
+        let t = translator_with_fence(false, None, Some(1001));
+        assert!(!t.is_held());
+    }
+
+    #[test]
+    fn test_fence_and_partially_emitted_transaction() {
+        let resume = ResumePosition {
+            xid: 42,
+            lsn_proc: 1200,
+        };
+        // The transaction was committed before the fence: it is completed, then the stream holds
+        // at the next one.
+        let mut t = translator_with_fence(false, Some(resume), Some(1500));
+        let mut out = vec![];
+        out.extend(feed(&mut t, 1100, test_utils::begin(1300, TS, 42)));
+        out.extend(feed(
+            &mut t,
+            1100,
+            test_utils::insert(REL, &[Some("1"), None, None]),
+        ));
+        out.extend(feed(
+            &mut t,
+            1250,
+            test_utils::insert(REL, &[Some("2"), None, None]),
+        ));
+        out.extend(feed(&mut t, 1340, test_utils::commit(1300, 1340, TS)));
+        assert_eq!(insert_ids(&out), vec![2]);
+        assert!(feed(&mut t, 1450, test_utils::begin(1600, TS, 43)).is_empty());
+        assert!(t.is_held());
+        assert_eq!(t.commit_position(), 1500);
+
+        // The transaction is committed after the fence: the stream holds without moving the
+        // position, which stays inside the transaction for the next reader.
+        let mut t = translator_with_fence(false, Some(resume), Some(1250));
+        assert!(feed(&mut t, 1100, test_utils::begin(1300, TS, 42)).is_empty());
+        assert!(t.is_held());
+        assert_eq!(t.commit_position(), 1000);
+        assert_eq!(t.commit_position(), t.emitted_commit_position());
+        // nor by a keepalive
+        let mut t = translator_with_fence(false, Some(resume), Some(1250));
+        t.advance_idle(1300);
+        assert!(t.is_held());
+        assert_eq!(t.commit_position(), 1000);
     }
 
     #[test]

@@ -432,6 +432,16 @@ KafkaProperties:
       to the group.
     required: false
     allow_alter_on_fly: true
+  - name: scan.resume.require.saved.offset
+    field_type: String
+    comments: |-
+      Whether a source refuses to resume when the topic does not have the saved offset anymore, or
+      not yet, instead of silently restarting from the oldest message. The restore of a clone sets
+      it to `true`.
+
+      default: false
+    required: false
+    allow_alter_on_fly: true
   - name: upsert
     field_type: String
     comments: |-

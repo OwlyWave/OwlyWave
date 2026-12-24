@@ -1,0 +1,906 @@
+# Changing the output signature of a materialized view whose consumers read only columns that
+# keep their identifier and type (`alter_in_place`, lot 6 of docs/fork/alter-view-in-place.md, rewiring,
+# section 8): the view is replaced by a new one, but such a consumer is not rebuilt. It is
+# rewired onto the new view and keeps its identifier, its actors and its state; it receives the
+# diff between the old and the new view projected on the columns it reads, through a reconcile
+# fragment for one epoch. A consumer that reads a column whose type changes is rebuilt, and what
+# reads only rewired views is not touched.
+#
+# Acceptance criterion: each result equals a chain created from scratch with the definitions in
+# force, multiplicities included, after the switch and after new writes.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table rr_t (k int, a int, b int);
+
+statement ok
+insert into rr_t select x % 20, x, x % 7 from generate_series(1, 600) t(x);
+
+# rr_b and rr_c read rr_a; rr_d reads rr_b only; a simple view on rr_b.
+statement ok
+create materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx from rr_t group by k;
+
+statement ok
+create materialized view rr_b as select k, sa, n * 2 as n2 from rr_a where k % 2 = 0;
+
+statement ok
+create materialized view rr_c as select k, mx, n from rr_a;
+
+statement ok
+create materialized view rr_d as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rr_b group by n2 % 3;
+
+statement ok
+create view rr_v as select k, n2 from rr_b;
+
+statement ok
+set alter_in_place = true;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rr_a', 'rr_b', 'rr_c', 'rr_d') order by 1" > /tmp/rw_rr_ids_0.txt
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select f.table_id || ' ' || string_agg(a.actor_id::varchar, ',' order by a.actor_id) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id join rw_materialized_views m on m.id = f.table_id where m.name in ('rr_b', 'rr_c', 'rr_d') group by f.table_id order by 1" > /tmp/rw_rr_actors_0.txt
+
+######## Column added: rr_b and rr_c are rewired, rr_d is not touched.
+
+# EXPLAIN ALTER says which readers are rewired, rebuilt or untouched, without altering.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx, min(b) as mi from rr_t group by k" | sed -n '/^Replacement/,$p'
+----
+Replacement: "rr_a" gets a new identifier
+Downstream:
+  materialized view "rr_b": rewired onto the new view, keeps its identifier
+  materialized view "rr_c": rewired onto the new view, keeps its identifier
+  materialized view "rr_d": untouched: it reads only rewired materialized views
+  view "rr_v": untouched: it reads only rewired materialized views
+
+
+# A sink under a rewired view: EXPLAIN ALTER gives the refusal that ALTER would give.
+statement ok
+create sink rr_s from rr_b with (connector = 'blackhole');
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx, min(b) as mi from rr_t group by k" | sed -n '/^Replacement refused:/,$p' | grep -c 'is read by sink "rr_s"'
+----
+1
+
+
+statement error is read by sink "rr_s"
+alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx, min(b) as mi from rr_t group by k;
+
+statement ok
+drop sink rr_s;
+
+statement ok
+alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx, min(b) as mi from rr_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rr_a', 'rr_b', 'rr_c', 'rr_d') order by 1" > /tmp/rw_rr_ids_1.txt
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select f.table_id || ' ' || string_agg(a.actor_id::varchar, ',' order by a.actor_id) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id join rw_materialized_views m on m.id = f.table_id where m.name in ('rr_b', 'rr_c', 'rr_d') group by f.table_id order by 1" > /tmp/rw_rr_actors_1.txt
+
+skipif madsim
+system ok
+test "$(grep '^rr_a ' /tmp/rw_rr_ids_0.txt | cut -d' ' -f2)" != "$(grep '^rr_a ' /tmp/rw_rr_ids_1.txt | cut -d' ' -f2)" && id=$(grep '^rr_a ' /tmp/rw_rr_ids_0.txt | cut -d' ' -f2) && test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
+
+skipif madsim
+system ok
+test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_0.txt | wc -l)" = 3 && test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_0.txt)" = "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_1.txt)"
+
+skipif madsim
+system ok
+for id in $(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_0.txt | cut -d' ' -f2); do test "$(grep "^$id " /tmp/rw_rr_actors_0.txt)" = "$(grep "^$id " /tmp/rw_rr_actors_1.txt)" && test -n "$(grep "^$id " /tmp/rw_rr_actors_1.txt)" || exit 1; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query TT
+show create materialized view rr_b;
+----
+public.rr_b CREATE MATERIALIZED VIEW rr_b AS SELECT k, sa, n * 2 AS n2 FROM rr_a WHERE k % 2 = 0
+
+# The rewired views depend on the new view.
+statement error
+drop materialized view rr_a;
+
+statement ok
+create materialized view rr_fa as select k, sum(a) as sa, count(*) as n, max(b) as mx, min(b) as mi from rr_t group by k;
+
+statement ok
+create materialized view rr_fb as select k, sa, n * 2 as n2 from rr_fa where k % 2 = 0;
+
+statement ok
+create materialized view rr_fc as select k, mx, n from rr_fa;
+
+statement ok
+create materialized view rr_fd as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rr_fb group by n2 % 3;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, mi, count(*) as cnt from rr_a group by k, sa, n, mx, mi) x
+  full join (select k, sa, n, mx, mi, count(*) as cnt from rr_fa group by k, sa, n, mx, mi) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.mi is not distinct from y.mi and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rr_t select x % 23, x, x % 6 from generate_series(1000, 1199) t(x);
+
+statement ok
+delete from rr_t where a % 17 = 0;
+
+statement ok
+update rr_t set a = a + 1, b = b + 1 where a % 13 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, mi, count(*) as cnt from rr_a group by k, sa, n, mx, mi) x
+  full join (select k, sa, n, mx, mi, count(*) as cnt from rr_fa group by k, sa, n, mx, mi) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.mi is not distinct from y.mi and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rr_fd;
+
+statement ok
+drop materialized view rr_fc;
+
+statement ok
+drop materialized view rr_fb;
+
+statement ok
+drop materialized view rr_fa;
+
+######## Column dropped, which no consumer reads: rewired again.
+
+statement ok
+alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b) as mx from rr_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rr_a', 'rr_b', 'rr_c', 'rr_d') order by 1" > /tmp/rw_rr_ids_2.txt
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select f.table_id || ' ' || string_agg(a.actor_id::varchar, ',' order by a.actor_id) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id join rw_materialized_views m on m.id = f.table_id where m.name in ('rr_b', 'rr_c', 'rr_d') group by f.table_id order by 1" > /tmp/rw_rr_actors_2.txt
+
+skipif madsim
+system ok
+test "$(grep '^rr_a ' /tmp/rw_rr_ids_1.txt | cut -d' ' -f2)" != "$(grep '^rr_a ' /tmp/rw_rr_ids_2.txt | cut -d' ' -f2)" && id=$(grep '^rr_a ' /tmp/rw_rr_ids_1.txt | cut -d' ' -f2) && test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
+
+skipif madsim
+system ok
+test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_1.txt | wc -l)" = 3 && test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_1.txt)" = "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_2.txt)"
+
+skipif madsim
+system ok
+for id in $(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_1.txt | cut -d' ' -f2); do test "$(grep "^$id " /tmp/rw_rr_actors_1.txt)" = "$(grep "^$id " /tmp/rw_rr_actors_2.txt)" && test -n "$(grep "^$id " /tmp/rw_rr_actors_2.txt)" || exit 1; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+statement ok
+create materialized view rr_fa as select k, sum(a) as sa, count(*) as n, max(b) as mx from rr_t group by k;
+
+statement ok
+create materialized view rr_fb as select k, sa, n * 2 as n2 from rr_fa where k % 2 = 0;
+
+statement ok
+create materialized view rr_fc as select k, mx, n from rr_fa;
+
+statement ok
+create materialized view rr_fd as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rr_fb group by n2 % 3;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, count(*) as cnt from rr_a group by k, sa, n, mx) x
+  full join (select k, sa, n, mx, count(*) as cnt from rr_fa group by k, sa, n, mx) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rr_t select x % 23, x, x % 6 from generate_series(1200, 1399) t(x);
+
+statement ok
+delete from rr_t where a % 14 = 0;
+
+statement ok
+update rr_t set a = a + 1, b = b + 1 where a % 13 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, count(*) as cnt from rr_a group by k, sa, n, mx) x
+  full join (select k, sa, n, mx, count(*) as cnt from rr_fa group by k, sa, n, mx) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rr_fd;
+
+statement ok
+drop materialized view rr_fc;
+
+statement ok
+drop materialized view rr_fb;
+
+statement ok
+drop materialized view rr_fa;
+
+######## Type of mx widened: rr_c reads it and is converted in place (it only passes mx
+######## through, and nothing reads rr_c), rr_b is rewired. widening.slt covers the readers of a
+######## widened column that are rebuilt.
+
+# EXPLAIN ALTER says why rr_c is converted.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "explain alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx from rr_t group by k" | sed -n '/^Replacement/,$p'
+----
+Replacement: "rr_a" gets a new identifier
+Downstream:
+  materialized view "rr_b": rewired onto the new view, keeps its identifier
+  materialized view "rr_c": rewired onto the new view and converted in place, keeps its identifier and state: it reads "mx" integer to bigint (static proof, every operation on them is exact in the wider type), its own output columns widen too
+  materialized view "rr_d": untouched: it reads only rewired materialized views
+  view "rr_v": untouched: it reads only rewired materialized views
+
+
+statement ok
+alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx from rr_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rr_a', 'rr_b', 'rr_c', 'rr_d') order by 1" > /tmp/rw_rr_ids_3.txt
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select f.table_id || ' ' || string_agg(a.actor_id::varchar, ',' order by a.actor_id) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id join rw_materialized_views m on m.id = f.table_id where m.name in ('rr_b', 'rr_c', 'rr_d') group by f.table_id order by 1" > /tmp/rw_rr_actors_3.txt
+
+skipif madsim
+system ok
+test "$(grep '^rr_a ' /tmp/rw_rr_ids_2.txt | cut -d' ' -f2)" != "$(grep '^rr_a ' /tmp/rw_rr_ids_3.txt | cut -d' ' -f2)" && id=$(grep '^rr_a ' /tmp/rw_rr_ids_2.txt | cut -d' ' -f2) && test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
+
+skipif madsim
+system ok
+test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_2.txt | wc -l)" = 3 && test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_2.txt)" = "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_3.txt)"
+
+skipif madsim
+system ok
+for id in $(grep '^rr_b \|^rr_d ' /tmp/rw_rr_ids_2.txt | cut -d' ' -f2); do test "$(grep "^$id " /tmp/rw_rr_actors_2.txt)" = "$(grep "^$id " /tmp/rw_rr_actors_3.txt)" && test -n "$(grep "^$id " /tmp/rw_rr_actors_3.txt)" || exit 1; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query TTTT
+show columns from rr_c;
+----
+k integer false NULL
+mx bigint false NULL
+n bigint false NULL
+_rw_timestamp timestamp with time zone true NULL
+
+statement ok
+create materialized view rr_fa as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx from rr_t group by k;
+
+statement ok
+create materialized view rr_fb as select k, sa, n * 2 as n2 from rr_fa where k % 2 = 0;
+
+statement ok
+create materialized view rr_fc as select k, mx, n from rr_fa;
+
+statement ok
+create materialized view rr_fd as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rr_fb group by n2 % 3;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, count(*) as cnt from rr_a group by k, sa, n, mx) x
+  full join (select k, sa, n, mx, count(*) as cnt from rr_fa group by k, sa, n, mx) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rr_t select x % 23, x, x % 6 from generate_series(1400, 1599) t(x);
+
+statement ok
+delete from rr_t where a % 11 = 0;
+
+statement ok
+update rr_t set a = a + 1, b = b + 1 where a % 13 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, count(*) as cnt from rr_a group by k, sa, n, mx) x
+  full join (select k, sa, n, mx, count(*) as cnt from rr_fa group by k, sa, n, mx) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rr_fd;
+
+statement ok
+drop materialized view rr_fc;
+
+statement ok
+drop materialized view rr_fb;
+
+statement ok
+drop materialized view rr_fa;
+
+######## A failure between the two barriers of the rewiring: the recovery rolls it back, every
+######## object keeps its identifier and its old definition.
+
+statement ok
+set alter_in_place_test_failure = 'between_barriers';
+
+statement error (?s)rolled back by the recovery
+alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx, min(b) as mi from rr_t group by k;
+
+statement ok
+set alter_in_place_test_failure = '';
+
+# The rollback recovers the database after the error is returned: wait until it accepts DDL.
+skipif madsim
+system ok
+for i in $(seq 1 60); do psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "create table rr_probe (x int)" > /dev/null 2>&1 && psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "drop table rr_probe" > /dev/null && exit 0; sleep 1; done; exit 1
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rr_a', 'rr_b', 'rr_c', 'rr_d') order by 1" > /tmp/rw_rr_ids_4.txt
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select f.table_id || ' ' || string_agg(a.actor_id::varchar, ',' order by a.actor_id) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id join rw_materialized_views m on m.id = f.table_id where m.name in ('rr_b', 'rr_c', 'rr_d') group by f.table_id order by 1" > /tmp/rw_rr_actors_4.txt
+
+# The recovery gives every actor a new id: only the identifiers of the objects are compared.
+
+skipif madsim
+system ok
+test "$(grep '^rr_a \|^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_3.txt | wc -l)" = 4 && test "$(grep '^rr_a \|^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_3.txt)" = "$(grep '^rr_a \|^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_4.txt)"
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+query TT
+show create materialized view rr_a;
+----
+public.rr_a CREATE MATERIALIZED VIEW rr_a AS SELECT k, sum(a) AS sa, count(*) AS n, CAST(max(b) AS BIGINT) AS mx FROM rr_t GROUP BY k
+
+statement ok
+create materialized view rr_fa as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx from rr_t group by k;
+
+statement ok
+create materialized view rr_fb as select k, sa, n * 2 as n2 from rr_fa where k % 2 = 0;
+
+statement ok
+create materialized view rr_fc as select k, mx, n from rr_fa;
+
+statement ok
+create materialized view rr_fd as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rr_fb group by n2 % 3;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, count(*) as cnt from rr_a group by k, sa, n, mx) x
+  full join (select k, sa, n, mx, count(*) as cnt from rr_fa group by k, sa, n, mx) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rr_t select x % 23, x, x % 6 from generate_series(1600, 1799) t(x);
+
+statement ok
+delete from rr_t where a % 15 = 0;
+
+statement ok
+update rr_t set a = a + 1, b = b + 1 where a % 13 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, count(*) as cnt from rr_a group by k, sa, n, mx) x
+  full join (select k, sa, n, mx, count(*) as cnt from rr_fa group by k, sa, n, mx) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rr_fd;
+
+statement ok
+drop materialized view rr_fc;
+
+statement ok
+drop materialized view rr_fb;
+
+statement ok
+drop materialized view rr_fa;
+
+######## A second alteration afterwards: rewired again.
+
+statement ok
+alter materialized view rr_a as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx, min(b) as mi from rr_t group by k;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name || ' ' || id from rw_materialized_views where name in ('rr_a', 'rr_b', 'rr_c', 'rr_d') order by 1" > /tmp/rw_rr_ids_5.txt
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select f.table_id || ' ' || string_agg(a.actor_id::varchar, ',' order by a.actor_id) from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id join rw_materialized_views m on m.id = f.table_id where m.name in ('rr_b', 'rr_c', 'rr_d') group by f.table_id order by 1" > /tmp/rw_rr_actors_5.txt
+
+skipif madsim
+system ok
+test "$(grep '^rr_a ' /tmp/rw_rr_ids_4.txt | cut -d' ' -f2)" != "$(grep '^rr_a ' /tmp/rw_rr_ids_5.txt | cut -d' ' -f2)" && id=$(grep '^rr_a ' /tmp/rw_rr_ids_4.txt | cut -d' ' -f2) && test "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*) from rw_fragments where table_id = $id")" = 0
+
+skipif madsim
+system ok
+test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_4.txt | wc -l)" = 3 && test "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_4.txt)" = "$(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_5.txt)"
+
+skipif madsim
+system ok
+for id in $(grep '^rr_b \|^rr_c \|^rr_d ' /tmp/rw_rr_ids_4.txt | cut -d' ' -f2); do test "$(grep "^$id " /tmp/rw_rr_actors_4.txt)" = "$(grep "^$id " /tmp/rw_rr_actors_5.txt)" && test -n "$(grep "^$id " /tmp/rw_rr_actors_5.txt)" || exit 1; done
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+statement ok
+create materialized view rr_fa as select k, sum(a) as sa, count(*) as n, max(b)::bigint as mx, min(b) as mi from rr_t group by k;
+
+statement ok
+create materialized view rr_fb as select k, sa, n * 2 as n2 from rr_fa where k % 2 = 0;
+
+statement ok
+create materialized view rr_fc as select k, mx, n from rr_fa;
+
+statement ok
+create materialized view rr_fd as select n2 % 3 as g, sum(sa) as ssa, count(*) as c from rr_fb group by n2 % 3;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, mi, count(*) as cnt from rr_a group by k, sa, n, mx, mi) x
+  full join (select k, sa, n, mx, mi, count(*) as cnt from rr_fa group by k, sa, n, mx, mi) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.mi is not distinct from y.mi and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+insert into rr_t select x % 23, x, x % 6 from generate_series(1800, 1999) t(x);
+
+statement ok
+delete from rr_t where a % 12 = 0;
+
+statement ok
+update rr_t set a = a + 1, b = b + 1 where a % 13 = 0;
+
+query I
+select count(*) from
+  (select k, sa, n, mx, mi, count(*) as cnt from rr_a group by k, sa, n, mx, mi) x
+  full join (select k, sa, n, mx, mi, count(*) as cnt from rr_fa group by k, sa, n, mx, mi) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n is not distinct from y.n and x.mx is not distinct from y.mx and x.mi is not distinct from y.mi and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, sa, n2, count(*) as cnt from rr_b group by k, sa, n2) x
+  full join (select k, sa, n2, count(*) as cnt from rr_fb group by k, sa, n2) y
+  on x.k is not distinct from y.k and x.sa is not distinct from y.sa and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, mx, n, count(*) as cnt from rr_c group by k, mx, n) x
+  full join (select k, mx, n, count(*) as cnt from rr_fc group by k, mx, n) y
+  on x.k is not distinct from y.k and x.mx is not distinct from y.mx and x.n is not distinct from y.n and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select g, ssa, c, count(*) as cnt from rr_d group by g, ssa, c) x
+  full join (select g, ssa, c, count(*) as cnt from rr_fd group by g, ssa, c) y
+  on x.g is not distinct from y.g and x.ssa is not distinct from y.ssa and x.c is not distinct from y.c and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+query I
+select count(*) from
+  (select k, n2, count(*) as cnt from rr_v group by k, n2) x
+  full join (select k, n2, count(*) as cnt from rr_fb group by k, n2) y
+  on x.k is not distinct from y.k and x.n2 is not distinct from y.n2 and x.cnt = y.cnt
+where x.cnt is null or y.cnt is null;
+----
+0
+
+statement ok
+drop materialized view rr_fd;
+
+statement ok
+drop materialized view rr_fc;
+
+statement ok
+drop materialized view rr_fb;
+
+statement ok
+drop materialized view rr_fa;
+
+######## Cleanup.
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+drop view rr_v;
+
+statement ok
+drop materialized view rr_d;
+
+statement ok
+drop materialized view rr_c;
+
+statement ok
+drop materialized view rr_b;
+
+statement ok
+drop materialized view rr_a;
+
+statement ok
+drop table rr_t;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_rr_ids_*.txt /tmp/rw_rr_actors_*.txt

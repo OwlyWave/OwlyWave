@@ -1,0 +1,195 @@
+# In-place alterations of a view whose top fragment is a singleton (`alter_in_place`,
+# docs/fork/alter-view-in-place.md, section 14.3.3, "Vue singleton"): a global aggregate over a
+# join, altered in a hash fragment below the singleton materialize.
+#
+# The table of such a view has one vnode, but its hash fragments (scans, join, local aggregate)
+# have the vnode count of the job. The shadow must be built with the vnode count of the job, not
+# with that of the table of the view: its staging table must be mergeable with the stored copy (a
+# side of the join, in a hash fragment), and the fragments that the view adopts must be laid out
+# like the other hash fragments of the view.
+#
+# Acceptance criterion: after each alteration, and after more writes, the view holds what
+# dropping and recreating it with the definition in force would give; the hash fragments of the
+# view keep the vnode count and the parallelism they had before the alteration.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table sg_t1 (k int, a int);
+
+statement ok
+create table sg_t2 (k int, b int);
+
+statement ok
+insert into sg_t1 select x % 50, x from generate_series(1, 1000) t(x);
+
+statement ok
+insert into sg_t2 select x % 50, x from generate_series(1, 300) t(x);
+
+statement ok
+create materialized view sg_agg as
+select count(*) as n, sum(l.a + r.b) as s, max(r.b) as m
+from (select k, a from sg_t1 where a > 100) l join sg_t2 r on l.k = r.k;
+
+# The view has a singleton fragment (its table) and hash fragments.
+query T
+select distinct distribution_type from rw_fragments
+where table_id = (select id from rw_materialized_views where name = 'sg_agg')
+order by 1;
+----
+HASH
+SINGLE
+
+# Vnode count and parallelism of the hash fragments, before any alteration.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select distinct max_parallelism || ' ' || parallelism from rw_fragments where distribution_type = 'HASH' and table_id = (select id from rw_materialized_views where name = 'sg_agg')" > /tmp/rw_alter_in_place_sg_layout_before.txt
+
+skipif madsim
+system ok
+wc -l < /tmp/rw_alter_in_place_sg_layout_before.txt
+----
+1
+
+
+statement ok
+create materialized view sg_down as select n, s, m, n * 2 as n2 from sg_agg;
+
+statement ok
+set alter_in_place = true;
+
+######## 1. The filter below the join changes: a high cut into the kept join.
+
+statement ok
+alter materialized view sg_agg as
+select count(*) as n, sum(l.a + r.b) as s, max(r.b) as m
+from (select k, a from sg_t1 where a > 300) l join sg_t2 r on l.k = r.k;
+
+query TT
+show create materialized view sg_agg;
+----
+public.sg_agg CREATE MATERIALIZED VIEW sg_agg AS SELECT count(*) AS n, sum(l.a + r.b) AS s, max(r.b) AS m FROM (SELECT k, a FROM sg_t1 WHERE a > 300) AS l JOIN sg_t2 AS r ON l.k = r.k
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+# The hash fragments of the view, the adopted ones included, keep their layout.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select distinct max_parallelism || ' ' || parallelism from rw_fragments where distribution_type = 'HASH' and table_id = (select id from rw_materialized_views where name = 'sg_agg')" | diff /tmp/rw_alter_in_place_sg_layout_before.txt -
+
+statement ok
+create materialized view sg_fresh as
+select count(*) as n, sum(l.a + r.b) as s, max(r.b) as m
+from (select k, a from sg_t1 where a > 300) l join sg_t2 r on l.k = r.k;
+
+query I
+select count(*) from sg_agg x full join sg_fresh y on x.n = y.n and x.s = y.s and x.m = y.m
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from sg_down x full join (select n, s, m, n * 2 as n2 from sg_fresh) y
+on x.n = y.n and x.s = y.s and x.m = y.m and x.n2 = y.n2
+where x.n is null or y.n is null;
+----
+0
+
+query B
+select n > 0 from sg_agg;
+----
+t
+
+statement ok
+insert into sg_t1 select x % 50, x from generate_series(1001, 1200) t(x);
+
+statement ok
+delete from sg_t2 where b between 100 and 140;
+
+statement ok
+update sg_t1 set a = a + 1 where k = 7;
+
+query I
+select count(*) from sg_agg x full join sg_fresh y on x.n = y.n and x.s = y.s and x.m = y.m
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from sg_down x full join (select n, s, m, n * 2 as n2 from sg_fresh) y
+on x.n = y.n and x.s = y.s and x.m = y.m and x.n2 = y.n2
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view sg_fresh;
+
+######## 2. A filter appears on the other side of the join, the first one stays: a high cut
+######## into the other input of the kept join.
+
+statement ok
+alter materialized view sg_agg as
+select count(*) as n, sum(l.a + r.b) as s, max(r.b) as m
+from (select k, a from sg_t1 where a > 300) l join (select k, b from sg_t2 where b < 250) r
+on l.k = r.k;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select distinct max_parallelism || ' ' || parallelism from rw_fragments where distribution_type = 'HASH' and table_id = (select id from rw_materialized_views where name = 'sg_agg')" | diff /tmp/rw_alter_in_place_sg_layout_before.txt -
+
+statement ok
+create materialized view sg_fresh as
+select count(*) as n, sum(l.a + r.b) as s, max(r.b) as m
+from (select k, a from sg_t1 where a > 300) l join (select k, b from sg_t2 where b < 250) r
+on l.k = r.k;
+
+query I
+select count(*) from sg_agg x full join sg_fresh y on x.n = y.n and x.s = y.s and x.m = y.m
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+insert into sg_t2 select x % 50, x from generate_series(301, 400) t(x);
+
+statement ok
+delete from sg_t1 where a between 500 and 600;
+
+query I
+select count(*) from sg_agg x full join sg_fresh y on x.n = y.n and x.s = y.s and x.m = y.m
+where x.n is null or y.n is null;
+----
+0
+
+query I
+select count(*) from sg_down x full join (select n, s, m, n * 2 as n2 from sg_fresh) y
+on x.n = y.n and x.s = y.s and x.m = y.m and x.n2 = y.n2
+where x.n is null or y.n is null;
+----
+0
+
+statement ok
+drop materialized view sg_fresh;
+
+statement ok
+drop materialized view sg_down;
+
+statement ok
+drop materialized view sg_agg;
+
+statement ok
+drop table sg_t1;
+
+statement ok
+drop table sg_t2;
+
+statement ok
+set alter_in_place = false;

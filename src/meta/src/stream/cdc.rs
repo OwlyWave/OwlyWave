@@ -113,7 +113,7 @@ pub(crate) async fn compute_parallel_cdc_table_snapshot_splits(
     #[for_await]
     for split in stream {
         splits.push(split?);
-        if splits.len() as u64 % sleep_split_interval == 0 {
+        if (splits.len() as u64).is_multiple_of(sleep_split_interval) {
             tokio::time::sleep(Duration::from_millis(sleep_duration_millis)).await;
         }
     }

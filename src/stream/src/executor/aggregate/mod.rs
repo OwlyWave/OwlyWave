@@ -19,7 +19,7 @@ use risingwave_common::array::DataChunk;
 use risingwave_common::bail;
 use risingwave_common::bitmap::Bitmap;
 use risingwave_expr::aggregate::{AggCall, AggType, PbAggKind};
-use risingwave_expr::expr::{LogReport, NonStrictExpression};
+use risingwave_expr::expr::NonStrictExpression;
 use risingwave_pb::stream_plan::PbAggNodeVersion;
 
 use crate::executor::prelude::*;
@@ -81,6 +81,7 @@ impl AggExecutorExtraArgs for HashAggExecutorExtraArgs {}
 async fn agg_call_filter_res(
     agg_call: &AggCall,
     chunk: &DataChunk,
+    actor_ctx: &ActorContextRef,
 ) -> StreamExecutorResult<Bitmap> {
     let mut vis = chunk.visibility().clone();
     if matches!(
@@ -95,7 +96,12 @@ async fn agg_call_filter_res(
 
     if let Some(ref filter) = agg_call.filter {
         // TODO: should we build `filter` in non-strict mode?
-        if let Bool(filter_res) = NonStrictExpression::new_topmost(filter.clone(), LogReport)
+        // Fork (alter a view in place): reported to the actor, which records evaluation errors.
+        let report = crate::task::ActorEvalErrorReport {
+            actor_context: actor_ctx.clone(),
+            identity: "AggFilter".into(),
+        };
+        if let Bool(filter_res) = NonStrictExpression::new_topmost(filter.clone(), report)
             .eval_infallible(chunk)
             .await
             .as_ref()

@@ -119,6 +119,22 @@ const STREAMING_CACHE_REFILL_POLICY_CONFIG_PATH: &str = "streaming.developer.cac
 pub struct CatalogController {
     pub(crate) env: MetaSrvEnv,
     pub(crate) inner: RwLock<CatalogControllerInner>,
+    /// Fork: the simple views whose in-place alteration (`ALTER VIEW` with `alter_in_place`)
+    /// is between its check of the readers of the view and its catalog commit. No streaming
+    /// job that reads one of them may be created meanwhile: it would be planned with the old
+    /// definition of the view and not switched. Registered and checked with `inner` locked,
+    /// see `crate::controller::alter_view_in_place`.
+    pub(crate) views_altered_in_place: Arc<parking_lot::Mutex<HashSet<ViewId>>>,
+    /// Fork: the tables and sources whose columns are changing. No simple view that reads one of
+    /// them may be created meanwhile. Registered and checked with `inner` locked, see
+    /// `crate::controller::alter_view_columns`.
+    pub(crate) relations_changing_columns: Arc<parking_lot::Mutex<HashSet<ObjectId>>>,
+    /// Fork: held by each change of the columns of a table or a source that simple views read.
+    pub(crate) relation_columns_change_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Fork: serializes the replacement of a materialized view whose output signature changes
+    /// (`ALTER MATERIALIZED VIEW` with `alter_in_place`) with the cleanup of its shadow after a
+    /// failure, so that the cleanup never drops a shadow that a replacement is committing.
+    pub(crate) alter_in_place_replacement_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -342,6 +358,10 @@ impl CatalogController {
                 creating_table_finish_notifier: HashMap::new(),
                 dropped_tables: HashMap::new(),
             }),
+            views_altered_in_place: Default::default(),
+            relations_changing_columns: Default::default(),
+            relation_columns_change_lock: Default::default(),
+            alter_in_place_replacement_lock: Default::default(),
         };
 
         catalog_controller.init().await?;

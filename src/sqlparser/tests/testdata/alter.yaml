@@ -46,6 +46,13 @@
   formatted_sql: ALTER SINK snk RESET RESOURCE_GROUP
 - input: ALTER SOURCE src SET SINK_RATE_LIMIT = 10
   formatted_sql: ALTER SOURCE src SET SINK_RATE_LIMIT TO 10
+- input: ALTER SINK snk SET SINK_RATE_LIMIT = 0 UNTIL '2026-12-17 10:00:00+00:00'
+  formatted_sql: ALTER SINK snk SET SINK_RATE_LIMIT TO 0 UNTIL '2026-12-17 10:00:00+00:00'
+- input: ALTER SINK snk SET SINK_RATE_LIMIT = 0 UNTIL 10
+  error_msg: |-
+    sql parser error: expected literal string, found: 10
+    LINE 1: ALTER SINK snk SET SINK_RATE_LIMIT = 0 UNTIL 10
+                                                         ^
 - input: ALTER VIEW v SET SOURCE_RATE_LIMIT = 10
   formatted_sql: ALTER VIEW v SET SOURCE_RATE_LIMIT TO 10
 - input: ALTER FRAGMENT 1 SET RATE_LIMIT = 10

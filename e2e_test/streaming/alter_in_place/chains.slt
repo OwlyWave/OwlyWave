@@ -1,0 +1,1883 @@
+# In-place alteration of a simple view read by a chain of materialized views (`alter_in_place`,
+# section 11.3 of docs/fork/alter-view-in-place.md): materialized views that read the view and
+# also read each other, all switched to their new plans by the same pair of barriers.
+#
+# - direct chain: `ch_b` reads the view and `ch_a`, which reads the view;
+# - chain through a materialized view that does not read the view: `ch_c` reads the view and
+#   `ch_mid`, which reads `ch_a`;
+# - diamond: `ch_d` reads the view, `ch_a` and `ch_b`; `ch_da` reads `ch_a` and `ch_b` but not the
+#   view, so it only absorbs both diffs;
+# - a sink into a table and a subscription at the end: a single consistent change;
+# - successive alterations: rows filtered, column recomputed, semi join added, then removed;
+# - writes going on during the switch-over;
+# - refusals: nothing changes, no shadow is left.
+#
+# Acceptance criterion: after each statement, every materialized view holds what the same chain
+# freshly created on the definition in force holds, multiplicities included, before and after new
+# inserts, updates and deletes.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+create table ch_t (k int, a int);
+
+statement ok
+create table ch_u (k int, b int);
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1, 900) t(x);
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1, 90) t(x);
+
+statement ok
+insert into ch_u select x % 30, x from generate_series(1, 90) t(x);
+
+######## The chain, each materialized view once per way of reading the others.
+
+statement ok
+create view ch_v as select k, a, a * 2 as c from ch_t where a > 100;
+
+statement ok
+create materialized view ch_a as select k, count(*) as n, sum(a) as sa, sum(c) as sc from ch_v group by k;
+
+statement ok
+create materialized view ch_b as select v.k, v.a, v.c, m.n, m.sc from ch_v v join ch_a m on v.k = m.k;
+
+statement ok
+create materialized view ch_mid as select n % 7 as g, count(*) as c, sum(sc) as s from ch_a group by n % 7;
+
+statement ok
+create materialized view ch_c as select v.k, sum(v.c * m.c) as x, sum(m.s) as y from ch_v v join ch_mid m on v.k % 7 = m.g group by v.k;
+
+statement ok
+create materialized view ch_d as select v.k, count(*) as n, sum(v.a + b.c) as x, max(a.sc) as y from ch_v v join ch_a a on v.k = a.k left join ch_b b on v.k = b.k and v.a = b.a group by v.k;
+
+statement ok
+create materialized view ch_da as select b.k, b.a, b.c, a.sa from ch_b b join ch_a a on b.k = a.k and b.n = a.n;
+
+statement ok
+create materialized view ch_un as select k, count(*) as n, sum(x) as x from (select k, a as x from ch_v union all select k, sa from ch_a union all select k, y from ch_d) z group by k;
+
+statement ok
+create materialized view ch_total as select count(*) as c, sum(a) as sa, sum(c) as sc, sum(n) as sn, sum(sc) as ssc from ch_b;
+
+statement ok
+create table ch_target (k int, x numeric, y numeric, primary key (k));
+
+statement ok
+create sink ch_sink into ch_target as select k, x::numeric as x, y::numeric as y from ch_d;
+
+statement ok
+create subscription ch_sub from ch_total with (retention = '1D');
+
+# What only absorbs the diffs does not restart.
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('ch_mid', 'ch_da', 'ch_total'))" | LC_ALL=C sort > /tmp/rw_alter_chain_kept_before.txt
+
+######## Rows filtered. The subscription on `ch_total`, at the end of the chain, sees one change:
+######## the old row replaced by the new one, no intermediate state.
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -tA -c "set alter_in_place = true" -c "declare ch_cur subscription cursor for ch_sub since now()" -c "alter view ch_v as select k, a, a * 2 as c from ch_t where a > 300" -c "select 'fetched'" -c "fetch 20 from ch_cur" > /tmp/rw_alter_chain_fetch.txt 2>&1 || { cat /tmp/rw_alter_chain_fetch.txt; false; }
+
+skipif madsim
+system ok
+sed -n '/^fetched/,$p' /tmp/rw_alter_chain_fetch.txt | grep -c Update | grep -qx 2 && ! sed -n '/^fetched/,$p' /tmp/rw_alter_chain_fetch.txt | grep -qE '\|(Insert|Delete)\|' || { cat /tmp/rw_alter_chain_fetch.txt; false; }
+
+onlyif madsim
+statement ok
+alter view ch_v as select k, a, a * 2 as c from ch_t where a > 300;
+
+query TT
+show create view ch_v;
+----
+public.ch_v CREATE VIEW ch_v AS SELECT k, a, a * 2 AS c FROM ch_t WHERE a > 300
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select a.actor_id || ' ' || a.fragment_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id where f.table_id in (select id from rw_materialized_views where name in ('ch_mid', 'ch_da', 'ch_total'))" | LC_ALL=C sort | diff /tmp/rw_alter_chain_kept_before.txt -
+
+statement ok
+create view fr_v as select k, a, a * 2 as c from ch_t where a > 300;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as sa, sum(c) as sc from fr_v group by k;
+
+statement ok
+create materialized view fr_b as select v.k, v.a, v.c, m.n, m.sc from fr_v v join fr_a m on v.k = m.k;
+
+statement ok
+create materialized view fr_mid as select n % 7 as g, count(*) as c, sum(sc) as s from fr_a group by n % 7;
+
+statement ok
+create materialized view fr_c as select v.k, sum(v.c * m.c) as x, sum(m.s) as y from fr_v v join fr_mid m on v.k % 7 = m.g group by v.k;
+
+statement ok
+create materialized view fr_d as select v.k, count(*) as n, sum(v.a + b.c) as x, max(a.sc) as y from fr_v v join fr_a a on v.k = a.k left join fr_b b on v.k = b.k and v.a = b.a group by v.k;
+
+statement ok
+create materialized view fr_da as select b.k, b.a, b.c, a.sa from fr_b b join fr_a a on b.k = a.k and b.n = a.n;
+
+statement ok
+create materialized view fr_un as select k, count(*) as n, sum(x) as x from (select k, a as x from fr_v union all select k, sa from fr_a union all select k, y from fr_d) z group by k;
+
+statement ok
+create materialized view fr_total as select count(*) as c, sum(a) as sa, sum(c) as sc, sum(n) as sn, sum(sc) as ssc from fr_b;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query B
+select count(*) > 0 from ch_d;
+----
+t
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1000, 1060) t(x);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+update ch_t set a = a + 7 where a between 1000 and 1020 or a between 401 and 420;
+
+statement ok
+delete from ch_t where a between 1030 and 1050 or k = 10;
+
+statement ok
+insert into ch_u values (11, 1000);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_total;
+
+statement ok
+drop materialized view fr_un;
+
+statement ok
+drop materialized view fr_da;
+
+statement ok
+drop materialized view fr_d;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_mid;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+######## Column recomputed: the joins of `ch_b`, `ch_c` and `ch_d` store it, so their shadows read
+######## the other materialized views of the chain.
+
+statement ok
+alter view ch_v as select k, a, a * 3 as c from ch_t where a > 300;
+
+statement ok
+create view fr_v as select k, a, a * 3 as c from ch_t where a > 300;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as sa, sum(c) as sc from fr_v group by k;
+
+statement ok
+create materialized view fr_b as select v.k, v.a, v.c, m.n, m.sc from fr_v v join fr_a m on v.k = m.k;
+
+statement ok
+create materialized view fr_mid as select n % 7 as g, count(*) as c, sum(sc) as s from fr_a group by n % 7;
+
+statement ok
+create materialized view fr_c as select v.k, sum(v.c * m.c) as x, sum(m.s) as y from fr_v v join fr_mid m on v.k % 7 = m.g group by v.k;
+
+statement ok
+create materialized view fr_d as select v.k, count(*) as n, sum(v.a + b.c) as x, max(a.sc) as y from fr_v v join fr_a a on v.k = a.k left join fr_b b on v.k = b.k and v.a = b.a group by v.k;
+
+statement ok
+create materialized view fr_da as select b.k, b.a, b.c, a.sa from fr_b b join fr_a a on b.k = a.k and b.n = a.n;
+
+statement ok
+create materialized view fr_un as select k, count(*) as n, sum(x) as x from (select k, a as x from fr_v union all select k, sa from fr_a union all select k, y from fr_d) z group by k;
+
+statement ok
+create materialized view fr_total as select count(*) as c, sum(a) as sa, sum(c) as sc, sum(n) as sn, sum(sc) as ssc from fr_b;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query B
+select count(*) > 0 from ch_d;
+----
+t
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1100, 1160) t(x);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+update ch_t set a = a + 7 where a between 1100 and 1120 or a between 401 and 420;
+
+statement ok
+delete from ch_t where a between 1130 and 1150 or k = 11;
+
+statement ok
+insert into ch_u values (12, 1100);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_total;
+
+statement ok
+drop materialized view fr_un;
+
+statement ok
+drop materialized view fr_da;
+
+statement ok
+drop materialized view fr_d;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_mid;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+######## A join added to the view changes the stream key, so the output of `ch_b`: it would have
+######## to be replaced by a new materialized view, which is refused in a chain. Nothing changes.
+
+statement error the output of the job changes
+alter view ch_v as select t.k, t.a, t.a * 3 + u.b as c from ch_t t join ch_u u on t.k = u.k where t.a > 300;
+
+statement ok
+create view fr_v as select k, a, a * 3 as c from ch_t where a > 300;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as sa, sum(c) as sc from fr_v group by k;
+
+statement ok
+create materialized view fr_b as select v.k, v.a, v.c, m.n, m.sc from fr_v v join fr_a m on v.k = m.k;
+
+statement ok
+create materialized view fr_mid as select n % 7 as g, count(*) as c, sum(sc) as s from fr_a group by n % 7;
+
+statement ok
+create materialized view fr_c as select v.k, sum(v.c * m.c) as x, sum(m.s) as y from fr_v v join fr_mid m on v.k % 7 = m.g group by v.k;
+
+statement ok
+create materialized view fr_d as select v.k, count(*) as n, sum(v.a + b.c) as x, max(a.sc) as y from fr_v v join fr_a a on v.k = a.k left join fr_b b on v.k = b.k and v.a = b.a group by v.k;
+
+statement ok
+create materialized view fr_da as select b.k, b.a, b.c, a.sa from fr_b b join fr_a a on b.k = a.k and b.n = a.n;
+
+statement ok
+create materialized view fr_un as select k, count(*) as n, sum(x) as x from (select k, a as x from fr_v union all select k, sa from fr_a union all select k, y from fr_d) z group by k;
+
+statement ok
+create materialized view fr_total as select count(*) as c, sum(a) as sa, sum(c) as sc, sum(n) as sn, sum(sc) as ssc from fr_b;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query B
+select count(*) > 0 from ch_d;
+----
+t
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1200, 1260) t(x);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+update ch_t set a = a + 7 where a between 1200 and 1220 or a between 401 and 420;
+
+statement ok
+delete from ch_t where a between 1230 and 1250 or k = 12;
+
+statement ok
+insert into ch_u values (13, 1200);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_total;
+
+statement ok
+drop materialized view fr_un;
+
+statement ok
+drop materialized view fr_da;
+
+statement ok
+drop materialized view fr_d;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_mid;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+######## A semi join added to the view, then removed with rows and column changed at once.
+
+statement ok
+alter view ch_v as select k, a, a * 3 as c from ch_t where a > 300 and k in (select k from ch_u where b > 72);
+
+statement ok
+create view fr_v as select k, a, a * 3 as c from ch_t where a > 300 and k in (select k from ch_u where b > 72);
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as sa, sum(c) as sc from fr_v group by k;
+
+statement ok
+create materialized view fr_b as select v.k, v.a, v.c, m.n, m.sc from fr_v v join fr_a m on v.k = m.k;
+
+statement ok
+create materialized view fr_mid as select n % 7 as g, count(*) as c, sum(sc) as s from fr_a group by n % 7;
+
+statement ok
+create materialized view fr_c as select v.k, sum(v.c * m.c) as x, sum(m.s) as y from fr_v v join fr_mid m on v.k % 7 = m.g group by v.k;
+
+statement ok
+create materialized view fr_d as select v.k, count(*) as n, sum(v.a + b.c) as x, max(a.sc) as y from fr_v v join fr_a a on v.k = a.k left join fr_b b on v.k = b.k and v.a = b.a group by v.k;
+
+statement ok
+create materialized view fr_da as select b.k, b.a, b.c, a.sa from fr_b b join fr_a a on b.k = a.k and b.n = a.n;
+
+statement ok
+create materialized view fr_un as select k, count(*) as n, sum(x) as x from (select k, a as x from fr_v union all select k, sa from fr_a union all select k, y from fr_d) z group by k;
+
+statement ok
+create materialized view fr_total as select count(*) as c, sum(a) as sa, sum(c) as sc, sum(n) as sn, sum(sc) as ssc from fr_b;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query B
+select count(*) > 0 from ch_d;
+----
+t
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1300, 1360) t(x);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+update ch_t set a = a + 7 where a between 1300 and 1320 or a between 401 and 420;
+
+statement ok
+delete from ch_t where a between 1330 and 1350 or k = 13;
+
+statement ok
+insert into ch_u values (14, 1300);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_total;
+
+statement ok
+drop materialized view fr_un;
+
+statement ok
+drop materialized view fr_da;
+
+statement ok
+drop materialized view fr_d;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_mid;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+statement ok
+alter view ch_v as select k, a, a * 5 as c from ch_t where a > 150;
+
+statement ok
+create view fr_v as select k, a, a * 5 as c from ch_t where a > 150;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as sa, sum(c) as sc from fr_v group by k;
+
+statement ok
+create materialized view fr_b as select v.k, v.a, v.c, m.n, m.sc from fr_v v join fr_a m on v.k = m.k;
+
+statement ok
+create materialized view fr_mid as select n % 7 as g, count(*) as c, sum(sc) as s from fr_a group by n % 7;
+
+statement ok
+create materialized view fr_c as select v.k, sum(v.c * m.c) as x, sum(m.s) as y from fr_v v join fr_mid m on v.k % 7 = m.g group by v.k;
+
+statement ok
+create materialized view fr_d as select v.k, count(*) as n, sum(v.a + b.c) as x, max(a.sc) as y from fr_v v join fr_a a on v.k = a.k left join fr_b b on v.k = b.k and v.a = b.a group by v.k;
+
+statement ok
+create materialized view fr_da as select b.k, b.a, b.c, a.sa from fr_b b join fr_a a on b.k = a.k and b.n = a.n;
+
+statement ok
+create materialized view fr_un as select k, count(*) as n, sum(x) as x from (select k, a as x from fr_v union all select k, sa from fr_a union all select k, y from fr_d) z group by k;
+
+statement ok
+create materialized view fr_total as select count(*) as c, sum(a) as sa, sum(c) as sc, sum(n) as sn, sum(sc) as ssc from fr_b;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query B
+select count(*) > 0 from ch_d;
+----
+t
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1400, 1460) t(x);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+update ch_t set a = a + 7 where a between 1400 and 1420 or a between 401 and 420;
+
+statement ok
+delete from ch_t where a between 1430 and 1450 or k = 14;
+
+statement ok
+insert into ch_u values (15, 1400);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_total;
+
+statement ok
+drop materialized view fr_un;
+
+statement ok
+drop materialized view fr_da;
+
+statement ok
+drop materialized view fr_d;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_mid;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+######## Writes going on during the switch-over.
+
+skipif madsim
+system ok
+rm -f /tmp/rw_ch_stop /tmp/rw_ch_done /tmp/rw_ch_writer.out; nohup bash -c 'i=0; while [ ! -e /tmp/rw_ch_stop ] && [ $i -lt 1000 ]; do s=$((20000 + i * 10)); psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -q -c "insert into ch_t select x % 30, x from generate_series($s, $s + 9) t(x)" -c "update ch_t set a = a + 1 where a between $s and $s + 3" -c "delete from ch_t where a between $((s - 5)) and $((s - 3))" -c "update ch_t set k = (k + 1) % 30 where a = $((160 + i % 300))" || break; i=$((i + 1)); done > /tmp/rw_ch_writer.out 2>&1; echo $i > /tmp/rw_ch_done' > /dev/null 2>&1 &
+
+statement ok
+alter view ch_v as select k, a, a * 4 as c from ch_t where a > 250;
+
+statement ok
+alter view ch_v as select k, a, a * 4 as c from ch_t where a > 200;
+
+skipif madsim
+system ok
+touch /tmp/rw_ch_stop; for i in $(seq 120); do [ -e /tmp/rw_ch_done ] && break; sleep 1; done; [ "$(cat /tmp/rw_ch_done)" -gt 3 ] && ! grep -i error /tmp/rw_ch_writer.out
+
+statement ok
+flush;
+
+statement ok
+create view fr_v as select k, a, a * 4 as c from ch_t where a > 200;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as sa, sum(c) as sc from fr_v group by k;
+
+statement ok
+create materialized view fr_b as select v.k, v.a, v.c, m.n, m.sc from fr_v v join fr_a m on v.k = m.k;
+
+statement ok
+create materialized view fr_mid as select n % 7 as g, count(*) as c, sum(sc) as s from fr_a group by n % 7;
+
+statement ok
+create materialized view fr_c as select v.k, sum(v.c * m.c) as x, sum(m.s) as y from fr_v v join fr_mid m on v.k % 7 = m.g group by v.k;
+
+statement ok
+create materialized view fr_d as select v.k, count(*) as n, sum(v.a + b.c) as x, max(a.sc) as y from fr_v v join fr_a a on v.k = a.k left join fr_b b on v.k = b.k and v.a = b.a group by v.k;
+
+statement ok
+create materialized view fr_da as select b.k, b.a, b.c, a.sa from fr_b b join fr_a a on b.k = a.k and b.n = a.n;
+
+statement ok
+create materialized view fr_un as select k, count(*) as n, sum(x) as x from (select k, a as x from fr_v union all select k, sa from fr_a union all select k, y from fr_d) z group by k;
+
+statement ok
+create materialized view fr_total as select count(*) as c, sum(a) as sa, sum(c) as sc, sum(n) as sn, sum(sc) as ssc from fr_b;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query B
+select count(*) > 0 from ch_d;
+----
+t
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1500, 1560) t(x);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+update ch_t set a = a + 7 where a between 1500 and 1520 or a between 401 and 420;
+
+statement ok
+delete from ch_t where a between 1530 and 1550 or k = 15;
+
+statement ok
+insert into ch_u values (16, 1500);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_total;
+
+statement ok
+drop materialized view fr_un;
+
+statement ok
+drop materialized view fr_da;
+
+statement ok
+drop materialized view fr_d;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_mid;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+######## Refused before anything is built: a materialized view that reorders each epoch in memory
+######## (changelog) reads one of the chain. Nothing changes.
+
+statement ok
+create materialized view ch_log as with l as changelog from ch_un select k, changelog_op from l;
+
+statement error (?s)Changelog keeps the chunks of an epoch until the barrier.*Nothing was built
+alter view ch_v as select k, a, a * 4 as c from ch_t where a > 500;
+
+statement ok
+drop materialized view ch_log;
+
+statement ok
+create view fr_v as select k, a, a * 4 as c from ch_t where a > 200;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as sa, sum(c) as sc from fr_v group by k;
+
+statement ok
+create materialized view fr_b as select v.k, v.a, v.c, m.n, m.sc from fr_v v join fr_a m on v.k = m.k;
+
+statement ok
+create materialized view fr_mid as select n % 7 as g, count(*) as c, sum(sc) as s from fr_a group by n % 7;
+
+statement ok
+create materialized view fr_c as select v.k, sum(v.c * m.c) as x, sum(m.s) as y from fr_v v join fr_mid m on v.k % 7 = m.g group by v.k;
+
+statement ok
+create materialized view fr_d as select v.k, count(*) as n, sum(v.a + b.c) as x, max(a.sc) as y from fr_v v join fr_a a on v.k = a.k left join fr_b b on v.k = b.k and v.a = b.a group by v.k;
+
+statement ok
+create materialized view fr_da as select b.k, b.a, b.c, a.sa from fr_b b join fr_a a on b.k = a.k and b.n = a.n;
+
+statement ok
+create materialized view fr_un as select k, count(*) as n, sum(x) as x from (select k, a as x from fr_v union all select k, sa from fr_a union all select k, y from fr_d) z group by k;
+
+statement ok
+create materialized view fr_total as select count(*) as c, sum(a) as sa, sum(c) as sc, sum(n) as sn, sum(sc) as ssc from fr_b;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query B
+select count(*) > 0 from ch_d;
+----
+t
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1600, 1660) t(x);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+update ch_t set a = a + 7 where a between 1600 and 1620 or a between 401 and 420;
+
+statement ok
+delete from ch_t where a between 1630 and 1650 or k = 16;
+
+statement ok
+insert into ch_u values (17, 1600);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_total;
+
+statement ok
+drop materialized view fr_un;
+
+statement ok
+drop materialized view fr_da;
+
+statement ok
+drop materialized view fr_d;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_mid;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+######## An alteration still works after the refusal.
+
+statement ok
+alter view ch_v as select k, a, a * 3 as c from ch_t where a > 300;
+
+statement ok
+create view fr_v as select k, a, a * 3 as c from ch_t where a > 300;
+
+statement ok
+create materialized view fr_a as select k, count(*) as n, sum(a) as sa, sum(c) as sc from fr_v group by k;
+
+statement ok
+create materialized view fr_b as select v.k, v.a, v.c, m.n, m.sc from fr_v v join fr_a m on v.k = m.k;
+
+statement ok
+create materialized view fr_mid as select n % 7 as g, count(*) as c, sum(sc) as s from fr_a group by n % 7;
+
+statement ok
+create materialized view fr_c as select v.k, sum(v.c * m.c) as x, sum(m.s) as y from fr_v v join fr_mid m on v.k % 7 = m.g group by v.k;
+
+statement ok
+create materialized view fr_d as select v.k, count(*) as n, sum(v.a + b.c) as x, max(a.sc) as y from fr_v v join fr_a a on v.k = a.k left join fr_b b on v.k = b.k and v.a = b.a group by v.k;
+
+statement ok
+create materialized view fr_da as select b.k, b.a, b.c, a.sa from fr_b b join fr_a a on b.k = a.k and b.n = a.n;
+
+statement ok
+create materialized view fr_un as select k, count(*) as n, sum(x) as x from (select k, a as x from fr_v union all select k, sa from fr_a union all select k, y from fr_d) z group by k;
+
+statement ok
+create materialized view fr_total as select count(*) as c, sum(a) as sa, sum(c) as sc, sum(n) as sn, sum(sc) as ssc from fr_b;
+
+query T
+select name from rw_materialized_views where name like '%alter_in_place_shadow' order by name;
+----
+
+query B
+select count(*) > 0 from ch_d;
+----
+t
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+insert into ch_t select x % 30, x from generate_series(1700, 1760) t(x);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+update ch_t set a = a + 7 where a between 1700 and 1720 or a between 401 and 420;
+
+statement ok
+delete from ch_t where a between 1730 and 1750 or k = 17;
+
+statement ok
+insert into ch_u values (18, 1700);
+
+query I
+select count(*) from (select k, n, sa, sc, sum(sgn) as d from (select k, n, sa, sc, 1 as sgn from ch_a union all select k, n, sa, sc, -1 from fr_a) z group by k, n, sa, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, n, sc, sum(sgn) as d from (select k, a, c, n, sc, 1 as sgn from ch_b union all select k, a, c, n, sc, -1 from fr_b) z group by k, a, c, n, sc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select g, c, s, sum(sgn) as d from (select g, c, s, 1 as sgn from ch_mid union all select g, c, s, -1 from fr_mid) z group by g, c, s) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_c union all select k, x, y, -1 from fr_c) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, y, sum(sgn) as d from (select k, n, x, y, 1 as sgn from ch_d union all select k, n, x, y, -1 from fr_d) z group by k, n, x, y) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, a, c, sa, sum(sgn) as d from (select k, a, c, sa, 1 as sgn from ch_da union all select k, a, c, sa, -1 from fr_da) z group by k, a, c, sa) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, n, x, sum(sgn) as d from (select k, n, x, 1 as sgn from ch_un union all select k, n, x, -1 from fr_un) z group by k, n, x) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select c, sa, sc, sn, ssc, sum(sgn) as d from (select c, sa, sc, sn, ssc, 1 as sgn from ch_total union all select c, sa, sc, sn, ssc, -1 from fr_total) z group by c, sa, sc, sn, ssc) z2 where d <> 0;
+----
+0
+
+query I
+select count(*) from (select k, x, y, sum(sgn) as d from (select k, x, y, 1 as sgn from ch_target union all select k, x, y, -1 from (select k, x::numeric as x, y::numeric as y from fr_d) f) z group by k, x, y) z2 where d <> 0;
+----
+0
+
+statement ok
+drop materialized view fr_total;
+
+statement ok
+drop materialized view fr_un;
+
+statement ok
+drop materialized view fr_da;
+
+statement ok
+drop materialized view fr_d;
+
+statement ok
+drop materialized view fr_c;
+
+statement ok
+drop materialized view fr_mid;
+
+statement ok
+drop materialized view fr_b;
+
+statement ok
+drop materialized view fr_a;
+
+statement ok
+drop view fr_v;
+
+statement ok
+drop subscription ch_sub;
+
+statement ok
+drop sink ch_sink;
+
+statement ok
+drop table ch_target;
+
+statement ok
+drop materialized view ch_total;
+
+statement ok
+drop materialized view ch_un;
+
+statement ok
+drop materialized view ch_da;
+
+statement ok
+drop materialized view ch_d;
+
+statement ok
+drop materialized view ch_c;
+
+statement ok
+drop materialized view ch_mid;
+
+statement ok
+drop materialized view ch_b;
+
+statement ok
+drop materialized view ch_a;
+
+statement ok
+drop view ch_v;
+
+statement ok
+drop table ch_u;
+
+statement ok
+drop table ch_t;

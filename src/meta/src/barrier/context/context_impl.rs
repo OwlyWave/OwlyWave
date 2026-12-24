@@ -432,6 +432,27 @@ impl GlobalBarrierWorkerContext for GlobalBarrierWorkerContextImpl {
         Ok(())
     }
 
+    async fn record_eval_errors(
+        &self,
+        eval_error_fragment_ids: Vec<u32>,
+        no_eval_error_jobs: Vec<JobId>,
+    ) -> MetaResult<()> {
+        let catalog = &self.metadata_manager.catalog_controller;
+        catalog.record_eval_errors(&eval_error_fragment_ids).await?;
+        for job_id in no_eval_error_jobs {
+            let state = catalog.eval_error_state(job_id).await?;
+            if state != crate::controller::eval_error_record::EvalErrorState::Clean {
+                return Err(anyhow::anyhow!(
+                    "materialized view {job_id} was converted in place on the condition that no \
+                     evaluation error was ever recorded, and one was recorded before the \
+                     conversion took effect ({state:?}): the alteration is undone by the recovery"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     async fn load_batch_refresh_trigger_context(
         &self,
         job_id: JobId,
@@ -746,6 +767,13 @@ impl PostCollectCommand {
     ) -> MetaResult<()> {
         match self {
             PostCollectCommand::Command(_) => {}
+            PostCollectCommand::AlterInPlaceCleanup { fused } => {
+                barrier_manager_context
+                    .metadata_manager
+                    .catalog_controller
+                    .commit_alter_in_place_cleanup(&fused)
+                    .await?;
+            }
             PostCollectCommand::SourceChangeSplit {
                 split_assignment: assignment,
             } => {
@@ -756,14 +784,15 @@ impl PostCollectCommand {
             }
 
             PostCollectCommand::DropStreamingJobs => {}
-            PostCollectCommand::ConnectorPropsChange(obj_id_map_props) => {
+            PostCollectCommand::ConnectorPropsChange(change) => {
                 // todo: we dont know the type of the object id, it can be a source or a sink. Should carry more info in the barrier command.
                 barrier_manager_context
                     .source_manager
                     .apply_source_change(SourceChange::UpdateSourceProps {
                         // Only sources are managed in source manager. Convert object IDs to source IDs and let
                         // source manager ignore unknown/unregistered sources.
-                        source_id_map_new_props: obj_id_map_props
+                        source_id_map_new_props: change
+                            .props
                             .iter()
                             .map(|(object_id, props)| (object_id.as_source_id(), props.clone()))
                             .collect(),

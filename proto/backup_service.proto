@@ -20,6 +20,9 @@ enum BackupJobStatus {
 }
 message BackupMetaRequest {
   optional string remarks = 1;
+  // Protects the new snapshot against deletion on behalf of this holder (e.g. a clone that will
+  // be restored from it), as `ProtectMetaSnapshot` would, atomically with its creation.
+  optional string protect_for = 1001;
 }
 message BackupMetaResponse {
   uint64 job_id = 1;
@@ -55,6 +58,35 @@ message MetaSnapshotMetadata {
   optional string remarks = 6;
   optional string rw_version = 7;
   map<uint32, hummock.StateTableInfo> state_table_info = 8;
+  // Holders that forbid the deletion of the snapshot. Empty when unprotected.
+  repeated MetaSnapshotProtection protections = 1001;
+}
+// A protection of a meta snapshot against deletion: typically a clone restored from the snapshot
+// that still reads the objects it pins from this cluster's data directory.
+message MetaSnapshotProtection {
+  string holder = 1;
+  uint64 created_at_unix_secs = 2;
+}
+message ProtectMetaSnapshotRequest {
+  uint64 snapshot_id = 1;
+  string holder = 2;
+}
+message ProtectMetaSnapshotResponse {
+  // False if the holder already protected the snapshot.
+  bool added = 1;
+}
+message ReleaseMetaSnapshotRequest {
+  uint64 snapshot_id = 1;
+  // The holder to remove. Ignored when `all_holders` is set.
+  string holder = 2;
+  // Removes every protection of the snapshot (stale protections whose holder is gone).
+  bool all_holders = 3;
+}
+message ReleaseMetaSnapshotResponse {
+  // The holders removed; empty if the snapshot was not protected by the given holder.
+  repeated string released = 1;
+  // The holders still protecting the snapshot.
+  repeated string remaining = 2;
 }
 
 service BackupService {
@@ -62,4 +94,6 @@ service BackupService {
   rpc GetBackupJobStatus(GetBackupJobStatusRequest) returns (GetBackupJobStatusResponse);
   rpc DeleteMetaSnapshot(DeleteMetaSnapshotRequest) returns (DeleteMetaSnapshotResponse);
   rpc GetMetaSnapshotManifest(GetMetaSnapshotManifestRequest) returns (GetMetaSnapshotManifestResponse);
+  rpc ProtectMetaSnapshot(ProtectMetaSnapshotRequest) returns (ProtectMetaSnapshotResponse);
+  rpc ReleaseMetaSnapshot(ReleaseMetaSnapshotRequest) returns (ReleaseMetaSnapshotResponse);
 }

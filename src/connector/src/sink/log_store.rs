@@ -18,6 +18,7 @@ use std::fmt::Debug;
 use std::future::{Future, pending, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::task::Poll;
 use std::time::Instant;
 
@@ -457,13 +458,55 @@ struct RateLimitedLogReaderCore<R: LogReader> {
     rate_limiter: RateLimiter,
 }
 
+/// The pause of a rate limited log reader (`SINK_RATE_LIMIT = 0`), as seen from outside, e.g. to
+/// know when a paused sink no longer writes anything.
+#[derive(Debug, Default)]
+pub struct LogReaderPauseState {
+    paused: AtomicBool,
+    idle: AtomicBool,
+}
+
+impl LogReaderPauseState {
+    /// Whether the reader has applied a pause: it hands over no more item until the pause is
+    /// lifted.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(AtomicOrdering::Acquire)
+    }
+
+    /// Whether the consumer of the reader is waiting for its next item while the reader is
+    /// paused. The consumer has then finished with every item it received: a sink writer that
+    /// writes each item before asking for the next one has nothing in flight.
+    pub fn is_idle(&self) -> bool {
+        self.idle.load(AtomicOrdering::Acquire)
+    }
+
+    fn set(&self, paused: bool, idle: bool) {
+        self.paused.store(paused, AtomicOrdering::Release);
+        self.idle.store(idle, AtomicOrdering::Release);
+    }
+}
+
+/// Clears the idle flag when the consumer stops waiting, including when its future is dropped.
+struct IdleGuard<'a>(&'a LogReaderPauseState);
+
+impl Drop for IdleGuard<'_> {
+    fn drop(&mut self) {
+        self.0.idle.store(false, AtomicOrdering::Release);
+    }
+}
+
 pub struct RateLimitedLogReader<R: LogReader> {
     core: RateLimitedLogReaderCore<R>,
     control_rx: UnboundedReceiver<RateLimit>,
+    pause_state: Arc<LogReaderPauseState>,
 }
 
 impl<R: LogReader> RateLimitedLogReader<R> {
-    pub fn new(inner: R, control_rx: UnboundedReceiver<RateLimit>) -> Self {
+    pub fn new(
+        inner: R,
+        control_rx: UnboundedReceiver<RateLimit>,
+        pause_state: Arc<LogReaderPauseState>,
+    ) -> Self {
         Self {
             core: RateLimitedLogReaderCore {
                 inner,
@@ -473,6 +516,7 @@ impl<R: LogReader> RateLimitedLogReader<R> {
                 rate_limiter: RateLimiter::new(RateLimit::Disabled),
             },
             control_rx,
+            pause_state,
         }
     }
 }
@@ -602,7 +646,11 @@ impl<R: LogReader> LogReader for RateLimitedLogReader<R> {
     }
 
     async fn next_item(&mut self) -> LogStoreResult<(u64, LogStoreReadItem)> {
+        let pause_state = self.pause_state.clone();
+        let _idle_guard = IdleGuard(&pause_state);
         loop {
+            let paused = matches!(self.core.rate_limiter.rate_limit(), RateLimit::Pause);
+            pause_state.set(paused, paused);
             select! {
                 biased;
                 recv = pin!(self.control_rx.recv()) => {
@@ -697,8 +745,12 @@ where
         )
     }
 
-    pub fn rate_limited(self, control_rx: UnboundedReceiver<RateLimit>) -> impl LogReader {
-        RateLimitedLogReader::new(self, control_rx)
+    pub fn rate_limited(
+        self,
+        control_rx: UnboundedReceiver<RateLimit>,
+        pause_state: Arc<LogReaderPauseState>,
+    ) -> impl LogReader {
+        RateLimitedLogReader::new(self, control_rx, pause_state)
     }
 }
 
@@ -1004,6 +1056,56 @@ mod tests {
         async fn rewind(&mut self) -> LogStoreResult<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn test_rate_limited_reader_pause_state() {
+        use std::sync::Arc;
+
+        use risingwave_common_rate_limit::RateLimit;
+
+        use super::{LogReaderPauseState, RateLimitedLogReader};
+
+        let barrier = |epoch| {
+            (
+                epoch,
+                LogStoreReadItem::Barrier {
+                    is_checkpoint: true,
+                    new_vnode_bitmap: None,
+                    is_stop: false,
+                    schema_change: None,
+                },
+            )
+        };
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(LogReaderPauseState::default());
+        let mut reader = RateLimitedLogReader::new(
+            MockLogReader::new([barrier(test_epoch(1)), barrier(test_epoch(2))]),
+            control_rx,
+            state.clone(),
+        );
+        control_tx.send(RateLimit::Disabled).unwrap();
+        assert_eq!(reader.next_item().await.unwrap().0, test_epoch(1));
+        assert!(!state.is_paused());
+        assert!(!state.is_idle());
+
+        // Paused: the consumer waits and gets nothing.
+        control_tx.send(RateLimit::Pause).unwrap();
+        {
+            let mut next = pin!(reader.next_item());
+            assert!(poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx).is_pending())).await);
+            assert!(state.is_paused());
+            assert!(state.is_idle());
+        }
+        // The consumer stopped waiting (e.g. it is rebuilt): no longer idle, still paused.
+        assert!(state.is_paused());
+        assert!(!state.is_idle());
+
+        // Resumed: the consumer gets the next item.
+        control_tx.send(RateLimit::Disabled).unwrap();
+        assert_eq!(reader.next_item().await.unwrap().0, test_epoch(2));
+        assert!(!state.is_paused());
+        assert!(!state.is_idle());
     }
 
     #[test]

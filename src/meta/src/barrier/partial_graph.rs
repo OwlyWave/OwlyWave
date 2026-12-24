@@ -94,6 +94,11 @@ struct PartialGraphRunningState {
     barrier_item_collector:
         BarrierItemCollector<WorkerId, BarrierCompleteResponse, PartialGraphBarrierInfo>,
     completing_epoch: Option<u64>,
+    /// Fragments that reported an evaluation error in a non-checkpoint barrier that has been
+    /// taken for completion. The effects of those epochs are committed with the next
+    /// checkpoint barrier of the graph, so the ids are attached to its responses (alter in
+    /// place: the evaluation error record must be persisted before that commit).
+    pending_eval_error_fragment_ids: Vec<u32>,
     #[educe(Debug(ignore))]
     stat: Box<dyn PartialGraphStat>,
 }
@@ -103,6 +108,7 @@ impl PartialGraphRunningState {
         Self {
             barrier_item_collector: BarrierItemCollector::new(true),
             completing_epoch: None,
+            pending_eval_error_fragment_ids: Vec::new(),
             stat,
         }
     }
@@ -346,6 +352,15 @@ impl PartialGraphManager {
         Self {
             control_stream_manager: ControlStreamManager::new(env),
             term_id: "uninitialized".to_owned(),
+            graphs: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(control_stream_manager: ControlStreamManager) -> Self {
+        Self {
+            control_stream_manager,
+            term_id: "test".to_owned(),
             graphs: HashMap::new(),
         }
     }
@@ -604,7 +619,7 @@ impl PartialGraphManager {
         let graph = self.running_graph_mut(partial_graph_id);
         assert!(graph.completing_epoch.is_none());
         let epoch_range: (Bound<u64>, Bound<u64>) = (Unbounded, epoch_end_bound);
-        while let Some((epoch, resps, info)) = graph
+        while let Some((epoch, mut resps, info)) = graph
             .barrier_item_collector
             .take_collected_if(|epoch| epoch_range.contains(&epoch.prev))
         {
@@ -614,8 +629,19 @@ impl PartialGraphManager {
                 if let Some(notifier) = info.notifier {
                     notifier.notify_collected();
                 }
+                for resp in resps.values() {
+                    graph
+                        .pending_eval_error_fragment_ids
+                        .extend_from_slice(&resp.eval_error_fragment_ids);
+                }
                 on_non_checkpoint_epoch(epoch, resps, info.post_collect_command);
                 continue;
+            }
+            if !graph.pending_eval_error_fragment_ids.is_empty()
+                && let Some(resp) = resps.values_mut().next()
+            {
+                resp.eval_error_fragment_ids
+                    .append(&mut graph.pending_eval_error_fragment_ids);
             }
             let prev_epoch = info.barrier_info.prev_epoch();
             graph.completing_epoch = Some(prev_epoch);

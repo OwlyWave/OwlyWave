@@ -103,13 +103,15 @@ use crate::catalog::root_catalog::{Catalog, SchemaPath};
 use crate::catalog::secret_catalog::SecretCatalog;
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::subscription_catalog::SubscriptionCatalog;
+use crate::catalog::view_catalog::ViewCatalog;
 use crate::catalog::{
-    CatalogError, CatalogErrorInner, DatabaseId, OwnedByUserCatalog, SchemaId, TableId,
-    check_schema_writable,
+    CatalogError, CatalogErrorInner, DatabaseId, OwnedByUserCatalog, SchemaId, SourceId, TableId,
+    ViewId, check_schema_writable,
 };
 use crate::error::{
     ErrorCode, Result, RwError, bail_catalog_error, bail_permission_denied, bail_protocol_error,
 };
+use crate::handler::ddl_transaction::DdlTransaction;
 use crate::handler::describe::infer_describe;
 use crate::handler::extended_handle::{
     Portal, PrepareStatement, handle_bind, handle_execute, handle_parse,
@@ -215,14 +217,18 @@ const FRONTEND_BATCH_MEMORY_PROPORTION: f64 = 0.5;
 
 impl FrontendEnv {
     pub fn mock() -> Self {
-        use crate::test_utils::{MockCatalogWriter, MockFrontendMetaClient, MockUserInfoWriter};
+        use crate::test_utils::{
+            MockCatalogWriter, MockFrontendMetaClient, MockJobFragments, MockUserInfoWriter,
+        };
 
         let catalog = Arc::new(RwLock::new(Catalog::default()));
-        let meta_client = Arc::new(MockFrontendMetaClient {});
+        let job_fragments = MockJobFragments::default();
+        let meta_client = Arc::new(MockFrontendMetaClient::new(job_fragments.clone()));
         let hummock_snapshot_manager = Arc::new(HummockSnapshotManager::new(meta_client.clone()));
         let catalog_writer = Arc::new(MockCatalogWriter::new(
             catalog.clone(),
             hummock_snapshot_manager.clone(),
+            job_fragments,
         ));
         let catalog_reader = CatalogReader::new(catalog);
         let user_info_manager = Arc::new(RwLock::new(UserInfoManager::default()));
@@ -786,6 +792,22 @@ pub struct SessionImpl {
 
     /// staging catalogs for the current session
     staging_catalog_manager: Arc<Mutex<StagingCatalogManager>>,
+
+    /// Fork (alter a view in place): new definitions of simple views, used instead of their
+    /// catalog when binding, while an in-place `ALTER VIEW` replans the materialized views
+    /// that read them.
+    view_definition_overrides: Arc<Mutex<HashMap<ViewId, ViewCatalog>>>,
+
+    /// Fork (alter a view in place): catalogs of materialized views bound instead of the
+    /// catalog of the view with the same id, while an in-place `ALTER MATERIALIZED VIEW` whose
+    /// output signature changes checks the simple views that read the view.
+    table_overrides: Arc<Mutex<HashMap<TableId, Arc<TableCatalog>>>>,
+
+    /// Fork: the open DDL transaction (see `handler::ddl_transaction`).
+    ddl_transaction: Arc<Mutex<Option<DdlTransaction>>>,
+    /// Fork: catalogs of sources bound instead of the catalog with the same id, while an
+    /// `ALTER SOURCE` that changes the columns of a source binds the simple views that read it.
+    source_overrides: Arc<Mutex<HashMap<SourceId, SourceCatalog>>>,
 }
 
 /// If TEMPORARY or TEMP is specified, the source is created as a temporary source.
@@ -897,6 +919,10 @@ impl SessionImpl {
             cursor_manager: Arc::new(CursorManager::new(cursor_metrics)),
             temporary_source_manager: Default::default(),
             staging_catalog_manager: Default::default(),
+            view_definition_overrides: Default::default(),
+            table_overrides: Default::default(),
+            ddl_transaction: Default::default(),
+            source_overrides: Default::default(),
         }
     }
 
@@ -930,6 +956,10 @@ impl SessionImpl {
             cursor_manager: Arc::new(CursorManager::new(env.cursor_metrics)),
             temporary_source_manager: Default::default(),
             staging_catalog_manager: Default::default(),
+            view_definition_overrides: Default::default(),
+            table_overrides: Default::default(),
+            ddl_transaction: Default::default(),
+            source_overrides: Default::default(),
         }
     }
 
@@ -1390,6 +1420,10 @@ impl SessionImpl {
         *flag = Some(shutdown_tx);
     }
 
+    pub(crate) fn ddl_transaction(&self) -> &Mutex<Option<DdlTransaction>> {
+        &self.ddl_transaction
+    }
+
     pub fn cancel_current_query(&self) {
         let mut flag_guard = self.current_query_cancel_flag.lock();
         if let Some(sender) = flag_guard.take() {
@@ -1489,6 +1523,40 @@ impl SessionImpl {
 
     pub fn staging_catalog_manager(&self) -> StagingCatalogManager {
         self.staging_catalog_manager.lock().clone()
+    }
+
+    /// Fork: the new definitions of simple views that binding uses instead of their catalog.
+    pub fn view_definition_overrides(&self) -> HashMap<ViewId, ViewCatalog> {
+        self.view_definition_overrides.lock().clone()
+    }
+
+    /// Fork: sets the new definitions of simple views that binding uses instead of their
+    /// catalog (empty to remove them).
+    pub fn set_view_definition_overrides(&self, overrides: HashMap<ViewId, ViewCatalog>) {
+        *self.view_definition_overrides.lock() = overrides;
+    }
+
+    /// Fork: the catalogs of materialized views that binding uses instead of the catalog with
+    /// the same id.
+    pub fn table_overrides(&self) -> HashMap<TableId, Arc<TableCatalog>> {
+        self.table_overrides.lock().clone()
+    }
+
+    /// Fork: sets the catalogs of materialized views that binding uses instead of the catalog
+    /// with the same id (empty to remove them).
+    pub fn set_table_overrides(&self, overrides: HashMap<TableId, Arc<TableCatalog>>) {
+        *self.table_overrides.lock() = overrides;
+    }
+
+    /// Fork: the catalogs of sources that binding uses instead of the catalog with the same id.
+    pub fn source_overrides(&self) -> HashMap<SourceId, SourceCatalog> {
+        self.source_overrides.lock().clone()
+    }
+
+    /// Fork: sets the catalogs of sources that binding uses instead of the catalog with the same
+    /// id (empty to remove them).
+    pub fn set_source_overrides(&self, overrides: HashMap<SourceId, SourceCatalog>) {
+        *self.source_overrides.lock() = overrides;
     }
 
     pub async fn check_cluster_limits(&self) -> Result<()> {
@@ -1889,6 +1957,14 @@ impl Session for SessionImpl {
     }
 
     fn transaction_status(&self) -> TransactionStatus {
+        // Fork: a DDL transaction has a failed state.
+        if let Some(txn) = self.ddl_transaction.lock().as_ref() {
+            return if txn.is_failed() {
+                TransactionStatus::InFailedTransaction
+            } else {
+                TransactionStatus::InTransaction
+            };
+        }
         match &*self.txn.lock() {
             transaction::State::Initial | transaction::State::Implicit(_) => {
                 TransactionStatus::Idle
@@ -1896,6 +1972,18 @@ impl Session for SessionImpl {
             transaction::State::Explicit(_) => TransactionStatus::InTransaction,
             // TODO: failed transaction
         }
+    }
+
+    fn fail_transaction(&self) {
+        self.fail_ddl_transaction();
+    }
+
+    fn begin_implicit_block(&self, stmts: &[Statement]) -> bool {
+        self.begin_implicit_ddl_block(stmts)
+    }
+
+    fn rollback_implicit_block(&self) {
+        self.rollback_implicit_ddl_block();
     }
 
     /// Init and return an `ExecContextGuard` which could be used as a guard to represent the execution flow.

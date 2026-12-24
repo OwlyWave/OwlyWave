@@ -19,7 +19,7 @@ use itertools::Itertools;
 use risingwave_common::acl::AclMode;
 use risingwave_common::bail_not_implemented;
 use risingwave_common::catalog::{
-    Engine, Field, debug_assert_column_ids_distinct, is_system_schema,
+    Engine, Field, Schema, debug_assert_column_ids_distinct, is_system_schema,
 };
 use risingwave_common::session_config::USER_NAME_WILD_CARD;
 use risingwave_connector::WithPropertiesExt;
@@ -33,7 +33,7 @@ use thiserror_ext::AsReport;
 
 use super::BoundShare;
 use crate::binder::relation::BoundShareInput;
-use crate::binder::{BindFor, Binder, Relation};
+use crate::binder::{BindFor, Binder, BoundQuery, BoundSetExpr, BoundValues, Relation};
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::system_catalog::SystemTableCatalog;
@@ -529,6 +529,12 @@ impl Binder {
         schema_name: &str,
         as_of: Option<&AsOf>,
     ) -> Result<(Relation, Vec<(bool, Field)>)> {
+        // Fork: an in-place `ALTER MATERIALIZED VIEW` binds the new catalog of the view.
+        let table_catalog = self
+            .table_overrides
+            .get(&table_catalog.id())
+            .cloned()
+            .unwrap_or(table_catalog);
         let table_id = table_catalog.id();
         let columns = table_catalog
             .columns
@@ -546,7 +552,7 @@ impl Binder {
         )?;
         self.included_relations.insert(table_id.as_object_id());
 
-        let table_indexes = self.resolve_table_indexes(db_name, schema_name, table_id)?;
+        let table_indexes = self.resolve_table_indexes(db_name, schema_name, &table_catalog)?;
 
         let table = BoundBaseTable {
             table_id,
@@ -564,6 +570,11 @@ impl Binder {
         as_of: Option<&AsOf>,
         is_temporary: bool,
     ) -> Result<(Relation, Vec<(bool, Field)>)> {
+        // Fork: an `ALTER SOURCE` binds the new catalog of the source.
+        let overridden = (!is_temporary)
+            .then(|| self.source_overrides.get(&source_catalog.id).cloned())
+            .flatten();
+        let source_catalog = overridden.as_ref().unwrap_or(source_catalog);
         debug_assert_column_ids_distinct(&source_catalog.columns);
         if !is_temporary {
             self.check_privilege(
@@ -591,22 +602,8 @@ impl Binder {
         ))
     }
 
-    fn resolve_view_relation(
-        &mut self,
-        view_catalog: &ViewCatalog,
-    ) -> Result<(Relation, Vec<(bool, Field)>)> {
-        if !view_catalog.is_system_view() {
-            self.check_privilege(
-                ObjectCheckItem::new(
-                    view_catalog.owner,
-                    AclMode::Select,
-                    view_catalog.name.clone(),
-                    view_catalog.id,
-                ),
-                view_catalog.database_id,
-            )?;
-        }
-
+    /// Binds the query of a simple view.
+    fn bind_view_definition(&mut self, view_catalog: &ViewCatalog) -> Result<BoundQuery> {
         // The error leaves out the SQL and the parser's message, which quotes it, as they can have
         // secrets.
         let ast = Parser::parse_sql(&view_catalog.sql).map_err(|_| {
@@ -628,13 +625,62 @@ impl Binder {
                 e.as_report()
             ))
         })?;
+        Ok(query)
+    }
+
+    fn resolve_view_relation(
+        &mut self,
+        view_catalog: &ViewCatalog,
+    ) -> Result<(Relation, Vec<(bool, Field)>)> {
+        // Fork: the definition in the catalog, sent with the creation of the new object. An
+        // overridden view records its catalog definition too: the meta service compares with it.
+        if !view_catalog.is_system_view() {
+            self.bound_view_definitions
+                .insert(view_catalog.id, view_catalog.sql.clone());
+        }
+        // Fork: an in-place `ALTER VIEW` binds the new definition of the view.
+        let overridden = self
+            .view_definition_overrides
+            .get(&view_catalog.id)
+            .cloned();
+        let view_catalog = overridden.as_ref().unwrap_or(view_catalog);
+        let opaque = overridden.is_some() && view_catalog.sql.is_empty();
+        if !view_catalog.is_system_view() {
+            self.check_privilege(
+                ObjectCheckItem::new(
+                    view_catalog.owner,
+                    AclMode::Select,
+                    view_catalog.name.clone(),
+                    view_catalog.id,
+                ),
+                view_catalog.database_id,
+            )?;
+        }
+
+        // An override without a query stands for its columns only: what the view reads is not bound.
+        let query = if opaque {
+            BoundQuery {
+                body: BoundSetExpr::Values(Box::new(BoundValues {
+                    rows: vec![],
+                    schema: Schema::new(view_catalog.columns.clone()),
+                })),
+                order: vec![],
+                limit: None,
+                offset: None,
+                with_ties: false,
+                extra_order_exprs: vec![],
+            }
+        } else {
+            self.bind_view_definition(view_catalog)?
+        };
 
         let columns = view_catalog.columns.clone();
 
         if !itertools::equal(
             query.schema().fields().iter().map(|f| &f.data_type),
             view_catalog.columns.iter().map(|f| &f.data_type),
-        ) {
+        ) || (!opaque && !view_catalog.given_names_fit(query.schema().fields()))
+        {
             return Err(ErrorCode::BindError(format!(
                 "failed to bind view {}. The SQL's schema is different from catalog's schema sql: {}, bound schema: {:?}, catalog schema: {:?}",
                 view_catalog.name, view_catalog.sql, query.schema(), columns
@@ -664,13 +710,24 @@ impl Binder {
         &self,
         db_name: &str,
         schema_name: &str,
-        table_id: TableId,
+        table: &TableCatalog,
     ) -> Result<Vec<Arc<IndexCatalog>>> {
+        let table_id = table.id();
         let schema = self.catalog.get_schema_by_name(db_name, schema_name)?;
         assert!(
             schema.get_table_by_id(table_id).is_some() || table_id.is_placeholder(),
             "table {table_id} not found in {db_name}.{schema_name}"
         );
+
+        // Fork: the indexes refer to the columns in place, which the new catalog of an altered
+        // view may not have.
+        if self.table_overrides.contains_key(&table_id)
+            && schema
+                .get_table_by_id(table_id)
+                .is_some_and(|in_place| in_place.columns != table.columns)
+        {
+            return Ok(vec![]);
+        }
 
         Ok(schema.get_created_indexes_by_table_id(table_id))
     }
@@ -685,10 +742,15 @@ impl Binder {
         let (table_catalog, schema_name) =
             self.catalog
                 .get_created_table_by_name(db_name, schema_path, table_name)?;
-        let table_catalog = table_catalog.clone();
+        // Fork: an in-place `ALTER MATERIALIZED VIEW` binds the new catalog of the view.
+        let table_catalog = self
+            .table_overrides
+            .get(&table_catalog.id())
+            .cloned()
+            .unwrap_or_else(|| table_catalog.clone());
 
         let table_id = table_catalog.id();
-        let table_indexes = self.resolve_table_indexes(db_name, schema_name, table_id)?;
+        let table_indexes = self.resolve_table_indexes(db_name, schema_name, &table_catalog)?;
 
         let columns = table_catalog.columns.clone();
 
@@ -763,6 +825,7 @@ mod tests {
             properties: Default::default(),
             sql: "SELECT 'secret' FROM".to_owned(),
             columns: vec![],
+            query_column_names: vec![],
             created_at_epoch: None,
             created_at_cluster_version: None,
         };

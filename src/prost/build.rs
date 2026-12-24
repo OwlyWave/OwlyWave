@@ -202,6 +202,15 @@ for_all_wrapped_id_fields! (
         AlterFragmentParallelismRequest {
             fragment_ids: FragmentId,
         }
+        AlterInPlaceReplacement {
+            old_object_id: ObjectId,
+            new_object_id: ObjectId,
+        }
+        AlterMaterializedViewInPlace {
+            shadow_job_id: JobId,
+            dependencies: ObjectId,
+            rewired_jobs: JobId,
+        }
         AlterNameRequest {
             table_id: TableId,
             view_id: ViewId,
@@ -268,9 +277,13 @@ for_all_wrapped_id_fields! (
             schema_id: SchemaId,
             owner_id: UserId,
         }
+        CreateIndexRequest {
+            settings_of_job_id: JobId,
+        }
         CreateMaterializedViewRequest {
             dependencies: ObjectId,
             owner_id: UserId,
+            settings_of_job_id: JobId,
         }
         CreateSecretRequest {
             database_id: DatabaseId,
@@ -1244,6 +1257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .boxed(".stream_plan.StreamNode.node_body.iceberg_with_pk_index_writer")
         .boxed(".stream_plan.StreamNode.node_body.iceberg_with_pk_index_position_delete_merger")
         .boxed(".stream_plan.StreamNode.node_body.compaction_resolver")
+        .boxed(".stream_plan.StreamNode.node_body.reconcile")
         // `Udf` is 248 bytes, while 2nd largest field is 32 bytes.
         .boxed(".expr.ExprNode.rex_node.udf")
         // prost-build 0.14+ only derives `Eq`/`Hash` for a subset of messages/oneofs.

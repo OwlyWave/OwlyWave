@@ -46,7 +46,9 @@ use crate::barrier::checkpoint::recovery::{
     RecoveringStateAction,
 };
 use crate::barrier::checkpoint::selective::SelectiveBarrierState;
-use crate::barrier::checkpoint::state::{ApplyCommandInfo, BarrierWorkerState};
+use crate::barrier::checkpoint::state::{
+    AlterInPlaceSwitchRefusal, ApplyCommandInfo, BarrierWorkerState,
+};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompleteBarrierTask};
 use crate::barrier::info::{InflightDatabaseInfo, SharedActorInfos};
 use crate::barrier::notifier::Notifier;
@@ -338,7 +340,8 @@ impl CheckpointControl {
                     | Command::LoadFinish { .. }
                     | Command::ResetSource { .. }
                     | Command::ResumeBackfill { .. }
-                    | Command::InjectSourceOffsets { .. } => {
+                    | Command::InjectSourceOffsets { .. }
+                    | Command::AlterInPlaceSwitch(_) => {
                         if cfg!(debug_assertions) {
                             panic!(
                                 "new database graph info can only be created for normal creating streaming job, but get command: {} {:?}",
@@ -1132,6 +1135,28 @@ impl DatabaseCheckpointControl {
                     self.collect_backfill_pinned_upstream_log_epoch(),
                 );
                 self.completing_barrier = Some(info.barrier_info.epoch());
+                // Fork: the conversions whose install barrier closes an epoch committed now.
+                let gates = &mut self.database_info.alter_in_place_no_eval_error_gates;
+                gates.retain(|(gate_epoch, jobs)| {
+                    if *gate_epoch <= epoch {
+                        task.alter_in_place_no_eval_error_jobs
+                            .extend(jobs.iter().copied());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                // Fork: the rows converted in an epoch committed now.
+                self.database_info.alter_in_place_row_format_changes.retain(
+                    |(converted_epoch, versions)| {
+                        if *converted_epoch <= epoch {
+                            task.commit_info.new_row_format_versions.extend(versions);
+                            false
+                        } else {
+                            true
+                        }
+                    },
+                );
                 task.finished_jobs.extend(staging_commit_info.finished_jobs);
                 task.finished_cdc_table_backfill
                     .extend(staging_commit_info.finished_cdc_table_backfill);
@@ -1371,6 +1396,31 @@ impl DatabaseCheckpointControl {
                 );
             }
             return Ok(());
+        }
+
+        // Fork: the switch-over of an in-place alteration is refused, without recovery, when
+        // the fragments it expects are not in place or when the stream is paused (the reconcile
+        // fragment would not merge before the finish step drops it). A finish step that cannot
+        // run once the install step has run fails the barrier instead: the recovery then
+        // resolves the switch-over from what Hummock committed.
+        if let Some(Command::AlterInPlaceSwitch(step)) = &command
+            && let Err(refusal) = self.check_alter_in_place_switch(step)
+        {
+            match refusal {
+                AlterInPlaceSwitchRefusal::Refused(reason) => {
+                    warn!(%reason, "reject the switch-over of an in-place alteration");
+                    if let Some(notifier) = notifier_start {
+                        notifier.notify_start_failed(anyhow!(reason).into());
+                    }
+                    return Ok(());
+                }
+                AlterInPlaceSwitchRefusal::Failed(reason) => {
+                    warn!(%reason, "fail the switch-over of an in-place alteration");
+                    return Err(anyhow!(reason)
+                        .context("switch-over of an in-place alteration")
+                        .into());
+                }
+            }
         }
 
         let barrier_info = self

@@ -23,6 +23,7 @@ use risingwave_sqlparser::ast::{ColumnDef, Ident};
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::error::{ErrorCode, Result};
+use crate::handler::alter_view_columns::views_following_table;
 use crate::handler::create_source::SqlColumnStrategy;
 use crate::handler::{
     HandlerArgs, ObjectName, PgResponse, RwPgResponse, Statement, StatementType,
@@ -169,10 +170,18 @@ pub async fn handle_alter_table_drop_connector(
     ))
     .await?;
 
+    let dependent_views = views_following_table(&session, &table_def, &table);
     let catalog_writer = session.catalog_writer()?;
     catalog_writer
-        .replace_table(None, table.to_prost(), graph, TableJobType::General as _)
+        .replace_table(
+            None,
+            table.to_prost(),
+            graph,
+            TableJobType::General as _,
+            dependent_views.changes.clone(),
+        )
         .await?;
 
+    dependent_views.notify_user(&session);
     Ok(PgResponse::empty_result(StatementType::ALTER_TABLE))
 }

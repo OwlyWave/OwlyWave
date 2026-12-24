@@ -78,6 +78,7 @@ impl BatchTaskContext for FrontendBatchTaskContext {
                 self.session.env().prometheus_client().cloned(),
                 self.session.env().prometheus_selector().to_owned(),
             )),
+            self.session.env().monitor_client_pool(),
         ))
     }
 

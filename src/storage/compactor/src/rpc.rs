@@ -171,4 +171,13 @@ impl MonitorService for MonitorServiceImpl {
             "Get Table Cache Refill Stats unimplemented in compactor",
         ))
     }
+
+    async fn get_sink_pause_status(
+        &self,
+        _request: Request<risingwave_pb::monitor_service::GetSinkPauseStatusRequest>,
+    ) -> Result<Response<risingwave_pb::monitor_service::GetSinkPauseStatusResponse>, Status> {
+        Err(Status::unimplemented(
+            "Get Sink Pause Status unimplemented in compactor",
+        ))
+    }
 }

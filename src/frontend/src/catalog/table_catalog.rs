@@ -235,6 +235,10 @@ pub struct TableCatalog {
     pub vector_index_info: Option<PbVectorIndexInfo>,
 
     pub cdc_table_type: Option<ExternalCdcTableType>,
+
+    /// Fork: version of the format of the stored rows, see `PbTable::row_format_version`. The
+    /// batch reads planned with this catalog fail on rows of another version.
+    pub row_format_version: u32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -514,6 +518,7 @@ impl TableCatalog {
             versioned: self.version.is_some(),
             vnode_col_index: self.vnode_col_index,
             vnode_count: self.vnode_count(),
+            row_format_version: Some(self.row_format_version),
         }
     }
 
@@ -652,6 +657,8 @@ impl TableCatalog {
                 .cdc_table_type
                 .clone()
                 .map(|t| PbCdcTableType::from(t) as i32),
+            alter_in_place_conversion: None,
+            row_format_version: (self.row_format_version != 0).then_some(self.row_format_version),
         }
     }
 
@@ -1111,6 +1118,7 @@ impl From<PbTable> for TableCatalog {
                 .cdc_table_type
                 .and_then(|t| PbCdcTableType::try_from(t).ok())
                 .map(ExternalCdcTableType::from),
+            row_format_version: tb.row_format_version.unwrap_or_default(),
         }
     }
 }
@@ -1209,6 +1217,8 @@ mod tests {
             refreshable: false,
             vector_index_info: None,
             cdc_table_type: None,
+            alter_in_place_conversion: None,
+            row_format_version: Some(2),
         }
         .into();
 
@@ -1284,6 +1294,7 @@ mod tests {
                 refreshable: false,
                 vector_index_info: None,
                 cdc_table_type: None,
+                row_format_version: 2,
             }
         );
         assert_eq!(table, TableCatalog::from(table.to_prost()));
@@ -1346,6 +1357,7 @@ mod tests {
                     to_column_ids: vec![3],
                 },
             ],
+            fork_row_format_version: 0,
         };
         // A determined column that is missing is dropped, a dependency with a missing determining
         // column too; a dependency without determining column says that a column is constant.

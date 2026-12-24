@@ -595,6 +595,7 @@ impl StreamMaterialize {
             refreshable,
             vector_index_info: None,
             cdc_table_type: None,
+            row_format_version: 0,
         })
     }
 
@@ -648,6 +649,7 @@ impl StreamMaterialize {
             refreshable,
             vector_index_info,
             cdc_table_type,
+            row_format_version: _,
         }: TableCatalog,
     ) -> TableCatalog {
         tracing::info!(
@@ -722,6 +724,7 @@ impl StreamMaterialize {
             refreshable: false,
             vector_index_info,
             cdc_table_type,
+            row_format_version: 0,
         }
     }
 
@@ -995,6 +998,10 @@ impl StreamNode for StreamMaterialize {
             staging_table: staging_table_prost,
             // Pass refresh progress table catalog if available for refreshable tables
             refresh_progress_table: refresh_progress_table_prost,
+            alter_in_place_switch_intent: None,
+            alter_in_place_replacement_intent: None,
+            // Set by the meta service when it creates the job.
+            eval_error_record: None,
 
             column_orders: self
                 .table()

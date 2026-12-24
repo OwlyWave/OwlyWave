@@ -1,0 +1,200 @@
+# ALTER VIEW of a simple view in a session whose search path is not that of the materialized views
+# that read the view (`alter_in_place`, docs/fork/alter-view-in-place.md, section 10). Their
+# definitions do not change and are planned in the session: the alteration is refused, with nothing
+# built, if one of them would read other relations than when it was created. What the altered view
+# reads may change.
+
+statement ok
+set rw_implicit_flush = true;
+
+statement ok
+create schema sp_1;
+
+statement ok
+create schema sp_2;
+
+statement ok
+create table sp_1.t (k int, a int);
+
+statement ok
+create table sp_1.u (k int, a int);
+
+statement ok
+create table sp_2.t (k int, a int);
+
+statement ok
+create table sp_2.u (k int, a int);
+
+statement ok
+insert into sp_1.t select x, x from generate_series(1, 20) t(x);
+
+statement ok
+insert into sp_1.u select x, x * 10 from generate_series(1, 20) t(x);
+
+statement ok
+insert into sp_2.t select x, x * 100 from generate_series(1, 20) t(x);
+
+statement ok
+insert into sp_2.u select x, x * 1000 from generate_series(1, 20) t(x);
+
+statement ok
+set search_path to sp_1, public;
+
+statement ok
+create view public.sp_v as select k, a from u;
+
+statement ok
+create view public.sp_w as select * from public.sp_v;
+
+# sp_m names t, which its session resolves to sp_1.t. sp_n only reads the view.
+statement ok
+create materialized view public.sp_m as select v.k, v.a, t.a as b from public.sp_v v join t on v.k = t.k;
+
+statement ok
+create materialized view public.sp_n as select count(*) as n, sum(a) as s from public.sp_w;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select f.table_id || ' ' || a.actor_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id join rw_materialized_views m on m.id = f.table_id where m.name in ('sp_m', 'sp_n')" | LC_ALL=C sort > /tmp/rw_sp_before.txt
+
+statement ok
+set alter_in_place = true;
+
+######## Another search path: t would be sp_2.t in sp_m. Refused.
+
+statement ok
+set search_path to sp_2, public;
+
+statement error (?s)the definition of "sp_m", downstream of "sp_v", resolves to other relations in this session than when it was created.*The view "sp_v" is unchanged
+alter view public.sp_v as select k, a from sp_1.u where a > 50;
+
+# The new query of the view reads sp_2.t itself: sp_m must not for all that.
+statement error (?s)the definition of "sp_m", downstream of "sp_v", resolves to other relations
+alter view public.sp_v as select k, a from t;
+
+# The columns of the view change too.
+statement error (?s)the definition of "sp_m", downstream of "sp_v", resolves to other relations
+alter view public.sp_v as select k, a, a + 1 as c from sp_1.u;
+
+# No t at all.
+statement ok
+set search_path to public;
+
+statement error (?s)the materialized view "sp_m" that reads the view cannot be planned again in this session
+alter view public.sp_v as select k, a from sp_1.u where a > 50;
+
+query TT
+show create view public.sp_v;
+----
+public.sp_v CREATE VIEW sp_v AS SELECT k, a FROM u
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow%';
+----
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select f.table_id || ' ' || a.actor_id from rw_actors a join rw_fragments f on a.fragment_id = f.fragment_id join rw_materialized_views m on m.id = f.table_id where m.name in ('sp_m', 'sp_n')" | LC_ALL=C sort | diff /tmp/rw_sp_before.txt - && test -s /tmp/rw_sp_before.txt
+
+query III
+select count(*), sum(a), sum(b) from public.sp_m;
+----
+20 2100 210
+
+######## The search path of their creation: accepted.
+
+statement ok
+set search_path to sp_1, public;
+
+statement ok
+alter view public.sp_v as select k, a from u where a > 50;
+
+query III
+select count(*), sum(a), sum(b) from public.sp_m;
+----
+15 1950 195
+
+query II
+select n, s from public.sp_n;
+----
+15 1950
+
+######## The view itself may read other relations. Once sp_m is dropped, no definition left as it is
+######## depends on the search path: u is now sp_2.u, for the view only. The columns change too, and
+######## sp_w follows.
+
+statement ok
+drop materialized view public.sp_m;
+
+statement ok
+set search_path to sp_2, public;
+
+statement ok
+alter view public.sp_v as select k, a, a + 1 as c from u where a > 5000;
+
+query II
+select n, s from public.sp_n;
+----
+15 195000
+
+query T
+select string_agg(column_name, ', ' order by ordinal_position) from information_schema.columns where table_name = 'sp_w';
+----
+k, a, c
+
+# Again: what the view read before this alteration does not matter either.
+statement ok
+alter view public.sp_v as select k, a, a + 1 as c from sp_1.t;
+
+query II
+select n, s from public.sp_n;
+----
+20 210
+
+statement ok
+insert into sp_1.t values (21, 21);
+
+statement ok
+insert into sp_2.u values (21, 21000);
+
+query II
+select n, s from public.sp_n;
+----
+21 231
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+drop materialized view public.sp_n;
+
+statement ok
+drop view public.sp_w;
+
+statement ok
+drop view public.sp_v;
+
+statement ok
+drop table sp_1.t;
+
+statement ok
+drop table sp_1.u;
+
+statement ok
+drop table sp_2.t;
+
+statement ok
+drop table sp_2.u;
+
+statement ok
+drop schema sp_1;
+
+statement ok
+drop schema sp_2;
+
+statement ok
+set search_path to default;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_sp_before.txt

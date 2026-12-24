@@ -14,6 +14,10 @@ option optimize_for = SPEED;
 message Field {
   data.DataType data_type = 1;
   string name = 2;
+  // Fork: only for the stored columns of a simple view with a `SELECT *` that was created with a
+  // list of column names: the name that the query of the view gives to this column. `name` is the
+  // one of the list.
+  optional string view_query_name = 1001;
 }
 
 enum ColumnDescVersion {
@@ -103,6 +107,10 @@ message StorageTableDesc {
   // supported, in which case a default value of 256 (or 1 for singleton) should be used.
   // Use `VnodeCountCompat::vnode_count` to access it.
   optional uint32 maybe_vnode_count = 12;
+
+  // Fork (alter a view in place): see `catalog.Table.row_format_version`. The read fails if the
+  // rows of the table have another version at the epoch it reads. Absent: not checked.
+  optional uint32 row_format_version = 1001;
 }
 
 message VectorIndexReaderDesc {
@@ -264,6 +272,9 @@ message Cardinality {
   // between its rows and those of the relations that it reads when it was created. Planning
   // metadata.
   repeated ProvenInclusion fork_proven_inclusions = 1004;
+  // Fork: `catalog.Table.row_format_version`, for any table. Kept here for the same reason (no
+  // schema migration); only the model of the meta store reads and writes it.
+  uint32 fork_row_format_version = 1005;
 }
 
 // Fork: an inclusion between the rows of a materialized view and those of a relation `table_id`

@@ -104,6 +104,10 @@ message UpdateMutation {
   source.CdcTableSnapshotSplitsWithGeneration actor_cdc_table_snapshot_splits = 7;
   map<uint32, SinkSchemaChange> sink_schema_change = 8;
   repeated SubscriptionUpstreamInfo subscriptions_to_drop = 9;
+  // Fork: decoupled sinks downstream of the switch-over of an in-place alteration. Their log
+  // store reader holds the epoch that this barrier starts until that epoch is committed, so that
+  // their target sees nothing of the switch-over before the commit, and nothing after a rollback.
+  repeated uint32 sinks_held_until_committed = 300;
 }
 
 message SourceChangeSplitMutation {
@@ -425,6 +429,21 @@ message SinkNode {
   catalog.Table table = 2;
   SinkLogStoreType log_store_type = 3;
   optional uint32 rate_limit = 4;
+  // Set by `ALTER SINK ... SET SINK_RATE_LIMIT = n UNTIL '<timestamptz>'`, cleared by any
+  // other change of the rate limit. Only read by the meta node, which restores the rate limit
+  // of before at the deadline.
+  optional SinkRateLimitDeadline rate_limit_deadline = 1001;
+}
+
+// A temporary rate limit of a sink, e.g. the pause of a sink during the cut of an environment
+// clone, which must not outlive a cut abandoned by its orchestrator.
+message SinkRateLimitDeadline {
+  // Unix time in milliseconds, compared with the wall clock of the meta node.
+  uint64 deadline_ms = 1;
+  // The rate limit restored at the deadline, absent for no rate limit.
+  optional uint32 resume_rate_limit = 2;
+  // The deadline passed and the meta node restored `resume_rate_limit`.
+  bool expired = 3;
 }
 
 message IcebergWithPkIndexWriterNode {
@@ -444,6 +463,65 @@ message CompactionResolverNode {
   repeated string input_data_file_paths = 4;
   int64 read_snapshot_id = 5;
   uint64 compaction_task_id = 6;
+}
+
+// One side of a `ReconcileNode`: a stored copy of a flow, read at a committed snapshot.
+message ReconcileSide {
+  // The table holding the copy. Both sides of a reconcile node must have the same primary key
+  // (types and orders) and the same distribution.
+  plan_common.StorageTableDesc table_desc = 1;
+  // Ids of the columns read from the table, in read order. Must include every primary key column.
+  repeated int32 column_ids = 2;
+  // Positions, in the read columns, of the columns emitted by the node (the columns the consumer
+  // of the edge reads). Both sides must produce the same output types.
+  repeated uint32 output_indices = 3;
+}
+
+// Fork (alter a view in place): placed on the edge of a high cut. When its actor is newly added,
+// it merges, vnode by vnode, the old stored copy of the flow and the new version written by the
+// shadow, both read at the committed snapshot of the epoch before its first barrier, and emits
+// the changelog that turns the old copy into the new one. It then passes its input through.
+message ReconcileNode {
+  // The old stored copy of the flow (MV table, join side, agg result...).
+  ReconcileSide old_copy = 1;
+  // The new version of the flow (the staging table built by the shadow).
+  ReconcileSide new_copy = 2;
+  // Set by the switch-over, which creates the actor with an `Update` barrier: merge at the first
+  // barrier whatever its mutation. The meta service never persists a node with this flag: the
+  // fragment of the node is removed by the barrier that ends the switch-over.
+  bool merge_at_first_barrier = 3;
+  // Set by the rewiring of a consumer whose read columns widen losslessly (`INT` to `BIGINT`,
+  // to `NUMERIC`...): the old copy is read with its own types, then each value is converted to
+  // the type of the same column of the new copy before the comparison.
+  bool widen_old_copy = 4;
+  // Set for the edge into a sink whose job stores no copy of the flow: both versions are computed
+  // from the rows of the upstream table instead of being read. `old_copy` and `new_copy` are
+  // unset.
+  ReconcileRecompute recompute = 1001;
+}
+
+// Fork (alter a view in place): both versions of the flow of a sink without state, computed row by
+// row from the upstream table read at the committed snapshot of the epoch before the first barrier
+// of the node.
+message ReconcileRecompute {
+  message Step {
+    oneof step {
+      FilterNode filter = 1;
+      ProjectNode project = 2;
+    }
+  }
+  // Operators from the scan to the edge, in the order of the stream.
+  message Chain {
+    // Positions, in the read columns, of the output of the scan.
+    repeated uint32 scan_output_indices = 1;
+    repeated Step steps = 2;
+  }
+  // The upstream table. Its distribution is that of the node.
+  plan_common.StorageTableDesc table_desc = 1;
+  // Ids of the columns read from the table, in read order.
+  repeated int32 column_ids = 2;
+  Chain old_chain = 3;
+  Chain new_chain = 4;
 }
 
 message ProjectNode {
@@ -533,6 +611,177 @@ message MaterializeNode {
 
   // Whether the table can clean itself by TTL watermark, i.e., is defined with `WATERMARK ... WITH TTL`.
   bool cleaned_by_ttl_watermark = 7;
+
+  // Fork (alter a view in place): set by the meta service, in its catalog only, on the staging
+  // fragment of a shadow job whose switch-over is in progress. Executors ignore it.
+  AlterInPlaceSwitchIntent alter_in_place_switch_intent = 300;
+  // Fork (alter a view in place): set by the meta service, in its catalog only, on the table
+  // fragment of a materialized view replaced by a new one whose consumers are rewired onto it,
+  // while the barriers of the rewiring run. Executors ignore it.
+  AlterInPlaceReplacementIntent alter_in_place_replacement_intent = 301;
+  // Fork (alter a view in place): set by the meta service on the table fragment of a
+  // materialized view created since evaluation errors are recorded, and updated when one of its
+  // actors turns a value into NULL because an expression failed (numeric out of range, in either
+  // direction, or precision loss, among other errors). Absent: the job was created before the
+  // record existed, and nothing is known. Executors ignore it.
+  EvalErrorRecord eval_error_record = 302;
+}
+
+// Fork (alter a view in place): whether a streaming job ever turned a value into NULL because an
+// expression failed while evaluated non-strictly (see `MaterializeNode.eval_error_record`). A
+// widened column of a job read by arithmetic is converted in place only when nothing was ever
+// recorded: the values stored are then those that the wider type would have given.
+message EvalErrorRecord {
+  // At least one evaluation error was committed with the state of the job.
+  bool error_observed = 1;
+}
+
+// Fork (alter a view in place): the catalog commit of a replacement whose compatible consumers
+// are rewired onto the new materialized view with a projected diff (section 7.2 of
+// `docs/fork/alter-view-in-place.md`), persisted before the first barrier of the rewiring so that
+// a recovery can finish it (or roll it back) whatever the point of the crash.
+message AlterInPlaceReplacementIntent {
+  message Pair {
+    uint32 old_object_id = 1;
+    uint32 new_object_id = 2;
+  }
+  // Each object replaced by its shadow, the altered view first (its table fragment holds the
+  // intent).
+  repeated Pair replacements = 1;
+  message Rewire {
+    // The materialized view that keeps its identifier and actors, and reads the new view.
+    uint32 consumer_job_id = 1;
+    // Its fragment that scans the replaced view.
+    uint32 consumer_fragment = 2;
+    // The table fragment of the replaced view, and that of the new view.
+    uint32 old_upstream_fragment = 3;
+    uint32 new_upstream_fragment = 4;
+    // The new root node of the consumer fragment, an encoded `StreamNode`: its scan reads the
+    // table of the new view, its `Merge` the new table fragment.
+    bytes consumer_node = 5;
+    // Edge from the new table fragment to the consumer fragment.
+    DispatchStrategy strategy = 6;
+  }
+  repeated Rewire rewires = 2;
+  // A rewired consumer whose read columns widen losslessly: it keeps its identifier and its state
+  // tables, whose rows are converted to the new types by the actors that the install barrier
+  // creates in place of its actors.
+  message Conversion {
+    uint32 job_id = 1;
+    message Fragment {
+      uint32 fragment_id = 1;
+      // The new root node of the fragment, an encoded `StreamNode`, typed with the new types and
+      // without conversion markers: what the catalog keeps. For the fragment that scans the
+      // replaced view, the node of `Rewire.consumer_node` takes precedence.
+      bytes node = 2;
+    }
+    repeated Fragment fragments = 2;
+  }
+  repeated Conversion conversions = 3;
+  // The simple views whose columns change with the replacement (`SELECT *` over a replaced
+  // view): committed with it. Absent from the intents of older versions: no view changes.
+  repeated AlterInPlaceViewColumns views = 1001;
+}
+
+// Fork (alter a view in place): a simple view with a `SELECT *` over a relation whose columns
+// change. Its query stays the same; its stored columns are updated in the catalog commit of the
+// alteration.
+message AlterInPlaceViewColumns {
+  // The view with its new columns: same id, name and query.
+  catalog.View view = 1;
+  // Its columns, and the objects it depended on, when the alteration was planned: the
+  // alteration is refused if they changed since.
+  repeated plan_common.Field old_columns = 2;
+  repeated uint32 dependencies = 3;
+  // With the replacement of several materialized views (DDL transaction): the view also gets this
+  // new query (`view` has the one in place). Every simple view that reads the view is part of the
+  // alteration, even if its columns do not change.
+  optional string new_query = 1001;
+  // The objects it depends on after the alteration. Without `new_query`, empty if they do not
+  // change. A replaced object is named by its former id: the view then depends on the one that
+  // takes its place.
+  repeated uint32 new_dependencies = 1002;
+}
+
+// Fork: the simple views that read, directly or through other simple views, a table or a source
+// whose columns change.
+message DependentViewColumns {
+  // Every such view of the database, those whose columns stay the same included: the change is
+  // refused if one of them was created or altered since it was planned.
+  repeated AlterInPlaceViewColumns views = 1;
+}
+
+// Fork (alter a view in place): the catalog commit of a switch-over, persisted before its first
+// barrier so that a recovery can finish it (or roll it back) whatever the point of the crash.
+message AlterInPlaceSwitchIntent {
+  // The view; the shadow job is the job of the fragment that holds the intent.
+  uint32 view_job_id = 1;
+  // The new `CREATE MATERIALIZED VIEW` statement of the view.
+  string definition = 2;
+  // Objects the new definition depends on.
+  repeated uint32 dependencies = 3;
+  repeated uint32 adopted_fragments = 4;
+  repeated uint32 adopted_table_ids = 5;
+  repeated uint32 replaced_fragments = 6;
+  uint32 staging_fragment = 7;
+  // Internal tables of the replaced fragments and of the removed subtree of a rebuilt consumer,
+  // and the staging table.
+  repeated uint32 dropped_table_ids = 8;
+  uint32 producer_fragment = 9;
+  uint32 consumer_fragment = 10;
+  optional uint32 old_producer_fragment = 11;
+  message RebuiltConsumer {
+    // The new root node of the consumer fragment, an encoded `StreamNode`.
+    bytes node = 1;
+    repeated uint32 state_table_ids = 2;
+    uint32 fragment_type_mask = 3;
+    repeated uint32 removed_upstream_fragments = 4;
+  }
+  optional RebuiltConsumer rebuilt_consumer = 12;
+  // Edge from the producer to the consumer.
+  DispatchStrategy high_cut_strategy = 13;
+  // Set on one switch-over of an `ALTER VIEW` that switches several materialized views at once:
+  // the catalog changes of the simple view, committed with this switch-over.
+  optional AlterInPlaceViewUpdate view_update = 14;
+  // The high cuts after the first one, whose fields are those above (`staging_fragment` to
+  // `high_cut_strategy`): an alteration whose recomputed zone has several high cuts switches all
+  // of them in the same catalog commit. The staging fragment of the first high cut holds this
+  // intent; those of the others write internal tables of the shadow job.
+  message Cut {
+    uint32 staging_fragment = 1;
+    uint32 producer_fragment = 2;
+    uint32 consumer_fragment = 3;
+    optional uint32 old_producer_fragment = 4;
+    optional RebuiltConsumer rebuilt_consumer = 5;
+    DispatchStrategy high_cut_strategy = 6;
+  }
+  repeated Cut extra_cuts = 15;
+  // The shadow jobs of every switch-over of the statement, this one included, when it switches
+  // several materialized views: they are switched by the same barriers, and a recovery rolls all
+  // of them forward or all of them back, in one catalog transaction.
+  repeated uint32 statement_shadow_job_ids = 1002;
+  // The catalog changes of the other simple views of the statement (see `view_update`).
+  repeated AlterInPlaceViewUpdate more_view_updates = 1003;
+}
+
+// Fork (alter a view in place): the catalog changes of an `ALTER VIEW` of a simple view.
+message AlterInPlaceViewUpdate {
+  // The new catalog of the simple view (new query and columns). Unset when the statement alters
+  // no simple view (`unchanged_jobs` only).
+  catalog.View view = 1;
+  // The objects that the new query depends on.
+  repeated uint32 view_dependencies = 2;
+  message DependencyUpdate {
+    uint32 job_id = 1;
+    repeated uint32 dependencies = 2;
+    // Its new definition. Unset: unchanged.
+    optional string definition = 1001;
+  }
+  // The materialized views of the statement whose plan does not change: their new definition and
+  // dependencies.
+  repeated DependencyUpdate unchanged_jobs = 3;
+  // The simple views that read the view, when its columns change: their new columns.
+  repeated AlterInPlaceViewColumns dependent_views = 1001;
 }
 
 message AggCallState {
@@ -1282,6 +1531,8 @@ message StreamNode {
     IcebergWithPkIndexWriterNode iceberg_with_pk_index_writer = 156;
     IcebergWithPkIndexPositionDeleteMergerNode iceberg_with_pk_index_position_delete_merger = 157;
     CompactionResolverNode compaction_resolver = 159;
+    // Fork: numbers from 300 up are kept for fork nodes, away from upstream's next numbers.
+    ReconcileNode reconcile = 300;
   }
   // The id for the operator. This is local per mview.
   // TODO: should better be a uint32.

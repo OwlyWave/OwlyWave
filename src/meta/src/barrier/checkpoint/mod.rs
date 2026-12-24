@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod alter_in_place_cleanup;
 mod control;
 pub(crate) mod independent_job;
 mod recovery;

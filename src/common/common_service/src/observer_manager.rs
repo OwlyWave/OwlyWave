@@ -109,9 +109,14 @@ where
             | Info::ObjectGroup(_)
             | Info::User(_)
             | Info::Connection(_)
-            | Info::Secret(_)
             | Info::Function(_) => {
                 notification.version > info.version.as_ref().unwrap().catalog_version
+            }
+            // The compute nodes receive the secrets without a version, and overwrite their value:
+            // same reasoning as the streaming mappings below.
+            Info::Secret(_) => {
+                notification.version == 0
+                    || notification.version > info.version.as_ref().unwrap().catalog_version
             }
             Info::Node(_) => {
                 notification.version > info.version.as_ref().unwrap().worker_node_version
@@ -130,14 +135,10 @@ where
             Info::ClusterResource(_) => true,
             // It carries the whole list, sent in order: the last one applied is the latest.
             Info::CdcSlots(_) => true,
-            Info::StreamingWorkerSlotMapping(_) => {
-                notification.version
-                    > info
-                        .version
-                        .as_ref()
-                        .unwrap()
-                        .streaming_worker_slot_mapping_version
-            }
+            // Sent without a version, so it cannot be compared with the snapshot, which may have
+            // been read before the mapping existed. Each mapping replaces the previous one of its
+            // fragment: applying them after the snapshot in queue order ends at the latest state.
+            Info::StreamingWorkerSlotMapping(_) => true,
             Info::ServingWorkerSlotMappings(_) => true,
             Info::TableRefillRuntimeConfig(_) => {
                 notification.version
@@ -271,7 +272,8 @@ mod tests {
     use risingwave_pb::meta::meta_snapshot::SnapshotVersion;
     use risingwave_pb::meta::subscribe_response::Info;
     use risingwave_pb::meta::{
-        MetaSnapshot, SubscribeResponse, SubscribeType, TableRefillRuntimeConfig,
+        FragmentWorkerSlotMapping, MetaSnapshot, SubscribeResponse, SubscribeType,
+        TableRefillRuntimeConfig,
     };
 
     use super::*;
@@ -311,6 +313,8 @@ mod tests {
         table_refill_runtime_config_versions: Vec<u64>,
         database_notifications: usize,
         write_limits_versions: Vec<u64>,
+        streaming_mapping_fragments: Vec<u32>,
+        secret_versions: Vec<u64>,
     }
 
     impl ObserverState for TestObserverState {
@@ -327,6 +331,15 @@ mod tests {
                 Info::HummockWriteLimits(_) => {
                     assert!(self.initialized);
                     self.write_limits_versions.push(resp.version);
+                }
+                Info::StreamingWorkerSlotMapping(mapping) => {
+                    assert!(self.initialized);
+                    self.streaming_mapping_fragments
+                        .push(mapping.fragment_id.as_raw_id());
+                }
+                Info::Secret(_) => {
+                    assert!(self.initialized);
+                    self.secret_versions.push(resp.version);
                 }
                 info => panic!("unexpected notification: {info:?}"),
             }
@@ -422,5 +435,74 @@ mod tests {
             observer_manager.observer_states.write_limits_versions,
             vec![1, 2]
         );
+    }
+
+    /// A recovery fills the streaming mappings while the snapshot is being built: the snapshot has
+    /// none of them, and the notifications, sent without a version, come before it.
+    #[tokio::test]
+    async fn test_keep_streaming_mappings_before_snapshot() {
+        let mapping = |fragment_id: u32| {
+            notification(
+                0,
+                Info::StreamingWorkerSlotMapping(FragmentWorkerSlotMapping {
+                    fragment_id: fragment_id.into(),
+                    mapping: None,
+                }),
+            )
+        };
+        let snapshot = notification(
+            0,
+            Info::Snapshot(MetaSnapshot {
+                version: Some(SnapshotVersion {
+                    catalog_version: 5,
+                    worker_node_version: 5,
+                    streaming_worker_slot_mapping_version: 5,
+                }),
+                ..Default::default()
+            }),
+        );
+        let rx = TestChannel {
+            messages: VecDeque::from([mapping(11), mapping(12), snapshot]),
+        };
+        let mut observer_manager = ObserverManager {
+            rx,
+            client: TestClient,
+            observer_states: TestObserverState::default(),
+        };
+
+        observer_manager.wait_init_notification().await.unwrap();
+
+        assert_eq!(
+            observer_manager.observer_states.streaming_mapping_fragments,
+            vec![11, 12]
+        );
+    }
+
+    /// The compute nodes receive the secrets without a version, the frontends with one.
+    #[tokio::test]
+    async fn test_filter_secrets_before_snapshot() {
+        let secret = |version| notification(version, Info::Secret(Default::default()));
+        let snapshot = notification(
+            0,
+            Info::Snapshot(MetaSnapshot {
+                version: Some(SnapshotVersion {
+                    catalog_version: 5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+        let rx = TestChannel {
+            messages: VecDeque::from([secret(0), secret(4), secret(5), secret(6), snapshot]),
+        };
+        let mut observer_manager = ObserverManager {
+            rx,
+            client: TestClient,
+            observer_states: TestObserverState::default(),
+        };
+
+        observer_manager.wait_init_notification().await.unwrap();
+
+        assert_eq!(observer_manager.observer_states.secret_versions, vec![0, 6]);
     }
 }

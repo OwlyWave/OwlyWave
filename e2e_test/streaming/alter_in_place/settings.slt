@@ -1,0 +1,348 @@
+# Per-job settings across in-place alterations (`alter_in_place`, docs/fork/alter-view-in-place.md,
+# "Réglages des jobs"): the jobs that an alteration builds (the shadow of a materialized view,
+# whose fragments the view adopts, a replacing materialized view, a rebuilt one downstream, the
+# shadow of an index) take the parallelism, the adaptive parallelism strategy, the resource group
+# and the streaming config override of the job they replace, and once the alteration is committed
+# its backfill rate limit. A rewired reader keeps its job and its settings. After the alteration,
+# every object has the settings it had before, whatever the session that alters it sets.
+#
+# The settings of the session that alters are deliberately different (fixed parallelism 1, a
+# backfill rate limit): a job built with them would show it. The database of the test is moved to
+# a resource group without any worker (deferred, so nothing moves): a job built without the
+# resource group of the job it replaces could not be scheduled.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create database aip_settings;
+
+statement ok
+set database to aip_settings;
+
+statement ok
+create table st_t1 (k int, a int);
+
+statement ok
+create table st_t2 (k int, b int);
+
+statement ok
+insert into st_t1 select x % 50, x from generate_series(1, 500) t(x);
+
+statement ok
+insert into st_t2 select x % 50, x from generate_series(1, 500) t(x);
+
+# Switch-over with a shadow: a filter under a join changes; st_a_r reads st_a and is kept.
+statement ok
+create materialized view st_a with (resource_group = 'default') as
+select st_t1.k, st_t1.a, s.b from st_t1 join (select k, b from st_t2 where b > 100) s on st_t1.k = s.k;
+
+statement ok
+create materialized view st_a_r as select k, count(*) as n, sum(b) as sb from st_a group by k;
+
+# ALTER VIEW: st_m reads the simple view st_v and is switched over.
+statement ok
+create view st_v as select k, a from st_t1 where a > 100;
+
+statement ok
+create materialized view st_m with (resource_group = 'default') as select k, count(*) as n, sum(a) as sa from st_v group by k;
+
+# Replacement: a column is added to st_r and the type of sa changes (to VARCHAR: a lossless
+# numeric widening would convert st_rb in place); st_rw reads unchanged columns only and is
+# rewired, st_rb reads sa and is rebuilt, the index st_r_idx is rebuilt.
+statement ok
+create materialized view st_r with (resource_group = 'default') as select k, sum(a) as sa, count(*) as n from st_t1 group by k;
+
+statement ok
+create materialized view st_rw with (resource_group = 'default') as select k, n from st_r where k % 2 = 0;
+
+statement ok
+create materialized view st_rb with (resource_group = 'default') as select k, sa, n from st_r;
+
+statement ok
+create index st_r_idx on st_r(n) with (resource_group = 'default');
+
+######## Settings of the objects, all different from the defaults and from the session below.
+
+statement ok
+alter materialized view st_a set parallelism = 2;
+
+statement ok
+alter materialized view st_a_r set parallelism = 3;
+
+statement ok
+alter materialized view st_m set parallelism = adaptive;
+
+statement ok
+alter materialized view st_r set parallelism = 2;
+
+statement ok
+alter materialized view st_rw set parallelism = 'bounded(3)';
+
+statement ok
+alter materialized view st_rb set parallelism = 'bounded(2)';
+
+statement ok
+alter index st_r_idx set parallelism = 3;
+
+statement ok
+alter materialized view st_a set config (streaming.developer.chunk_size = 511);
+
+statement ok
+alter materialized view st_m set config (streaming.developer.chunk_size = 255);
+
+statement ok
+alter materialized view st_r set config (streaming.developer.chunk_size = 127);
+
+statement ok
+alter materialized view st_rw set config (streaming.developer.chunk_size = 63);
+
+statement ok
+alter materialized view st_rb set config (streaming.developer.chunk_size = 31);
+
+statement ok
+alter index st_r_idx set config (streaming.developer.chunk_size = 15);
+
+statement ok
+alter materialized view st_a set backfill_rate_limit = 1000;
+
+statement ok
+alter materialized view st_m set backfill_rate_limit = 2000;
+
+statement ok
+alter materialized view st_r set backfill_rate_limit = 3000;
+
+statement ok
+alter materialized view st_rw set backfill_rate_limit = 4000;
+
+# Each altered or rebuilt object names its resource group at its creation (the default one, the
+# only one with workers here: `ALTER ... SET RESOURCE_GROUP` cannot name it, and sets the same
+# field of the job). The database moves to a resource group without workers; st_a_r, which names
+# none, follows it.
+skipif madsim
+statement ok
+alter database aip_settings set resource_group to aip_settings_no_worker deferred;
+
+skipif madsim
+query TT rowsort
+select name, resource_group from rw_streaming_jobs where name in ('st_t1', 'st_a_r');
+----
+st_a_r aip_settings_no_worker
+st_t1 aip_settings_no_worker
+
+######## The settings before.
+
+query TTT rowsort
+select name, parallelism, resource_group from rw_streaming_jobs where name in ('st_a', 'st_m', 'st_r', 'st_rw', 'st_rb', 'st_r_idx');
+----
+st_a 2 default
+st_m adaptive default
+st_r 2 default
+st_r_idx 3 default
+st_rb bounded(2) default
+st_rw bounded(3) default
+
+query TTT rowsort
+select name, key, value from rw_streaming_job_config where name like 'st\_%';
+----
+st_a streaming.developer.chunk_size 511
+st_m streaming.developer.chunk_size 255
+st_r streaming.developer.chunk_size 127
+st_r_idx streaming.developer.chunk_size 15
+st_rb streaming.developer.chunk_size 31
+st_rw streaming.developer.chunk_size 63
+
+query TT
+select name, parallelism from rw_streaming_jobs where name = 'st_a_r';
+----
+st_a_r 3
+
+# Every scan fragment carries the backfill rate limit of its job.
+statement ok
+create view st_rate_limits as
+select j.name, count(distinct f.fragment_id) = count(distinct r.fragment_id) as all_scans, min(r.rate_limit) as min_limit, max(r.rate_limit) as max_limit
+from rw_streaming_jobs j
+join rw_fragments f on f.table_id = j.id and f.flags @> ARRAY['STREAM_SCAN']
+left join rw_rate_limit r on r.fragment_id = f.fragment_id and r.node_name = 'STREAM_SCAN'
+where j.name in ('st_a', 'st_a_r', 'st_m', 'st_r', 'st_rw', 'st_rb', 'st_r_idx')
+group by j.name;
+
+query TTII rowsort
+select * from st_rate_limits;
+----
+st_a t 1000 1000
+st_a_r f NULL NULL
+st_m t 2000 2000
+st_r t 3000 3000
+st_r_idx f NULL NULL
+st_rb f NULL NULL
+st_rw t 4000 4000
+
+# Hash fragments of a job with a fixed parallelism have that many actors; those of any job have
+# the same number of actors.
+statement ok
+create view st_actors as
+select j.name, count(distinct f.parallelism) as counts, max(f.parallelism) as actors
+from rw_streaming_jobs j join rw_fragments f on f.table_id = j.id
+where f.distribution_type = 'HASH' and j.name in ('st_a', 'st_a_r', 'st_m', 'st_r', 'st_rw', 'st_rb', 'st_r_idx')
+group by j.name;
+
+query TI rowsort
+select name, counts from st_actors;
+----
+st_a 1
+st_a_r 1
+st_m 1
+st_r 1
+st_r_idx 1
+st_rb 1
+st_rw 1
+
+query TI rowsort
+select name, actors from st_actors where name in ('st_a', 'st_a_r', 'st_r', 'st_r_idx');
+----
+st_a 2
+st_a_r 3
+st_r 2
+st_r_idx 3
+
+######## The alterations, from a session with other settings.
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+set streaming_parallelism = 1;
+
+statement ok
+set backfill_rate_limit = 100000;
+
+statement ok
+alter materialized view st_a as
+select st_t1.k, st_t1.a, s.b from st_t1 join (select k, b from st_t2 where b > 300) s on st_t1.k = s.k;
+
+statement ok
+alter view st_v as select k, a from st_t1 where a > 200;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_settings -U root -tAc "explain alter materialized view st_r as select k, sum(a)::varchar as sa, count(*) as n, max(a) as mx from st_t1 group by k" | sed -n '/^Replacement/,$p' | grep -E 'st_rw|st_rb|st_r_idx' | sed 's/:.*//' | LC_ALL=C sort
+----
+  index "st_r_idx" on "st_r"
+  materialized view "st_rb"
+  materialized view "st_rw"
+
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d aip_settings -U root -tAc "explain alter materialized view st_r as select k, sum(a)::varchar as sa, count(*) as n, max(a) as mx from st_t1 group by k" | sed -n '/^Replacement/,$p' | grep -cE '"st_rw": rewired|"st_rb": rebuilt|"st_r_idx" on "st_r": rebuilt'
+----
+3
+
+
+statement ok
+alter materialized view st_r as select k, sum(a)::varchar as sa, count(*) as n, max(a) as mx from st_t1 group by k;
+
+statement ok
+set streaming_parallelism = default;
+
+statement ok
+set backfill_rate_limit = default;
+
+statement ok
+set alter_in_place = false;
+
+query T
+select name from rw_relations where name like '%alter_in_place_shadow';
+----
+
+query TT
+show create view st_v;
+----
+public.st_v CREATE VIEW st_v AS SELECT k, a FROM st_t1 WHERE a > 200
+
+######## The settings after: the same as before.
+
+query TTT rowsort
+select name, parallelism, resource_group from rw_streaming_jobs where name in ('st_a', 'st_m', 'st_r', 'st_rw', 'st_rb', 'st_r_idx');
+----
+st_a 2 default
+st_m adaptive default
+st_r 2 default
+st_r_idx 3 default
+st_rb bounded(2) default
+st_rw bounded(3) default
+
+query TTT rowsort
+select name, key, value from rw_streaming_job_config where name like 'st\_%';
+----
+st_a streaming.developer.chunk_size 511
+st_m streaming.developer.chunk_size 255
+st_r streaming.developer.chunk_size 127
+st_r_idx streaming.developer.chunk_size 15
+st_rb streaming.developer.chunk_size 31
+st_rw streaming.developer.chunk_size 63
+
+# The rate limit of the session (100000) applied to the backfills of the new jobs only: the new
+# scan fragments carry the rate limit of the job they replace, or none.
+query TTII rowsort
+select * from st_rate_limits;
+----
+st_a t 1000 1000
+st_a_r f NULL NULL
+st_m t 2000 2000
+st_r t 3000 3000
+st_r_idx f NULL NULL
+st_rb f NULL NULL
+st_rw t 4000 4000
+
+# The fragments adopted by st_a and st_m have as many actors as the ones they kept.
+query TI rowsort
+select name, counts from st_actors;
+----
+st_a 1
+st_a_r 1
+st_m 1
+st_r 1
+st_r_idx 1
+st_rb 1
+st_rw 1
+
+query TI rowsort
+select name, actors from st_actors where name in ('st_a', 'st_a_r', 'st_r', 'st_r_idx');
+----
+st_a 2
+st_a_r 3
+st_r 2
+st_r_idx 3
+
+# A job created without a resource group of its own could not be scheduled: back to the default
+# resource group for the checks of the results.
+skipif madsim
+statement ok
+alter database aip_settings reset resource_group deferred;
+
+# The results are right, against views created afresh.
+statement ok
+create materialized view st_fresh_r as select k, sum(a)::varchar as sa, count(*) as n, max(a) as mx from st_t1 group by k;
+
+query I
+select count(*) from (select k, sa, n from st_fresh_r except select k, sa, n from st_rb);
+----
+0
+
+query I
+select count(*) from (select k, n from st_fresh_r where k % 2 = 0 except select k, n from st_rw);
+----
+0
+
+statement ok
+drop materialized view st_fresh_r;
+
+######## Cleanup.
+
+statement ok
+set database to dev;
+
+statement ok
+drop database aip_settings;

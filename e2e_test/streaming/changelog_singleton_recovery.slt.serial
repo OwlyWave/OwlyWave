@@ -1,0 +1,160 @@
+# Changelog of singleton materialized views (the build of the changelog executor used to panic the
+# compute node, see upstream #27524): contents after inserts, updates, deletes and a recovery.
+# `RECOVER` acts on the whole cluster, hence a serial test.
+
+statement ok
+set rw_implicit_flush = true;
+
+statement ok
+create table t_single_cl (id int primary key, v int);
+
+statement ok
+insert into t_single_cl values (1, 10);
+
+statement ok
+create table k_single_cl (k bigint primary key);
+
+statement ok
+insert into k_single_cl select * from generate_series(1, 5);
+
+# A singleton of one row, and a singleton whose rows come and go.
+statement ok
+create materialized view agg_single_cl as select count(*) as c, sum(v) as s from t_single_cl;
+
+statement ok
+create materialized view top_single_cl as select id, v from t_single_cl order by v desc, id limit 2;
+
+statement ok
+create materialized view agg_log_single_cl as with x as changelog from agg_single_cl select * from x;
+
+statement ok
+create materialized view top_log_single_cl as with x as changelog from top_single_cl select * from x;
+
+statement ok
+create materialized view top_keyed_log_single_cl as with x as changelog from top_single_cl key (id) select * from x;
+
+# Hash distributed operators above the singleton changelog, in the same job. It reads only `c`, so
+# an update that changes only `s` is a no-op that never reaches it (`noop_update_elimination.slt`).
+statement ok
+create materialized view ops_single_cl as
+with x as changelog from agg_single_cl
+select x.changelog_op, count(*) as n from x join k_single_cl k on x.c = k.k group by x.changelog_op;
+
+# Insert
+statement ok
+insert into t_single_cl values (2, 20);
+
+# Update
+statement ok
+update t_single_cl set v = 25 where id = 2;
+
+# Delete
+statement ok
+delete from t_single_cl where id = 2;
+
+# changelog_op: 1 = insert, 2 = delete, 3 = update insert, 4 = update delete
+query III
+select c, s, changelog_op from agg_log_single_cl order by _changelog_row_id;
+----
+1 10 1
+1 10 4
+2 30 3
+2 30 4
+2 35 3
+2 35 4
+1 10 3
+
+query III rowsort
+select id, v, sum(case when changelog_op in (1, 3) then 1 else -1 end) from top_log_single_cl group by id, v;
+----
+1 10 1
+2 20 0
+2 25 0
+
+query III rowsort
+select id, v, sum(case when changelog_op in (1, 3) then 1 else -1 end) from top_keyed_log_single_cl group by id, v;
+----
+1 10 1
+2 20 0
+2 25 0
+
+query II rowsort
+select changelog_op, n from ops_single_cl;
+----
+1 1
+3 2
+4 2
+
+statement ok
+recover;
+
+sleep 5s
+
+# The recovery neither loses, repeats nor reorders the logged changes.
+query III retry 10 backoff 2s
+select c, s, changelog_op from agg_log_single_cl order by _changelog_row_id;
+----
+1 10 1
+1 10 4
+2 30 3
+2 30 4
+2 35 3
+2 35 4
+1 10 3
+
+statement ok
+insert into t_single_cl values (3, 30);
+
+statement ok
+update t_single_cl set v = 11 where id = 1;
+
+statement ok
+delete from t_single_cl where id = 3;
+
+query III
+select c, s, changelog_op from agg_log_single_cl order by _changelog_row_id;
+----
+1 10 1
+1 10 4
+2 30 3
+2 30 4
+2 35 3
+2 35 4
+1 10 3
+1 10 4
+2 40 3
+2 40 4
+2 41 3
+2 41 4
+1 11 3
+
+query III rowsort
+select id, v, sum(case when changelog_op in (1, 3) then 1 else -1 end) from top_log_single_cl group by id, v;
+----
+1 10 0
+1 11 1
+2 20 0
+2 25 0
+3 30 0
+
+query III rowsort
+select id, v, sum(case when changelog_op in (1, 3) then 1 else -1 end) from top_keyed_log_single_cl group by id, v;
+----
+1 10 0
+1 11 1
+2 20 0
+2 25 0
+3 30 0
+
+query II rowsort
+select changelog_op, n from ops_single_cl;
+----
+1 1
+3 4
+4 4
+
+statement ok
+drop table t_single_cl cascade;
+
+statement ok
+drop table k_single_cl cascade;

@@ -43,8 +43,8 @@ use crate::expr::{Expr, ExprImpl, ExprRewriter, ExprVisitor, InputRef, is_impure
 use crate::handler::HandlerArgs;
 use crate::handler::create_mv::resolve_streaming_job_resource_type;
 use crate::handler::util::{
-    LongRunningNotificationAction, execute_with_long_running_notification,
-    reject_internal_table_dependency,
+    LongRunningNotificationAction, delay_creation_after_planning_for_test,
+    execute_with_long_running_notification, reject_internal_table_dependency,
 };
 use crate::optimizer::plan_expr_rewriter::ConstEvalRewriter;
 use crate::optimizer::plan_node::utils::plan_can_use_background_ddl;
@@ -706,6 +706,9 @@ pub async fn handle_create_index(
                 index.name.clone(),
             ));
 
+    // Fork, for tests: the meta service refuses an index on a materialized view replaced since
+    // the planning (new id), with an invitation to retry.
+    delay_creation_after_planning_for_test(&session).await?;
     let catalog_writer = session.catalog_writer()?;
     execute_with_long_running_notification(
         catalog_writer.create_index(
@@ -714,6 +717,7 @@ pub async fn handle_create_index(
             graph,
             resource_type,
             if_not_exists,
+            None,
         ),
         &session,
         "CREATE INDEX",
@@ -722,4 +726,35 @@ pub async fn handle_create_index(
     .await?;
 
     Ok(PgResponse::empty_result(StatementType::CREATE_INDEX))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_utils::LocalFrontend;
+
+    /// An index is built on a table or a materialized view only: a simple view cannot be
+    /// indexed, so no index ever reads a simple view directly (relied upon by the in-place
+    /// `ALTER VIEW` of the fork, section 10 of `docs/fork/alter-view-in-place.md`).
+    #[tokio::test]
+    async fn test_create_index_on_simple_view_is_refused() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend
+            .run_sql("create table t (k int primary key, a int)")
+            .await
+            .unwrap();
+        frontend
+            .run_sql("create view v as select k, a from t where a > 0")
+            .await
+            .unwrap();
+        let err = frontend
+            .run_sql("create index v_idx on v (a)")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found"), "{err}");
+        frontend
+            .run_sql("create index t_idx on t (a)")
+            .await
+            .unwrap();
+    }
 }

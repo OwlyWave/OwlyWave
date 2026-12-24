@@ -1121,6 +1121,7 @@ mod tests {
                 ..Default::default()
             },
             HashSet::new(),
+            None,
         )
         .await?;
         let upstream_id: ViewId = View::find()
@@ -1212,14 +1213,563 @@ mod tests {
             sql: "CREATE VIEW view AS SELECT 1".to_owned(),
             ..Default::default()
         };
-        mgr.create_view(pb_view.clone(), HashSet::new()).await?;
-        assert!(mgr.create_view(pb_view, HashSet::new()).await.is_err());
+        mgr.create_view(pb_view.clone(), HashSet::new(), None)
+            .await?;
+        assert!(
+            mgr.create_view(pb_view, HashSet::new(), None)
+                .await
+                .is_err()
+        );
 
         let view = View::find().one(&mgr.inner.read().await.db).await?.unwrap();
         mgr.drop_object(ObjectType::View, view.view_id, DropMode::Cascade)
             .await?;
         assert!(
             View::find_by_id(view.view_id)
+                .one(&mgr.inner.read().await.db)
+                .await?
+                .is_none()
+        );
+
+        Ok(())
+    }
+
+    /// Fork: a new object planned against a catalog that changed since is refused.
+    #[tokio::test]
+    async fn test_bound_catalog_snapshot() -> MetaResult<()> {
+        use risingwave_common::catalog::SYS_CATALOG_START_ID;
+        use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
+
+        use crate::controller::alter_in_place_guard::check_bound_catalog_snapshot;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let view = |name: &str, sql: &str| PbView {
+            schema_id: TEST_SCHEMA_ID,
+            database_id: TEST_DATABASE_ID,
+            name: name.to_owned(),
+            owner: TEST_OWNER_ID as _,
+            sql: sql.to_owned(),
+            ..Default::default()
+        };
+        mgr.create_view(view("v", "SELECT 1 AS a"), HashSet::new(), None)
+            .await?;
+        let v = View::find()
+            .filter(view::Column::Name.eq("v"))
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap();
+        let v_id = v.view_id.as_raw_id();
+        let snapshot = |definitions: &[(u32, &str)]| PbBoundCatalogSnapshot {
+            view_definitions: definitions
+                .iter()
+                .map(|(id, sql)| (*id, (*sql).to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        let reads_v = HashSet::from([v.view_id.as_object_id()]);
+        let check = |dependencies: HashSet<ObjectId>, snapshot: Option<PbBoundCatalogSnapshot>| {
+            let mgr = &mgr;
+            async move {
+                let inner = mgr.inner.read().await;
+                check_bound_catalog_snapshot(&inner.db, &dependencies, snapshot.as_ref()).await
+            }
+        };
+        let refused_with = |result: MetaResult<()>, text: &str| {
+            let err = result.expect_err("expected a refusal").to_string();
+            assert!(err.contains(text), "unexpected error: {err}");
+            assert!(
+                err.contains("retry the statement"),
+                "unexpected error: {err}"
+            );
+        };
+
+        // Bound the current definition, or a request of an older frontend: accepted.
+        check(reads_v.clone(), Some(snapshot(&[(v_id, "SELECT 1 AS a")]))).await?;
+        check(reads_v.clone(), None).await?;
+        check(HashSet::new(), Some(snapshot(&[]))).await?;
+        // System catalogs are not stored by the meta service.
+        check(
+            HashSet::from([ObjectId::new(SYS_CATALOG_START_ID as u32 + 1)]),
+            Some(snapshot(&[])),
+        )
+        .await?;
+        // Bound a former definition.
+        refused_with(
+            check(reads_v.clone(), Some(snapshot(&[(v_id, "SELECT 2 AS a")]))).await,
+            "was altered",
+        );
+        // A view it reads is missing from the snapshot.
+        refused_with(
+            check(reads_v.clone(), Some(snapshot(&[]))).await,
+            "did not record the definition",
+        );
+        // An object it reads no longer exists.
+        refused_with(
+            check(
+                HashSet::from([ObjectId::new(v_id + 1000)]),
+                Some(snapshot(&[])),
+            )
+            .await,
+            "dropped or replaced",
+        );
+        // A view it bound no longer exists.
+        refused_with(
+            check(
+                HashSet::new(),
+                Some(snapshot(&[(v_id + 1000, "SELECT 1 AS a")])),
+            )
+            .await,
+            "was dropped",
+        );
+
+        // The same checks in the transaction that records a simple view.
+        refused_with(
+            mgr.create_view(
+                view("w", "SELECT a FROM v"),
+                reads_v.clone(),
+                Some(&snapshot(&[(v_id, "SELECT 2 AS a")])),
+            )
+            .await
+            .map(|_| ()),
+            "was altered",
+        );
+        assert!(
+            View::find()
+                .filter(view::Column::Name.eq("w"))
+                .one(&mgr.inner.read().await.db)
+                .await?
+                .is_none()
+        );
+        mgr.create_view(
+            view("w", "SELECT a FROM v"),
+            reads_v.clone(),
+            Some(&snapshot(&[(v_id, "SELECT 1 AS a")])),
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// Fork: a simple view planned with former columns of a relation it reads is refused.
+    #[tokio::test]
+    async fn test_bound_relation_columns() -> MetaResult<()> {
+        use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId, Field};
+        use risingwave_common::types::DataType;
+        use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, PbBoundRelationColumns};
+
+        use crate::controller::alter_in_place_guard::check_bound_catalog_snapshot;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let desc = |id: i32, name: &str, data_type: DataType| {
+            ColumnDesc::named(name, ColumnId::new(id), data_type)
+        };
+        let (source_id, _) = mgr
+            .create_source(
+                PbSource {
+                    schema_id: TEST_SCHEMA_ID,
+                    database_id: TEST_DATABASE_ID,
+                    name: "s".to_owned(),
+                    owner: TEST_OWNER_ID as _,
+                    columns: vec![
+                        ColumnCatalog::visible(desc(1, "a", DataType::Int32)).to_protobuf(),
+                        ColumnCatalog::visible(desc(2, "b", DataType::Varchar)).to_protobuf(),
+                        ColumnCatalog::hidden(desc(0, "_row_id", DataType::Serial)).to_protobuf(),
+                    ],
+                    info: Some(StreamSourceInfo::default()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        let check = async |columns: &[(&str, DataType)], accept_added_columns: bool| {
+            let columns = columns
+                .iter()
+                .map(|(name, data_type)| Field::with_name(data_type.clone(), *name).to_prost())
+                .collect();
+            let snapshot = PbBoundCatalogSnapshot {
+                relation_columns: HashMap::from([(
+                    source_id.as_raw_id(),
+                    PbBoundRelationColumns { columns },
+                )]),
+                accept_added_columns,
+                ..Default::default()
+            };
+            let reads = HashSet::from([source_id.as_object_id()]);
+            check_bound_catalog_snapshot(&mgr.inner.read().await.db, &reads, Some(&snapshot)).await
+        };
+        let (int, bigint, varchar) = (DataType::Int32, DataType::Int64, DataType::Varchar);
+        // The same visible columns.
+        let in_place = [("a", int.clone()), ("b", varchar.clone())];
+        check(&in_place, false).await?;
+        check(&in_place, true).await?;
+        // A column was added since: only accepted without `*`.
+        assert!(check(&in_place[..1], false).await.is_err());
+        check(&in_place[..1], true).await?;
+        // A column was dropped, renamed or changed its type since.
+        for other in [
+            vec![
+                ("a", int.clone()),
+                ("b", varchar.clone()),
+                ("c", int.clone()),
+            ],
+            vec![("a", int.clone()), ("c", varchar.clone())],
+            vec![("a", bigint), ("b", varchar)],
+        ] {
+            for accept_added_columns in [false, true] {
+                let err = check(&other, accept_added_columns).await.unwrap_err();
+                assert!(err.to_string().contains("the columns of \"s\""), "{err}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Fork: the columns of the simple views with a `SELECT *` over an altered relation are stored
+    /// with the alteration, and refused if a view changed since they were computed.
+    #[tokio::test]
+    async fn test_view_columns_of_alterations() -> MetaResult<()> {
+        use risingwave_common::catalog::Field;
+        use risingwave_common::types::DataType;
+        use risingwave_pb::stream_plan::{PbAlterInPlaceViewColumns, PbDependentViewColumns};
+
+        use crate::controller::alter_view_columns::{
+            check_view_columns_as_planned, store_view_columns,
+        };
+        use crate::controller::alter_view_in_place::alter_in_place_view_updates;
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let columns = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| Field::with_name(DataType::Int32, *n).to_prost())
+                .collect::<Vec<_>>()
+        };
+        let mut ids = vec![];
+        for (name, sql) in [
+            ("v", "SELECT k FROM t"),
+            ("w", "SELECT * FROM v"),
+            ("x", "SELECT * FROM w"),
+        ] {
+            mgr.create_view(
+                PbView {
+                    schema_id: TEST_SCHEMA_ID,
+                    database_id: TEST_DATABASE_ID,
+                    name: name.to_owned(),
+                    owner: TEST_OWNER_ID as _,
+                    sql: sql.to_owned(),
+                    columns: columns(&["k"]),
+                    ..Default::default()
+                },
+                // Binding a view records every view it goes through.
+                ids.iter()
+                    .map(|id: &risingwave_meta_model::ViewId| id.as_object_id())
+                    .collect(),
+                None,
+            )
+            .await?;
+            let view = View::find()
+                .filter(view::Column::Name.eq(name))
+                .one(&mgr.inner.read().await.db)
+                .await?
+                .unwrap();
+            ids.push(view.view_id);
+        }
+        let [v, w, x] = ids[..] else { unreachable!() };
+        let in_place = |id| mgr.alter_in_place_get_view(id);
+        let change = async |id, reads: &[risingwave_meta_model::ViewId], names: &[&str]| {
+            let mut view = in_place(id).await?;
+            let old_columns = std::mem::replace(&mut view.columns, columns(names));
+            MetaResult::Ok(PbAlterInPlaceViewColumns {
+                view: Some(view),
+                old_columns,
+                dependencies: reads.iter().map(|id| id.as_raw_id()).collect(),
+                ..Default::default()
+            })
+        };
+        let refused_with = |result: MetaResult<()>, text: &str| {
+            let err = result.expect_err("expected a refusal").to_string();
+            assert!(err.contains(text), "unexpected error: {err}");
+        };
+
+        let w_change = change(w, &[v], &["k", "a"]).await?;
+        let x_change = change(x, &[v, w], &["k", "a"]).await?;
+        let changes = vec![w_change.clone(), x_change.clone()];
+        let dependents = HashSet::from([w, x]);
+        mgr.check_dependent_view_columns(&dependents, &changes)
+            .await?;
+        // A reader of the view is missing.
+        refused_with(
+            mgr.check_dependent_view_columns(&dependents, &changes[..1])
+                .await,
+            "without being part of the alteration",
+        );
+        // Another query, other columns, other objects read, or dropped since the planning.
+        let check = async |change: PbAlterInPlaceViewColumns| {
+            check_view_columns_as_planned(&mgr.inner.read().await.db, &[change]).await
+        };
+        let mut other = w_change.clone();
+        other.view.as_mut().unwrap().sql = "SELECT k FROM v".to_owned();
+        refused_with(check(other).await, "was altered since");
+        let mut other = w_change.clone();
+        other.old_columns = columns(&["k", "b"]);
+        refused_with(check(other).await, "was altered since");
+        let mut other = w_change.clone();
+        other.dependencies = vec![x.as_raw_id()];
+        refused_with(check(other).await, "reads other objects");
+        let mut dropped = w_change.clone();
+        dropped.view.as_mut().unwrap().id = (x.as_raw_id() + 1000).into();
+        refused_with(check(dropped.clone()).await, "was dropped since");
+        // Nothing was stored so far, and a dropped view does not make the commit fail.
+        assert_eq!(in_place(w).await?.columns, columns(&["k"]));
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let stored = store_view_columns(&txn, &[dropped], &HashMap::new(), &HashSet::new()).await?;
+        txn.rollback().await?;
+        assert!(stored.is_empty());
+
+        // The commit of an `ALTER VIEW` stores the view and the columns of its readers, whose
+        // query, name and dependencies stay.
+        let mut new_v = in_place(v).await?;
+        new_v.sql = "SELECT k, a FROM t".to_owned();
+        new_v.columns = columns(&["k", "a"]);
+        let updates =
+            alter_in_place_view_updates(vec![(new_v, HashSet::new())], vec![], changes.clone());
+        mgr.alter_in_place_update_views(&updates).await?;
+        for (id, sql) in [
+            (v, "SELECT k, a FROM t"),
+            (w, "SELECT * FROM v"),
+            (x, "SELECT * FROM w"),
+        ] {
+            let view = in_place(id).await?;
+            assert_eq!(view.sql, sql);
+            assert_eq!(view.columns, columns(&["k", "a"]));
+        }
+        // Planned before that commit: refused now, and accepted once planned again.
+        refused_with(check(w_change).await, "was altered since");
+        check(change(w, &[v], &["k"]).await?).await?;
+
+        // No simple view may start reading a view being altered.
+        let guard = mgr.alter_in_place_register_view(v).await?;
+        let new_reader = || PbView {
+            schema_id: TEST_SCHEMA_ID,
+            database_id: TEST_DATABASE_ID,
+            name: "y".to_owned(),
+            owner: TEST_OWNER_ID as _,
+            sql: "SELECT * FROM v".to_owned(),
+            columns: columns(&["k", "a"]),
+            ..Default::default()
+        };
+        let reads_v = HashSet::from([v.as_object_id()]);
+        refused_with(
+            mgr.create_view(new_reader(), reads_v.clone(), None)
+                .await
+                .map(|_| ()),
+            "is being altered in place",
+        );
+        drop(guard);
+        mgr.create_view(new_reader(), reads_v.clone(), None).await?;
+
+        // The columns of a relation change (`v` stands for a table): every view that reads it is
+        // planned again, and none may be created until the change is committed.
+        let y = View::find()
+            .filter(view::Column::Name.eq("y"))
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap()
+            .view_id;
+        let relation = v.as_object_id();
+        let new_columns = ["k", "a", "b"];
+        let views = vec![
+            change(w, &[v], &new_columns).await?,
+            change(x, &[v, w], &new_columns).await?,
+            change(y, &[v], &new_columns).await?,
+        ];
+        let start = async |views: &[PbAlterInPlaceViewColumns]| {
+            let views = PbDependentViewColumns {
+                views: views.to_vec(),
+            };
+            mgr.start_relation_columns_change(relation, &views).await
+        };
+        let guard = start(&views).await?;
+        let other_reader = || PbView {
+            name: "z".to_owned(),
+            ..new_reader()
+        };
+        refused_with(
+            mgr.create_view(other_reader(), reads_v.clone(), None)
+                .await
+                .map(|_| ()),
+            "are being changed",
+        );
+        drop(guard);
+        let stale = |result: MetaResult<_>, text: &str| {
+            let err = result.err().expect("expected a refusal");
+            assert!(err.is_stale_dependent_views());
+            assert!(err.to_string().contains(text), "unexpected error: {err}");
+        };
+        // Created, or altered, since the planning.
+        stale(start(&views[..2]).await, "\"y\" was created");
+        let mut altered = views.clone();
+        altered[0].old_columns = columns(&["k"]);
+        stale(start(&altered).await, "\"w\" was altered");
+        let reads_of_x = async |txn: &DatabaseTransaction| {
+            let reads: Vec<ObjectId> = ObjectDependency::find()
+                .select_only()
+                .column(object_dependency::Column::Oid)
+                .filter(object_dependency::Column::UsedBy.eq(x.as_object_id()))
+                .into_tuple()
+                .all(txn)
+                .await?;
+            MetaResult::Ok(reads)
+        };
+        // A refused change leaves nothing behind.
+        mgr.create_view(other_reader(), reads_v, None).await?;
+
+        // An object replaced by the same alteration: the view depends on what takes its place.
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let mut change = views[1].clone();
+        change.new_dependencies = vec![x.as_raw_id() + 1000];
+        let replaced_by = HashMap::from([(ObjectId::new(x.as_raw_id() + 1000), w.as_object_id())]);
+        store_view_columns(&txn, &[change], &replaced_by, &HashSet::new()).await?;
+        assert_eq!(reads_of_x(&txn).await?, vec![w.as_object_id()]);
+        txn.rollback().await?;
+
+        // What a view depends on is stored with its columns when it changes.
+        let txn = mgr.inner.read().await.db.begin().await?;
+        let mut change = views[1].clone();
+        change.new_dependencies = vec![w.as_raw_id()];
+        store_view_columns(&txn, &[change], &HashMap::new(), &HashSet::new()).await?;
+        assert_eq!(reads_of_x(&txn).await?, vec![w.as_object_id()]);
+        Ok(())
+    }
+
+    /// Fork: the new plans of an in-place alteration planned against a catalog that changed
+    /// since are refused (shadows, switch-overs, replacements), and a subscription on an object
+    /// dropped or replaced since its planning is refused with an invitation to retry.
+    #[tokio::test]
+    async fn test_bound_catalog_of_alterations() -> MetaResult<()> {
+        use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
+
+        use crate::controller::alter_in_place_guard::{
+            BoundCatalogSubject, check_bound_catalog_snapshot_of, check_read_objects_exist,
+        };
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        mgr.create_view(
+            PbView {
+                schema_id: TEST_SCHEMA_ID,
+                database_id: TEST_DATABASE_ID,
+                name: "w".to_owned(),
+                owner: TEST_OWNER_ID as _,
+                sql: "SELECT 1 AS a".to_owned(),
+                ..Default::default()
+            },
+            HashSet::new(),
+            None,
+        )
+        .await?;
+        let w = View::find()
+            .filter(view::Column::Name.eq("w"))
+            .one(&mgr.inner.read().await.db)
+            .await?
+            .unwrap();
+        let w_id = w.view_id.as_raw_id();
+        let reads_w = HashSet::from([w.view_id.as_object_id()]);
+        let snapshot = |sql: &str| PbBoundCatalogSnapshot {
+            view_definitions: [(w_id, sql.to_owned())].into_iter().collect(),
+            ..Default::default()
+        };
+        let refused_with = |result: MetaResult<()>, texts: &[&str]| {
+            let err = result.expect_err("expected a refusal").to_string();
+            for text in texts {
+                assert!(err.contains(text), "unexpected error: {err}");
+            }
+        };
+
+        // The new plan of an alteration: current definition or no snapshot accepted.
+        mgr.check_alteration_bound_catalogs(&[
+            ("m", &reads_w, Some(&snapshot("SELECT 1 AS a"))),
+            ("n", &reads_w, None),
+        ])
+        .await?;
+        // Another view it reads, altered since: refused, naming the planned object.
+        refused_with(
+            mgr.check_alteration_bound_catalogs(&[
+                ("n", &reads_w, None),
+                ("m", &reads_w, Some(&snapshot("SELECT 2 AS a"))),
+            ])
+            .await,
+            &[
+                "the view \"w\" that the new plan of \"m\" reads was altered",
+                "nothing was changed; retry the statement",
+            ],
+        );
+        // An object it reads, dropped or replaced since.
+        refused_with(
+            mgr.check_alteration_bound_catalogs(&[(
+                "m",
+                &HashSet::from([ObjectId::new(w_id + 1000)]),
+                Some(&PbBoundCatalogSnapshot::default()),
+            )])
+            .await,
+            &["the object", "the new plan of \"m\"", "dropped or replaced"],
+        );
+        // The same check in a transaction (the replacement checks its shadows this way).
+        {
+            let inner = mgr.inner.read().await;
+            refused_with(
+                check_bound_catalog_snapshot_of(
+                    &inner.db,
+                    &reads_w,
+                    Some(&snapshot("SELECT 2 AS a")),
+                    BoundCatalogSubject::Alteration("m"),
+                )
+                .await,
+                &["was altered", "nothing was changed"],
+            );
+            // The existence of what a new object reads is checked without snapshot (index,
+            // subscription); system catalogs are ignored.
+            check_read_objects_exist(&inner.db, &reads_w, BoundCatalogSubject::Creation).await?;
+            check_read_objects_exist(
+                &inner.db,
+                &HashSet::from([ObjectId::new(
+                    risingwave_common::catalog::SYS_CATALOG_START_ID as u32 + 1,
+                )]),
+                BoundCatalogSubject::Creation,
+            )
+            .await?;
+            refused_with(
+                check_read_objects_exist(
+                    &inner.db,
+                    &HashSet::from([ObjectId::new(w_id + 1000)]),
+                    BoundCatalogSubject::Creation,
+                )
+                .await,
+                &[
+                    "dropped or replaced",
+                    "nothing was created; retry the statement",
+                ],
+            );
+        }
+
+        // A subscription on an object that no longer exists: refused with the retry message,
+        // nothing recorded.
+        let mut pb_subscription = PbSubscription {
+            name: "sub_on_dropped".to_owned(),
+            definition: "CREATE SUBSCRIPTION sub_on_dropped FROM gone".to_owned(),
+            retention_seconds: 86400,
+            database_id: TEST_DATABASE_ID,
+            schema_id: TEST_SCHEMA_ID,
+            dependent_table_id: ObjectId::new(w_id + 1000).as_table_id(),
+            owner: TEST_OWNER_ID as _,
+            subscription_state: SubscriptionState::Init as _,
+            ..Default::default()
+        };
+        refused_with(
+            mgr.create_subscription_catalog(&mut pb_subscription).await,
+            &["dropped or replaced", "retry the statement"],
+        );
+        assert!(
+            Subscription::find()
+                .filter(subscription::Column::Name.eq("sub_on_dropped"))
                 .one(&mgr.inner.read().await.db)
                 .await?
                 .is_none()
@@ -1811,7 +2361,7 @@ mod tests {
             sql: "CREATE VIEW view_1 AS SELECT v1 FROM s1".to_owned(),
             ..Default::default()
         };
-        mgr.create_view(pb_view, HashSet::from([source_id.as_object_id()]))
+        mgr.create_view(pb_view, HashSet::from([source_id.as_object_id()]), None)
             .await?;
         let view_id: ViewId = View::find()
             .select_only()
@@ -1895,6 +2445,9 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            &HashMap::new(),
             None,
         )
         .await?;
@@ -2368,7 +2921,7 @@ mod tests {
             sql: "CREATE VIEW subscription_dep_view AS SELECT 1".to_owned(),
             ..Default::default()
         };
-        mgr.create_view(pb_view, HashSet::new()).await?;
+        mgr.create_view(pb_view, HashSet::new(), None).await?;
 
         let view_id: ViewId = View::find()
             .select_only()
@@ -2473,6 +3026,1052 @@ mod tests {
                 .is_none()
         );
 
+        Ok(())
+    }
+
+    /// The overrides of a restored environment clone, written on a sink after the intent of a
+    /// switch-over that rebuilds it was persisted, survive the catalog commit from this intent:
+    /// the clone must not deliver to the target of the environment it was cloned from.
+    #[tokio::test]
+    async fn test_switch_commit_keeps_sink_overrides() -> MetaResult<()> {
+        use risingwave_pb::catalog::PbSink;
+        use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+        use risingwave_pb::stream_plan::{
+            MaterializeNode, PbDispatchStrategy, PbDispatcherType, PbSinkDesc, PbSinkLogStoreType,
+            PbSinkNode,
+        };
+
+        use crate::controller::alter_in_place::{
+            AlterInPlaceCatalogCut, AlterInPlaceCatalogSwitch,
+        };
+        use crate::controller::streaming_job::{
+            apply_sink_props_in_txn, apply_sink_rate_limit_in_txn,
+        };
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let [consumer, producer, staging] = [9101, 9102, 9103].map(FragmentId::new);
+
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let (sink_job_id, _, log_store_table) =
+            insert_test_streaming_job(&txn, "s", false, None).await?;
+        let (shadow_job_id, _, adopted_table) =
+            insert_test_streaming_job(&txn, "s__alter_in_place_shadow", true, None).await?;
+        let sink_id = sink_job_id.as_sink_id();
+        let properties = BTreeMap::from([
+            ("connector".to_owned(), "postgres".to_owned()),
+            ("host".to_owned(), "production".to_owned()),
+        ]);
+        sink::ActiveModel::from(PbSink {
+            id: sink_id,
+            name: "s".to_owned(),
+            properties: properties.clone(),
+            definition: "CREATE SINK s FROM v WITH (connector = 'postgres', host = 'production')"
+                .to_owned(),
+            sink_type: PbSinkType::Upsert as i32,
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        let sink_node = |identity: &str| PbStreamNode {
+            identity: identity.to_owned(),
+            node_body: Some(PbNodeBody::Sink(Box::new(PbSinkNode {
+                sink_desc: Some(PbSinkDesc {
+                    id: sink_id,
+                    properties: properties.clone(),
+                    ..Default::default()
+                }),
+                log_store_type: PbSinkLogStoreType::KvLogStore as i32,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let staging_node = PbStreamNode {
+            node_body: Some(PbNodeBody::Materialize(Box::<MaterializeNode>::default())),
+            ..Default::default()
+        };
+        let sink_mask = i32::from(FragmentTypeMask::from(FragmentTypeFlag::Sink as u32));
+        for (fragment_id, job_id, mask, node) in [
+            (consumer, sink_job_id, sink_mask, sink_node("in place")),
+            (producer, shadow_job_id, 0, PbStreamNode::default()),
+            (staging, shadow_job_id, 0, staging_node),
+        ] {
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                fragment_type_mask: Set(mask),
+                stream_node: Set(StreamNode::from(&node)),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+        }
+        txn.commit().await?;
+        drop(inner);
+
+        // Planned and persisted with the properties of the production.
+        let switch = AlterInPlaceCatalogSwitch {
+            view_job_id: sink_job_id,
+            shadow_job_id,
+            definition: String::new(),
+            dependencies: HashSet::new(),
+            adopted_fragments: vec![producer],
+            adopted_table_ids: vec![adopted_table],
+            replaced_fragments: vec![],
+            dropped_table_ids: vec![shadow_job_id.as_mv_table_id()],
+            cuts: vec![AlterInPlaceCatalogCut {
+                staging_fragment: staging,
+                producer_fragment: producer,
+                consumer_fragment: consumer,
+                old_producer_fragment: None,
+                rebuilt_consumer: Some((
+                    sink_node("rebuilt"),
+                    vec![log_store_table],
+                    sink_mask,
+                    vec![],
+                )),
+                high_cut_strategy: PbDispatchStrategy {
+                    r#type: PbDispatcherType::Hash as i32,
+                    dist_key_indices: vec![0],
+                    output_mapping: Some(Default::default()),
+                },
+            }],
+            view_updates: vec![],
+            statement_shadow_jobs: vec![],
+        };
+        mgr.begin_alter_in_place_switches([&switch]).await?;
+
+        // The overrides of the clone.
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let overrides = BTreeMap::from([("host".to_owned(), "clone".to_owned())]);
+        apply_sink_props_in_txn(&txn, sink_id, &overrides, false).await?;
+        apply_sink_rate_limit_in_txn(&txn, sink_id, Some(0)).await?;
+        txn.commit().await?;
+        drop(inner);
+
+        // The first recovery of the clone finishes the switch-over.
+        assert!(
+            mgr.finish_alter_in_place_switches(&[(shadow_job_id, staging)])
+                .await?
+                .is_some()
+        );
+        let inner = mgr.inner.read().await;
+        let node = risingwave_meta_model::prelude::Fragment::find_by_id(consumer)
+            .one(&inner.db)
+            .await?
+            .unwrap()
+            .stream_node
+            .to_protobuf();
+        assert_eq!(node.identity, "rebuilt");
+        let Some(PbNodeBody::Sink(node)) = node.node_body else {
+            panic!("not a sink node")
+        };
+        assert_eq!(node.sink_desc.unwrap().properties["host"], "clone");
+        assert_eq!(node.rate_limit, Some(0));
+        Ok(())
+    }
+
+    /// The overrides of an environment clone reach every node that embeds the properties of an
+    /// overridden source or sink, and only those; a copy that they miss refuses the restore.
+    #[tokio::test]
+    async fn test_clone_overrides_reach_every_node() -> MetaResult<()> {
+        use risingwave_pb::catalog::{PbSink, PbSource};
+        use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+
+        use crate::backup_restore::clone_overrides::{CloneOverrides, apply_clone_overrides};
+        use crate::controller::connector_props::tests::nodes_with_properties;
+        use crate::controller::connector_props::{ConnectorOwner, connector_props_mut};
+
+        const SERVER: &str = "properties.bootstrap.server";
+        let source_props = BTreeMap::from([
+            ("connector".to_owned(), "kafka".to_owned()),
+            ("topic".to_owned(), "t".to_owned()),
+            (SERVER.to_owned(), "production:9092".to_owned()),
+        ]);
+        let sink_props = BTreeMap::from([
+            ("connector".to_owned(), "postgres".to_owned()),
+            ("host".to_owned(), "production".to_owned()),
+        ]);
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let source_id = CatalogController::create_object(
+            &txn,
+            ObjectType::Source,
+            TEST_OWNER_ID,
+            Some(TEST_SCHEMA_ID.as_object_id()),
+        )
+        .await?
+        .oid
+        .as_source_id();
+        insert_test_streaming_job_model(&txn, source_id.as_share_source_job_id(), None).await?;
+        source::ActiveModel::from(PbSource {
+            id: source_id,
+            name: "src".to_owned(),
+            with_properties: source_props.clone(),
+            definition: format!(
+                "CREATE SOURCE src (v INT) WITH (connector = 'kafka', topic = 't', \
+                 {SERVER} = 'production:9092') FORMAT PLAIN ENCODE JSON"
+            ),
+            info: Some(StreamSourceInfo {
+                cdc_source_job: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        let (mv_job_id, ..) = insert_test_streaming_job(&txn, "mv", true, None).await?;
+        let (sink_job_id, ..) = insert_test_streaming_job(&txn, "s", false, None).await?;
+        sink::ActiveModel::from(PbSink {
+            id: sink_job_id.as_sink_id(),
+            name: "s".to_owned(),
+            properties: sink_props.clone(),
+            definition: "CREATE SINK s FROM mv WITH (connector = 'postgres', host = 'production')"
+                .to_owned(),
+            sink_type: PbSinkType::Upsert as i32,
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        object_dependency::ActiveModel {
+            oid: Set(source_id.as_object_id()),
+            used_by: Set(mv_job_id.as_object_id()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+
+        let source_owner = ConnectorOwner::Source(source_id);
+        let is_source_node = |body: &mut PbNodeBody, owner| {
+            matches!(
+                connector_props_mut(body).unwrap().owner,
+                ConnectorOwner::Source(_)
+            ) == owner
+        };
+        let other_source = 99_999;
+        let mut nodes = vec![];
+        for (i, body) in nodes_with_properties(source_id.as_raw_id(), &source_props)
+            .into_iter()
+            .chain(nodes_with_properties(other_source, &source_props))
+            .filter_map(|mut body| is_source_node(&mut body, true).then_some(body))
+            .enumerate()
+        {
+            // The first one is the source job itself, the others are in the job that reads it.
+            let job_id = if i == 0 {
+                source_id.as_share_source_job_id()
+            } else {
+                mv_job_id
+            };
+            nodes.push((job_id, body));
+        }
+        nodes.extend(
+            nodes_with_properties(sink_job_id.as_raw_id(), &sink_props)
+                .into_iter()
+                .filter_map(|mut body| is_source_node(&mut body, false).then_some(body))
+                .map(|body| (sink_job_id, body)),
+        );
+        let insert_node = async |id: u32, job_id: JobId, body: PbNodeBody| {
+            let fragment_id = FragmentId::new(id);
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                stream_node: Set(StreamNode::from(&PbStreamNode {
+                    node_body: Some(body),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+            MetaResult::Ok(())
+        };
+        let node_count = nodes.len() as u32;
+        assert_eq!(node_count, 12);
+        for (i, (job_id, body)) in nodes.into_iter().enumerate() {
+            insert_node(9200 + i as u32, job_id, body).await?;
+        }
+
+        let overrides = CloneOverrides::from_json(&format!(
+            r#"{{"sources": {{"src": {{"{SERVER}": "clone:9092"}}}},
+                "sinks": {{"s": {{"properties": {{"host": "clone"}}}}}}}}"#
+        ))
+        .unwrap();
+        apply_clone_overrides(&txn, &overrides, false)
+            .await
+            .unwrap();
+        let mut overridden = 0;
+        for i in 0..node_count {
+            let mut body = risingwave_meta_model::prelude::Fragment::find_by_id(9200 + i)
+                .one(&txn)
+                .await?
+                .unwrap()
+                .stream_node
+                .to_protobuf()
+                .node_body
+                .unwrap();
+            let props = connector_props_mut(&mut body).unwrap();
+            let (key, expected) = match props.owner {
+                owner if owner == source_owner => (SERVER, "clone:9092"),
+                ConnectorOwner::Source(_) => (SERVER, "production:9092"),
+                ConnectorOwner::Sink(_) => ("host", "clone"),
+            };
+            assert_eq!(props.properties[key], expected, "fragment {}", 9200 + i);
+            overridden += u32::from(expected.starts_with("clone"));
+        }
+        assert_eq!(overridden, 8);
+
+        // A copy in a job that is not known to read the source.
+        let missed = nodes_with_properties(source_id.as_raw_id(), &source_props).swap_remove(2);
+        insert_node(9300, sink_job_id, missed).await?;
+        let err = apply_clone_overrides(&txn, &overrides, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("fragment 9300 still has the property"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    /// The schema registry given to a clone reaches the definition, the catalog and every node that
+    /// embeds the FORMAT ... ENCODE options, and the secrets and the connection of the parent are no
+    /// longer used.
+    #[tokio::test]
+    async fn test_clone_registry_reaches_every_copy() -> MetaResult<()> {
+        use std::collections::HashSet;
+
+        use risingwave_pb::catalog::{PbSink, PbSinkFormatDesc, PbSource};
+        use risingwave_pb::secret::PbSecretRef;
+        use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+        use risingwave_pb::stream_plan::{
+            PbSinkDesc, PbSinkNode, PbSourceBackfillNode, PbSourceNode, PbStreamFsFetch,
+            PbStreamFsFetchNode, PbStreamSource,
+        };
+
+        use crate::backup_restore::clone_overrides::{CloneOverrides, apply_clone_overrides};
+
+        const SERVER: &str = "properties.bootstrap.server";
+        const OLD: &str = "http://parent:8081";
+        const NEW: &str = "http://clone:8081";
+        const PASSWORD: &str = "schema.registry.password";
+        let props = BTreeMap::from([
+            ("connector".to_owned(), "kafka".to_owned()),
+            ("topic".to_owned(), "t".to_owned()),
+            (SERVER.to_owned(), "production:9092".to_owned()),
+        ]);
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let mut objects = vec![];
+        for object_type in [
+            ObjectType::Source,
+            ObjectType::Secret,
+            ObjectType::Connection,
+        ] {
+            let schema = Some(TEST_SCHEMA_ID.as_object_id());
+            let object =
+                CatalogController::create_object(&txn, object_type, TEST_OWNER_ID, schema).await?;
+            objects.push(object.oid);
+        }
+        let (source_id, secret, connection) = (objects[0].as_source_id(), objects[1], objects[2]);
+        insert_test_streaming_job_model(&txn, source_id.as_share_source_job_id(), None).await?;
+        let (sink_job_id, ..) = insert_test_streaming_job(&txn, "s", false, None).await?;
+
+        let options = BTreeMap::from([
+            ("schema.registry".to_owned(), OLD.to_owned()),
+            ("schema.registry.username".to_owned(), "parent".to_owned()),
+            ("message".to_owned(), "m".to_owned()),
+        ]);
+        let secret_refs = BTreeMap::from([(
+            PASSWORD.to_owned(),
+            PbSecretRef {
+                secret_id: secret.as_secret_id(),
+                ..Default::default()
+            },
+        )]);
+        let info = StreamSourceInfo {
+            cdc_source_job: true,
+            use_schema_registry: true,
+            row_schema_location: OLD.to_owned(),
+            format_encode_options: options.clone(),
+            format_encode_secret_refs: secret_refs.clone(),
+            ..Default::default()
+        };
+        source::ActiveModel::from(PbSource {
+            id: source_id,
+            name: "src".to_owned(),
+            with_properties: props.clone(),
+            definition: format!(
+                "CREATE SOURCE src WITH (connector = 'kafka', topic = 't', {SERVER} = \
+                 'production:9092') FORMAT PLAIN ENCODE PROTOBUF (schema.registry = '{OLD}', \
+                 schema.registry.username = 'parent', {PASSWORD} = secret pw, message = 'm')"
+            ),
+            info: Some(info.clone()),
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        // The options of the sink come from a connection.
+        let desc = PbSinkFormatDesc {
+            options: options.clone(),
+            secret_refs: secret_refs.clone(),
+            connection_id: Some(connection.as_connection_id()),
+            ..Default::default()
+        };
+        sink::ActiveModel::from(PbSink {
+            id: sink_job_id.as_sink_id(),
+            name: "s".to_owned(),
+            properties: props.clone(),
+            definition: format!(
+                "CREATE SINK s FROM mv WITH (connector = 'kafka', topic = 't', {SERVER} = \
+                 'production:9092') FORMAT PLAIN ENCODE PROTOBUF (connection = c, message = 'm')"
+            ),
+            sink_type: PbSinkType::AppendOnly as i32,
+            format_desc: Some(desc.clone()),
+            ..Default::default()
+        })
+        .insert(&txn)
+        .await?;
+        let sink_object_id = sink_job_id.as_object_id();
+        for (oid, used_by) in [
+            (secret, source_id.as_object_id()),
+            (secret, sink_object_id),
+            (connection, sink_object_id),
+        ] {
+            object_dependency::ActiveModel {
+                oid: Set(oid),
+                used_by: Set(used_by),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await?;
+        }
+
+        let source_job_id = source_id.as_share_source_job_id();
+        let nodes = [
+            (
+                source_job_id,
+                PbNodeBody::Source(Box::new(PbSourceNode {
+                    source_inner: Some(PbStreamSource {
+                        source_id,
+                        with_properties: props.clone(),
+                        info: Some(info.clone()),
+                        ..Default::default()
+                    }),
+                })),
+            ),
+            (
+                source_job_id,
+                PbNodeBody::StreamFsFetch(Box::new(PbStreamFsFetchNode {
+                    node_inner: Some(PbStreamFsFetch {
+                        source_id,
+                        with_properties: props.clone(),
+                        info: Some(info.clone()),
+                        ..Default::default()
+                    }),
+                })),
+            ),
+            (
+                source_job_id,
+                PbNodeBody::SourceBackfill(Box::new(PbSourceBackfillNode {
+                    upstream_source_id: source_id,
+                    with_properties: props.clone(),
+                    info: Some(info.clone()),
+                    ..Default::default()
+                })),
+            ),
+            (
+                sink_job_id,
+                PbNodeBody::Sink(Box::new(PbSinkNode {
+                    sink_desc: Some(PbSinkDesc {
+                        id: sink_job_id.as_sink_id(),
+                        properties: props.clone(),
+                        format_desc: Some(desc.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            ),
+        ];
+        let node_count = nodes.len() as u32;
+        for (i, (job_id, body)) in nodes.into_iter().enumerate() {
+            let fragment_id = FragmentId::new(9400 + i as u32);
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                stream_node: Set(StreamNode::from(&PbStreamNode {
+                    node_body: Some(body),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+        }
+
+        // Redirected without a registry: refused, and nothing changes.
+        let redirected = format!(r#""{SERVER}": "clone:9092""#);
+        let refused = CloneOverrides::from_json(&format!(
+            r#"{{"sources": {{"src": {{{redirected}}}}},
+                "sinks": {{"s": {{"properties": {{{redirected}}}}}}}}}"#
+        ))
+        .unwrap();
+        let err = apply_clone_overrides(&txn, &refused, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        for line in [
+            format!("source public.src: schema.registry = {OLD} (redirected by {SERVER})"),
+            format!("sink public.s: schema.registry = {OLD} (redirected by {SERVER})"),
+        ] {
+            assert!(err.contains(&line), "{err}");
+        }
+        let source = Source::find_by_id(source_id).one(&txn).await?.unwrap();
+        assert_eq!(source.with_properties.0, props);
+
+        let registry = format!(
+            r#""format_encode": {{"schema.registry": "{NEW}", "{PASSWORD}": "clone-password"}}"#
+        );
+        let overrides = CloneOverrides::from_json(&format!(
+            r#"{{"sources": {{"src": {{{redirected}, {registry}}}}},
+                "sinks": {{"s": {{"properties": {{{redirected}}}, {registry}}}}}}}"#
+        ))
+        .unwrap();
+        let report = apply_clone_overrides(&txn, &overrides, false)
+            .await
+            .unwrap();
+        assert_eq!(report.len(), 2);
+        assert!(!format!("{report:?}").contains("clone-password"));
+
+        // The user of the registry of the parent is dropped, the message name is kept.
+        let expected = BTreeMap::from([
+            ("schema.registry".to_owned(), NEW.to_owned()),
+            (PASSWORD.to_owned(), "clone-password".to_owned()),
+            ("message".to_owned(), "m".to_owned()),
+        ]);
+        let check_info = |info: &StreamSourceInfo| {
+            assert_eq!(info.format_encode_options, expected);
+            assert!(info.format_encode_secret_refs.is_empty());
+            assert_eq!(info.row_schema_location, NEW);
+        };
+        let check_desc = |desc: &PbSinkFormatDesc| {
+            assert_eq!(desc.options, expected);
+            assert!(desc.secret_refs.is_empty());
+            assert_eq!(desc.connection_id, None);
+        };
+        let source = Source::find_by_id(source_id).one(&txn).await?.unwrap();
+        check_info(&source.source_info.unwrap().to_protobuf());
+        let sink = Sink::find_by_id(sink_job_id.as_sink_id())
+            .one(&txn)
+            .await?
+            .unwrap();
+        check_desc(&sink.sink_format_desc.unwrap().to_protobuf());
+        for definition in [&source.definition, &sink.definition] {
+            assert!(definition.contains(NEW), "{definition}");
+            assert!(definition.contains("clone-password"), "{definition}");
+            assert!(definition.contains("message = 'm'"), "{definition}");
+            for old in [OLD, "'parent'", "secret", "connection = "] {
+                assert!(!definition.contains(old), "{definition}");
+            }
+        }
+        for i in 0..node_count {
+            let fragment_id = FragmentId::new(9400 + i);
+            let body = risingwave_meta_model::prelude::Fragment::find_by_id(fragment_id)
+                .one(&txn)
+                .await?
+                .unwrap()
+                .stream_node
+                .to_protobuf()
+                .node_body
+                .unwrap();
+            match body {
+                PbNodeBody::Source(node) => check_info(&node.source_inner.unwrap().info.unwrap()),
+                PbNodeBody::StreamFsFetch(node) => {
+                    check_info(&node.node_inner.unwrap().info.unwrap())
+                }
+                PbNodeBody::SourceBackfill(node) => check_info(&node.info.unwrap()),
+                PbNodeBody::Sink(node) => check_desc(&node.sink_desc.unwrap().format_desc.unwrap()),
+                _ => unreachable!(),
+            }
+        }
+        let used: HashSet<ObjectId> = ObjectDependency::find()
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|dependency| dependency.oid)
+            .collect();
+        assert!(!used.contains(&secret) && !used.contains(&connection));
+        Ok(())
+    }
+
+    /// A clone decides what it does with every external object of its parent; redirecting a
+    /// connection reaches every copy of its options and leaves the definitions alone.
+    #[tokio::test]
+    async fn test_clone_decisions_and_connections() -> MetaResult<()> {
+        use std::collections::HashSet;
+
+        use risingwave_backup::meta_snapshot_v2::MetadataV2;
+        use risingwave_connector::source::kafka::REQUIRE_SAVED_OFFSET_KEY;
+        use risingwave_meta_model::connection;
+        use risingwave_meta_model::prelude::{
+            Connection, Database, Fragment, Object, ObjectDependency, Schema,
+        };
+        use risingwave_pb::catalog::connection_params::PbConnectionType;
+        use risingwave_pb::catalog::{PbConnection, PbConnectionParams, PbSink, PbSource};
+        use risingwave_pb::secret::PbSecretRef;
+        use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+        use risingwave_pb::stream_plan::{
+            PbSinkDesc, PbSinkLogStoreType, PbSinkNode, PbSourceNode, PbStreamSource,
+        };
+
+        use crate::backup_restore::clone_overrides::{
+            CloneOverrides, apply_clone_overrides, check_clone_overrides, clone_overrides_template,
+        };
+
+        const SERVER: &str = "properties.bootstrap.server";
+        let options = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+
+        let mgr = CatalogController::new(MetaSrvEnv::for_test().await).await?;
+        let inner = mgr.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let new_object = async |object_type: ObjectType| {
+            let schema = Some(TEST_SCHEMA_ID.as_object_id());
+            CatalogController::create_object(&txn, object_type, TEST_OWNER_ID, schema)
+                .await
+                .map(|object| object.oid)
+        };
+        let secret = new_object(ObjectType::Secret).await?;
+        let password = BTreeMap::from([(
+            "password".to_owned(),
+            PbSecretRef {
+                secret_id: secret.as_secret_id(),
+                ..Default::default()
+            },
+        )]);
+        let depends = async |oid: ObjectId, used_by: ObjectId| {
+            object_dependency::ActiveModel {
+                oid: Set(oid),
+                used_by: Set(used_by),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await
+        };
+
+        // Two connections.
+        let kafka_address = options(&[(SERVER, "parent:9092")]);
+        let pg_address = options(&[
+            ("host", "parent"),
+            ("port", "5432"),
+            ("user", "u"),
+            ("database", "d"),
+        ]);
+        let mut connections = vec![];
+        for (name, connection_type, properties, secret_refs) in [
+            (
+                "kafka_conn",
+                PbConnectionType::Kafka,
+                &kafka_address,
+                BTreeMap::new(),
+            ),
+            (
+                "pg_conn",
+                PbConnectionType::Postgres,
+                &pg_address,
+                password.clone(),
+            ),
+        ] {
+            let id = new_object(ObjectType::Connection).await?;
+            if !secret_refs.is_empty() {
+                depends(secret, id).await?;
+            }
+            connection::ActiveModel::from(PbConnection {
+                id: id.as_connection_id(),
+                name: name.to_owned(),
+                info: Some(risingwave_pb::catalog::connection::Info::ConnectionParams(
+                    PbConnectionParams {
+                        connection_type: connection_type as i32,
+                        properties: properties.clone().into_iter().collect(),
+                        secret_refs: secret_refs.into_iter().collect(),
+                    },
+                )),
+                ..Default::default()
+            })
+            .insert(&txn)
+            .await?;
+            connections.push(id);
+        }
+
+        // Sources: one that only reads, one that would take the changes of the parent, one that
+        // reads nothing outside.
+        let mut sources = HashMap::new();
+        for (name, with_properties) in [
+            (
+                "events",
+                options(&[
+                    ("connector", "kafka"),
+                    ("topic", "t"),
+                    (SERVER, "parent:9092"),
+                ]),
+            ),
+            (
+                "pg",
+                options(&[
+                    ("connector", "postgres-cdc"),
+                    ("hostname", "parent"),
+                    ("slot.name", "parent_slot"),
+                    ("password", "hidden"),
+                ]),
+            ),
+            ("gen", options(&[("connector", "datagen")])),
+        ] {
+            let id = new_object(ObjectType::Source).await?.as_source_id();
+            insert_test_streaming_job_model(&txn, id.as_share_source_job_id(), None).await?;
+            // The job of a shared source has its own fragment.
+            let fragment_id = FragmentId::new(9600 + sources.len() as u32);
+            let job_id = id.as_share_source_job_id();
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                fragment_type_mask: Set(FragmentTypeFlag::Source as i32),
+                stream_node: Set(StreamNode::from(&PbStreamNode {
+                    node_body: Some(PbNodeBody::Source(Box::new(PbSourceNode {
+                        source_inner: Some(PbStreamSource {
+                            source_id: id,
+                            with_properties: with_properties.clone(),
+                            ..Default::default()
+                        }),
+                    }))),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+            let with = with_properties
+                .iter()
+                .map(|(k, v)| format!("{k} = '{v}'"))
+                .join(", ");
+            source::ActiveModel::from(PbSource {
+                id,
+                name: name.to_owned(),
+                with_properties,
+                definition: format!("CREATE SOURCE {name} WITH ({with}) FORMAT PLAIN ENCODE JSON"),
+                info: Some(StreamSourceInfo {
+                    cdc_source_job: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .insert(&txn)
+            .await?;
+            sources.insert(name, id);
+        }
+
+        // Sinks: one on each connection, one with its own address, one that writes nothing.
+        let mut kafka_sink = options(&[("connector", "kafka"), ("topic", "out")]);
+        kafka_sink.extend(kafka_address.clone());
+        let mut pg_sink = options(&[("connector", "postgres"), ("table", "out")]);
+        pg_sink.extend(pg_address.clone());
+        let mut own_sink = pg_sink.clone();
+        own_sink.insert("password".to_owned(), "hidden".to_owned());
+        let mut sinks = HashMap::new();
+        for (i, (name, properties, connection, secret_refs)) in [
+            (
+                "on_kafka",
+                kafka_sink,
+                Some(connections[0]),
+                BTreeMap::new(),
+            ),
+            ("on_pg", pg_sink, Some(connections[1]), password.clone()),
+            ("own", own_sink, None, BTreeMap::new()),
+            (
+                "nowhere",
+                options(&[("connector", "blackhole")]),
+                None,
+                BTreeMap::new(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (job_id, ..) = insert_test_streaming_job(&txn, name, false, None).await?;
+            sink::ActiveModel::from(PbSink {
+                id: job_id.as_sink_id(),
+                name: name.to_owned(),
+                properties: properties.clone(),
+                secret_refs: secret_refs.clone(),
+                connection_id: connection.map(|id| id.as_connection_id()),
+                definition: format!("CREATE SINK {name} FROM mv WITH (connection = c)"),
+                sink_type: PbSinkType::Upsert as i32,
+                ..Default::default()
+            })
+            .insert(&txn)
+            .await?;
+            for oid in connection
+                .into_iter()
+                .chain((!secret_refs.is_empty()).then_some(secret))
+            {
+                depends(oid, job_id.as_object_id()).await?;
+            }
+            let fragment_id = FragmentId::new(9500 + i as u32);
+            insert_test_fragment(&txn, fragment_id, job_id, Vec::<TableId>::new().into()).await?;
+            fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                fragment_type_mask: Set(FragmentTypeFlag::Sink as i32),
+                stream_node: Set(StreamNode::from(&PbStreamNode {
+                    node_body: Some(PbNodeBody::Sink(Box::new(PbSinkNode {
+                        sink_desc: Some(PbSinkDesc {
+                            id: job_id.as_sink_id(),
+                            properties,
+                            secret_refs,
+                            ..Default::default()
+                        }),
+                        // `own` cannot be paused.
+                        log_store_type: if name == "own" {
+                            PbSinkLogStoreType::InMemoryLogStore as i32
+                        } else {
+                            PbSinkLogStoreType::KvLogStore as i32
+                        },
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+            sinks.insert(name, job_id.as_sink_id());
+        }
+
+        // The checks made on the backup, before anything is written.
+        let metadata = MetadataV2 {
+            databases: Database::find().all(&txn).await?,
+            schemas: Schema::find().all(&txn).await?,
+            objects: Object::find().all(&txn).await?,
+            sources: Source::find().all(&txn).await?,
+            sinks: Sink::find().all(&txn).await?,
+            connections: Connection::find().all(&txn).await?,
+            fragments: Fragment::find().all(&txn).await?,
+            ..Default::default()
+        };
+        let parse = |json: &str| CloneOverrides::from_json(json).unwrap();
+        let refused = |json: &str| {
+            let err = check_clone_overrides(&parse(json), &metadata, true)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("hidden"), "{err}");
+            err
+        };
+
+        // Nothing is decided: every object is listed at once, except the internal ones.
+        let err = refused("{}");
+        for line in [
+            "connection public.kafka_conn (kafka, properties.bootstrap.server = parent:9092)",
+            "connection public.pg_conn (postgres, host = parent, port = 5432, database = d)",
+            "source public.events (kafka, properties.bootstrap.server = parent:9092, topic = t)",
+            "source public.pg (postgres-cdc, hostname = parent, slot.name = parent_slot)",
+            "sink public.on_kafka",
+            "sink public.on_pg",
+            "sink public.own",
+            "`slot.name` with a value of its own avoids it",
+        ] {
+            assert!(err.contains(line), "{line} not in {err}");
+        }
+        assert!(
+            !err.contains("public.gen") && !err.contains("public.nowhere"),
+            "{err}"
+        );
+        // Outside of a clone, nothing is asked.
+        check_clone_overrides(&parse("{}"), &metadata, false).unwrap();
+
+        // The template lists the same objects, has no credentials, and decides nothing.
+        let template = clone_overrides_template(&metadata);
+        assert!(!template.contains("hidden"), "{template}");
+        assert_eq!(refused(&template), err);
+
+        // The global lines do not cover a source that would disturb the parent.
+        let kept_connections = r#""connections": {"kafka_conn": "keep", "pg_conn": "keep"}"#;
+        let err = refused(&format!(
+            r#"{{"keep_unlisted_sources": true, "sinks": {{"own": "keep"}},
+                "pause_unlisted_sinks": true, {kept_connections}}}"#
+        ));
+        assert!(err.contains("source public.pg "), "{err}");
+        assert!(
+            !err.contains("public.events") && !err.contains("sink public."),
+            "{err}"
+        );
+        // Its own slot is enough to stay on the server of the parent, and `keep` is accepted.
+        for pg in [r#"{"slot.name": "clone_slot"}"#, r#""keep""#] {
+            let json = format!(
+                r#"{{"keep_unlisted_sources": true, "sources": {{"pg": {pg}}},
+                    "sinks": {{"own": "keep"}}, "pause_unlisted_sinks": true, {kept_connections}}}"#
+            );
+            check_clone_overrides(&parse(&json), &metadata, true).unwrap();
+        }
+        // New credentials do not lead elsewhere.
+        let err = refused(&format!(
+            r#"{{"keep_unlisted_sources": true,
+                "sources": {{"pg": {{"password": "other"}}}},
+                "sinks": {{"own": {{"properties": {{"password": "other"}}}}}},
+                "pause_unlisted_sinks": true, {kept_connections}}}"#
+        ));
+        assert!(
+            err.contains("source public.pg ") && err.contains("sink public.own "),
+            "{err}"
+        );
+        // A sink without a log store cannot be paused.
+        let err = refused(&format!(
+            r#"{{"keep_unlisted_sources": true, "sources": {{"pg": "keep"}},
+                "pause_unlisted_sinks": true, {kept_connections}}}"#
+        ));
+        assert!(
+            err.contains("cannot be paused") && err.contains("public.own"),
+            "{err}"
+        );
+
+        // The options of a connection are not changed in one of its sinks, and such a sink cannot
+        // stay behind when the connection moves.
+        let redirected = format!(
+            r#""connections": {{"kafka_conn": {{"{SERVER}": "clone:9092"}},
+                "pg_conn": {{"host": "clone", "password": "clone-password"}}}},
+               "sources": {{"pg": {{"slot.name": "clone_slot"}}}}, "keep_unlisted_sources": true"#
+        );
+        let err = refused(&format!(
+            r#"{{{redirected}, "sinks": {{"own": "keep",
+                "on_kafka": {{"properties": {{"{SERVER}": "other:9092"}}}}}}}}"#
+        ));
+        assert!(
+            err.contains(
+                "sink public.on_kafka: `properties.bootstrap.server` comes from connection"
+            ),
+            "{err}"
+        );
+        let err = refused(&format!(
+            r#"{{{redirected}, "sinks": {{"own": "keep", "on_kafka": "keep"}}}}"#
+        ));
+        assert!(err.contains("its connection is redirected"), "{err}");
+        // Refused by the name of the option, not by its value.
+        let err = refused(r#"{"connections": {"kafka_conn": {"no.such.option": "hidden"}}}"#);
+        assert!(
+            err.contains("options of connection `public.kafka_conn`"),
+            "{err}"
+        );
+
+        // Paused, but meant to be resumed on a target of the clone.
+        let err = refused(&format!(
+            r#"{{{redirected}, "sinks": {{"own": {{"rate_limit": 0, "redirected": true}}}}}}"#
+        ));
+        assert!(
+            err.contains("sink public.own ") && err.contains("said to be redirected"),
+            "{err}"
+        );
+
+        // Accepted: the sinks follow their connections.
+        let overrides = parse(&format!(
+            r#"{{{redirected}, "sinks": {{"own": "keep", "on_pg": "pause"}}}}"#
+        ));
+        check_clone_overrides(&overrides, &metadata, true).unwrap();
+        let report = apply_clone_overrides(&txn, &overrides, true).await.unwrap();
+        assert!(!format!("{report:?}").contains("clone-password"));
+        let mut lines: Vec<_> = report
+            .iter()
+            .map(|o| format!("{} {}", o.object_type, o.name))
+            .collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                "connection public.kafka_conn",
+                "connection public.pg_conn",
+                "sink public.on_kafka",
+                "sink public.on_pg",
+                "sink public.own",
+                "source public.events",
+                "source public.pg",
+            ]
+        );
+
+        for connection in Connection::find().all(&txn).await? {
+            let params = connection.params.to_protobuf();
+            assert!(params.secret_refs.is_empty());
+            assert!(params.properties.values().any(|v| v.starts_with("clone")));
+        }
+        for (i, name) in ["on_kafka", "on_pg", "own"].into_iter().enumerate() {
+            let sink = Sink::find_by_id(sinks[name]).one(&txn).await?.unwrap();
+            assert!(
+                sink.definition.contains("connection = c"),
+                "{}",
+                sink.definition
+            );
+            let secret_refs = sink.secret_ref.map(|refs| refs.to_protobuf());
+            assert!(secret_refs.unwrap_or_default().is_empty(), "{name}");
+            let node = Fragment::find_by_id(FragmentId::new(9500 + i as u32))
+                .one(&txn)
+                .await?
+                .unwrap()
+                .stream_node
+                .to_protobuf();
+            let Some(PbNodeBody::Sink(node)) = node.node_body else {
+                panic!("not a sink node")
+            };
+            let desc = node.sink_desc.unwrap();
+            assert_eq!(desc.properties, sink.properties.0);
+            assert!(desc.secret_refs.is_empty());
+            let (key, expected) = match name {
+                "on_kafka" => (SERVER, "clone:9092"),
+                "on_pg" => ("password", "clone-password"),
+                _ => ("host", "parent"),
+            };
+            assert_eq!(desc.properties[key], expected);
+            assert_eq!(node.rate_limit, (name == "on_pg").then_some(0));
+        }
+        // A Kafka source never jumps silently, also when it is kept.
+        let events = Source::find_by_id(sources["events"])
+            .one(&txn)
+            .await?
+            .unwrap();
+        assert_eq!(events.with_properties.0[REQUIRE_SAVED_OFFSET_KEY], "true");
+        assert_eq!(events.with_properties.0[SERVER], "parent:9092");
+        let pg = Source::find_by_id(sources["pg"]).one(&txn).await?.unwrap();
+        assert_eq!(pg.with_properties.0["slot.name"], "clone_slot");
+        for (i, source) in [events, pg].into_iter().enumerate() {
+            let node = Fragment::find_by_id(FragmentId::new(9600 + i as u32))
+                .one(&txn)
+                .await?
+                .unwrap()
+                .stream_node
+                .to_protobuf();
+            let Some(PbNodeBody::Source(node)) = node.node_body else {
+                panic!("not a source node")
+            };
+            assert_eq!(
+                node.source_inner.unwrap().with_properties,
+                source.with_properties.0
+            );
+        }
+        let used: HashSet<ObjectId> = ObjectDependency::find()
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|dependency| dependency.oid)
+            .collect();
+        assert!(!used.contains(&secret));
+        assert!(
+            connections
+                .iter()
+                .all(|connection| used.contains(connection))
+        );
         Ok(())
     }
 }

@@ -3067,6 +3067,7 @@ async fn test_old_version_dropped_table_sst_does_not_make_new_compaction_fail() 
             StateTableInfo {
                 committed_epoch: test_epoch(1),
                 compaction_group_id,
+                ..Default::default()
             },
         )]));
 
@@ -3766,6 +3767,7 @@ async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
                 StateTableInfo {
                     committed_epoch: 300,
                     compaction_group_id: 1.into(),
+                    ..Default::default()
                 },
             ),
             (
@@ -3773,6 +3775,7 @@ async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
                 StateTableInfo {
                     committed_epoch: 100,
                     compaction_group_id: 1.into(),
+                    ..Default::default()
                 },
             ),
         ]));
@@ -3785,6 +3788,7 @@ async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
                 StateTableInfo {
                     committed_epoch: 300,
                     compaction_group_id: 1.into(),
+                    ..Default::default()
                 },
             ),
             (
@@ -3792,6 +3796,7 @@ async fn test_time_travel_vacuum_with_cross_database_epoch_order() {
                 StateTableInfo {
                     committed_epoch: 200,
                     compaction_group_id: 1.into(),
+                    ..Default::default()
                 },
             ),
         ]));

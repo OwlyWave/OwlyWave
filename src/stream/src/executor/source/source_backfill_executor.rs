@@ -339,14 +339,15 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
     async fn build_stream_source_reader(
         &self,
         source_desc: &SourceDesc,
-        splits: Vec<SplitImpl>,
+        backfill_stage: &BackfillStage,
     ) -> StreamExecutorResult<(BoxSourceReaderEventStream, HashMap<SplitId, BackfillInfo>)> {
         let column_ids = source_desc
             .columns
             .iter()
             .map(|column_desc| column_desc.column_id)
             .collect_vec();
-        let source_ctx = SourceContext::new(
+        let splits = backfill_stage.get_latest_unfinished_splits()?;
+        let mut source_ctx = SourceContext::new(
             self.actor_ctx.id,
             self.source_id,
             self.actor_ctx.fragment_id,
@@ -359,6 +360,13 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
             source_desc.source.config.clone(),
             None,
         );
+        // The others start from the initial offset of the source, which may be long gone.
+        source_ctx.saved_splits = backfill_stage
+            .states
+            .iter()
+            .filter(|(_, state)| matches!(state.state, BackfillState::Backfilling(Some(_))))
+            .map(|(split_id, _)| split_id.clone())
+            .collect();
 
         // We will check watermark to decide whether we need to backfill.
         // e.g., when there's a Kafka topic-partition without any data,
@@ -437,10 +445,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
         backfill_stage.debug_assert_consistent();
 
         let (source_chunk_reader, backfill_info) = self
-            .build_stream_source_reader(
-                &source_desc,
-                backfill_stage.get_latest_unfinished_splits()?,
-            )
+            .build_stream_source_reader(&source_desc, &backfill_stage)
             .instrument_await("source_build_reader")
             .await?;
         for (split_id, info) in &backfill_info {
@@ -555,10 +560,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                             ]);
 
                             let (reader, _backfill_info) = self
-                                .build_stream_source_reader(
-                                    &source_desc,
-                                    backfill_stage.get_latest_unfinished_splits()?,
-                                )
+                                .build_stream_source_reader(&source_desc, &backfill_stage)
                                 .await?;
 
                             backfill_stream = select_with_strategy(
@@ -653,8 +655,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                                                 let (reader, _backfill_info) = self
                                                     .build_stream_source_reader(
                                                         &source_desc,
-                                                        backfill_stage
-                                                            .get_latest_unfinished_splits()?,
+                                                        &backfill_stage,
                                                     )
                                                     .await?;
 
@@ -687,10 +688,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
 
                                     // Replace the source reader with a new one of the new state.
                                     let (reader, _backfill_info) = this
-                                        .build_stream_source_reader(
-                                            source_desc,
-                                            latest_unfinished_splits,
-                                        )
+                                        .build_stream_source_reader(source_desc, backfill_stage)
                                         .await?;
 
                                     Ok(reader)

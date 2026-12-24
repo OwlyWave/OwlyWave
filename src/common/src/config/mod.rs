@@ -251,6 +251,10 @@ pub mod default {
             32768
         }
 
+        pub fn stream_sink_compaction_spill_threshold_bytes() -> usize {
+            0
+        }
+
         pub fn stream_max_barrier_batch_size() -> u32 {
             1024
         }

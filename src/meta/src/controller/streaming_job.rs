@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 
 use anyhow::anyhow;
-use indexmap::IndexMap;
 use itertools::Itertools;
 use risingwave_common::catalog::{
     ColumnCatalog, FragmentTypeFlag, FragmentTypeMask, ICEBERG_SINK_PREFIX, ICEBERG_SOURCE_PREFIX,
@@ -38,6 +37,9 @@ use risingwave_connector::connector_common::validate_connection;
 use risingwave_connector::error::ConnectorError;
 use risingwave_connector::sink::file_sink::fs::FsSink;
 use risingwave_connector::sink::{CONNECTOR_TYPE_KEY, SinkError};
+use risingwave_connector::source::cdc::native::{
+    CDC_FENCE_DEADLINE_KEY, CDC_FENCE_EXPIRED_KEY, CDC_FENCE_LSN_KEY, fence_deadline,
+};
 use risingwave_connector::source::{
     ConnectorProperties, UPSTREAM_SOURCE_KEY, pb_connection_type_to_connection_type,
 };
@@ -51,7 +53,7 @@ use risingwave_meta_model::*;
 use risingwave_pb::catalog::table::PbEngine;
 use risingwave_pb::catalog::{PbConnection, PbCreateType, PbTable};
 use risingwave_pb::common::ThrottleType;
-use risingwave_pb::ddl_service::streaming_job_resource_type;
+use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, streaming_job_resource_type};
 use risingwave_pb::meta::alter_connector_props_request::AlterIcebergTableIds;
 use risingwave_pb::meta::list_rate_limits_response::RateLimitInfo;
 use risingwave_pb::meta::object::PbObjectInfo;
@@ -66,7 +68,10 @@ use risingwave_pb::plan_common::source_refresh_mode::{
 use risingwave_pb::secret::PbSecretRef;
 use risingwave_pb::stream_plan::stream_fragment_graph::Parallelism;
 use risingwave_pb::stream_plan::stream_node::PbNodeBody;
-use risingwave_pb::stream_plan::{PbSinkLogStoreType, PbStreamNode, StreamScanType};
+use risingwave_pb::stream_plan::{
+    PbAlterInPlaceViewColumns, PbSinkLogStoreType, PbSinkRateLimitDeadline, PbStreamNode,
+    StreamScanType,
+};
 use risingwave_pb::user::PbUserInfo;
 use risingwave_sqlparser::ast::{Engine, SqlOption, Statement};
 use risingwave_sqlparser::parser::{Parser, ParserError};
@@ -81,9 +86,16 @@ use thiserror_ext::AsReport;
 use super::rename::IndexItemRewriter;
 use crate::barrier::Command;
 use crate::controller::ObjectModel;
+use crate::controller::alter_in_place::SHADOW_NAME_SUFFIX;
+use crate::controller::alter_in_place_guard::{
+    BoundCatalogSubject, check_bound_catalog_snapshot_of, check_planned_row_format_versions,
+    check_read_objects_exist,
+};
+use crate::controller::alter_view_columns::{load_views, store_view_columns};
 use crate::controller::catalog::{
     CatalogController, DropTableConnectorContext, load_object_models,
 };
+use crate::controller::connector_props::{ConnectorOwner, ConnectorPropsMut, connector_props_mut};
 use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::{
     PartialObject, build_object_group_for_delete, check_if_belongs_to_iceberg_table,
@@ -152,6 +164,7 @@ fn job_initial_catalog_resource_group(
 /// `type_complexity` warnings.
 #[derive(Debug)]
 struct DependentSourceFragmentUpdate {
+    source_id: SourceId,
     job_ids: Vec<JobId>,
     with_properties: BTreeMap<String, String>,
     secret_refs: BTreeMap<String, PbSecretRef>,
@@ -212,7 +225,14 @@ impl From<streaming_job::Model> for ReplaceOriginalJobInfo {
     }
 }
 
-fn update_sink_node_rate_limit(node: &mut PbNodeBody, rate_limit: Option<u32>) -> MetaResult<bool> {
+/// Sets the rate limit of a sink node. With `deadline_ms`, the rate limit is temporary: the
+/// meta node restores the rate limit of before at the deadline (see
+/// [`crate::stream::cut_deadline`]). Without, any temporary rate limit is cancelled.
+fn update_sink_node_rate_limit(
+    node: &mut PbNodeBody,
+    rate_limit: Option<u32>,
+    deadline_ms: Option<u64>,
+) -> MetaResult<bool> {
     let PbNodeBody::Sink(node) = node else {
         return Ok(false);
     };
@@ -221,8 +241,58 @@ fn update_sink_node_rate_limit(node: &mut PbNodeBody, rate_limit: Option<u32>) -
             "sink rate limit is only supported for kv log store, please SET sink_decouple = TRUE before CREATE SINK",
         ));
     }
+    node.rate_limit_deadline = deadline_ms.map(|deadline_ms| PbSinkRateLimitDeadline {
+        deadline_ms,
+        // A pending temporary rate limit keeps the rate limit it restores, so that pausing a
+        // paused sink again does not make the pause its rate limit of before.
+        resume_rate_limit: match &node.rate_limit_deadline {
+            Some(pending) if !pending.expired => pending.resume_rate_limit,
+            _ => node.rate_limit,
+        },
+        expired: false,
+    });
     node.rate_limit = rate_limit;
     Ok(true)
+}
+
+/// Fork: the `PbTable::row_format_version` in the catalog, which a replacement of the catalog of
+/// the table must keep.
+async fn stored_row_format_version(
+    txn: &DatabaseTransaction,
+    table_id: TableId,
+) -> MetaResult<Option<u32>> {
+    Ok(Table::find_by_id(table_id)
+        .one(txn)
+        .await?
+        .map(|table| table.row_format_version()))
+}
+
+/// Restores the rate limit of before of a sink node whose temporary rate limit is past its
+/// deadline, marking it expired. Returns whether it expired; otherwise lowers
+/// `next_deadline_ms` to its pending deadline, if any.
+fn expire_sink_node_rate_limit(
+    node: &mut PbNodeBody,
+    now_ms: u64,
+    next_deadline_ms: &mut Option<u64>,
+) -> bool {
+    let PbNodeBody::Sink(node) = node else {
+        return false;
+    };
+    let Some(deadline) = node.rate_limit_deadline.as_mut() else {
+        return false;
+    };
+    if deadline.expired {
+        return false;
+    }
+    if deadline.deadline_ms > now_ms {
+        *next_deadline_ms = Some(
+            next_deadline_ms.map_or(deadline.deadline_ms, |next| next.min(deadline.deadline_ms)),
+        );
+        return false;
+    }
+    deadline.expired = true;
+    node.rate_limit = deadline.resume_rate_limit;
+    true
 }
 
 impl CatalogController {
@@ -352,15 +422,25 @@ impl CatalogController {
         backfill_adaptive_parallelism_strategy: Option<AdaptiveParallelismStrategy>,
         replace_sink: Option<&SinkId>,
         refresh_interval_sec: Option<u64>,
+        bound_catalog: Option<&PbBoundCatalogSnapshot>,
+        // Fork: see `planned_row_format_versions`.
+        planned_row_formats: &HashMap<TableId, u32>,
+        // Fork: the parallelism of the job that an in-place alteration replaces by this one.
+        parallelism_override: Option<StreamingParallelism>,
     ) -> MetaResult<streaming_job::Model> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
         let create_type = streaming_job.create_type();
 
-        let streaming_parallelism = match (parallelism, self.env.opts.default_parallelism) {
-            (None, DefaultParallelism::Full) => StreamingParallelism::Adaptive,
-            (None, DefaultParallelism::Default(n)) => StreamingParallelism::Fixed(n.get()),
-            (Some(n), _) => StreamingParallelism::Fixed(n.parallelism as _),
+        let streaming_parallelism = match (
+            parallelism_override,
+            parallelism,
+            self.env.opts.default_parallelism,
+        ) {
+            (Some(parallelism), _, _) => parallelism,
+            (None, None, DefaultParallelism::Full) => StreamingParallelism::Adaptive,
+            (None, None, DefaultParallelism::Default(n)) => StreamingParallelism::Fixed(n.get()),
+            (None, Some(n), _) => StreamingParallelism::Fixed(n.parallelism as _),
         };
         let backfill_parallelism = backfill_parallelism
             .as_ref()
@@ -413,6 +493,49 @@ impl CatalogController {
                 &txn,
             )
             .await?;
+        }
+
+        // Fork: no job may start reading a simple view between the check and the commit of
+        // its in-place alteration.
+        self.check_no_view_altered_in_place(&dependencies)?;
+        // Fork: no job may start reading a materialized view being altered in place, directly
+        // or through the jobs downstream of it.
+        {
+            let mut read = dependencies.clone();
+            if let StreamingJob::Index(index, _) = &*streaming_job {
+                read.insert(index.primary_table_id.into());
+            }
+            self.check_no_reader_of_object_altered_in_place(
+                &txn,
+                &streaming_job.name(),
+                streaming_job.schema_id(),
+                matches!(&*streaming_job, StreamingJob::MaterializedView(_)),
+                &read,
+            )
+            .await?;
+            // Fork: nor one planned against a catalog that changed since (a simple view altered
+            // in place, a materialized view replaced), whose alteration committed between the
+            // planning and this transaction.
+            // The shadow of an in-place alteration (`<view>__alter_in_place_shadow`) is the
+            // new plan of the view it is named after: refused as such.
+            let job_name = streaming_job.name();
+            let subject = match job_name.strip_suffix(SHADOW_NAME_SUFFIX) {
+                Some(view_name) => BoundCatalogSubject::Alteration(view_name),
+                None => BoundCatalogSubject::Creation,
+            };
+            check_bound_catalog_snapshot_of(&txn, &read, bound_catalog, subject).await?;
+            check_planned_row_format_versions(&txn, planned_row_formats, subject).await?;
+            // Fork: an index planned on a materialized view replaced since (new id) targets an
+            // id that no longer exists: refused with an invitation to retry, with or without a
+            // snapshot (an index binds no simple view).
+            if let StreamingJob::Index(index, _) = &*streaming_job {
+                check_read_objects_exist(
+                    &txn,
+                    &HashSet::from([index.primary_table_id.into()]),
+                    BoundCatalogSubject::Creation,
+                )
+                .await?;
+            }
         }
 
         // check if any dependency is in altering status.
@@ -1427,10 +1550,18 @@ impl CatalogController {
         ctx: Option<&StreamContext>,
         specified_parallelism: Option<&NonZeroUsize>,
         expected_original_max_parallelism: Option<usize>,
+        // Fork: see `planned_row_format_versions`.
+        planned_row_formats: &HashMap<TableId, u32>,
     ) -> MetaResult<streaming_job::Model> {
         let id = streaming_job.id();
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
+        check_planned_row_format_versions(
+            &txn,
+            planned_row_formats,
+            BoundCatalogSubject::Alteration(&streaming_job.name()),
+        )
+        .await?;
 
         // 1. check version.
         streaming_job.verify_version_for_replace(&txn).await?;
@@ -1800,11 +1931,12 @@ impl CatalogController {
         sink_into_table_context: SinkIntoTableContext,
         drop_table_connector_ctx: Option<&DropTableConnectorContext>,
         auto_refresh_schema_sinks: Option<Vec<FinishAutoRefreshSchemaSinkContext>>,
+        view_changes: &[PbAlterInPlaceViewColumns],
     ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
-        let (objects, delete_notification_objs, old_fragment_ids, new_fragment_ids) =
+        let (mut objects, delete_notification_objs, old_fragment_ids, new_fragment_ids) =
             Self::finish_replace_streaming_job_inner(
                 tmp_id,
                 replace_upstream,
@@ -1815,6 +1947,10 @@ impl CatalogController {
                 auto_refresh_schema_sinks,
             )
             .await?;
+        // Fork: the simple views that read the table or the source get their new columns.
+        let changed_views =
+            store_view_columns(&txn, view_changes, &HashMap::new(), &HashSet::new()).await?;
+        objects.extend(load_views(&txn, changed_views).await?);
 
         txn.commit().await?;
 
@@ -2035,7 +2171,12 @@ impl CatalogController {
                     .await?;
                 }
                 // Update the table catalog with the new one. (column catalog is also updated here)
-                let mut table = table::ActiveModel::from(table);
+                // Fork: the rows in place keep their format.
+                let row_format_version = stored_row_format_version(txn, table.id).await?;
+                let mut table = table::ActiveModel::from(PbTable {
+                    row_format_version,
+                    ..table
+                });
                 if let Some(drop_table_connector_ctx) = drop_table_connector_ctx
                     && drop_table_connector_ctx.to_change_streaming_job_id == original_job_id
                 {
@@ -2052,7 +2193,12 @@ impl CatalogController {
             }
             StreamingJob::MaterializedView(table) => {
                 // Update the table catalog with the new one.
-                let table = table::ActiveModel::from(table);
+                // Fork: the rows in place keep their format.
+                let row_format_version = stored_row_format_version(txn, table.id).await?;
+                let table = table::ActiveModel::from(PbTable {
+                    row_format_version,
+                    ..table
+                });
                 Table::update(table).exec(txn).await?;
             }
             _ => unreachable!(
@@ -2678,6 +2824,7 @@ impl CatalogController {
         &self,
         sink_id: SinkId,
         rate_limit: Option<u32>,
+        deadline_ms: Option<u64>,
     ) -> MetaResult<HashMap<FragmentId, PbStreamNode>> {
         let update_sink_rate_limit =
             |fragment_type_mask: FragmentTypeMask, stream_node: &mut PbStreamNode| {
@@ -2687,7 +2834,7 @@ impl CatalogController {
                         if found.is_err() {
                             return;
                         }
-                        match update_sink_node_rate_limit(node, rate_limit) {
+                        match update_sink_node_rate_limit(node, rate_limit, deadline_ms) {
                             Ok(true) => found = Ok(true),
                             Ok(false) => {}
                             Err(err) => found = Err(err),
@@ -2737,218 +2884,17 @@ impl CatalogController {
     ) -> MetaResult<WithOptionsSecResolved> {
         let inner = self.inner.read().await;
         let txn = inner.db.begin().await?;
-
-        let (source, _obj) = Source::find_by_id(source_id)
-            .find_also_related(Object)
-            .one(&txn)
-            .await?
-            .ok_or_else(|| {
-                MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id)
-            })?;
-        ensure_source_props_not_set_by_connection(&txn, &source, &alter_props, &alter_secret_refs)
-            .await?;
-        let connector = source.with_properties.0.get_connector().unwrap();
-        let is_shared_source = source.is_shared();
-
-        let mut dep_source_job_ids: Vec<JobId> = Vec::new();
-        if !is_shared_source {
-            // mv using non-shared source holds a copy of source in their fragments
-            dep_source_job_ids = ObjectDependency::find()
-                .select_only()
-                .column(object_dependency::Column::UsedBy)
-                .filter(object_dependency::Column::Oid.eq(source_id))
-                .into_tuple()
-                .all(&txn)
-                .await?;
-        }
-
-        // Validate that connector type is not being changed
-        if let Some(new_connector) = alter_props.get(UPSTREAM_SOURCE_KEY)
-            && new_connector != &connector
-        {
-            return Err(MetaError::invalid_parameter(format!(
-                "Cannot change connector type from '{}' to '{}'. Drop and recreate the source instead.",
-                connector, new_connector
-            )));
-        }
-
-        // Only check alter-on-fly restrictions for SQL ALTER SOURCE, not for admin risectl operations
-        if !skip_alter_on_fly_check {
-            let prop_keys: Vec<String> = alter_props
-                .keys()
-                .chain(alter_secret_refs.keys())
-                .cloned()
-                .collect();
-            risingwave_connector::allow_alter_on_fly_fields::check_source_allow_alter_on_fly_fields(
-                &connector, &prop_keys,
-            )?;
-        }
-
-        let mut options_with_secret = WithOptionsSecResolved::new(
-            source.with_properties.0.clone(),
-            source
-                .secret_ref
-                .map(|secret_ref| secret_ref.to_protobuf())
-                .unwrap_or_default(),
-        );
-        let altered_options_with_secret =
-            WithOptionsSecResolved::new(alter_props.clone(), alter_secret_refs.clone());
-        let (to_add_secret_dep, to_remove_secret_dep) =
-            options_with_secret.handle_update(alter_props, alter_secret_refs)?;
-
-        tracing::info!(
-            "applying new properties to source: source_id={}, options_with_secret={:?}",
-            source_id,
-            options_with_secret
-        );
-        // check if the alter-ed props are valid for each Connector
-        let _ = ConnectorProperties::extract(options_with_secret.clone(), true)?;
-        // todo: validate via source manager
-
-        let mut associate_table_id = None;
-
-        // can be source_id or table_id
-        // if updating an associated source, the preferred_id is the table_id
-        // otherwise, it is the source_id
-        let mut preferred_id = source_id.as_object_id();
-        let rewrite_sql = {
-            let definition = source.definition.clone();
-
-            let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
-                .map_err(|e| {
-                    MetaError::from(MetaErrorInner::Connector(ConnectorError::from(
-                        anyhow!(e).context("Failed to parse source definition SQL"),
-                    )))
-                })?
-                .try_into()
-                .unwrap();
-
-            match &mut stmt {
-                Statement::CreateSource { stmt } => {
-                    let altered_sql_options =
-                        format_with_option_secret_resolved(&txn, &altered_options_with_secret)
-                            .await?;
-                    merge_with_options(&mut stmt.with_properties.0, altered_sql_options);
-                }
-                Statement::CreateTable { with_options, .. } => {
-                    let altered_sql_options =
-                        format_with_option_secret_resolved(&txn, &altered_options_with_secret)
-                            .await?;
-                    merge_with_options(with_options, altered_sql_options);
-                    associate_table_id = source.optional_associated_table_id;
-                    preferred_id = associate_table_id.unwrap().as_object_id();
-                }
-                _ => unreachable!(),
-            }
-
-            stmt.to_string()
-        };
-
-        {
-            // Update secret dependencies atomically within the transaction.
-            // Add new dependencies for secrets that are newly referenced.
-            if !to_add_secret_dep.is_empty() {
-                ObjectDependency::insert_many(to_add_secret_dep.into_iter().map(|secret_id| {
-                    object_dependency::ActiveModel {
-                        oid: Set(secret_id.into()),
-                        used_by: Set(preferred_id),
-                        ..Default::default()
-                    }
-                }))
-                .exec(&txn)
-                .await?;
-            }
-            // Remove dependencies for secrets that are no longer referenced.
-            // This allows the secrets to be deleted after this source no longer uses them.
-            if !to_remove_secret_dep.is_empty() {
-                let _ = ObjectDependency::delete_many()
-                    .filter(
-                        object_dependency::Column::Oid
-                            .is_in(to_remove_secret_dep)
-                            .and(object_dependency::Column::UsedBy.eq(preferred_id)),
-                    )
-                    .exec(&txn)
-                    .await?;
-            }
-        }
-
-        let active_source_model = source::ActiveModel {
-            source_id: Set(source_id),
-            definition: Set(rewrite_sql.clone()),
-            with_properties: Set(options_with_secret.as_plaintext().clone().into()),
-            secret_ref: Set((!options_with_secret.as_secret().is_empty())
-                .then(|| SecretRef::from(options_with_secret.as_secret().clone()))),
-            ..Default::default()
-        };
-        Source::update(active_source_model).exec(&txn).await?;
-
-        if let Some(associate_table_id) = associate_table_id {
-            // update the associated table statement accordly
-            let active_table_model = table::ActiveModel {
-                table_id: Set(associate_table_id),
-                definition: Set(rewrite_sql),
-                ..Default::default()
-            };
-            Table::update(active_table_model).exec(&txn).await?;
-        }
-
-        let to_check_job_ids = vec![if let Some(associate_table_id) = associate_table_id {
-            // if updating table with connector, the fragment_id is table id
-            associate_table_id.as_job_id()
-        } else {
-            source_id.as_share_source_job_id()
-        }]
-        .into_iter()
-        .chain(dep_source_job_ids)
-        .collect_vec();
-
-        // update fragments
-        update_connector_props_fragments(
+        let (options_with_secret, associate_table_id) = apply_source_props_in_txn(
             &txn,
-            to_check_job_ids,
-            FragmentTypeFlag::Source,
-            |node, found| {
-                if let PbNodeBody::Source(node) = node
-                    && let Some(source_inner) = &mut node.source_inner
-                {
-                    source_inner.with_properties = options_with_secret.as_plaintext().clone();
-                    source_inner.secret_refs = options_with_secret.as_secret().clone();
-                    *found = true;
-                }
-            },
-            is_shared_source,
+            source_id,
+            alter_props,
+            alter_secret_refs,
+            skip_alter_on_fly_check,
+            false,
         )
         .await?;
 
-        let mut to_update_objs = Vec::with_capacity(2);
-        let (source, obj) = Source::find_by_id(source_id)
-            .find_also_related(Object)
-            .one(&txn)
-            .await?
-            .ok_or_else(|| {
-                MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id)
-            })?;
-        to_update_objs.push(PbObject {
-            object_info: Some(PbObjectInfo::Source(
-                ObjectModel(source, obj.unwrap(), None).into(),
-            )),
-        });
-
-        if let Some(associate_table_id) = associate_table_id {
-            let (table, obj) = Table::find_by_id(associate_table_id)
-                .find_also_related(Object)
-                .one(&txn)
-                .await?
-                .ok_or_else(|| MetaError::catalog_id_not_found("table", associate_table_id))?;
-            let streaming_job = streaming_job::Entity::find_by_id(table.job_id())
-                .one(&txn)
-                .await?;
-            to_update_objs.push(PbObject {
-                object_info: Some(PbObjectInfo::Table(
-                    ObjectModel(table, obj.unwrap(), streaming_job).into(),
-                )),
-            });
-        }
+        let to_update_objs = source_objects_to_notify(&txn, source_id, associate_table_id).await?;
 
         txn.commit().await?;
 
@@ -2964,6 +2910,163 @@ impl CatalogController {
         Ok(options_with_secret)
     }
 
+    /// Lifts the fence of every Postgres CDC source whose `cdc.fence.deadline` is at or before
+    /// `now_ms`, as `ALTER SOURCE ... CONNECTOR WITH (cdc.fence.lsn = '')` does, and records the
+    /// expired fence in `cdc.fence.expired`. The catalog write lock makes the check and the
+    /// update atomic with respect to a concurrent `ALTER SOURCE`, so that a new fence set
+    /// meanwhile is never lifted.
+    ///
+    /// Returns the new properties of each lifted source, to be sent to its readers, and the
+    /// earliest pending deadline.
+    pub async fn expire_cdc_fence_deadlines(
+        &self,
+        now_ms: i64,
+    ) -> MetaResult<(Vec<(SourceId, WithOptionsSecResolved)>, Option<i64>)> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let sources: Vec<(SourceId, Property)> = Source::find()
+            .select_only()
+            .columns([source::Column::SourceId, source::Column::WithProperties])
+            .into_tuple()
+            .all(&txn)
+            .await?;
+        let mut lifted = vec![];
+        let mut to_update_objs = vec![];
+        let mut next_deadline_ms: Option<i64> = None;
+        for (source_id, properties) in sources {
+            let properties = properties.into_inner();
+            let Some(fence) = properties
+                .get(CDC_FENCE_LSN_KEY)
+                .filter(|fence| !fence.trim().is_empty())
+            else {
+                continue;
+            };
+            let deadline = match fence_deadline(&properties) {
+                Ok(Some(deadline)) => deadline,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(%source_id, error = %e.as_report(), "ignore the invalid deadline of the fence");
+                    continue;
+                }
+            };
+            let deadline_ms = deadline.timestamp_millis();
+            if deadline_ms > now_ms {
+                next_deadline_ms =
+                    Some(next_deadline_ms.map_or(deadline_ms, |d| d.min(deadline_ms)));
+                continue;
+            }
+            tracing::warn!(
+                %source_id,
+                fence = %fence,
+                deadline = %deadline,
+                "the deadline of the CDC fence passed, lifting the fence"
+            );
+            let alter_props = BTreeMap::from([
+                (CDC_FENCE_LSN_KEY.to_owned(), String::new()),
+                (CDC_FENCE_EXPIRED_KEY.to_owned(), fence.clone()),
+                // Kept, to tell when the fence expired.
+                (
+                    CDC_FENCE_DEADLINE_KEY.to_owned(),
+                    properties[CDC_FENCE_DEADLINE_KEY].clone(),
+                ),
+            ]);
+            let (options_with_secret, associate_table_id) = apply_source_props_in_txn(
+                &txn,
+                source_id,
+                alter_props,
+                BTreeMap::new(),
+                true,
+                false,
+            )
+            .await?;
+            to_update_objs
+                .extend(source_objects_to_notify(&txn, source_id, associate_table_id).await?);
+            lifted.push((source_id, options_with_secret));
+        }
+        txn.commit().await?;
+        if !to_update_objs.is_empty() {
+            self.notify_frontend(
+                NotificationOperation::Update,
+                NotificationInfo::ObjectGroup(PbObjectGroup {
+                    objects: to_update_objs,
+                    dependencies: vec![],
+                }),
+            )
+            .await;
+        }
+        Ok((lifted, next_deadline_ms))
+    }
+
+    /// Restores the rate limit of before of every sink whose temporary rate limit
+    /// (`SINK_RATE_LIMIT ... UNTIL`) is at or before `now_ms`, and marks it expired. Atomic with
+    /// respect to a concurrent change of the rate limit, like
+    /// [`Self::expire_cdc_fence_deadlines`].
+    ///
+    /// Returns, per sink, the restored rate limit and the updated fragments, to be applied with
+    /// a `Throttle` command, and the earliest pending deadline.
+    pub async fn expire_sink_rate_limit_deadlines(
+        &self,
+        now_ms: u64,
+    ) -> MetaResult<(Vec<ExpiredSinkRateLimit>, Option<u64>)> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+        let fragments: Vec<(FragmentId, JobId, StreamNode)> = Fragment::find()
+            .select_only()
+            .columns([
+                fragment::Column::FragmentId,
+                fragment::Column::JobId,
+                fragment::Column::StreamNode,
+            ])
+            .filter(FragmentTypeMask::intersects_any(
+                FragmentTypeFlag::sink_rate_limit_fragments(),
+            ))
+            .into_tuple()
+            .all(&txn)
+            .await?;
+        let mut expired: HashMap<SinkId, (Option<u32>, HashMap<FragmentId, PbStreamNode>)> =
+            HashMap::new();
+        let mut next_deadline_ms = None;
+        for (fragment_id, job_id, stream_node) in fragments {
+            let mut stream_node = stream_node.to_protobuf();
+            let mut restored = None;
+            visit_stream_node_mut(&mut stream_node, |node| {
+                if expire_sink_node_rate_limit(node, now_ms, &mut next_deadline_ms)
+                    && let PbNodeBody::Sink(sink) = node
+                {
+                    restored = Some(sink.rate_limit);
+                }
+            });
+            let Some(rate_limit) = restored else {
+                continue;
+            };
+            Fragment::update(fragment::ActiveModel {
+                fragment_id: Set(fragment_id),
+                stream_node: Set(StreamNode::from(&stream_node)),
+                ..Default::default()
+            })
+            .exec(&txn)
+            .await?;
+            let sink_id = SinkId::new(job_id.as_raw_id());
+            tracing::warn!(
+                %sink_id,
+                %fragment_id,
+                ?rate_limit,
+                "the deadline of the sink rate limit passed, restoring the rate limit of before"
+            );
+            let entry = expired.entry(sink_id).or_default();
+            entry.0 = rate_limit;
+            entry.1.insert(fragment_id, stream_node);
+        }
+        txn.commit().await?;
+        Ok((
+            expired
+                .into_iter()
+                .map(|(sink_id, (rate_limit, fragments))| (sink_id, rate_limit, fragments))
+                .collect(),
+            next_deadline_ms,
+        ))
+    }
+
     pub async fn update_sink_props_by_sink_id(
         &self,
         sink_id: SinkId,
@@ -2971,36 +3074,7 @@ impl CatalogController {
     ) -> MetaResult<HashMap<String, String>> {
         let inner = self.inner.read().await;
         let txn = inner.db.begin().await?;
-
-        let (sink, _obj) = Sink::find_by_id(sink_id)
-            .find_also_related(Object)
-            .one(&txn)
-            .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Sink.as_str(), sink_id))?;
-        validate_sink_props(&sink, &props, &props.keys().cloned().collect_vec())?;
-        let definition = sink.definition.clone();
-        let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
-            .map_err(|e| SinkError::Config(anyhow!(e)))?
-            .try_into()
-            .unwrap();
-        if let Statement::CreateSink { stmt } = &mut stmt {
-            update_stmt_with_props(&mut stmt.with_properties.0, &props)?;
-        } else {
-            panic!("definition is not a create sink statement")
-        }
-        let mut new_config = sink.properties.clone().into_inner();
-        new_config.extend(props.clone());
-
-        let definition = stmt.to_string();
-        let active_sink = sink::ActiveModel {
-            sink_id: Set(sink_id),
-            properties: Set(risingwave_meta_model::Property(new_config.clone())),
-            definition: Set(definition),
-            ..Default::default()
-        };
-        Sink::update(active_sink).exec(&txn).await?;
-
-        update_sink_fragment_props(&txn, sink_id, new_config).await?;
+        apply_sink_props_in_txn(&txn, sink_id, &props, true).await?;
         let (sink, obj) = Sink::find_by_id(sink_id)
             .find_also_related(Object)
             .one(&txn)
@@ -3157,9 +3231,10 @@ impl CatalogController {
         alter_props: BTreeMap<String, String>,
         alter_secret_refs: BTreeMap<String, PbSecretRef>,
     ) -> MetaResult<(
-        WithOptionsSecResolved,                   // Connection's new properties
-        Vec<(SourceId, HashMap<String, String>)>, // Source ID and their complete properties
-        Vec<(SinkId, HashMap<String, String>)>,   // Sink ID and their complete properties
+        WithOptionsSecResolved, // Connection's new properties
+        // Source ID and their complete properties, with references to the secrets then without
+        Vec<(SourceId, WithOptionsSecResolved, HashMap<String, String>)>,
+        Vec<(SinkId, HashMap<String, String>)>, // Sink ID and their complete properties
     )> {
         let inner = self.inner.read().await;
         let txn = inner.db.begin().await?;
@@ -3294,7 +3369,7 @@ impl CatalogController {
             .await?;
 
         // Batch update dependent sources and collect their complete properties
-        let mut updated_sources_with_props: Vec<(SourceId, HashMap<String, String>)> = Vec::new();
+        let mut updated_sources_with_props = Vec::new();
 
         if !dependent_sources.is_empty() {
             // Batch fetch all dependent sources
@@ -3374,18 +3449,15 @@ impl CatalogController {
                 // Prepare fragment update:
                 // - If the source is a table-associated source, update fragments for the table job.
                 // - Otherwise update the shared source job.
-                // - For non-shared sources, also update any dependent streaming jobs that embed a copy.
+                // - Also update the dependent streaming jobs, which embed a copy.
                 let is_shared_source = source.is_shared();
-                let mut dep_source_job_ids: Vec<JobId> = Vec::new();
-                if !is_shared_source {
-                    dep_source_job_ids = ObjectDependency::find()
-                        .select_only()
-                        .column(object_dependency::Column::UsedBy)
-                        .filter(object_dependency::Column::Oid.eq(source_id))
-                        .into_tuple()
-                        .all(&txn)
-                        .await?;
-                }
+                let dep_source_job_ids: Vec<JobId> = ObjectDependency::find()
+                    .select_only()
+                    .column(object_dependency::Column::UsedBy)
+                    .filter(object_dependency::Column::Oid.eq(source_id))
+                    .into_tuple()
+                    .all(&txn)
+                    .await?;
 
                 let base_job_id =
                     if let Some(associate_table_id) = source.optional_associated_table_id {
@@ -3399,6 +3471,7 @@ impl CatalogController {
                     .collect_vec();
 
                 fragment_updates.push(DependentSourceFragmentUpdate {
+                    source_id,
                     job_ids,
                     with_properties: source_options_with_secret.as_plaintext().clone(),
                     secret_refs: source_options_with_secret.as_secret().clone(),
@@ -3414,7 +3487,11 @@ impl CatalogController {
                     .map_err(MetaError::from)?
                     .into_iter()
                     .collect::<HashMap<String, String>>();
-                updated_sources_with_props.push((source_id, complete_source_props));
+                updated_sources_with_props.push((
+                    source_id,
+                    source_options_with_secret,
+                    complete_source_props,
+                ));
             }
 
             for source_update in source_updates {
@@ -3423,6 +3500,7 @@ impl CatalogController {
 
             // Batch execute fragment updates
             for DependentSourceFragmentUpdate {
+                source_id,
                 job_ids,
                 with_properties,
                 secret_refs,
@@ -3432,15 +3510,10 @@ impl CatalogController {
                 update_connector_props_fragments(
                     &txn,
                     job_ids,
-                    FragmentTypeFlag::Source,
-                    |node, found| {
-                        if let PbNodeBody::Source(node) = node
-                            && let Some(source_inner) = &mut node.source_inner
-                        {
-                            source_inner.with_properties = with_properties.clone();
-                            source_inner.secret_refs = secret_refs.clone();
-                            *found = true;
-                        }
+                    ConnectorOwner::Source(source_id),
+                    |props| {
+                        *props.properties = with_properties.clone();
+                        *props.secret_refs = secret_refs.clone();
                     },
                     is_shared_source,
                 )
@@ -3498,16 +3571,8 @@ impl CatalogController {
                 update_connector_props_fragments(
                     &txn,
                     vec![sink_id.as_job_id()],
-                    FragmentTypeFlag::Sink,
-                    |node, found| {
-                        if let PbNodeBody::Sink(node) = node
-                            && let Some(sink_desc) = &mut node.sink_desc
-                            && sink_desc.id == sink_id.as_raw_id()
-                        {
-                            sink_desc.properties = new_sink_props.clone();
-                            *found = true;
-                        }
-                    },
+                    ConnectorOwner::Sink(sink_id),
+                    |props| *props.properties = new_sink_props.clone(),
                     true,
                 )
                 .await?;
@@ -3644,7 +3709,7 @@ impl CatalogController {
                             if found.is_err() {
                                 return;
                             }
-                            match update_sink_node_rate_limit(node, rate_limit) {
+                            match update_sink_node_rate_limit(node, rate_limit, None) {
                                 Ok(true) => found = Ok(true),
                                 Ok(false) => {}
                                 Err(err) => found = Err(err),
@@ -3702,6 +3767,7 @@ impl CatalogController {
             visit_stream_node_body(&stream_node, |node| {
                 let mut rate_limit = None;
                 let mut node_name = None;
+                let mut sink_deadline = None;
 
                 match node {
                     // source rate limit
@@ -3733,17 +3799,19 @@ impl CatalogController {
                     PbNodeBody::Sink(node) => {
                         rate_limit = node.rate_limit;
                         node_name = Some("SINK");
+                        sink_deadline = node.rate_limit_deadline;
                     }
                     _ => {}
                 }
 
-                if let Some(rate_limit) = rate_limit {
+                if rate_limit.is_some() || sink_deadline.is_some() {
                     rate_limits.push(RateLimitInfo {
                         fragment_id,
                         job_id,
                         fragment_type_mask: fragment_type_mask as u32,
                         rate_limit,
                         node_name: node_name.unwrap().to_owned(),
+                        sink_deadline,
                     });
                 }
             });
@@ -3751,6 +3819,47 @@ impl CatalogController {
 
         Ok(rate_limits)
     }
+}
+
+/// A sink whose temporary rate limit expired: the restored rate limit and the updated sink
+/// fragments.
+pub type ExpiredSinkRateLimit = (SinkId, Option<u32>, HashMap<FragmentId, PbStreamNode>);
+
+/// The objects to notify to the frontends after a change of the properties of a source: the
+/// source and the table it is associated with, if any.
+async fn source_objects_to_notify(
+    txn: &DatabaseTransaction,
+    source_id: SourceId,
+    associate_table_id: Option<TableId>,
+) -> MetaResult<Vec<PbObject>> {
+    let mut to_update_objs = Vec::with_capacity(2);
+    let (source, obj) = Source::find_by_id(source_id)
+        .find_also_related(Object)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id))?;
+    to_update_objs.push(PbObject {
+        object_info: Some(PbObjectInfo::Source(
+            ObjectModel(source, obj.unwrap(), None).into(),
+        )),
+    });
+
+    if let Some(associate_table_id) = associate_table_id {
+        let (table, obj) = Table::find_by_id(associate_table_id)
+            .find_also_related(Object)
+            .one(txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("table", associate_table_id))?;
+        let streaming_job = streaming_job::Entity::find_by_id(table.job_id())
+            .one(txn)
+            .await?;
+        to_update_objs.push(PbObject {
+            object_info: Some(PbObjectInfo::Table(
+                ObjectModel(table, obj.unwrap(), streaming_job).into(),
+            )),
+        });
+    }
+    Ok(to_update_objs)
 }
 
 /// Validates altering `alter_props` of a sink. `altered_field_names` are all the keys being
@@ -3793,34 +3902,38 @@ fn update_stmt_with_props(
     with_properties: &mut Vec<SqlOption>,
     props: &BTreeMap<String, String>,
 ) -> MetaResult<()> {
-    let mut new_sql_options = with_properties
-        .iter()
-        .map(|sql_option| (&sql_option.name, sql_option))
-        .collect::<IndexMap<_, _>>();
-    let add_sql_options = props
+    let altered_options = props
         .iter()
         .map(|(k, v)| SqlOption::try_from((k, v)))
         .collect::<Result<Vec<SqlOption>, ParserError>>()
         .map_err(|e| SinkError::Config(anyhow!(e)))?;
-    new_sql_options.extend(
-        add_sql_options
-            .iter()
-            .map(|sql_option| (&sql_option.name, sql_option)),
-    );
-    *with_properties = new_sql_options.into_values().cloned().collect();
+    merge_with_options(with_properties, altered_options);
     Ok(())
 }
 
-fn merge_with_options(with_properties: &mut Vec<SqlOption>, altered_options: Vec<SqlOption>) {
+/// Replaces or adds options. The names are compared without their quotes: the name of an altered
+/// option is quoted if it is a keyword (`database`), the one of the definition may not be. Also
+/// removes the duplicates left by the versions that compared the quotes.
+pub(crate) fn merge_with_options(
+    with_properties: &mut Vec<SqlOption>,
+    altered_options: Vec<SqlOption>,
+) {
     for altered_option in altered_options {
-        if let Some(existing_option) = with_properties
-            .iter_mut()
-            .find(|option| option.name.real_value() == altered_option.name.real_value())
-        {
-            *existing_option = altered_option;
-        } else {
-            with_properties.push(altered_option);
-        }
+        let name = altered_option.name.real_value();
+        let mut altered_option = Some(altered_option);
+        with_properties.retain_mut(|option| {
+            if option.name.real_value() != name {
+                return true;
+            }
+            match altered_option.take() {
+                Some(altered_option) => {
+                    *option = altered_option;
+                    true
+                }
+                None => false,
+            }
+        });
+        with_properties.extend(altered_option);
     }
 }
 
@@ -3864,51 +3977,14 @@ async fn update_sink_fragment_props(
     sink_id: SinkId,
     props: BTreeMap<String, String>,
 ) -> MetaResult<()> {
-    let fragments: Vec<(FragmentId, i32, StreamNode)> = Fragment::find()
-        .select_only()
-        .columns([
-            fragment::Column::FragmentId,
-            fragment::Column::FragmentTypeMask,
-            fragment::Column::StreamNode,
-        ])
-        .filter(fragment::Column::JobId.eq(sink_id))
-        .into_tuple()
-        .all(txn)
-        .await?;
-    let fragments = fragments
-        .into_iter()
-        .filter(|(_, fragment_type_mask, _)| {
-            *fragment_type_mask & FragmentTypeFlag::Sink as i32 != 0
-        })
-        .filter_map(|(id, _, stream_node)| {
-            let mut stream_node = stream_node.to_protobuf();
-            let mut found = false;
-            visit_stream_node_mut(&mut stream_node, |node| {
-                if let PbNodeBody::Sink(node) = node
-                    && let Some(sink_desc) = &mut node.sink_desc
-                    && sink_desc.id == sink_id
-                {
-                    sink_desc.properties.extend(props.clone());
-                    found = true;
-                }
-            });
-            if found { Some((id, stream_node)) } else { None }
-        })
-        .collect_vec();
-    assert!(
-        !fragments.is_empty(),
-        "sink id should be used by at least one fragment"
-    );
-    for (id, stream_node) in fragments {
-        Fragment::update(fragment::ActiveModel {
-            fragment_id: Set(id),
-            stream_node: Set(StreamNode::from(&stream_node)),
-            ..Default::default()
-        })
-        .exec(txn)
-        .await?;
-    }
-    Ok(())
+    update_connector_props_fragments(
+        txn,
+        vec![sink_id.as_job_id()],
+        ConnectorOwner::Sink(sink_id),
+        |sink| sink.properties.extend(props.clone()),
+        true,
+    )
+    .await
 }
 
 pub struct SinkIntoTableContext {
@@ -3924,24 +4000,332 @@ pub struct FinishAutoRefreshSchemaSinkContext {
     pub new_log_store_table: Option<Box<PbTable>>,
 }
 
-async fn update_connector_props_fragments<F>(
+/// Applies new connector properties to a source inside `txn`: the source catalog, its definition
+/// (and the one of its associated table), its secret dependencies and the source nodes of its
+/// fragments. Returns the resolved properties and the associated table, if any.
+///
+/// Also used `offline`, on a restored meta store (`restore-meta --clone-overrides`), where nothing
+/// may use the secret manager. In a debug build `LocalSecretManager::global` never fails, so that
+/// only a source with a secret shows such a use.
+pub(crate) async fn apply_source_props_in_txn(
+    txn: &DatabaseTransaction,
+    source_id: SourceId,
+    mut alter_props: BTreeMap<String, String>,
+    alter_secret_refs: BTreeMap<String, PbSecretRef>,
+    skip_alter_on_fly_check: bool,
+    offline: bool,
+) -> MetaResult<(WithOptionsSecResolved, Option<TableId>)> {
+    let (source, _obj) = Source::find_by_id(source_id)
+        .find_also_related(Object)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Source.as_str(), source_id))?;
+    ensure_source_props_not_set_by_connection(txn, &source, &alter_props, &alter_secret_refs)
+        .await?;
+    let connector = source.with_properties.0.get_connector().unwrap();
+    let is_shared_source = source.is_shared();
+
+    // The jobs that read the source hold a copy of its properties in their fragments: in the source
+    // itself if it is not shared, in the backfill of a shared one.
+    let dep_source_job_ids: Vec<JobId> = ObjectDependency::find()
+        .select_only()
+        .column(object_dependency::Column::UsedBy)
+        .filter(object_dependency::Column::Oid.eq(source_id))
+        .into_tuple()
+        .all(txn)
+        .await?;
+
+    // Validate that connector type is not being changed
+    if let Some(new_connector) = alter_props.get(UPSTREAM_SOURCE_KEY)
+        && new_connector != &connector
+    {
+        return Err(MetaError::invalid_parameter(format!(
+            "Cannot change connector type from '{}' to '{}'. Drop and recreate the source instead.",
+            connector, new_connector
+        )));
+    }
+
+    // A change of the fence of a Postgres CDC source drops the deadline and the expiry of the
+    // previous fence, unless given: they belong to the fence they were set with.
+    if alter_props.contains_key(CDC_FENCE_LSN_KEY) {
+        for key in [CDC_FENCE_DEADLINE_KEY, CDC_FENCE_EXPIRED_KEY] {
+            if !alter_props.contains_key(key)
+                && source
+                    .with_properties
+                    .0
+                    .get(key)
+                    .is_some_and(|value| !value.is_empty())
+            {
+                alter_props.insert(key.to_owned(), String::new());
+            }
+        }
+    }
+
+    // Only check alter-on-fly restrictions for SQL ALTER SOURCE, not for admin risectl operations
+    if !skip_alter_on_fly_check {
+        let prop_keys: Vec<String> = alter_props
+            .keys()
+            .chain(alter_secret_refs.keys())
+            .cloned()
+            .collect();
+        risingwave_connector::allow_alter_on_fly_fields::check_source_allow_alter_on_fly_fields(
+            &connector, &prop_keys,
+        )?;
+    }
+
+    let mut options_with_secret = WithOptionsSecResolved::new(
+        source.with_properties.0.clone(),
+        source
+            .secret_ref
+            .map(|secret_ref| secret_ref.to_protobuf())
+            .unwrap_or_default(),
+    );
+    let altered_options_with_secret =
+        WithOptionsSecResolved::new(alter_props.clone(), alter_secret_refs.clone());
+    let (to_add_secret_dep, to_remove_secret_dep) =
+        options_with_secret.handle_update(alter_props, alter_secret_refs)?;
+
+    tracing::info!(
+        "applying new properties to source: source_id={}, properties={:?}",
+        source_id,
+        // Only the names: the values may be credentials.
+        altered_options_with_secret
+            .as_plaintext()
+            .keys()
+            .chain(altered_options_with_secret.as_secret().keys())
+            .collect_vec()
+    );
+    // check if the alter-ed props are valid for each Connector
+    if offline {
+        ConnectorProperties::check_without_secrets(options_with_secret.clone())?;
+    } else {
+        let _ = ConnectorProperties::extract(options_with_secret.clone(), true)?;
+    }
+    // todo: validate via source manager
+
+    let mut associate_table_id = None;
+
+    // can be source_id or table_id
+    // if updating an associated source, the preferred_id is the table_id
+    // otherwise, it is the source_id
+    let mut preferred_id = source_id.as_object_id();
+    let rewrite_sql = {
+        let definition = source.definition.clone();
+
+        let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
+            .map_err(|e| {
+                MetaError::from(MetaErrorInner::Connector(ConnectorError::from(
+                    anyhow!(e).context("Failed to parse source definition SQL"),
+                )))
+            })?
+            .try_into()
+            .unwrap();
+
+        match &mut stmt {
+            Statement::CreateSource { stmt } => {
+                let altered_sql_options =
+                    format_with_option_secret_resolved(txn, &altered_options_with_secret).await?;
+                merge_with_options(&mut stmt.with_properties.0, altered_sql_options);
+            }
+            Statement::CreateTable { with_options, .. } => {
+                let altered_sql_options =
+                    format_with_option_secret_resolved(txn, &altered_options_with_secret).await?;
+                merge_with_options(with_options, altered_sql_options);
+                associate_table_id = source.optional_associated_table_id;
+                preferred_id = associate_table_id.unwrap().as_object_id();
+            }
+            _ => unreachable!(),
+        }
+
+        stmt.to_string()
+    };
+
+    {
+        // Update secret dependencies atomically within the transaction.
+        // Add new dependencies for secrets that are newly referenced.
+        if !to_add_secret_dep.is_empty() {
+            ObjectDependency::insert_many(to_add_secret_dep.into_iter().map(|secret_id| {
+                object_dependency::ActiveModel {
+                    oid: Set(secret_id.into()),
+                    used_by: Set(preferred_id),
+                    ..Default::default()
+                }
+            }))
+            .exec(txn)
+            .await?;
+        }
+        // Remove dependencies for secrets that are no longer referenced.
+        // This allows the secrets to be deleted after this source no longer uses them.
+        if !to_remove_secret_dep.is_empty() {
+            let _ = ObjectDependency::delete_many()
+                .filter(
+                    object_dependency::Column::Oid
+                        .is_in(to_remove_secret_dep)
+                        .and(object_dependency::Column::UsedBy.eq(preferred_id)),
+                )
+                .exec(txn)
+                .await?;
+        }
+    }
+
+    let active_source_model = source::ActiveModel {
+        source_id: Set(source_id),
+        definition: Set(rewrite_sql.clone()),
+        with_properties: Set(options_with_secret.as_plaintext().clone().into()),
+        secret_ref: Set((!options_with_secret.as_secret().is_empty())
+            .then(|| SecretRef::from(options_with_secret.as_secret().clone()))),
+        ..Default::default()
+    };
+    Source::update(active_source_model).exec(txn).await?;
+
+    if let Some(associate_table_id) = associate_table_id {
+        // update the associated table statement accordly
+        let active_table_model = table::ActiveModel {
+            table_id: Set(associate_table_id),
+            definition: Set(rewrite_sql),
+            ..Default::default()
+        };
+        Table::update(active_table_model).exec(txn).await?;
+    }
+
+    let to_check_job_ids = vec![if let Some(associate_table_id) = associate_table_id {
+        // if updating table with connector, the fragment_id is table id
+        associate_table_id.as_job_id()
+    } else {
+        source_id.as_share_source_job_id()
+    }]
+    .into_iter()
+    .chain(dep_source_job_ids)
+    .collect_vec();
+
+    // update fragments
+    update_connector_props_fragments(
+        txn,
+        to_check_job_ids,
+        ConnectorOwner::Source(source_id),
+        |props| {
+            *props.properties = options_with_secret.as_plaintext().clone();
+            *props.secret_refs = options_with_secret.as_secret().clone();
+        },
+        is_shared_source,
+    )
+    .await?;
+
+    Ok((options_with_secret, associate_table_id))
+}
+
+/// Applies new connector properties to a sink inside `txn`: the sink catalog, its definition and
+/// the sink nodes of its fragments. `validate` checks that the properties may be altered on the
+/// fly; the offline rewrite of a restored meta store (`restore-meta --clone-overrides`) skips it.
+pub(crate) async fn apply_sink_props_in_txn(
+    txn: &DatabaseTransaction,
+    sink_id: SinkId,
+    props: &BTreeMap<String, String>,
+    validate: bool,
+) -> MetaResult<()> {
+    let (sink, _obj) = Sink::find_by_id(sink_id)
+        .find_also_related(Object)
+        .one(txn)
+        .await?
+        .ok_or_else(|| MetaError::catalog_id_not_found(ObjectType::Sink.as_str(), sink_id))?;
+    if validate {
+        validate_sink_props(&sink, props, &props.keys().cloned().collect_vec())?;
+    }
+    let definition = sink.definition.clone();
+    let [mut stmt]: [_; 1] = Parser::parse_sql(&definition)
+        .map_err(|e| SinkError::Config(anyhow!(e)))?
+        .try_into()
+        .unwrap();
+    if let Statement::CreateSink { stmt } = &mut stmt {
+        update_stmt_with_props(&mut stmt.with_properties.0, props)?;
+    } else {
+        panic!("definition is not a create sink statement")
+    }
+    let mut new_config = sink.properties.clone().into_inner();
+    new_config.extend(props.clone());
+
+    let definition = stmt.to_string();
+    let active_sink = sink::ActiveModel {
+        sink_id: Set(sink_id),
+        properties: Set(risingwave_meta_model::Property(new_config.clone())),
+        definition: Set(definition),
+        ..Default::default()
+    };
+    Sink::update(active_sink).exec(txn).await?;
+
+    update_sink_fragment_props(txn, sink_id, new_config).await?;
+    Ok(())
+}
+
+/// Sets the rate limit of the sink nodes of a sink inside `txn`. Only for decoupled sinks.
+pub(crate) async fn apply_sink_rate_limit_in_txn(
+    txn: &DatabaseTransaction,
+    sink_id: SinkId,
+    rate_limit: Option<u32>,
+) -> MetaResult<()> {
+    let fragments: Vec<(FragmentId, i32, StreamNode)> = Fragment::find()
+        .select_only()
+        .columns([
+            fragment::Column::FragmentId,
+            fragment::Column::FragmentTypeMask,
+            fragment::Column::StreamNode,
+        ])
+        .filter(fragment::Column::JobId.eq(sink_id.as_job_id()))
+        .into_tuple()
+        .all(txn)
+        .await?;
+    let mut updated = 0;
+    for (id, mask, stream_node) in fragments {
+        if !FragmentTypeMask::from(mask).contains_any(FragmentTypeFlag::sink_rate_limit_fragments())
+        {
+            continue;
+        }
+        let mut stream_node = stream_node.to_protobuf();
+        let mut found = Ok(false);
+        visit_stream_node_mut(&mut stream_node, |node| {
+            if found.is_err() {
+                return;
+            }
+            match update_sink_node_rate_limit(node, rate_limit, None) {
+                Ok(true) => found = Ok(true),
+                Ok(false) => {}
+                Err(err) => found = Err(err),
+            }
+        });
+        if found? {
+            Fragment::update(fragment::ActiveModel {
+                fragment_id: Set(id),
+                stream_node: Set(StreamNode::from(&stream_node)),
+                ..Default::default()
+            })
+            .exec(txn)
+            .await?;
+            updated += 1;
+        }
+    }
+    if updated == 0 {
+        return Err(MetaError::invalid_parameter(format!(
+            "sink {sink_id} has no sink node to rate limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies `update` to every copy of the connector properties of `owner` in the fragments of
+/// `job_ids`, except those of the CDC tables. With `must_exist`, there must be at least one.
+async fn update_connector_props_fragments(
     txn: &DatabaseTransaction,
     job_ids: Vec<JobId>,
-    expect_flag: FragmentTypeFlag,
-    mut alter_stream_node_fn: F,
-    is_shared_source: bool,
-) -> MetaResult<()>
-where
-    F: FnMut(&mut PbNodeBody, &mut bool),
-{
+    owner: ConnectorOwner,
+    mut update: impl FnMut(ConnectorPropsMut<'_>),
+    must_exist: bool,
+) -> MetaResult<()> {
+    // Not filtered by fragment type: the type of the `FsFetch` fragments of older versions is not
+    // set.
     let fragments: Vec<(FragmentId, StreamNode)> = Fragment::find()
         .select_only()
         .columns([fragment::Column::FragmentId, fragment::Column::StreamNode])
-        .filter(
-            fragment::Column::JobId
-                .is_in(job_ids.clone())
-                .and(FragmentTypeMask::intersects(expect_flag)),
-        )
+        .filter(fragment::Column::JobId.is_in(job_ids.clone()))
         .into_tuple()
         .all(txn)
         .await?;
@@ -3951,21 +4335,23 @@ where
             let mut stream_node = stream_node.to_protobuf();
             let mut found = false;
             visit_stream_node_mut(&mut stream_node, |node| {
-                alter_stream_node_fn(node, &mut found);
+                if let Some(props) = connector_props_mut(node)
+                    && props.owner == owner
+                    && !props.is_cdc_table
+                {
+                    update(props);
+                    found = true;
+                }
             });
-            if found { Some((id, stream_node)) } else { None }
+            found.then_some((id, stream_node))
         })
         .collect_vec();
-    if is_shared_source || job_ids.len() > 1 {
-        // the first element is the source_id or associated table_id
-        // if the source is non-shared, there is no updated fragments
-        // job_ids.len() > 1 means the source is used by other streaming jobs, so there should be at least one fragment updated
-        assert!(
-            !fragments.is_empty(),
-            "job ids {:?} (type: {:?}) should be used by at least one fragment",
-            job_ids,
-            expect_flag
-        );
+    if must_exist && fragments.is_empty() {
+        // An error and not a panic, which would bring down the restore of a clone or the meta node.
+        return Err(anyhow!(
+            "{owner:?} should be used by at least one fragment of the jobs {job_ids:?}"
+        )
+        .into());
     }
 
     for (id, stream_node) in fragments {
@@ -3985,7 +4371,7 @@ where
 mod tests {
     use risingwave_sqlparser::ast::{SqlOption, Statement};
 
-    use super::{Parser, merge_with_options};
+    use super::{Parser, merge_with_options, update_stmt_with_props};
 
     #[test]
     fn test_merge_with_options_normalizes_altered_option_name() {
@@ -4012,5 +4398,117 @@ mod tests {
             "properties.receive.\"message\".\"max\".bytes = 'new'"
         );
         assert_eq!(with_properties[1].to_string(), "connection = kafka_conn");
+    }
+
+    /// An option whose name is a keyword is replaced, not added a second time: a definition with a
+    /// duplicated option cannot be planned again. A plaintext value also replaces a secret.
+    #[test]
+    fn test_altered_sink_options_are_not_duplicated() {
+        for definition in [
+            "CREATE SINK s FROM v WITH (connector = 'postgres', database = 'old', \
+             password = secret p)",
+            // As left by the previous versions.
+            "CREATE SINK s FROM v WITH (connector = 'postgres', database = 'older', \
+             password = secret p, \"database\" = 'old')",
+        ] {
+            let mut statements = Parser::parse_sql(definition).unwrap();
+            let Statement::CreateSink { stmt } = &mut statements[0] else {
+                unreachable!()
+            };
+            let props = [("database", "new"), ("password", "x"), ("user", "u")];
+            let props = props.map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+            update_stmt_with_props(&mut stmt.with_properties.0, &props).unwrap();
+            // The definition as it is stored, then parsed again.
+            let mut statements = Parser::parse_sql(&statements[0].to_string()).unwrap();
+            let Statement::CreateSink { stmt } = statements.remove(0) else {
+                unreachable!()
+            };
+            let options: Vec<_> = stmt
+                .with_properties
+                .0
+                .iter()
+                .map(|option| (option.name.real_value(), option.value.to_string()))
+                .collect();
+            let expected = [
+                ("connector", "'postgres'"),
+                ("database", "'new'"),
+                ("password", "'x'"),
+                ("user", "'u'"),
+            ];
+            assert_eq!(options, expected.map(|(k, v)| (k.to_owned(), v.to_owned())));
+        }
+    }
+}
+
+#[cfg(test)]
+mod sink_rate_limit_deadline_tests {
+    use risingwave_pb::stream_plan::{PbSinkLogStoreType, PbSinkNode};
+
+    use super::*;
+
+    fn sink_node(rate_limit: Option<u32>) -> PbNodeBody {
+        PbNodeBody::Sink(Box::new(PbSinkNode {
+            log_store_type: PbSinkLogStoreType::KvLogStore as i32,
+            rate_limit,
+            ..Default::default()
+        }))
+    }
+
+    fn state(node: &PbNodeBody) -> (Option<u32>, Option<PbSinkRateLimitDeadline>) {
+        let PbNodeBody::Sink(node) = node else {
+            unreachable!()
+        };
+        (node.rate_limit, node.rate_limit_deadline)
+    }
+
+    #[test]
+    fn test_sink_rate_limit_deadline() {
+        let mut node = sink_node(Some(100));
+        let mut next = None;
+
+        // A temporary pause restores the rate limit of before, also when paused again.
+        update_sink_node_rate_limit(&mut node, Some(0), Some(2000)).unwrap();
+        update_sink_node_rate_limit(&mut node, Some(0), Some(3000)).unwrap();
+        let deadline = |deadline_ms, expired| PbSinkRateLimitDeadline {
+            deadline_ms,
+            resume_rate_limit: Some(100),
+            expired,
+        };
+        assert_eq!(state(&node), (Some(0), Some(deadline(3000, false))));
+
+        // Before the deadline: pending, the next deadline is reported.
+        assert!(!expire_sink_node_rate_limit(&mut node, 2999, &mut next));
+        assert_eq!(next, Some(3000));
+        assert_eq!(state(&node), (Some(0), Some(deadline(3000, false))));
+
+        // At the deadline: the rate limit of before is back, the expiry is kept.
+        next = None;
+        assert!(expire_sink_node_rate_limit(&mut node, 3000, &mut next));
+        assert_eq!(next, None);
+        assert_eq!(state(&node), (Some(100), Some(deadline(3000, true))));
+        assert!(!expire_sink_node_rate_limit(&mut node, 5000, &mut next));
+
+        // After an expiry, a new temporary pause restores the current rate limit.
+        update_sink_node_rate_limit(&mut node, Some(0), Some(6000)).unwrap();
+        assert_eq!(state(&node), (Some(0), Some(deadline(6000, false))));
+
+        // Any other change of the rate limit removes the deadline.
+        update_sink_node_rate_limit(&mut node, None, None).unwrap();
+        assert_eq!(state(&node), (None, None));
+
+        // No rate limit to restore.
+        update_sink_node_rate_limit(&mut node, Some(0), Some(7000)).unwrap();
+        assert!(expire_sink_node_rate_limit(&mut node, 8000, &mut next));
+        assert_eq!(
+            state(&node),
+            (
+                None,
+                Some(PbSinkRateLimitDeadline {
+                    deadline_ms: 7000,
+                    resume_rate_limit: None,
+                    expired: true,
+                })
+            )
+        );
     }
 }

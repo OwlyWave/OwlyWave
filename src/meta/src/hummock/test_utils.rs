@@ -318,7 +318,22 @@ pub async fn setup_compute_env_with_metric(
     ClusterControllerRef,
     WorkerId,
 ) {
-    let env = MetaSrvEnv::for_test().await;
+    setup_compute_env_in(MetaSrvEnv::for_test().await, port, config, meta_metric).await
+}
+
+/// [`setup_compute_env_with_metric`] in a given environment (for example with custom system
+/// parameters).
+pub async fn setup_compute_env_in(
+    env: MetaSrvEnv,
+    port: i32,
+    config: CompactionConfig,
+    meta_metric: Option<MetaMetrics>,
+) -> (
+    MetaSrvEnv,
+    HummockManagerRef,
+    ClusterControllerRef,
+    WorkerId,
+) {
     let cluster_ctl = Arc::new(
         ClusterController::new(env.clone(), Duration::from_secs(1))
             .await

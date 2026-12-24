@@ -20,12 +20,19 @@ use risingwave_common::id::JobId;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_mut;
 use risingwave_connector::source::SplitMetaData;
+use risingwave_connector::source::cdc::native::CDC_FENCE_DEADLINE_KEY;
 use risingwave_meta::barrier::BarrierManagerRef;
 use risingwave_meta::controller::fragment::StreamingJobInfo;
 use risingwave_meta::controller::utils::FragmentDesc;
 use risingwave_meta::manager::MetadataManager;
 use risingwave_meta::manager::iceberg_compaction::IcebergCompactionManagerRef;
-use risingwave_meta::stream::{GlobalRefreshManagerRef, SourceManagerRunningInfo};
+use risingwave_meta::stream::cut_deadline::{
+    lock_cut_deadline_changes, notify_cut_deadline_changed,
+};
+use risingwave_meta::stream::fragment_node_lock::lock_fragment_nodes_for_change;
+use risingwave_meta::stream::{
+    ConnectorPropsChange, GlobalRefreshManagerRef, SourceManagerRunningInfo,
+};
 use risingwave_meta::{MetaError, model};
 use risingwave_meta_model::{ConnectionId, FragmentId, JobStatus, SourceId, StreamingParallelism};
 use risingwave_pb::common::ThrottleType;
@@ -196,6 +203,26 @@ impl StreamManagerService for StreamServiceImpl {
         let raw_object_id: u32;
         let fragments: HashMap<FragmentId, _>;
 
+        if request.deadline_ms.is_some()
+            && (throttle_type, throttle_target) != (ThrottleType::Sink, ThrottleTarget::Sink)
+        {
+            return Err(Status::invalid_argument(
+                "a deadline is only supported for the sink rate limit of a sink",
+            ));
+        }
+        // A sink rate limit is also changed by the deadline worker.
+        let _guard = if throttle_type == ThrottleType::Sink {
+            Some(lock_cut_deadline_changes().await)
+        } else {
+            None
+        };
+        // The other rate limits may be those of a fragment that an in-place alteration rebuilds.
+        let _fragment_nodes_guard = if throttle_type != ThrottleType::Sink {
+            Some(lock_fragment_nodes_for_change().await)
+        } else {
+            None
+        };
+
         match (throttle_type, throttle_target) {
             (ThrottleType::Source, ThrottleTarget::Source | ThrottleTarget::Table) => {
                 fragments = self
@@ -223,7 +250,11 @@ impl StreamManagerService for StreamServiceImpl {
             (ThrottleType::Sink, ThrottleTarget::Sink) => {
                 fragments = self
                     .metadata_manager
-                    .update_sink_rate_limit_by_sink_id(request.id.into(), request.rate)
+                    .update_sink_rate_limit_by_sink_id(
+                        request.id.into(),
+                        request.rate,
+                        request.deadline_ms,
+                    )
                     .await?;
                 raw_object_id = request.id;
             }
@@ -272,6 +303,11 @@ impl StreamManagerService for StreamServiceImpl {
             .barrier_scheduler
             .run_command(database_id, Command::Throttle { config })
             .await?;
+        // Only once the new rate limit is applied: the deadline worker may restore the rate limit
+        // of before at once (a deadline already past), and its command must come after this one.
+        if request.deadline_ms.is_some() {
+            notify_cut_deadline_changed();
+        }
 
         Ok(Response::new(ApplyThrottleResponse { status: None }))
     }
@@ -726,6 +762,20 @@ impl StreamManagerService for StreamServiceImpl {
     ) -> Result<Response<AlterConnectorPropsResponse>, Status> {
         let request = request.into_inner();
         let secret_manager = LocalSecretManager::global();
+        // From the catalog update to the end of the barrier command. The sources and the sinks may be
+        // rebuilt by an in-place alteration, whose actors would keep the previous properties; the
+        // fence of a source is also lifted by the deadline worker.
+        let changes_sink_only = matches!(
+            request.object_type(),
+            AlterConnectorPropsObject::Sink | AlterConnectorPropsObject::IcebergTable
+        );
+        let _fragment_nodes_guard = if changes_sink_only {
+            None
+        } else {
+            Some(lock_fragment_nodes_for_change().await)
+        };
+        let connector_guard = lock_cut_deadline_changes().await;
+        let mut changed_sources = HashMap::new();
         let (new_props_plaintext, object_id) = match AlterConnectorPropsObject::try_from(
             request.object_type,
         ) {
@@ -773,6 +823,7 @@ impl StreamManagerService for StreamServiceImpl {
                     .validate_source_once(request.object_id.into(), options_with_secret.clone())
                     .await?;
 
+                changed_sources.insert(request.object_id.into(), options_with_secret.clone());
                 let (options, secret_refs) = options_with_secret.into_parts();
                 (
                     secret_manager
@@ -810,7 +861,8 @@ impl StreamManagerService for StreamServiceImpl {
 
                 // Broadcast changes to dependent sources and sinks if any exist.
                 let mut dependent_mutation = HashMap::default();
-                for (source_id, complete_source_props) in updated_sources_with_props {
+                for (source_id, options, complete_source_props) in updated_sources_with_props {
+                    changed_sources.insert(source_id, options);
                     dependent_mutation.insert(source_id.as_object_id(), complete_source_props);
                 }
                 for (sink_id, complete_sink_props) in updated_sinks_with_props {
@@ -832,7 +884,10 @@ impl StreamManagerService for StreamServiceImpl {
                         .barrier_scheduler
                         .run_command(
                             database_id,
-                            Command::ConnectorPropsChange(dependent_mutation),
+                            Command::ConnectorPropsChange(ConnectorPropsChange {
+                                props: dependent_mutation,
+                                sources: std::mem::take(&mut changed_sources),
+                            }),
                         )
                         .await?;
                 }
@@ -865,8 +920,20 @@ impl StreamManagerService for StreamServiceImpl {
             mutation.insert(object_id, new_props_plaintext);
             let _version = self
                 .barrier_scheduler
-                .run_command(database_id, Command::ConnectorPropsChange(mutation))
+                .run_command(
+                    database_id,
+                    Command::ConnectorPropsChange(ConnectorPropsChange {
+                        props: mutation,
+                        sources: changed_sources,
+                    }),
+                )
                 .await?;
+        }
+        // Only once the new fence reached the readers: the deadline worker may lift it at once (a
+        // deadline already past), and its command must come after this one.
+        drop(connector_guard);
+        if request.changed_props.contains_key(CDC_FENCE_DEADLINE_KEY) {
+            notify_cut_deadline_changed();
         }
 
         Ok(Response::new(AlterConnectorPropsResponse {}))
@@ -968,6 +1035,10 @@ impl StreamManagerService for StreamServiceImpl {
             .get_object_database_id(SourceId::from(source_id))
             .await?;
 
+        // As in `alter_connector_props`, before the pause: a switch-over in progress ends first.
+        let _fragment_nodes_guard = lock_fragment_nodes_for_change().await;
+        let _connector_guard = lock_cut_deadline_changes().await;
+
         // Step 1: Pause the stream (already commits state)
         tracing::info!(source_id = source_id, "Pausing stream");
         self.barrier_scheduler
@@ -995,7 +1066,7 @@ impl StreamManagerService for StreamServiceImpl {
                 .validate_source_once(source_id.into(), options_with_secret.clone())
                 .await?;
 
-            let (props, secret_refs) = options_with_secret.into_parts();
+            let (props, secret_refs) = options_with_secret.clone().into_parts();
             let new_props_plaintext: HashMap<String, String> = secret_manager
                 .fill_secrets(props, secret_refs)
                 .map_err(MetaError::from)?
@@ -1010,7 +1081,13 @@ impl StreamManagerService for StreamServiceImpl {
             let mut mutation = HashMap::default();
             mutation.insert(source_id.into(), new_props_plaintext);
             self.barrier_scheduler
-                .run_command(database_id, Command::ConnectorPropsChange(mutation))
+                .run_command(
+                    database_id,
+                    Command::ConnectorPropsChange(ConnectorPropsChange {
+                        props: mutation,
+                        sources: HashMap::from([(source_id.into(), options_with_secret)]),
+                    }),
+                )
                 .await?;
 
             // Step 4: Optional split reset

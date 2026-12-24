@@ -1,0 +1,580 @@
+# The columns of a simple view with a `SELECT *` follow the changes of the columns of the tables
+# and sources it reads, directly or through other simple views, without `alter_in_place`
+# (docs/fork/alter-view-in-place.md, section 10). The materialized views already created on such a
+# view do not change.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table sf_t (k int, a int);
+
+statement ok
+insert into sf_t values (1, 10), (2, 20);
+
+statement ok
+create table sf_u (k int, z varchar);
+
+statement ok
+insert into sf_u values (1, 'one'), (2, 'two');
+
+statement ok
+create view sf_v as select * from sf_t;
+
+statement ok
+create view sf_w as select v.*, a * 2 as d from sf_v v;
+
+statement ok
+create view sf_except as select * except (k) from sf_w;
+
+statement ok
+create view sf_join as select t.*, u.z from sf_t t join sf_u u on t.k = u.k;
+
+statement ok
+create view sf_named as select k, a from sf_t;
+
+statement ok
+create view sf_list (x, y) as select * from sf_t;
+
+statement ok
+create materialized view sf_m as select * from sf_w;
+
+######## ADD COLUMN
+
+statement ok
+alter table sf_t add column b int;
+
+statement ok
+insert into sf_t values (3, 30, 300);
+
+query III rowsort
+select * from sf_v;
+----
+1 10 NULL
+2 20 NULL
+3 30 300
+
+query IIII rowsort
+select * from sf_w;
+----
+1 10 NULL 20
+2 20 NULL 40
+3 30 300 60
+
+query III rowsort
+select * from sf_except;
+----
+10 NULL 20
+20 NULL 40
+30 300 60
+
+query IIIT rowsort
+select * from sf_join;
+----
+1 10 NULL one
+2 20 NULL two
+
+query II rowsort
+select * from sf_named;
+----
+1 10
+2 20
+3 30
+
+# The catalogs agree, and the query of the view stays the same.
+
+query TT
+select column_name, data_type from information_schema.columns where table_name = 'sf_w' order by ordinal_position;
+----
+k integer
+a integer
+b integer
+d integer
+
+query TT
+show create view sf_w;
+----
+public.sf_w CREATE VIEW sf_w AS SELECT v.*, a * 2 AS d FROM sf_v AS v
+
+# The materialized view already created keeps its columns, and is maintained.
+
+query III rowsort
+select * from sf_m;
+----
+1 10 20
+2 20 40
+3 30 60
+
+# A new one has them.
+
+statement ok
+create materialized view sf_m2 as select * from sf_w;
+
+query IIII rowsort
+select * from sf_m2;
+----
+1 10 NULL 20
+2 20 NULL 40
+3 30 300 60
+
+# A view created with a list of column names: the names stay, the new column has its own.
+
+query III rowsort
+select x, y, b from sf_list;
+----
+1 10 NULL
+2 20 NULL
+3 30 300
+
+statement ok
+drop view sf_list;
+
+######## DROP COLUMN. Refused while a materialized view reads the column: no view changes.
+
+statement error
+alter table sf_t drop column b;
+
+query IIII rowsort
+select * from sf_w;
+----
+1 10 NULL 20
+2 20 NULL 40
+3 30 300 60
+
+statement ok
+drop materialized view sf_m2;
+
+statement ok
+alter table sf_t drop column b;
+
+query III rowsort
+select * from sf_w;
+----
+1 10 20
+2 20 40
+3 30 60
+
+query II rowsort
+select * from sf_v;
+----
+1 10
+2 20
+3 30
+
+statement ok
+insert into sf_t values (4, 40);
+
+query III rowsort
+select * from sf_m;
+----
+1 10 20
+2 20 40
+3 30 60
+4 40 80
+
+statement ok
+drop materialized view sf_m;
+
+# A column that a view names: the view is no longer readable, as before, nor those that read it.
+# The other ones follow.
+
+statement ok
+alter table sf_t drop column a;
+
+statement error
+select * from sf_named;
+
+statement error
+select * from sf_w;
+
+query I rowsort
+select * from sf_v;
+----
+1
+2
+3
+4
+
+query IT rowsort
+select * from sf_join;
+----
+1 one
+2 two
+
+# They are readable again once the column is back, with the columns they had.
+
+statement ok
+alter table sf_t add column a int;
+
+query II rowsort
+select * from sf_named;
+----
+1 NULL
+2 NULL
+3 NULL
+4 NULL
+
+query III rowsort
+select * from sf_w;
+----
+1 NULL NULL
+2 NULL NULL
+3 NULL NULL
+4 NULL NULL
+
+######## A list of column names: each name stays with the column it was given to.
+
+statement ok
+create table sn_t (k int, a int, c int);
+
+statement ok
+insert into sn_t values (1, 10, 100), (2, 20, 200);
+
+statement ok
+create view sn_v (x, y, z) as select * from sn_t;
+
+statement ok
+create view sn_w as select * from sn_v;
+
+statement ok
+create view sn_xz as select x, z from sn_v;
+
+statement ok
+create view sn_y as select y from sn_v;
+
+statement ok
+create materialized view sn_m as select x, z from sn_v;
+
+# The column of `y` goes away, a column of the same type takes its position: `z` is still `c`.
+
+statement ok
+alter table sn_t drop column a;
+
+query II rowsort
+select x, z from sn_v;
+----
+1 100
+2 200
+
+query II rowsort
+select * from sn_w;
+----
+1 100
+2 200
+
+query II rowsort
+select * from sn_xz;
+----
+1 100
+2 200
+
+query TT
+select column_name, data_type from information_schema.columns where table_name = 'sn_v' order by ordinal_position;
+----
+x integer
+z integer
+
+statement error
+select y from sn_v;
+
+statement error
+select * from sn_y;
+
+# No row is lost, before and after new writes, in the view as in the materialized view.
+
+statement ok
+insert into sn_t values (3, 300);
+
+statement ok
+update sn_t set c = 201 where k = 2;
+
+statement ok
+delete from sn_t where k = 1;
+
+query II rowsort
+select x, z from sn_v;
+----
+2 201
+3 300
+
+query II rowsort
+select * from sn_m;
+----
+2 201
+3 300
+
+# A column added, then one of the same type dropped: the number and the types of the columns are
+# those of the list again, but `z` does not take the values of the added column.
+
+statement ok
+drop materialized view sn_m;
+
+statement ok
+alter table sn_t add column d int;
+
+statement ok
+insert into sn_t values (4, 400, 4000);
+
+query III rowsort
+select x, z, d from sn_v;
+----
+2 201 NULL
+3 300 NULL
+4 400 4000
+
+statement ok
+alter table sn_t drop column c;
+
+query II rowsort
+select x, d from sn_v;
+----
+2 NULL
+3 NULL
+4 4000
+
+statement error
+select z from sn_v;
+
+statement error
+select * from sn_xz;
+
+# The added column would have a name of the list: the view cannot be read as long as it is there.
+
+statement ok
+alter table sn_t add column x int;
+
+statement error
+select * from sn_v;
+
+statement ok
+alter table sn_t drop column x;
+
+query II rowsort
+select x, d from sn_v;
+----
+2 NULL
+3 NULL
+4 4000
+
+# A join that gives two columns `k`: once one is dropped, the name that is left is ambiguous. An
+# error, and never the values of the other table, even once the types fit again.
+
+statement ok
+create table sn_l (k int, id int primary key);
+
+statement ok
+create table sn_r (k int, rid int primary key);
+
+statement ok
+insert into sn_l values (1, 1);
+
+statement ok
+insert into sn_r values (2, 1);
+
+statement ok
+create view sn_j (lk, lid, rk, rid) as select l.*, r.* from sn_l l join sn_r r on l.id = r.rid;
+
+query IIII
+select * from sn_j;
+----
+1 1 2 1
+
+statement ok
+alter table sn_l drop column k;
+
+statement error
+select * from sn_j;
+
+statement ok
+alter table sn_r add column e int;
+
+statement error
+select * from sn_j;
+
+statement ok
+drop view sn_j;
+
+statement ok
+drop table sn_l;
+
+statement ok
+drop table sn_r;
+
+statement ok
+drop view sn_y;
+
+statement ok
+drop view sn_xz;
+
+statement ok
+drop view sn_w;
+
+statement ok
+drop view sn_v;
+
+statement ok
+drop table sn_t;
+
+######## Another table of a view with several.
+
+statement ok
+alter table sf_u add column y int;
+
+query IIT rowsort
+select * from sf_join;
+----
+1 NULL one
+2 NULL two
+
+######## The owner of the table has neither the right to read the view nor its search path.
+
+statement ok
+create schema sf_s;
+
+statement ok
+create table sf_s.sf_o (k int);
+
+statement ok
+set search_path = sf_s;
+
+statement ok
+create view public.sf_ov as select * from sf_o;
+
+statement ok
+set search_path to default;
+
+statement ok
+create user sf_alice;
+
+statement ok
+alter table sf_s.sf_o owner to sf_alice;
+
+statement ok
+grant usage, create on schema sf_s to sf_alice;
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U sf_alice -v ON_ERROR_STOP=1 -c "alter table sf_s.sf_o add column b int"
+
+skipif madsim
+query TT
+select column_name, data_type from information_schema.columns where table_name = 'sf_ov' order by ordinal_position;
+----
+k integer
+b integer
+
+######## A source.
+
+statement ok
+create source sf_src (a int) with (connector = 'datagen') format plain encode json;
+
+statement ok
+create view sf_srcv as select * from sf_src;
+
+statement ok
+alter source sf_src add column b varchar;
+
+query TT
+select column_name, data_type from information_schema.columns where table_name = 'sf_srcv' order by ordinal_position;
+----
+a integer
+b character varying
+
+statement ok
+create materialized view sf_srcm as select b, a from sf_srcv;
+
+statement ok
+drop materialized view sf_srcm;
+
+######## What a simple view depends on follows ALTER VIEW on a view that it reads: the table no
+######## longer read can be dropped, the one read now cannot.
+
+statement ok
+create table sf_t1 (k int);
+
+statement ok
+create table sf_t2 (k int);
+
+statement ok
+create view sf_dv as select k from sf_t1;
+
+statement ok
+create view sf_dw as select k from sf_dv;
+
+statement ok
+create view sf_dx as select w.k from sf_dw w join sf_t1 t on w.k = t.k;
+
+statement ok
+set alter_in_place = true;
+
+statement ok
+alter view sf_dv as select k from sf_t2;
+
+statement ok
+set alter_in_place = false;
+
+# sf_dx still reads sf_t1 by itself.
+statement error
+drop table sf_t1;
+
+statement ok
+drop view sf_dx;
+
+statement error
+drop table sf_t2;
+
+statement ok
+drop table sf_t1 cascade;
+
+query I
+select count(*) from sf_dw;
+----
+0
+
+statement ok
+drop table sf_t2 cascade;
+
+query T
+select name from rw_views where name like 'sf_d%';
+----
+
+######## Cleanup
+
+statement ok
+drop view sf_srcv;
+
+statement ok
+drop source sf_src;
+
+statement ok
+drop view sf_ov;
+
+statement ok
+drop table sf_s.sf_o;
+
+statement ok
+drop schema sf_s;
+
+statement ok
+drop user sf_alice;
+
+statement ok
+drop view sf_join;
+
+statement ok
+drop view sf_named;
+
+statement ok
+drop view sf_except;
+
+statement ok
+drop view sf_w;
+
+statement ok
+drop view sf_v;
+
+statement ok
+drop table sf_t;
+
+statement ok
+drop table sf_u;

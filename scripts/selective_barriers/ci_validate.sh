@@ -11,7 +11,8 @@
 #                         (ENABLE_BUILD_RUST=false); `wasm` builds the WASM module of the UDF tests
 #   pack <file>           pack the binaries, the connector node and the WASM module into <file>
 #   unpack <file>         unpack them in this tree and make risedev use them instead of building
-#   matrix <profile>      source connectors and sinks (connector_matrix.py)
+#   matrix <profile>      source connectors and sinks (connector_matrix.py); with
+#                         UPGRADE_VIEWS=1, then the objects of `upgrade-views create`
 #   streaming [<shard> <shards>]   streaming SLT with selective barriers on: all of it, or the
 #                         files of one shard (slt_shards.py)
 #   batch [<shard> <shards>]       batch SLT with selective barriers on, likewise
@@ -19,7 +20,13 @@
 #                         run and apply the checks of a whole run (streaming: the known failures
 #                         and the minimum number of passed files)
 #   after-upgrade <profile>   restart the cluster of a previous `matrix <profile>` on the same
-#                         data with the binary of the current tree, and check every object
+#                         data with the binary of the current tree, and check every object (those
+#                         of `upgrade-views create` too, with changes made while it is stopped)
+#   upgrade-views <phase> [arg]   views, CDC tables and sinks across a change of version
+#                         (upgrade_views.py), on the running cluster
+#   restart <profile>, matrix-after <profile> [<row id>]   the parts of `after-upgrade`; like
+#                         `upgrade-views` and `fresh <profile>` (an empty cluster), they leave the
+#                         cluster running
 #   udf                   SLT of embedded user-defined functions and of their purity options
 #                         (needs a build with ENABLE_UDF=true and the WASM test module)
 #   sink-into-table       SLT of sinks into tables with selective barriers on
@@ -28,11 +35,26 @@
 #                         CDC_POSTGRES_SLT below)
 #   sink-chaos            crash/restart test of decoupled sinks
 #   sink-final-delete     SLT of the final delete of a Postgres upsert sink that lags or recovers
+#   changelog-recovery    SLT of the changelog over a singleton input after a recovery
+#   cdc-native-engine <profile>   SLT of the native engine of Postgres CDC that run apart: its resume
+#                         after a recovery, and the types of pgvector and PostGIS (the Postgres of
+#                         PGHOST must have these extensions)
 #   sink-wal-cluster      SLT of the WAL limit of a Postgres sink held by the slot of a CDC source
+#   sink-alter-in-place   SLT of sinks downstream of the switch-over of an in-place alteration
 #                         that runs on another compute node, across a restart of the cluster
 #                         (profile selbar-on-2cn)
+#   backfill <profile>    SLT of the fork on backfills with locality providers and on the change of
+#                         parallelism of a backfill (profiles backfill-3cn, selbar-on-3cn)
+#   alter-giant-epoch     SLT of a giant switch epoch of an in-place alteration on a compute
+#                         node of 1 GiB (profile alter-giant-epoch; GIANT_EPOCH_ROWS rows,
+#                         default 2500000 here, peak memory limit GIANT_EPOCH_MAX_RSS_MB)
 #   suite                 SLT and chaos tests with the feature off, on, and on with
 #                         checkpoint_frequency = 30 (run_tests.sh)
+#   madsim-compile        build the deterministic simulation tests (crate risingwave_simulation
+#                         with `--cfg madsim`, as upstream CI does) into MADSIM_TARGET_DIR
+#   madsim-alter [seed..] run the crash tests of in-place alterations (`recovery::alter_` of the
+#                         simulation tests) and the coordinated sink with a singleton input on
+#                         each seed (default: MADSIM_SEEDS, else 1 2 3); needs cargo-nextest
 #
 # Environment:
 #   OUT                   directory of the outputs and of the copied logs (default: ./selbar-out)
@@ -40,8 +62,16 @@
 #   KAFKA_BROKER, KAFKA_CONTAINER      Kafka API and the docker container that has `rpk`
 #   MYSQL_HOST, MYSQL_CONTAINER, MYSQL_PASSWORD   MySQL with row binlog and its container
 #   ROUNDS, SEED          chaos rounds (default 8) and seed (default 4242)
+#   UPSTREAM_CHANGES      0: `restart` makes no change to the upstream tables while it is stopped
 #   SLT_STALL_MINUTES     an SLT run whose output stays unchanged this long is stopped, with
 #                         the state of the cluster saved in $OUT/stall-<step> (default 40)
+#   MADSIM_TARGET_DIR     target directory of the simulation build (default: ./target/sim)
+#   MADSIM_JOBS           simulation tests run at once, each in its own process (default 4)
+#   MADSIM_ALTER_MIN_TESTS   fewest tests a seed must run (default 117): a filter that matches
+#                         nothing, or a stale binary, fails the step instead of passing it
+#   MADSIM_PARTITION      `i/n`: run only every n-th test of a seed, from the i-th one (default
+#                         1/1). The minimum is divided the same way: the parts of a seed add up
+#                         to MADSIM_ALTER_MIN_TESTS
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 OUT=${OUT:-$PWD/selbar-out}
@@ -248,6 +278,10 @@ step_matrix() {
   timeout 3000 python3 -I -u scripts/selective_barriers/connector_matrix.py "${MATRIX_ARGS[@]}" 2>&1 \
     | tee "$OUT/matrix-$profile.log" | cut -c1-1200
   rc=${PIPESTATUS[0]}
+  # The objects of the upgrade test (upgrade_views.py), in the same cluster.
+  if [[ "${UPGRADE_VIEWS:-}" == 1 ]]; then
+    step_upgrade_views create || rc=1
+  fi
   save_logs "matrix-$profile"
   no_panic || rc=1
   return $rc
@@ -260,36 +294,70 @@ matrix_args() {
   return 0
 }
 
-# The data of the previous run is kept: only the binaries change.
-step_after_upgrade() {
-  local profile=$1 rc=0 version
+# Restarts the cluster on the data of the previous run, where only the binaries may have changed.
+step_restart() {
+  local profile=$1
   ./risedev k >/dev/null 2>&1 || true
   tmux -L risedev kill-server >/dev/null 2>&1 || true
   sleep 5
+  # Changes that the CDC sources read once restarted.
+  if [[ -f "$OUT/upgrade-views-state.json" && "${UPSTREAM_CHANGES:-1}" == 1 ]]; then
+    python3 -I -u scripts/selective_barriers/upgrade_views.py --port $PORT while-stopped || return 1
+  fi
   if ! ./risedev d "$profile" >"$OUT/dev-upgrade-$profile.log" 2>&1; then
-    echo "FAILED to restart profile $profile with the new binary"
+    echo "FAILED to restart profile $profile with the binary of the current tree"
     tail -40 "$OUT/dev-upgrade-$profile.log"
     return 1
   fi
-  version=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-  echo "restarted on the existing data, expecting version $version"
   # The cluster recovers its streaming jobs after a restart, and refuses DML and webhook rows
   # until then: wait for the end of the recovery before checking the objects.
   local status="" waited=0
   until [[ "$status" == "RUNNING" ]]; do
-    if ((waited >= 600)); then
+    if ((waited >= ${RESTART_TIMEOUT:-600})); then
       echo "FAILED: the cluster is not running ${waited}s after the restart (status: ${status:-unreachable})"
       return 1
     fi
     sleep 2
     waited=$((waited + 2))
-    status=$(psql -h localhost -p $PORT -d dev -U root -X -q -At -c "select rw_recovery_status()" 2>/dev/null)
+    status=$(timeout 20 psql -h localhost -p $PORT -d dev -U root -X -q -At -c "select rw_recovery_status()" 2>/dev/null)
+    # The status is that of the global recovery: the database may still be recovering after it.
+    if [[ "$status" == "RUNNING" ]] && ! timeout 60 psql -h localhost -p $PORT -d dev -U root -X -q -c "flush" >/dev/null 2>&1; then
+      status="database recovering"
+    fi
   done
   echo "the cluster is running ${waited}s after the restart"
+}
+
+# The connectors after a restart; <id> identifies the rows written: another one for each restart
+# on the same data.
+step_matrix_after() {
+  local profile=$1 id=${2:-9000} rc version
+  version=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
   matrix_args
   timeout 1500 python3 -I -u scripts/selective_barriers/connector_matrix.py "${MATRIX_ARGS[@]}" \
-    --after-restart --expect-version "$version" 2>&1 | tee "$OUT/after-upgrade-$profile.log" | cut -c1-1200
+    --after-restart --row-id "$id" --expect-version "$version" 2>&1 \
+    | tee "$OUT/after-upgrade-$profile.log" | cut -c1-1200
   rc=${PIPESTATUS[0]}
+  return $rc
+}
+
+# One phase of upgrade_views.py.
+step_upgrade_views() {
+  local rc
+  timeout 3000 python3 -I -u scripts/selective_barriers/upgrade_views.py --port $PORT "$@" 2>&1 \
+    | tee -a "$OUT/upgrade-views-$1.log" | cut -c1-1200
+  rc=${PIPESTATUS[0]}
+  return $rc
+}
+
+step_after_upgrade() {
+  local profile=$1 rc=0
+  step_restart "$profile" || return 1
+  step_matrix_after "$profile" || rc=1
+  if [[ -f "$OUT/upgrade-views-state.json" ]]; then
+    step_upgrade_views check || rc=1
+    step_upgrade_views alter || rc=1
+  fi
   save_logs "after-upgrade-$profile"
   no_panic || rc=1
   return $rc
@@ -350,7 +418,9 @@ step_streaming() {
   fi
   [[ -n "$shard" ]] && echo "shard $shard of $shards: ${#targets[@]} files, ${targets[0]} to ${targets[-1]}"
   fresh selbar-on || return 1
-  run_slt "$name" "$log" -p $PORT -d dev "${targets[@]}"
+  # The label enables the statement `recover` of a few files (state read back after a recovery).
+  # It restarts the jobs of the whole cluster: the files run one at a time.
+  run_slt "$name" "$log" -p $PORT -d dev --label can-use-recover "${targets[@]}"
   local slt_rc=$?
   echo "slt exit=$slt_rc ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
   [[ $slt_rc -eq 124 ]] && rc=1
@@ -443,9 +513,8 @@ step_sink_into_table() {
   return $rc
 }
 
-# SLT files of Postgres CDC that need an upstream Postgres with wal_level = logical. Not listed:
-# `postgres_native_engine_extensions.slt` needs pgvector and PostGIS in the upstream database,
-# `postgres_native_engine_recovery.slt.serial` (`recover` statements) has not been run here yet.
+# SLT files of Postgres CDC that need an upstream Postgres with wal_level = logical. Not listed: the
+# files of `step_cdc_native_engine`.
 CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_primary_key_include.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_native_engine.slt
@@ -465,8 +534,12 @@ CDC_POSTGRES_SLT=(
   ./e2e_test/source_inline/cdc/postgres/postgres_null_with_default.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_publication_reuse.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_quoted_column_identifier.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_schema_change_star_view.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_select_privilege.slt
   ./e2e_test/source_inline/cdc/postgres/postgres_variant_reject.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_switch_slot.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_clone_cut.slt
+  ./e2e_test/source_inline/cdc/postgres/postgres_native_engine_fence_deadline.slt
 )
 
 step_cdc_postgres() {
@@ -478,6 +551,22 @@ step_cdc_postgres() {
   echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
   [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
   save_logs cdc-postgres
+  no_panic || rc=1
+  return $rc
+}
+
+# `recover` acts on the whole cluster: the first file is alone on it while it runs. Without the label,
+# its `recover` statements would be skipped.
+step_cdc_native_engine() {
+  local profile=${1:?profile} rc=0
+  local log="$OUT/slt-cdc-native-engine-$profile.log"
+  fresh "$profile" || return 1
+  run_slt "cdc-native-engine-$profile" "$log" -p $PORT -d dev --label can-use-recover \
+    './e2e_test/source_inline/cdc/postgres/postgres_native_engine_recovery.slt.serial' \
+    './e2e_test/source_inline/cdc/postgres/postgres_native_engine_extensions.slt' || rc=1
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs "cdc-native-engine-$profile"
   no_panic || rc=1
   return $rc
 }
@@ -506,6 +595,86 @@ step_sink_final_delete() {
   echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
   [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
   save_logs sink-final-delete
+  no_panic || rc=1
+  return $rc
+}
+
+# Changelog over a singleton input. The file runs `recover`, which acts on the whole cluster:
+# alone on its node.
+step_changelog_recovery() {
+  local rc=0 log="$OUT/slt-changelog-recovery.log"
+  fresh selbar-on || return 1
+  run_slt changelog-recovery "$log" -p $PORT -d dev \
+    './e2e_test/streaming/changelog_singleton_recovery.slt.serial' || rc=1
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs changelog-recovery
+  no_panic || rc=1
+  return $rc
+}
+
+# Sinks downstream of the switch-over of an in-place alteration: an HTTP sink posts to a local
+# mock server, started here outside `risedev slt` and stopped after, so that nothing it keeps
+# open outlives the file.
+# Postgres sinks that read an altered view directly are tested when a Postgres is available.
+step_sink_alter_in_place() {
+  local rc=0 log="$OUT/slt-sink-alter-in-place.log" body=/tmp/rw_alter_in_place_sinks_body.txt pid
+  fresh selbar-on || return 1
+  : >"$body"
+  python3 e2e_test/sink/http_sink_mock_server.py "$body" 18093 </dev/null >"$OUT/http-mock-alter-in-place.log" 2>&1 &
+  pid=$!
+  local files=(./e2e_test/sink/alter_in_place_sinks.slt)
+  if [[ -n "${PGHOST:-}" ]]; then
+    files+=(./e2e_test/sink/alter_in_place_view_sinks_postgres.slt
+      ./e2e_test/sink/alter_in_place_altered_sink_postgres.slt)
+  else
+    echo "no Postgres: the SLT of Postgres targets are skipped"
+  fi
+  run_slt sink-alter-in-place "$log" -p $PORT -d dev "${files[@]}" || rc=1
+  # The SIGTERM handler of the mock server can hang: kill it outright.
+  kill -9 "$pid" 2>/dev/null || true
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs sink-alter-in-place
+  no_panic || rc=1
+  return $rc
+}
+
+# Backfills through joins and materialized aggregations, and changes of the parallelism of a
+# running backfill, on three compute nodes as in ci/scripts/run-backfill-tests.sh. Left out:
+# `e2e_test/backfill/reschedule/locality_provider.slt` needs risingwavelabs/risingwave#27020, not
+# backported. Without it `backfill_rate_limit` does not slow the locality provider down, and the
+# file waits in vain for a backfill that is half finished
+# (docs/fork/corrections/backfill-reschedule-finished-vnodes.md).
+step_backfill() {
+  local profile=${1:?profile} rc=0
+  local log="$OUT/slt-backfill-$profile.log"
+  fresh "$profile" || return 1
+  run_slt "backfill-$profile" "$log" -p $PORT -d dev \
+    './e2e_test/backfill/locality_backfill/materialized_agg.slt' \
+    './e2e_test/backfill/locality_backfill/through_joins.slt' \
+    './e2e_test/backfill/reschedule/arrangement_backfill.slt' || rc=1
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs "backfill-$profile"
+  no_panic || rc=1
+  return $rc
+}
+
+# A switch epoch whose diff is larger than the memory of the compute node (1 GiB in the profile
+# alter-giant-epoch). The file runs for a long time without output: a longer stall limit.
+step_alter_giant_epoch() {
+  local rc=0 log="$OUT/slt-alter-giant-epoch.log" SLT_STALL_MINUTES=$((SLT_STALL_MINUTES > 90 ? SLT_STALL_MINUTES : 90))
+  export GIANT_EPOCH_ROWS=${GIANT_EPOCH_ROWS:-2500000}
+  fresh alter-giant-epoch || return 1
+  echo "rows: $GIANT_EPOCH_ROWS"
+  run_slt alter-giant-epoch "$log" -p $PORT -d dev './e2e_test/alter_in_place_giant_epoch/giant_epoch.slt' || rc=1
+  cat /tmp/rw_giant_epoch_report.txt 2>/dev/null
+  echo "ok=$(grep -a -c '\[OK\]' "$log") failed=$(grep -a -c '\[FAILED\]' "$log")"
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -A25 '^failed to run' | cut -c1-300 | head -60
+  save_logs alter-giant-epoch
+  cp /tmp/rw_giant_epoch_report.txt "$OUT/" 2>/dev/null || true
+  rm -rf /tmp/rw_giant_epoch_sink
   no_panic || rc=1
   return $rc
 }
@@ -550,6 +719,52 @@ step_sink_wal_cluster() {
   return $rc
 }
 
+# The simulation tests are built and run as upstream CI does (ci/scripts/build-simulation.sh,
+# ci/scripts/deterministic-it-test.sh, `sit-test` in Makefile.toml): cargo nextest on the crate
+# risingwave_simulation with `--cfg madsim`, one process per test (the fail points are global to
+# a process), the seed in MADSIM_TEST_SEED. The dev profile of the other jobs is used instead of
+# `ci-sim`: the compiler cache of the other jobs keeps its settings and debug assertions stay on.
+MADSIM_TARGET_DIR=${MADSIM_TARGET_DIR:-$PWD/target/sim}
+madsim_nextest() {
+  CARGO_TARGET_DIR=$MADSIM_TARGET_DIR cargo nextest run \
+    --config "target.'cfg(all())'.rustflags = ['--cfg=madsim']" \
+    -p risingwave_simulation --test integration_tests "$@"
+}
+
+step_madsim_compile() {
+  madsim_nextest --no-run
+}
+
+step_madsim_alter() {
+  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-117}
+  local partition=${MADSIM_PARTITION:-1/1} part parts
+  if [[ ! "$partition" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+    echo "MADSIM_PARTITION: expected i/n, got $partition"
+    return 1
+  fi
+  part=${BASH_REMATCH[1]} parts=${BASH_REMATCH[2]}
+  # The tests i, i + n, i + 2n... out of $min.
+  min=$(((min - part + parts) / parts))
+  for seed in $seeds; do
+    log="$OUT/madsim-alter-seed-$seed-part-$part.log"
+    echo "== seed $seed, part $partition"
+    MADSIM_TEST_SEED=$seed RUST_LOG=${RUST_LOG:-info} madsim_nextest --profile ci-sim \
+      --no-fail-fast -j "${MADSIM_JOBS:-4}" --partition "count:$partition" \
+      -E 'test(/^recovery::alter_/) + test(=sink::basic::test_coordinated_sink_with_singleton_input)' \
+      >"$log" 2>&1 || rc=1
+    # The lines of the tests (PASS, FAIL, SLOW...) and the summary; the output of the failed
+    # tests stays in the log.
+    sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -E '^ *(PASS|FAIL|SIGSEGV|SIGABRT|TIMEOUT|LEAK) |^ *Summary|^error' | cut -c1-200
+    ran=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -oE '[0-9]+ tests? run' | tail -1 | grep -oE '^[0-9]+')
+    if [[ "${ran:-0}" -lt "$min" ]]; then
+      echo "seed $seed, part $partition: ${ran:-0} tests run, expected at least $min"
+      rc=1
+    fi
+    echo "seed $seed, part $partition: tests run ${ran:-0}, failed $(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -cE '^ *(FAIL|SIGSEGV|SIGABRT|TIMEOUT) ')"
+  done
+  return $rc
+}
+
 step_suite() {
   local rc=0
   drop_slots
@@ -573,13 +788,25 @@ case "$step" in
   batch) step_batch "$@" ;;
   udf) step_udf ;;
   after-upgrade) step_after_upgrade "${1:?profile}" ;;
+  # These leave the cluster running for the next step.
+  fresh) fresh "${1:?profile}"; exit $? ;;
+  restart) step_restart "${1:?profile}"; exit $? ;;
+  matrix-after) step_matrix_after "$@"; exit $? ;;
+  upgrade-views) step_upgrade_views "$@"; exit $? ;;
   sink-into-table) step_sink_into_table ;;
   cdc-postgres) step_cdc_postgres "$@" ;;
+  cdc-native-engine) step_cdc_native_engine "$@" ;;
   sink-chaos) step_sink_chaos ;;
   sink-final-delete) step_sink_final_delete ;;
+  changelog-recovery) step_changelog_recovery ;;
   sink-wal-cluster) step_sink_wal_cluster ;;
+  sink-alter-in-place) step_sink_alter_in_place ;;
+  backfill) step_backfill "$@" ;;
+  alter-giant-epoch) step_alter_giant_epoch ;;
   suite) step_suite ;;
-  *) sed -n '2,41p' "$0"; exit 2 ;;
+  madsim-compile) step_madsim_compile; exit $? ;;
+  madsim-alter) step_madsim_alter "$@"; exit $? ;;
+  *) sed -n '2,65p' "$0"; exit 2 ;;
 esac
 rc=$?
 ./risedev k >/dev/null 2>&1 || true

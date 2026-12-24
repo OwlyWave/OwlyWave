@@ -1,0 +1,248 @@
+- name: unchanged definition, nothing to recompute
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, x int);
+    create materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k;
+    explain alter materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k;
+  expected_outputs:
+    - explain_output
+- name: filter change on one side of a join, the other side is kept
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, x int);
+    create materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k
+      where t2.x > 10;
+    explain alter materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k
+      where t2.x > 20;
+  expected_outputs:
+    - explain_output
+- name: aggregate change under a join
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, x int);
+    create materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) as sa from t1 group by k) s join t2 on s.k = t2.k;
+    explain alter materialized view mv as
+      select s.k, s.sa, t2.x from (select k, sum(a) filter (where a > 0) as sa from t1 group by k) s join t2 on s.k = t2.k;
+  expected_outputs:
+    - explain_output
+- name: aggregate change at the top of the view
+  sql: |
+    create table t (k int, a int);
+    create materialized view mv as select k, sum(a) as sa from t group by k;
+    explain alter materialized view mv as select k, sum(a) filter (where a > 0) as sa from t group by k;
+  expected_outputs:
+    - explain_output
+- name: left side of a join changes, the aggregation on the right side is kept
+  sql: |
+    create table clients (id int primary key, region int, segment int, active boolean);
+    create table sales (region int, amount int);
+    create materialized view mv as
+      select c.segment, count(*) as n, sum(s.total) as total
+      from (select * from clients where active) c
+      join (select region, sum(amount) as total from sales group by region) s on c.region = s.region
+      group by c.segment;
+    explain alter materialized view mv as
+      select c.segment, count(*) as n, sum(s.total) as total
+      from (select * from clients where not active) c
+      join (select region, sum(amount) as total from sales group by region) s on c.region = s.region
+      group by c.segment;
+  expected_outputs:
+    - explain_output
+- name: filter change inside the fragment of a join, verbose output with the new graph
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, x int);
+    create materialized view mv as
+      select t1.k, t1.a, t2.x from t1 join t2 on t1.k = t2.k where t1.a + t2.x > 10;
+    explain (verbose) alter materialized view mv as
+      select t1.k, t1.a, t2.x from t1 join t2 on t1.k = t2.k where t1.a + t2.x > 20;
+  expected_outputs:
+    - explain_output
+- name: refused, the output of the view changes
+  sql: |
+    create table t (k int, a int);
+    create materialized view mv as select k, sum(a) as sa from t group by k;
+    explain alter materialized view mv as select k, sum(a) as sa, count(*) as n from t group by k;
+  expected_outputs:
+    - explain_output
+- name: temporal filter in the recomputed zone, its bound changes
+  sql: |
+    create table t (k int, ts timestamptz);
+    create materialized view mv as
+      select k, count(*) as n from t where ts > now() - interval '1 hour' and k > 0 group by k;
+    explain alter materialized view mv as
+      select k, count(*) as n from t where ts > now() - interval '2 hour' and k > 0 group by k;
+  expected_outputs:
+    - explain_output
+- name: temporal filter letting rows in later, a filter below it changes
+  sql: |
+    create table t (k int, v int, ts timestamptz);
+    create materialized view mv as
+      select k, v, ts from t where ts + interval '1 minute' < now() and v > 0;
+    explain alter materialized view mv as
+      select k, v, ts from t where ts + interval '1 minute' < now() and v > 10;
+  expected_outputs:
+    - explain_output
+- name: refused, now() generating a series in the recomputed zone
+  sql: |
+    create materialized view mv as
+      select count(*) as n, max(ts) as last_ts from generate_series('2024-01-01 00:00:00+00:00'::timestamptz, now(), interval '1 hour') as s(ts)
+      where ts > '2024-01-02 00:00:00+00:00'::timestamptz;
+    explain alter materialized view mv as
+      select count(*) as n, max(ts) as last_ts from generate_series('2024-01-01 00:00:00+00:00'::timestamptz, now(), interval '1 hour') as s(ts)
+      where ts > '2024-01-03 00:00:00+00:00'::timestamptz;
+  expected_outputs:
+    - explain_output
+- name: not a materialized view
+  sql: |
+    create table t (k int, a int);
+    explain alter materialized view t as select k, a from t;
+  expected_outputs:
+    - planner_error
+- name: filters change on both sides of a join, two high cuts into the join
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, b int);
+    create materialized view mv as
+      select l.k, l.a, r.b from (select k, a from t1 where a > 100) l
+      join (select k, b from t2 where b > 100) r on l.k = r.k;
+    explain alter materialized view mv as
+      select l.k, l.a, r.b from (select k, a from t1 where a > 200) l
+      join (select k, b from t2 where b > 300) r on l.k = r.k;
+  expected_outputs:
+    - explain_output
+- name: a filtered subquery read by two joins changes, two high cuts from one producer
+  sql: |
+    create table t1 (k int, a int);
+    create table t2 (k int, b int);
+    create table t3 (k int, c int);
+    create materialized view mv as
+      with f as (select k, a from t1 where a > 100)
+      select x.k, x.b, y.c from
+        (select f.k, f.a, t2.b from f join t2 on f.k = t2.k) x
+        join (select f.k, f.a, t3.c from f join t3 on f.k = t3.k) y on x.b = y.c;
+    explain alter materialized view mv as
+      with f as (select k, a from t1 where a > 200)
+      select x.k, x.b, y.c from
+        (select f.k, f.a, t2.b from f join t2 on f.k = t2.k) x
+        join (select f.k, f.a, t3.c from f join t3 on f.k = t3.k) y on x.b = y.c;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, readers rewired, rebuilt and untouched
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, sa from a;
+    create materialized view c as select k, mx from a;
+    create materialized view d as select k, sa from b where sa > 0;
+    create view v as select k from c;
+    create index ci on c(mx);
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::bigint as mx, count(*) as n from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a rebuilt reader no longer plans
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, sa from a;
+    create materialized view c as select k, mx + 1 as m1 from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::varchar as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a reader created with the deprecated backfill switches off is rewired
+  sql: |
+    create table t (k int, a int);
+    create materialized view a as select k, sum(a) as sa from t group by k;
+    create materialized view b as select k, sa from a;
+    set streaming_use_snapshot_backfill = false;
+    set streaming_use_arrangement_backfill = false;
+    create materialized view c as select k, sa from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, count(*) as n from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, SELECT * views refreshed, their readers rewired, rebuilt and untouched
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa from t group by k;
+    create view v1 as select * from a;
+    create view v2 as select v.* from v1 v;
+    create view v3 as select k from v1;
+    create materialized view b as select * from v2;
+    create materialized view c as select k, sa from v2;
+    create materialized view d as select k from c;
+    create materialized view e as select * from a;
+    create materialized view f as select count(*) as n from (select distinct * from v2) s;
+    create materialized view g as select count(*) as n from (select distinct * except (k) from v2) s;
+    create view v4 as select * from b;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x) as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a SELECT * EXCEPT view names a dropped column
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create view v as select * except (mx) from a;
+    explain alter materialized view a as select k, sum(a) as sa from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a view created with a list of column names cannot follow
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa from t group by k;
+    create view v (c1, c2) as select * from a;
+    explain alter materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, readers of a widened column converted in place or rebuilt
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select mx, count(*) as c from a group by mx;
+    create materialized view c as select k, mx + 1 as m1 from a;
+    create materialized view d as select k, mx from a;
+    create materialized view e as select k, mx from d;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::bigint as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a widened column becomes NUMERIC
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, mx from a where mx > 3;
+    create materialized view c as select k, mx / 7 as q from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::numeric as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a floating-point column is always recomputed
+  sql: |
+    create table t (k int, a int, x real);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create materialized view b as select k, mx from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::double precision as mx from t group by k;
+  expected_outputs:
+    - explain_output
+- name: the output of the view changes, a widened column read through SELECT * views
+  sql: |
+    create table t (k int, a int, x int);
+    create materialized view a as select k, sum(a) as sa, max(x) as mx from t group by k;
+    create view v1 as select * from a;
+    create view v2 as select v.* from v1 v;
+    create materialized view b as select k, mx from v2;
+    create materialized view c as select * from v2;
+    create materialized view d as select * from a;
+    explain alter materialized view a as
+      select k, sum(a) as sa, max(x)::bigint as mx from t group by k;
+  expected_outputs:
+    - explain_output

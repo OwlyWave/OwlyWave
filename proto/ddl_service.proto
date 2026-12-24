@@ -77,6 +77,8 @@ message DropSourceResponse {
 // Only for non-shared source
 message AlterSourceRequest {
   catalog.Source source = 1;
+  // Fork: see `ReplaceJobPlan.ReplaceTable.dependent_views`.
+  optional stream_plan.DependentViewColumns dependent_views = 1001;
 }
 
 // Only for non-shared source
@@ -95,6 +97,29 @@ message ResetSourceResponse {
   WaitVersion version = 2;
 }
 
+// Fork (alter a view in place): what the planning of a new object bound against, checked by the
+// meta service in the catalog transaction that records the object. A frontend plans a new object
+// with its own catalog, which can be a few milliseconds behind the meta service: a simple view
+// altered in place in between would otherwise give an object computed with the former definition
+// of the view. Absent in requests of older frontends: nothing is checked.
+message BoundCatalogSnapshot {
+  // The stored definition (`catalog.View.sql`) of each simple view that the planning bound, by
+  // view id, system views excepted.
+  map<uint32, string> view_definitions = 1;
+  // Only for a simple view, whose columns are stored and must follow those of what it reads: the
+  // columns in place of each table, materialized view and source that the planning of its query
+  // bound, directly or through other simple views, by id.
+  map<uint32, BoundRelationColumns> relation_columns = 1001;
+  // Whether columns may have been added to these relations since: neither the query nor the simple
+  // views it reads have a `*`.
+  bool accept_added_columns = 1002;
+}
+
+// Fork: the visible columns of a relation, see `BoundCatalogSnapshot`.
+message BoundRelationColumns {
+  repeated plan_common.Field columns = 1;
+}
+
 message CreateSinkRequest {
   catalog.Sink sink = 1;
   stream_plan.StreamFragmentGraph fragment_graph = 2;
@@ -105,6 +130,8 @@ message CreateSinkRequest {
   bool if_not_exists = 5;
   StreamingJobResourceType resource_type = 6;
   optional uint64 since_timestamp_epoch = 7;
+  // Fork: see `BoundCatalogSnapshot`.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
 message CreateSinkResponse {
@@ -166,6 +193,12 @@ message CreateMaterializedViewRequest {
 
   bool if_not_exists = 6;
   optional uint64 refresh_interval_sec = 7;
+  // Fork: see `BoundCatalogSnapshot`.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
+  // Fork (alter a view in place): the job that this new job replaces. The new job takes its
+  // parallelism, adaptive parallelism strategy, max parallelism, resource group and streaming
+  // config override instead of those of the request.
+  optional uint32 settings_of_job_id = 1002;
 }
 
 message CreateMaterializedViewResponse {
@@ -188,6 +221,8 @@ message CreateViewRequest {
 
   // The list of object IDs that this view depends on.
   repeated uint32 dependencies = 2;
+  // Fork: see `BoundCatalogSnapshot`.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
 }
 
 message CreateViewResponse {
@@ -468,6 +503,8 @@ message CreateIndexRequest {
   stream_plan.StreamFragmentGraph fragment_graph = 3;
   bool if_not_exists = 4;
   StreamingJobResourceType resource_type = 5;
+  // Fork: see `CreateMaterializedViewRequest.settings_of_job_id`.
+  optional uint32 settings_of_job_id = 1002;
 }
 
 message CreateIndexResponse {
@@ -497,14 +534,22 @@ message ReplaceJobPlan {
     // Source catalog of table's associated source
     catalog.Source source = 2;
     TableJobType job_type = 3;
+    // Fork: set when the visible columns of the table change. Absent from older frontends:
+    // nothing is checked and no view follows.
+    optional stream_plan.DependentViewColumns dependent_views = 1001;
   }
 
   message ReplaceSource {
     catalog.Source source = 1;
+    // Fork: see `ReplaceTable.dependent_views`.
+    optional stream_plan.DependentViewColumns dependent_views = 1001;
   }
 
   message ReplaceMaterializedView {
     catalog.Table table = 1;
+    // Fork (alter a view in place): when set, the meta service does not replace every fragment
+    // of the view. It switches the view to the fragments recomputed by its shadow job instead.
+    AlterMaterializedViewInPlace alter_in_place = 300;
   }
 
   message ReplaceSink {
@@ -513,6 +558,8 @@ message ReplaceJobPlan {
     // The list of object IDs that the new sink depends on.
     repeated uint32 dependencies = 3;
     StreamingJobResourceType resource_type = 4;
+    // Fork: see `BoundCatalogSnapshot`.
+    optional BoundCatalogSnapshot bound_catalog = 1001;
   }
 
   oneof replace_job {
@@ -521,6 +568,159 @@ message ReplaceJobPlan {
     ReplaceMaterializedView replace_materialized_view = 5;
     ReplaceSink replace_sink = 6;
   }
+}
+
+// Fork (alter a view in place): the switch-over of `ALTER MATERIALIZED VIEW ... AS` with
+// `alter_in_place`. The fragment graph of the `ReplaceJobPlan` is the new plan of the view, from
+// which the meta service computes the impact plan again on its own view of the fragments.
+message AlterMaterializedViewInPlace {
+  // The shadow job that recomputed the modified fragments and wrote the staging table.
+  uint32 shadow_job_id = 1;
+  // The objects that the new definition depends on.
+  repeated uint32 dependencies = 2;
+  // The new definition has the same plan as the view in place: only its definition and
+  // dependencies change, without shadow job (`shadow_job_id` is unset) and without barrier.
+  bool definition_only = 3;
+  // For tests: simulate a crash at a point of the switch-over (`alter_in_place_test_failure`).
+  // Honored by debug builds only, refused otherwise.
+  string test_failure = 4;
+  // Dry run, before the shadow job is built (`shadow_job_id` is unset): plan the switch-over
+  // against the shadow job as it would be deployed and check the fragments downstream, without
+  // changing anything. Refused with the reason the switch-over would be refused.
+  bool dry_run = 5;
+  // The output signature of the view changes: when not empty, `shadow_job_id` is a complete new
+  // materialized view that takes the place of the view under its name, with a new identifier.
+  // Each pair replaces an object (the view first, then its indexes) by its shadow, in one
+  // catalog transaction; the replaced objects are dropped. The fragment graph is not used.
+  repeated AlterInPlaceReplacement replacements = 6;
+  // Cleanup after a failed replacement, as seen by the frontend (refusal, lost connection):
+  // drop the shadow of the first pair of `replacements`, with the objects that depend on it,
+  // only if it is still the shadow of the view. Serialized with the replacements: a committed
+  // replacement, whose shadow is the view now, is never dropped. Refused, with the reason, when
+  // nothing is dropped.
+  bool drop_shadow = 7;
+  // With `replacements`: the materialized views downstream that are not replaced but rewired
+  // onto the new view, keeping their identifier and actors: they read only columns that keep
+  // their identifier and type, and receive the diff between the two views projected on those
+  // columns.
+  repeated uint32 rewired_jobs = 8;
+  // Fork: what the planning of the new definition bound (see `BoundCatalogSnapshot`), checked
+  // again by the switch-over (or the definition update) under the lock that serializes the
+  // in-place alterations, before anything changes. Absent from older frontends: not checked.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
+  // With `rewired_jobs`: the rewired materialized views whose read columns widen losslessly
+  // (`INT` to `BIGINT`, to `NUMERIC`...). Each keeps its identifier and state tables, whose rows
+  // are converted to the new types; its fragments get the new nodes, planned by the frontend on
+  // the new view and checked again by the meta service against the fragments in place.
+  repeated AlterInPlaceConvertedJob converted_jobs = 1002;
+  // With `replacements`: the simple views whose columns change with the replacement (`SELECT *`
+  // over a replaced view), updated in the same catalog transaction.
+  repeated stream_plan.AlterInPlaceViewColumns views = 1003;
+  // What the planning of the new query of each of `views` that has one bound, by view id.
+  map<uint32, BoundCatalogSnapshot> view_bound_catalogs = 1004;
+  // Leave the exchanges that the switch-over adds between fragments, instead of fusing these
+  // fragments afterwards (session variable `alter_in_place_cleanup`).
+  bool skip_cleanup = 1005;
+}
+
+// Fork (alter a view in place): a rewired materialized view whose state is converted to widened
+// column types (see `AlterMaterializedViewInPlace.converted_jobs`).
+message AlterInPlaceConvertedJob {
+  uint32 job_id = 1;
+  message Fragment {
+    uint32 fragment_id = 1;
+    // The new root node of the fragment, typed with the new types, with the global ids of the
+    // fragments in place (state tables, upstream fragments). The scan of the replaced view still
+    // names it: the rewiring makes it read the new view.
+    stream_plan.StreamNode node = 2;
+  }
+  repeated Fragment fragments = 2;
+}
+
+// Fork (alter a view in place): an object replaced by its shadow when the output signature of a
+// materialized view changes.
+message AlterInPlaceReplacement {
+  // The object in place: a materialized view or an index.
+  uint32 old_object_id = 1;
+  // Its shadow, of the same kind, named `<old name>__alter_in_place_shadow`.
+  uint32 new_object_id = 2;
+  // Fork: what the planning of the shadow bound (see `BoundCatalogSnapshot`), for a materialized
+  // view; checked again in the catalog transaction of the replacement. Absent for an index, and
+  // from older frontends: not checked.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
+}
+
+// Fork (alter a view in place): one materialized view, or one sink, of an
+// `AlterViewInPlaceRequest`.
+message AlterInPlaceJob {
+  // The new catalog of the materialized view, planned with the new definition of the view.
+  catalog.Table table = 1;
+  // Its new plan.
+  stream_plan.StreamFragmentGraph fragment_graph = 2;
+  // The shadow job that recomputed its modified fragments. Unset when the new plan is the plan
+  // in place: only the dependencies of the materialized view change.
+  optional uint32 shadow_job_id = 3;
+  // The objects that the new plan depends on.
+  repeated uint32 dependencies = 4;
+  // What the planning of the new plan bound (see `BoundCatalogSnapshot`), the altered view
+  // recorded with its definition in place. Checked before the switch-over. Absent from older
+  // frontends: not checked.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
+  // The job is a sink that reads an altered view directly. `table` then only carries what is
+  // common to every job (identifier, name, schema, database, owner): a sink has no table, and its
+  // catalog does not change, except for its dependencies.
+  bool is_sink = 1002;
+}
+
+// Fork (alter a view in place): one more simple view of an `AlterViewInPlaceRequest`.
+message AlterInPlaceView {
+  // The new catalog of the simple view: same id, new query and columns.
+  catalog.View view = 1;
+  // The objects that its new query depends on.
+  repeated uint32 dependencies = 2;
+  // What the planning of its new query bound (see `BoundCatalogSnapshot`).
+  optional BoundCatalogSnapshot bound_catalog = 3;
+}
+
+// Fork (alter a view in place): alters a set of simple views and materialized views at once, with
+// `alter_in_place`: `ALTER VIEW ... AS` or `CREATE OR REPLACE VIEW` of one simple view, and the
+// set of alterations of a DDL transaction. Every materialized view whose plan changes, whether
+// its own definition changes or that of a simple view it reads, is switched to its new plan in one
+// atomic switch-over (one pair of barriers, one catalog commit), and the simple views get their
+// new definitions in the same catalog commit. A switched materialized view may read others.
+message AlterViewInPlaceRequest {
+  // The new catalog of the simple view: same id, new query and columns. Unset when no simple view
+  // is altered.
+  catalog.View view = 1;
+  // The objects that the new query of the view depends on.
+  repeated uint32 view_dependencies = 2;
+  // Every materialized view that depends on an altered simple view, and every materialized view
+  // whose own definition changes.
+  repeated AlterInPlaceJob jobs = 3;
+  // For tests: simulate a crash at a point of the switch-over (`alter_in_place_test_failure`).
+  string test_failure = 4;
+  // What the planning of the new query of the view bound (see `BoundCatalogSnapshot`). Checked
+  // before the switch-over. Absent from older frontends: not checked.
+  optional BoundCatalogSnapshot bound_catalog = 1001;
+  // The other altered simple views.
+  repeated AlterInPlaceView more_views = 1003;
+  // Dry run, before any shadow is built: plans every switch-over against its shadow as it would
+  // be deployed, checks everything the switch-over checks, and changes nothing. A job whose plan
+  // changes has no `shadow_job_id` yet, a job whose plan does not change neither: which one it is
+  // follows from its plan.
+  bool dry_run = 1004;
+  // When the columns of altered simple views change: every simple view that reads one of them,
+  // directly or not, and is not altered itself, with its columns after the alteration (`SELECT *`
+  // over an altered view), updated in the same catalog commit. Refused if one is missing.
+  repeated stream_plan.AlterInPlaceViewColumns dependent_views = 1002;
+  // Leave the exchanges that the switch-over adds between fragments, instead of fusing these
+  // fragments afterwards (session variable `alter_in_place_cleanup`).
+  bool skip_cleanup = 1005;
+}
+
+message AlterViewInPlaceResponse {
+  common.Status status = 1;
+  WaitVersion version = 2;
 }
 
 message ReplaceJobPlanRequest {
@@ -800,4 +1000,6 @@ service DdlService {
   rpc AlterCdcTableBackfillParallelism(AlterCdcTableBackfillParallelismRequest) returns (AlterCdcTableBackfillParallelismResponse);
   rpc AlterStreamingJobConfig(AlterStreamingJobConfigRequest) returns (AlterStreamingJobConfigResponse);
   rpc WaitIcebergPkIndexSinkEpoch(WaitIcebergPkIndexSinkEpochRequest) returns (WaitIcebergPkIndexSinkEpochResponse);
+  // Fork: alter a simple view and switch the materialized views that read it in place.
+  rpc AlterViewInPlace(AlterViewInPlaceRequest) returns (AlterViewInPlaceResponse);
 }

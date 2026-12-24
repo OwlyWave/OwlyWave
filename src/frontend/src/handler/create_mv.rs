@@ -19,7 +19,7 @@ use itertools::Itertools;
 use pgwire::pg_response::{PgResponse, StatementType};
 use risingwave_common::catalog::{FunctionId, ObjectId, SecretId, TableId};
 use risingwave_common::license::Feature;
-use risingwave_pb::ddl_service::streaming_job_resource_type;
+use risingwave_pb::ddl_service::{PbBoundCatalogSnapshot, streaming_job_resource_type};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{PbStreamFragmentGraph, PbStreamNode};
 use risingwave_sqlparser::ast::{EmitMode, Ident, ObjectName, Query};
@@ -32,8 +32,8 @@ use crate::error::ErrorCode::{InvalidInputSyntax, ProtocolError};
 use crate::error::{ErrorCode, Result, RwError};
 use crate::handler::HandlerArgs;
 use crate::handler::util::{
-    LongRunningNotificationAction, execute_with_long_running_notification,
-    reject_internal_table_dependencies,
+    LongRunningNotificationAction, delay_creation_after_planning_for_test,
+    execute_with_long_running_notification, reject_internal_table_dependencies,
 };
 use crate::optimizer::backfill_order_strategy::plan_backfill_order;
 use crate::optimizer::plan_node::generic::GenericPlanRef;
@@ -236,13 +236,14 @@ pub async fn handle_create_mv(
     columns: Vec<Ident>,
     emit_mode: Option<EmitMode>,
 ) -> Result<RwPgResponse> {
-    let (dependent_relations, dependent_udfs, dependent_secrets, bound_query) = {
+    let (dependent_relations, dependent_udfs, dependent_secrets, bound_catalog, bound_query) = {
         let mut binder = Binder::new_for_stream(handler_args.session.as_ref());
         let bound_query = binder.bind_query(&query)?;
         (
             binder.included_relations().clone(),
             binder.included_udfs().clone(),
             binder.included_secrets().clone(),
+            binder.bound_catalog_snapshot(),
             bound_query,
         )
     };
@@ -254,6 +255,7 @@ pub async fn handle_create_mv(
         dependent_relations,
         dependent_udfs,
         dependent_secrets,
+        bound_catalog,
         columns,
         emit_mode,
     )
@@ -315,6 +317,7 @@ pub async fn handle_create_mv_bound(
     dependent_relations: HashSet<ObjectId>,
     dependent_udfs: HashSet<FunctionId>, // TODO(rc): merge with `dependent_relations`
     dependent_secrets: HashSet<SecretId>,
+    bound_catalog: PbBoundCatalogSnapshot,
     columns: Vec<Ident>,
     emit_mode: Option<EmitMode>,
 ) -> Result<RwPgResponse> {
@@ -378,6 +381,7 @@ pub async fn handle_create_mv_bound(
                 table.name.clone(),
             ));
 
+    delay_creation_after_planning_for_test(&session).await?;
     let catalog_writer = session.catalog_writer()?;
     execute_with_long_running_notification(
         catalog_writer.create_materialized_view(
@@ -387,6 +391,8 @@ pub async fn handle_create_mv_bound(
             resource_type,
             if_not_exists,
             refresh_interval_sec,
+            Some(bound_catalog),
+            None,
         ),
         &session,
         "CREATE MATERIALIZED VIEW",

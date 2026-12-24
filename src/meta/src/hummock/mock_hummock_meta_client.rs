@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
@@ -23,6 +23,7 @@ use fail::fail_point;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use itertools::Itertools;
+use parking_lot::Mutex;
 use risingwave_hummock_sdk::change_log::{TableChangeLogs, build_table_change_log_delta};
 use risingwave_hummock_sdk::compact_task::CompactTask;
 use risingwave_hummock_sdk::compaction_group::StaticCompactionGroupId;
@@ -65,6 +66,8 @@ pub struct MockHummockMetaClient {
     compact_context_id: AtomicU32,
     // used for hummock replay to avoid collision with existing sst files
     sst_offset: u64,
+    /// See `CommitEpochInfo::new_row_format_versions`, taken by the next commit.
+    new_row_format_versions: Mutex<HashMap<TableId, u32>>,
 }
 
 impl MockHummockMetaClient {
@@ -77,6 +80,7 @@ impl MockHummockMetaClient {
             context_id,
             compact_context_id: AtomicU32::new(context_id.as_raw_id()),
             sst_offset: 0,
+            new_row_format_versions: Default::default(),
         }
     }
 
@@ -90,6 +94,7 @@ impl MockHummockMetaClient {
             context_id,
             compact_context_id: AtomicU32::new(context_id.as_raw_id()),
             sst_offset,
+            new_row_format_versions: Default::default(),
         }
     }
 
@@ -101,6 +106,13 @@ impl MockHummockMetaClient {
             )
             .await
             .unwrap_or(None)
+    }
+
+    /// The next commit is the one of the converted rows of `table_id`.
+    pub fn set_new_row_format_version(&self, table_id: TableId, version: u32) {
+        self.new_row_format_versions
+            .lock()
+            .insert(table_id, version);
     }
 
     pub fn context_id(&self) -> HummockContextId {
@@ -201,6 +213,7 @@ impl HummockMetaClient for MockHummockMetaClient {
             None => Default::default(),
         };
 
+        let new_row_format_versions = std::mem::take(&mut *self.new_row_format_versions.lock());
         self.hummock_manager
             .commit_epoch(CommitEpochInfo {
                 sstables: sync_result.uncommitted_ssts,
@@ -219,6 +232,7 @@ impl HummockMetaClient for MockHummockMetaClient {
                     .map(|table_id| (table_id, epoch))
                     .collect(),
                 truncate_tables: HashSet::new(),
+                new_row_format_versions,
             })
             .await
             .map_err(mock_err)?;

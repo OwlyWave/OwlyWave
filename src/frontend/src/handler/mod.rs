@@ -46,6 +46,8 @@ mod alter_compaction_group;
 mod alter_connection_props;
 mod alter_database_param;
 mod alter_mv;
+mod alter_mv_in_place;
+mod alter_mv_output_signature;
 mod alter_owner;
 mod alter_parallelism;
 mod alter_rename;
@@ -68,6 +70,9 @@ pub mod alter_table_props;
 mod alter_table_with_sr;
 pub mod alter_user;
 mod alter_utils;
+mod alter_view_columns;
+mod alter_view_in_place;
+mod alter_view_in_place_sink;
 mod alter_watermark;
 mod backup;
 pub mod cancel_job;
@@ -90,6 +95,7 @@ pub mod create_table;
 pub mod create_table_as;
 pub mod create_user;
 pub mod create_view;
+pub mod ddl_transaction;
 pub mod declare_cursor;
 mod delete_meta_snapshot;
 pub mod describe;
@@ -144,7 +150,15 @@ fn ensure_rate_limit_type_supported(
     supported_types: &[AlterRateLimitType],
     target: &str,
 ) -> Result<()> {
-    if supported_types.contains(&rate_limit.rate_limit_type) {
+    if rate_limit.until.is_some()
+        && !(target == "SINK" && rate_limit.rate_limit_type == AlterRateLimitType::Sink)
+    {
+        Err(ErrorCode::InvalidInputSyntax(format!(
+            "ALTER {target} SET {} ... UNTIL is not supported, only ALTER SINK SET SINK_RATE_LIMIT ... UNTIL",
+            rate_limit.rate_limit_type
+        ))
+        .into())
+    } else if supported_types.contains(&rate_limit.rate_limit_type) {
         Ok(())
     } else {
         Err(ErrorCode::InvalidInputSyntax(format!(
@@ -158,6 +172,7 @@ fn ensure_rate_limit_type_supported(
 pub use alter_table_column::{
     fetch_table_catalog_for_alter, get_new_table_definition_for_cdc_table, get_replace_table_plan,
 };
+pub use alter_view_columns::views_following_table;
 
 /// The [`PgResponseBuilder`] used by RisingWave.
 pub type RwPgResponseBuilder = PgResponseBuilder<PgResponseStream>;
@@ -311,6 +326,10 @@ pub async fn handle(
 ) -> Result<RwPgResponse> {
     session.clear_cancel_query_flag();
     let _guard = session.txn_begin_implicit();
+    // Fork: the statements of a DDL transaction are recorded until its `COMMIT`.
+    if session.in_ddl_transaction() {
+        return ddl_transaction::handle_in_ddl_transaction(session, stmt, sql).await;
+    }
     let handler_args = HandlerArgs::new(session, &stmt, sql)?;
 
     check_ban_ddl_for_iceberg_engine_table(handler_args.session.clone(), &stmt)?;
@@ -675,6 +694,17 @@ pub async fn handle(
             emit_mode,
         } => {
             if or_replace {
+                // Fork: with `alter_in_place`, a simple view is replaced in place.
+                if !materialized && handler_args.session.config().alter_in_place() {
+                    return alter_view_in_place::handle_create_or_replace_view(
+                        handler_args,
+                        if_not_exists,
+                        name,
+                        columns,
+                        *query,
+                    )
+                    .await;
+                }
                 bail_not_implemented!("CREATE OR REPLACE VIEW");
             }
             if materialized {
@@ -969,6 +999,7 @@ pub async fn handle(
                     rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                     name,
                     rate_limit.rate_limit,
+                    None,
                 )
                 .await
             }
@@ -1191,6 +1222,7 @@ pub async fn handle(
                         rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                         name,
                         rate_limit.rate_limit,
+                        None,
                     )
                     .await
                 }
@@ -1213,7 +1245,26 @@ pub async fn handle(
                 }
                 AlterViewOperation::AsQuery { query } => {
                     if !materialized {
+                        // Fork: with `alter_in_place`, a simple view is altered in place.
+                        if handler_args.session.config().alter_in_place() {
+                            return alter_view_in_place::handle_alter_view_in_place(
+                                handler_args,
+                                name,
+                                vec![],
+                                query,
+                                StatementType::ALTER_VIEW,
+                            )
+                            .await;
+                        }
                         bail_not_implemented!("ALTER VIEW AS QUERY");
+                    }
+                    if handler_args.session.config().alter_in_place() {
+                        return alter_mv_in_place::handle_alter_mv_in_place(
+                            handler_args,
+                            name,
+                            query,
+                        )
+                        .await;
                     }
                     // `ALTER MATERIALIZED VIEW AS QUERY` is only available in development build now.
                     if !cfg!(debug_assertions) {
@@ -1347,12 +1398,18 @@ pub async fn handle(
                     &[AlterRateLimitType::Sink, AlterRateLimitType::Backfill],
                     "SINK",
                 )?;
+                let deadline_ms = rate_limit
+                    .until
+                    .as_deref()
+                    .map(alter_streaming_rate_limit::parse_rate_limit_deadline)
+                    .transpose()?;
                 alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
                     handler_args,
                     PbThrottleTarget::Sink,
                     rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                     name,
                     rate_limit.rate_limit,
+                    deadline_ms,
                 )
                 .await
             }
@@ -1464,6 +1521,7 @@ pub async fn handle(
                     rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                     name,
                     rate_limit.rate_limit,
+                    None,
                 )
                 .await
             }
@@ -1614,12 +1672,19 @@ pub async fn handle(
                     )
                     .into());
                 };
+                if rate_limit.until.is_some() {
+                    return Err(ErrorCode::InvalidInputSyntax(
+                        "ALTER FRAGMENT ... SET rate limit does not support UNTIL".to_owned(),
+                    )
+                    .into());
+                }
                 alter_streaming_rate_limit::handle_alter_streaming_rate_limit_by_id(
                     &handler_args.session,
                     PbThrottleTarget::Fragment,
                     rate_limit_type_to_throttle_type(rate_limit.rate_limit_type),
                     *fragment_id,
                     rate_limit.rate_limit,
+                    None,
                     StatementType::SET_VARIABLE,
                 )
                 .await

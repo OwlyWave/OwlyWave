@@ -101,4 +101,11 @@ impl MonitorService for MonitorServiceImpl {
     ) -> Result<Response<GetTableCacheRefillStatsResponse>, Status> {
         Err(Status::unimplemented("not implemented in frontend node"))
     }
+
+    async fn get_sink_pause_status(
+        &self,
+        _request: Request<risingwave_pb::monitor_service::GetSinkPauseStatusRequest>,
+    ) -> Result<Response<risingwave_pb::monitor_service::GetSinkPauseStatusResponse>, Status> {
+        Err(Status::unimplemented("not implemented in frontend node"))
+    }
 }

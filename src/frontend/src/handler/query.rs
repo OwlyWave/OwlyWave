@@ -26,6 +26,7 @@ use risingwave_common::catalog::{FunctionId, Schema, SecretId};
 use risingwave_common::id::ObjectId;
 use risingwave_common::session_config::QueryMode;
 use risingwave_common::types::{DataType, Datum};
+use risingwave_pb::ddl_service::PbBoundCatalogSnapshot;
 use risingwave_sqlparser::ast::{SetExpr, Statement};
 
 use super::extended_handle::{PortalResult, PrepareStatement, PreparedResult};
@@ -185,6 +186,7 @@ pub async fn handle_execute(
                 dependent_relations,
                 dependent_udfs,
                 dependent_secrets,
+                bound_catalog,
                 ..
             } = bound_result;
             let create_mv = if let BoundStatement::CreateView(create_mv) = bound {
@@ -222,6 +224,7 @@ pub async fn handle_execute(
                 dependent_relations,
                 dependent_udfs,
                 dependent_secrets,
+                bound_catalog,
                 columns,
                 emit_mode,
             )
@@ -278,9 +281,11 @@ pub struct BoundResult {
     /// TODO(rc): merge with `dependent_relations`
     pub(crate) dependent_udfs: HashSet<FunctionId>,
     pub(crate) dependent_secrets: HashSet<SecretId>,
+    /// Fork: what the binding read of the catalog, sent with the creation of a new object.
+    pub(crate) bound_catalog: PbBoundCatalogSnapshot,
 }
 
-fn gen_bound(mut binder: Binder, stmt: Statement) -> Result<BoundResult> {
+pub(crate) fn gen_bound(mut binder: Binder, stmt: Statement) -> Result<BoundResult> {
     let stmt_type = StatementType::infer_from_statement(&stmt)
         .map_err(|err| RwError::from(ErrorCode::InvalidInputSyntax(err)))?;
     let must_dist = must_run_in_distributed_mode(&stmt)?;
@@ -296,6 +301,7 @@ fn gen_bound(mut binder: Binder, stmt: Statement) -> Result<BoundResult> {
         dependent_relations: binder.included_relations().clone(),
         dependent_udfs: binder.included_udfs().clone(),
         dependent_secrets: binder.included_secrets().clone(),
+        bound_catalog: binder.bound_catalog_snapshot(),
     })
 }
 
@@ -311,7 +317,7 @@ pub struct RwBatchQueryPlanResult {
     pub(crate) dependent_secrets: Vec<SecretId>,
 }
 
-fn gen_batch_query_plan(
+pub(crate) fn gen_batch_query_plan(
     session: &SessionImpl,
     context: OptimizerContextRef,
     bind_result: BoundResult,

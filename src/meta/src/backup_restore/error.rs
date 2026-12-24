@@ -15,11 +15,16 @@
 use risingwave_backup::error::BackupError;
 
 use crate::MetaError;
+use crate::error::MetaErrorInner;
 use crate::model::MetadataModelError;
 
 impl From<BackupError> for MetaError {
     fn from(e: BackupError) -> Self {
-        anyhow::anyhow!(e).into()
+        match e {
+            // A refused deletion of a protected snapshot: not an internal error.
+            BackupError::Protected(message) => MetaErrorInner::PermissionDenied(message).into(),
+            e => anyhow::anyhow!(e).into(),
+        }
     }
 }
 

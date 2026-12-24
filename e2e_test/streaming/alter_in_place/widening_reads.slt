@@ -1,0 +1,266 @@
+# Reads of a materialized view converted in place (`alter_in_place`,
+# docs/fork/alter-view-in-place.md, section on widening), around the conversion.
+#
+# The rows of the converted view are rewritten with the wider type in one epoch, and the frontends
+# get the new column types only after that epoch is committed. The encoding of a row does not
+# describe its types: a statement planned with the old ones would decode other values, without an
+# error (here `v` keeps its low bytes, and the columns after it are read at the wrong offset). A
+# read must give the right values, or an error that asks to retry.
+#
+# `alter_in_place_test_failure = delay_before_catalog_commit` holds the alteration for 20 seconds
+# between the two. The part about this window needs psql in the background: not run by madsim,
+# whose recovery tests read the converted view during crashes.
+
+statement ok
+SET RW_IMPLICIT_FLUSH TO true;
+
+statement ok
+create table wr_t (id int primary key, v int, k int, name varchar);
+
+statement ok
+insert into wr_t select x, x % 50, x % 10, 'n' || (x % 7)::varchar from generate_series(1, 400) t(x);
+
+statement ok
+create table wr_dim (id int primary key);
+
+statement ok
+insert into wr_dim select x from generate_series(1, 40) t(x);
+
+statement ok
+create materialized view wr_a as select id, v, k, name from wr_t;
+
+# Converted in place by the widening of `v`: the column is followed by others.
+statement ok
+create materialized view wr_p as select id, v, k, name from wr_a where v > 10;
+
+# Converted in place, with its key.
+statement ok
+create materialized view wr_g as select v, count(*) as c, min(k) as mk from wr_a group by v;
+
+query IIIIIT
+select count(*), sum(id), sum(v), count(k), sum(k), max(name) from wr_p;
+----
+312 63960 9360 312 1440 n6
+
+query III
+select v, c, mk from wr_g where v = 20;
+----
+20 8 0
+
+# A transaction that keeps an older snapshot, on another connection.
+connection older_snapshot
+statement ok
+start transaction read only;
+
+connection older_snapshot
+query IIII
+select count(*), sum(v), count(k), sum(k) from wr_p;
+----
+312 9360 312 1440
+
+# A time before the alteration.
+skipif madsim
+system ok
+sleep 2; date +%s > /tmp/rw_wr_before.txt; sleep 2
+
+skipif madsim
+system ok
+rm -f /tmp/rw_wr_loop.* /tmp/rw_wr_alter.*; cat > /tmp/rw_wr_loop.sql <<'SQL'
+set query_mode = distributed;
+select 'scan', count(*), sum(id), sum(v), count(k), sum(k), max(name) from wr_p;
+select 'group', sum(v), sum(c), count(mk) from wr_g;
+set query_mode = local;
+select 'scan', count(*), sum(id), sum(v), count(k), sum(k), max(name) from wr_p;
+select 'point', count(*), sum(v), sum(c), count(mk) from wr_g where v = 20;
+set visibility_mode = 'all';
+select 'scan', count(*), sum(id), sum(v), count(k), sum(k), max(name) from wr_p;
+select 'point', count(*), sum(v), sum(c), count(mk) from wr_g where v = 20;
+set visibility_mode = 'default';
+set batch_enable_lookup_join = true;
+select 'lookup', count(*), sum(p.v), count(p.k), sum(p.k) from wr_dim d join wr_p p on p.id = d.id;
+SQL
+
+# Reads in a loop, during the whole alteration.
+skipif madsim
+system ok
+nohup bash -c 'until [ -f /tmp/rw_wr_loop.stop ]; do timeout 60 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -qtA -f /tmp/rw_wr_loop.sql >> /tmp/rw_wr_loop.out 2>&1; done; touch /tmp/rw_wr_loop.done' > /dev/null 2>&1 &
+
+skipif madsim
+system ok
+nohup bash -c 'timeout 300 psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -v ON_ERROR_STOP=1 -c "set alter_in_place = true" -c "set alter_in_place_test_failure = delay_before_catalog_commit" -c "alter materialized view wr_a as select id, v::bigint as v, k, name from wr_t" > /tmp/rw_wr_alter.out 2>&1; echo "exit=$?" >> /tmp/rw_wr_alter.out; touch /tmp/rw_wr_alter.done' > /dev/null 2>&1 &
+
+# The converted rows are committed, the catalog is not (the uncommitted reads see them earlier).
+skipif madsim
+system ok
+timeout 200 bash -c 'until psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(k) from wr_p" 2>&1 | grep -q "widened in place" || [ -f /tmp/rw_wr_alter.done ]; do sleep 0.2; done'; test ! -f /tmp/rw_wr_alter.done || { cat /tmp/rw_wr_alter.out; sort /tmp/rw_wr_loop.out | uniq -c; exit 1; }
+
+skipif madsim
+statement error widened in place by an ALTER statement, and this statement was planned with older column types(.|\n)*retry the statement
+select * from wr_p;
+
+skipif madsim
+statement error widened in place by an ALTER statement, and this statement was planned with older column types
+select * from wr_g where v = 20;
+
+# The state tables of the view are converted too.
+skipif madsim
+system ok
+t=$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select name from rw_internal_tables where name like '\_\_internal\_wr\_g\_%' and name like '%hashaggstate%'"); test -n "$t" || exit 1; psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select * from $t" 2>&1 | grep -q "widened in place" || { echo "$t"; exit 1; }
+
+# An older snapshot has the older rows: the plan and the data agree.
+connection older_snapshot
+query IIII
+select count(*), sum(v), count(k), sum(k) from wr_p;
+----
+312 9360 312 1440
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*), sum(v), count(k), sum(k) from wr_p for system_time as of $(cat /tmp/rw_wr_before.txt)"
+----
+312|9360|312|1440
+
+
+# New objects planned with the old types, which reach the meta service after the alteration.
+skipif madsim
+system ok
+sleep 2; for n in m i s; do case $n in m) sql="create materialized view wr_late_m as select id, v, k from wr_p";; i) sql="create index wr_late_i on wr_p (k)";; s) sql="create sink wr_late_s as select id, v, k from wr_p with (connector = 'blackhole')";; esac; rm -f /tmp/rw_wr_late_$n.*; nohup bash -c "timeout 300 psql -h \"\$SLT_HOST\" -p \"\$SLT_PORT\" -d \"\$SLT_DB\" -U root -v ON_ERROR_STOP=1 -c 'set alter_in_place_test_failure = delay_create_after_planning' -c \"$sql\" > /tmp/rw_wr_late_$n.out 2>&1; echo \"exit=\$?\" >> /tmp/rw_wr_late_$n.out; touch /tmp/rw_wr_late_$n.done" > /dev/null 2>&1 & done
+
+skipif madsim
+system ok
+timeout 60 bash -c 'until [ "$(psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "show processlist" | grep -ic "wr_late_")" = 3 ]; do sleep 0.2; done'; test ! -f /tmp/rw_wr_alter.done
+
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ -f /tmp/rw_wr_alter.done ]; do sleep 0.2; done'; grep -q "exit=0" /tmp/rw_wr_alter.out || { cat /tmp/rw_wr_alter.out; exit 1; }
+
+skipif madsim
+system ok
+sleep 3; touch /tmp/rw_wr_loop.stop; timeout 90 bash -c 'until [ -f /tmp/rw_wr_loop.done ]; do sleep 0.2; done'
+
+# Every row that the loop got is right, and every error asks to retry.
+skipif madsim
+system ok
+grep '|' /tmp/rw_wr_loop.out | sort -u
+----
+group|1225|400|50
+lookup|30|765|30|135
+point|1|20|8|1
+scan|312|63960|9360|312|1440|n6
+
+
+skipif madsim
+system ok
+test "$(grep -c 'ERROR:' /tmp/rw_wr_loop.out)" = "$(grep -c 'widened in place by an ALTER statement, and this statement was planned with older column types' /tmp/rw_wr_loop.out)" || { sort /tmp/rw_wr_loop.out | uniq -c; exit 1; }
+
+# The new objects would have stored wrong values.
+skipif madsim
+system ok
+timeout 120 bash -c 'until [ -f /tmp/rw_wr_late_m.done ] && [ -f /tmp/rw_wr_late_i.done ] && [ -f /tmp/rw_wr_late_s.done ]; do sleep 0.5; done'; for n in m i s; do grep -q 'column types of "wr_p" .* were widened in place' /tmp/rw_wr_late_$n.out && grep -q 'retry the statement' /tmp/rw_wr_late_$n.out || { cat /tmp/rw_wr_late_$n.out; exit 1; }; done
+
+# The same alteration, without the delay.
+onlyif madsim
+statement ok
+set alter_in_place = true;
+
+onlyif madsim
+statement ok
+alter materialized view wr_a as select id, v::bigint as v, k, name from wr_t;
+
+# After the alteration, the older rows cannot be decoded with the new types: refused, in the
+# transaction that keeps an older snapshot as with time travel.
+connection older_snapshot
+statement error widened in place by an ALTER statement, and this statement was planned with newer column types(.|\n)*data older than that ALTER statement can no longer be read
+select count(*), sum(v), count(k), sum(k) from wr_p;
+
+connection older_snapshot
+statement ok
+rollback;
+
+connection older_snapshot
+query IIII
+select count(*), sum(v), count(k), sum(k) from wr_p;
+----
+312 9360 312 1440
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*), sum(v), count(k), sum(k) from wr_p for system_time as of $(cat /tmp/rw_wr_before.txt)" 2>&1 | grep -q "data older than that ALTER statement can no longer be read"
+
+skipif madsim
+system ok
+sleep 2; date +%s > /tmp/rw_wr_after.txt; sleep 2
+
+# New writes, then a read at a time after the alteration.
+statement ok
+insert into wr_t values (1001, 30, 5, 'z');
+
+query IIIIIT
+select count(*), sum(id), sum(v), count(k), sum(k), max(name) from wr_p;
+----
+313 64961 9390 313 1445 z
+
+query III
+select v, c, mk from wr_g where v = 30;
+----
+30 9 0
+
+skipif madsim
+system ok
+psql -h "$SLT_HOST" -p "$SLT_PORT" -d "$SLT_DB" -U root -tAc "select count(*), sum(v), count(k), sum(k) from wr_p for system_time as of $(cat /tmp/rw_wr_after.txt)"
+----
+312|9360|312|1440
+
+
+# A second conversion: BIGINT to NUMERIC. New objects can read the converted view.
+statement ok
+set alter_in_place = true;
+
+statement ok
+alter materialized view wr_a as select id, v::numeric as v, k, name from wr_t;
+
+statement ok
+set alter_in_place = false;
+
+statement ok
+create materialized view wr_new as select id, v, k, name from wr_p;
+
+statement ok
+insert into wr_t values (1002, 31, 6, 'y');
+
+query IIIIIT
+select count(*), sum(id), sum(v), count(k), sum(k), max(name) from wr_p;
+----
+314 65963 9421 314 1451 z
+
+query IIIIIT
+select count(*), sum(id), sum(v), count(k), sum(k), max(name) from wr_new;
+----
+314 65963 9421 314 1451 z
+
+query III
+select v, c, mk from wr_g where v = 31;
+----
+31 9 1
+
+statement ok
+drop materialized view wr_new;
+
+statement ok
+drop materialized view wr_g;
+
+statement ok
+drop materialized view wr_p;
+
+statement ok
+drop materialized view wr_a;
+
+statement ok
+drop table wr_dim;
+
+statement ok
+drop table wr_t;
+
+skipif madsim
+system ok
+rm -f /tmp/rw_wr_*

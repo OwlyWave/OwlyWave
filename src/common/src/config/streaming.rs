@@ -158,6 +158,15 @@ pub struct StreamingDeveloperConfig {
     #[serde(default = "default::developer::stream_hash_agg_max_dirty_groups_heap_size")]
     pub hash_agg_max_dirty_groups_heap_size: usize,
 
+    /// The size in bytes above which a sink executor that reorders the records of an epoch
+    /// (`force_compaction`, or a sink primary key that does not cover the stream key) moves the
+    /// rows of the epoch to sorted files on local disk, under the batch spill directory
+    /// (`RW_BATCH_SPILL_DIR`), instead of keeping them in memory until the barrier. The output
+    /// is the same. Upsert inputs are always compacted in memory. `0`, the default, disables
+    /// spilling.
+    #[serde(default = "default::developer::stream_sink_compaction_spill_threshold_bytes")]
+    pub sink_compaction_spill_threshold_bytes: usize,
+
     #[serde(default = "default::developer::memory_controller_threshold_aggressive")]
     pub memory_controller_threshold_aggressive: f64,
 

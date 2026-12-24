@@ -3153,6 +3153,7 @@ mod tests {
                     StateTableInfo {
                         committed_epoch: 1,
                         compaction_group_id: 1.into(),
+                        ..Default::default()
                     },
                 )]),
             ),

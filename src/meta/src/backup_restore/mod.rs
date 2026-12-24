@@ -13,6 +13,13 @@
 // limitations under the License.
 
 mod backup_manager;
+mod bootstrap;
+pub use bootstrap::*;
+mod clone_connections;
+mod clone_decisions;
+pub(crate) mod clone_overrides;
+pub(crate) mod clone_prepared_epochs;
+mod clone_registry;
 pub use backup_manager::*;
 mod error;
 mod meta_snapshot_builder;
