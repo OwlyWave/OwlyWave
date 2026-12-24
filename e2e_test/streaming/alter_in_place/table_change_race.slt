@@ -296,7 +296,7 @@ test ! -f /tmp/rw_tr.done || { cat /tmp/rw_tr.out; exit 1; }
 
 skipif madsim
 system ok
-timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q '40001.*the columns of "tr_t" that .* reads changed since the statement was planned' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
+timeout 200 bash -c 'until [ -f /tmp/rw_tr.done ]; do sleep 0.5; done'; grep -q '^ERROR:  40001:' /tmp/rw_tr.out && grep -q 'the columns of "tr_t" that .* reads changed since the statement was planned' /tmp/rw_tr.out && grep -q 'retry the statement' /tmp/rw_tr.out && ! grep -q 'exit=0' /tmp/rw_tr.out || { cat /tmp/rw_tr.out; exit 1; }
 
 statement error (Invalid column|not found)
 alter materialized view tr_m as select k, count(*) as n, max(z) as mz from tr_v group by k;
