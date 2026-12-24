@@ -33,6 +33,13 @@ select p01, s, p50, round(p99::numeric, 2)  from m1;
 ----
 -982.5779489474152 0 0 2983.58
 
+# The exact values, to compare with those read back after the recovery.
+statement ok
+create table before_recovery as select * from m1;
+
+statement ok
+flush;
+
 # Test state encode / decode
 onlyif can-use-recover
 statement ok
@@ -43,6 +50,20 @@ query I retry 11 backoff 1s
 select p01, s, p50, round(p99::numeric, 2) from m1;
 ----
 -982.5779489474152 0 0 2983.58
+
+query I
+select count(*) from m1 join before_recovery b on m1.p01 = b.p01 and m1.s = b.s and m1.p50 = b.p50 and m1.p99 = b.p99;
+----
+1
+
+# Temporary: the last digit, before the recovery, after it, and as the sum of its two operands.
+query RRR
+select b.p99, m1.p99, 2001::double + (-m1.p01) from m1, before_recovery b;
+----
+2983.5779489474153 2983.5779489474153 2983.5779489474153
+
+statement ok
+drop table before_recovery;
 
 # Test 0<x<1 values
 statement ok
