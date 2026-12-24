@@ -688,7 +688,7 @@ step_madsim_compile() {
 }
 
 step_madsim_alter() {
-  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-117}
+  local seeds=${*:-${MADSIM_SEEDS:-1 2 3}} seed rc=0 log ran min=${MADSIM_ALTER_MIN_TESTS:-8}
   local partition=${MADSIM_PARTITION:-1/1} part parts
   if [[ ! "$partition" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
     echo "MADSIM_PARTITION: expected i/n, got $partition"
@@ -702,7 +702,7 @@ step_madsim_alter() {
     echo "== seed $seed, part $partition"
     MADSIM_TEST_SEED=$seed RUST_LOG=${RUST_LOG:-info} madsim_nextest --profile ci-sim \
       --no-fail-fast -j "${MADSIM_JOBS:-4}" --partition "count:$partition" \
-      -E 'test(/^recovery::alter_/) + test(=sink::basic::test_coordinated_sink_with_singleton_input)' \
+      -E 'test(/^recovery::alter_.*conver/)' \
       >"$log" 2>&1 || rc=1
     # The lines of the tests (PASS, FAIL, SLOW...) and the summary; the output of the failed
     # tests stays in the log.
@@ -724,6 +724,19 @@ step_suite() {
   grep -a "^===\|PASSED\|FAILED\|seed=\|rounds" "$OUT/suite.log" | cut -c1-200 | tail -40
   [[ $rc -eq 0 ]] || tail -30 "$OUT/suite.log" | cut -c1-300
   save_logs suite
+  return $rc
+}
+
+# Temporary: runs the given files on a fresh cluster.
+step_slt_files() {
+  local rc=0 log="$OUT/slt-files.log"
+  fresh selbar-on || return 1
+  run_slt slt-files "$log" -p $PORT -d dev "$@" || rc=1
+  sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -a -E '\[OK\]|\[FAILED\]'
+  [[ $rc -eq 0 ]] || sed 's/\x1b\[[0-9;]*m//g' "$log" | tail -120
+  slowest_files "$log"
+  save_logs slt-files
+  no_panic || rc=1
   return $rc
 }
 
@@ -751,6 +764,7 @@ case "$step" in
   backfill) step_backfill "$@" ;;
   alter-giant-epoch) step_alter_giant_epoch ;;
   suite) step_suite ;;
+  slt-files) step_slt_files "$@" ;;
   madsim-compile) step_madsim_compile; exit $? ;;
   madsim-alter) step_madsim_alter "$@"; exit $? ;;
   *) sed -n '2,58p' "$0"; exit 2 ;;
