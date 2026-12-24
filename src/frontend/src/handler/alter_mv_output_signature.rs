@@ -73,6 +73,7 @@ use super::alter_mv_in_place::{SHADOW_NAME_SUFFIX, find_shadow, not_supported, s
 use super::alter_view_columns::{
     CatalogOverrideGuard, CatalogOverrides, ReaderPlanChange, compare_reader_plans,
     describe_columns, other_relations_message, refreshed_view, view_columns_change,
+    without_chosen_indexes,
 };
 use super::alter_view_in_place::refused_by_meta;
 use super::create_index::gen_create_index_plan;
@@ -310,11 +311,24 @@ struct Descendance {
     /// Every relation id of the catalog (tables, views, sources, sinks...), to compare the
     /// relations that a definition reads.
     relations: HashSet<ObjectId>,
+    /// The table of each index of the catalog.
+    indexed_tables: HashMap<ObjectId, ObjectId>,
     /// The readers that make the replacement refuse (see [`refused_readers_error`]), sorted.
     refused: Vec<String>,
 }
 
 impl Descendance {
+    /// `relations` without the indexes that the optimizer chose, see [`without_chosen_indexes`].
+    fn without_chosen_indexes(&self, relations: &BTreeSet<ObjectId>) -> BTreeSet<ObjectId> {
+        without_chosen_indexes(relations, |oid| self.indexed_tables.get(&oid).copied())
+    }
+
+    /// An index of `table` that `object` reads, according to the catalog.
+    fn index_read_by(&self, object: ObjectId, table: ObjectId) -> Option<ObjectId> {
+        let mut read = self.reads.get(&object)?.iter().copied();
+        read.find(|oid| self.indexed_tables.get(oid) == Some(&table))
+    }
+
     /// The relations that `object` reads according to the catalog.
     fn recorded_relations(&self, object: ObjectId) -> BTreeSet<ObjectId> {
         self.reads
@@ -395,6 +409,7 @@ fn find_descendance_of(
     let mut views: HashMap<ObjectId, Arc<ViewCatalog>> = HashMap::new();
     let mut indexes: HashMap<ObjectId, Arc<IndexCatalog>> = HashMap::new();
     let mut relations: HashSet<ObjectId> = HashSet::new();
+    let mut indexed_tables: HashMap<ObjectId, ObjectId> = HashMap::new();
     for database in reader.iter_databases() {
         let same_database = database.id() == database_id;
         let place = if same_database {
@@ -433,6 +448,7 @@ fn find_descendance_of(
             for index in schema.iter_index() {
                 let oid = index.id.as_object_id();
                 relations.insert(oid);
+                indexed_tables.insert(oid, index.primary_table.id.as_object_id());
                 readers_of
                     .entry(index.primary_table.id.as_object_id())
                     .or_default()
@@ -512,6 +528,7 @@ fn find_descendance_of(
         indexes: by_table,
         reads,
         relations,
+        indexed_tables,
         refused: ids.refused,
     })
 }
@@ -819,11 +836,22 @@ async fn classify_consumers(
             .is_empty()
             .then(|| "its fragments were not found".to_owned());
         refusal = refusal.or_else(|| {
+            let index = descendance.index_read_by(consumer, root)?;
+            let mut indexes = descendance.indexes.get(&original.id)?.iter();
+            let index = indexes.find(|i| i.id.as_object_id() == index)?;
+            Some(format!(
+                "it reads \"{}\" through its index \"{}\", which is rebuilt",
+                original.name, index.name
+            ))
+        });
+        // Whatever the columns it reads.
+        let must_rebuild = refusal.is_some();
+        refusal = refusal.or_else(|| {
             nodes
                 .iter()
                 .find_map(|n| rewire_refusal(&old_pb, &new_pb, n))
         });
-        if refusal.is_some() && !nodes.is_empty() {
+        if refusal.is_some() && !must_rebuild {
             // Not rewirable as it is: converted in place if the columns it reads only widen.
             match nodes
                 .iter()
@@ -1425,10 +1453,13 @@ fn check_replacement(
         };
         if position > 0 {
             // The definition is planned in this session: it must read the same relations as when
-            // it was created (another search path could resolve its names to other objects).
-            if !descendance.same_relations(*oid, &dependencies) {
-                let read_before = descendance.recorded_relations(*oid);
-                let read_now = relations_among(&dependencies, &descendance.relations);
+            // it was created (another search path could resolve its names to other objects). An
+            // index chosen by the optimizer does not count: the new view has none yet.
+            let read_before =
+                descendance.without_chosen_indexes(&descendance.recorded_relations(*oid));
+            let read_now = descendance
+                .without_chosen_indexes(&relations_among(&dependencies, &descendance.relations));
+            if read_now != read_before {
                 return Err(not_supported(
                     "rebuilding this materialized view in this session",
                     other_relations_message(
