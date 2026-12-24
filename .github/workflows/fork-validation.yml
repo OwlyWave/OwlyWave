@@ -748,7 +748,7 @@ jobs:
   # `fork-validation-streaming` for the streaming SLT) and writes the summary of the run.
   report:
     name: Summary
-    needs: [build, connectors, cdc-native-engine, backfill, suite, giant-epoch, streaming, batch, alter-crash-tests, clone-storage, clone-env, clone-meta-backends]
+    needs: [build, connectors, cdc-native-engine, backfill, suite, giant-epoch, streaming, batch, alter-crash-tests, clone-storage, clone-env, clone-meta-backends, upgrade, unit-tests]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -809,6 +809,8 @@ jobs:
           CLONE_STORAGE: ${{ needs.clone-storage.result }}
           CLONE_ENV: ${{ needs.clone-env.result }}
           CLONE_META_BACKENDS: ${{ needs.clone-meta-backends.result }}
+          UPGRADE: ${{ needs.upgrade.result }}
+          UNIT_TESTS: ${{ needs.unit-tests.result }}
         run: |
           # A suite is a success when all its shards and the checks of the whole run are.
           joined() {
@@ -845,6 +847,8 @@ jobs:
             echo "| Clone with copy-on-write storage | $CLONE_STORAGE |"
             echo "| Clone of a Postgres + RisingWave environment | $CLONE_ENV |"
             echo "| Clone bootstrap on Postgres and MySQL meta stores | $CLONE_META_BACKENDS |"
+            echo "| Upgrade in place | $UPGRADE |"
+            echo "| Unit tests | $UNIT_TESTS |"
             for f in "$OUT"/matrix-*.log "$OUT"/snapshot-backfill-recovery/summary.txt "$OUT"/rw_giant_epoch_report.txt; do
               [ -f "$f" ] || continue
               echo ""
