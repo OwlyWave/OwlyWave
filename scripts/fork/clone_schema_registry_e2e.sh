@@ -378,12 +378,17 @@ recover_rounds() {
   [ "$(cut -d' ' -f2- <<< "$got" | grep -E ",($(seq -s'|' "$first" $((first + 7)))),d" | paste -sd' ')" = "${expected# }" ] \
     || fail "DIAG $env: a record is missing or unexpected; expected:$expected"
 }
+# Checkpoints only on request: the `flush` of a round is the last one before its RECOVER.
 start_node "$C" clone-diag
+q "alter system set checkpoint_frequency = 1000" || fail "checkpoint_frequency"
 recover_rounds clone 0 100 103 104
+q "alter system set checkpoint_frequency = 1" || fail "checkpoint_frequency"
 recover_rounds clone 3 200 103 104
 stop_node
 start_node "$P" parent-diag
+q "alter system set checkpoint_frequency = 1000" || fail "checkpoint_frequency"
 recover_rounds parent 0 100 3 4
+q "alter system set checkpoint_frequency = 1" || fail "checkpoint_frequency"
 recover_rounds parent 3 200 3 4
 stop_node
 log "DIAG finished: no record missing"
