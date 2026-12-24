@@ -4014,7 +4014,8 @@ mod tests {
                 "{}",
                 sink.definition
             );
-            assert!(sink.secret_ref.is_none(), "{name}");
+            let secret_refs = sink.secret_ref.map(|refs| refs.to_protobuf());
+            assert!(secret_refs.unwrap_or_default().is_empty(), "{name}");
             let node = Fragment::find_by_id(FragmentId::new(9500 + i as u32))
                 .one(&txn)
                 .await?
