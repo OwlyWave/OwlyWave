@@ -77,7 +77,7 @@ pub enum HummockErrorInner {
         if planned < latest {
             "retry the statement (a prepared statement must be prepared again)"
         } else {
-            "data older than that ALTER statement can no longer be read; retry the statement, in a new transaction, with a snapshot taken after it"
+            "data older than that ALTER statement can no longer be read; retry the statement, in a new transaction, with a snapshot taken after it. If the error comes back, the cluster was started since with an earlier version, which does not know these conversions: recreate the materialized view"
         }
     )]
     RowFormatMismatch {
