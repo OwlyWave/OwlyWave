@@ -1,9 +1,9 @@
-# OwlyWave 1.1.0: release notes (draft)
+# OwlyWave 1.1.0: release notes
 
 For people who operate RisingWave. Base: upstream `v3.1.2`; previous version: OwlyWave 1.0.3 (tag `owlywave-v1.0.3`).
 
 What is stated here comes from the code or from a test run. What nobody has run is marked
-**Unverified**. The validated code is commit `5a26dd9547` (GitHub run 51508896676, all jobs green,
+**Unverified**. The validated code is commit `1902832064` (GitHub run 51555295763, all jobs green,
 debug build). No measurement on a production-size cluster is included.
 
 ## In short
@@ -212,18 +212,20 @@ past the confirmed position. In the second case, check again before giving the n
 
 1.1.0 adds no meta store migration compared with 1.0.2. The new variables keep the alterations off.
 
-**Tested** (GitHub runs 51533086071 and 51533087725, debug build): upgrades from 1.0.2 and from commit
-`34cb969371` (the code of 1.0.3), with selective barriers on and off. Sources, sinks, functions,
+**Tested** (debug build): upgrades from 1.0.3 with the validated code (GitHub run 51555295763), and from
+1.0.2 with the previous assembly (51533086071), with selective barriers on and off. Sources, sinks, functions,
 `SELECT *` views, views with NUMERIC keys, CDC tables of both engines with changes made during the stop, and
-a sink with a damaged definition. After the restart, contents are right and the alterations in place work.
+a sink with a damaged definition. After the restart, contents are right and the alterations in place work,
+including, from 1.0.3, on a view that another one reads through an index.
 The published 1.0.2 and 1.1.0-rc1 images were also run one after the other on the same data, with selective
 barriers off.
 **Unverified**: an upgrade from 1.0.0 or 1.0.1, and a rolling upgrade with both versions running together.
 
 ## Going back to 1.0.x
 
-**Not supported.** This is what the tests above showed when the previous version was started again on the
-same data. No test gave wrong contents without an error.
+**Not supported.** This is what the tests showed when 1.0.2 or 1.0.3 was started again on the same data
+(GitHub runs 51533086071 and 51533087725, on the assembly before the last two changes: views read through
+an index, schema registries of a clone). No test gave wrong contents without an error.
 
 | State when 1.0.x starts | On 1.0.x | Back on 1.1.0 |
 |---|---|---|

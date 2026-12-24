@@ -1918,7 +1918,7 @@ moitié mémoire du lot 4 en 14.5.
 
 #### 14.3.1 État actuel (2026-12-17)
 
-Dernière pointe validée : `5a26dd9547` (« Fork Validation » 51508896676, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Le 2026-12-17, les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
+Dernière pointe validée : `1902832064` (« Fork Validation » 51555295763, section 14.3.2) ; la pointe de la branche n'en diffère que par la doc. Le 2026-12-17, les tests de simulation des pannes (17) ont été rejoués en local sur la fusion avec les coupes hautes multiples, graine 1 : tous verts.
 
 **Par lot**
 
@@ -2103,7 +2103,16 @@ est poussée telle quelle.
 | 2026-12-23 | chaînes de MV modifiées en une bascule, fragment dont la partie basse est reconstruite | `46fbe7bfd7` (fusionné dans la branche sans autre changement que la doc) | 51289594867, vert ; essais précédents 51135857992 et 51140529712 rouges sur les dix tests de crash des chaînes (seconde modification refusée, corrigé) | trois graines vertes |
 | 2026-12-23 | transactions DDL | `4d6a77d6a7` | 51295574460, vert ; essai précédent 51163459651 rouge sur les dix tests de panne des chaînes, corrigés dans le moteur | 88 tests de panne sur 88 avec chacune des graines 1, 2 et 3, dans le même run |
 | 2026-12-24 | assemblage 1.1.0 : clones d'environnement, corrections, fusion des échanges ajoutés | `d6bdaa695f` | 51490309396, tout vert sauf la graine 3 des tests de panne, coupée par la limite de 60 min (92 tests passés sur 117, aucun échec) ; d'où deux runners par graine | graines 1 et 2 : 117 tests verts chacune |
-| 2026-12-24 | **1.1.0, dernière validation** : la même chose, plus les valeurs de clé gardées par une conversion en place, les longueurs vérifiées dans les listes parcourues ensemble, et deux jobs de plus (backfill sur trois nœuds de calcul, moteur natif de Postgres CDC) | `5a26dd9547` (fusionné dans la branche en avance rapide : même arbre) | 51508896676, vert du premier coup, tous les jobs ; Clippy à part, 51508902107, vert | 117 tests verts sur chacune des graines 1, 2 et 3 |
+| 2026-12-24 | 1.1.0-rc1 : la même chose, plus les valeurs de clé gardées par une conversion en place, les longueurs vérifiées dans les listes parcourues ensemble, et deux jobs de plus (backfill sur trois nœuds de calcul, moteur natif de Postgres CDC) | `5a26dd9547` (fusionné dans la branche en avance rapide : même arbre) | 51508896676, vert du premier coup, tous les jobs ; Clippy à part, 51508902107, vert | 117 tests verts sur chacune des graines 1, 2 et 3 |
+| 2026-12-24 | **1.1.0-rc2** : la même chose, plus les vues lues à travers leur index (14.3.3), les registres de schémas des clones, les instructions `recover` de la suite streaming et la montée de version depuis la 1.0.3 | `1902832064` (même commit dans la branche) | 51555295763, vert du premier coup, tous les jobs | 117 tests verts sur chacune des graines 1, 2 et 3 |
+
+Détail de la 51555295763 : 2739 tests unitaires de bibliothèque, plus 207 et 50 dans les deux autres
+suites ; SLT de streaming, 555 résultats verts et les 2 mêmes échecs connus ; connecteurs, chaos, clones
+et époque géante verts. La montée de version part du tag `owlywave-v1.0.3`, avec et sans barrières
+sélectives. Le clone à deux registres de schémas y passe : le sink redirigé écrit avec les identifiants
+du registre du clone, et le registre du parent ne reçoit que des lectures pour la source gardée telle
+quelle. Le retour à une version antérieure n'est pas dans ce run (51533086071 et 51533087725, sur
+l'assemblage précédent).
 
 Détail de la 51508896676 : 2732 tests unitaires de bibliothèque, plus 207 et 50 dans les deux autres
 suites ; SLT de streaming, 554 résultats verts (fichiers inclus comptés à part) et 2 échecs connus (`group_agg.slt`, `row_id_cast.slt`,
