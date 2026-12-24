@@ -523,7 +523,7 @@ impl FormatEncode {
             self.secret_refs
                 .iter()
                 .filter(|(key, _)| is_registry_key(key))
-                .map(|(key, value)| (key.clone(), value.clone()))
+                .map(|(key, value)| (key.clone(), *value))
                 .collect(),
         );
         let options: Vec<SqlOption> = format_with_option_secret_resolved(txn, &registry_options)
