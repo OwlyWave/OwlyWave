@@ -3,8 +3,11 @@
 For people who operate RisingWave. Base: upstream `v3.1.2`; previous version: OwlyWave 1.0.3 (tag `owlywave-v1.0.3`).
 
 What is stated here comes from the code or from a test run. What nobody has run is marked
-**Unverified**. The validated code is commit `1902832064` (GitHub run 51555295763, all jobs green,
-debug build). No measurement on a production-size cluster is included.
+**Unverified**. The validated code is commit `115fdea12d`, all jobs green twice: a debug build with every
+test (GitHub run 51652581883), and the production image itself (run 51662285044: upgrade, alterations in
+place, clones, Kafka readers). The second run has 16 of the 32 SQL test files of the alterations in place:
+the others use test settings that only exist in a debug build. No measurement on a production-size cluster
+is included.
 
 ## In short
 
@@ -12,7 +15,8 @@ debug build). No measurement on a production-size cluster is included.
   `ALTER VIEW ... AS` and `CREATE OR REPLACE VIEW` recompute what the new definition changes, then
   switch in one step. **Off by default.**
 - **Clone an environment.** A second cluster starts from a backup and reads the data of the first
-  one without writing to it.
+  one without writing to it. It does not start before you have decided what it does with each external
+  source and sink of the first one.
 - **Fixes of silent data errors** present in 1.0.x (two of them already
   fixed in 1.0.3). See "Before you upgrade".
 - **Going back to 1.0.x is not supported.** It worked in our tests only while no alteration was
@@ -164,7 +168,8 @@ the parent until it has copied it, and never writes there. New commands and view
   only reads; the restore reports it. ([Schema registries](evolutions/environment-clone-tool.md#schema-registries))
 - Iceberg and Delta Lake sinks: the epochs that the parent had prepared but not committed are left to it.
   The restore names them: check that a redirected target has them.
-- Secrets and UDF endpoints are not redirected.
+- Secrets and UDF endpoints are not redirected: an option held in a secret of the parent keeps its value,
+  unless you give a new one.
 - **Unverified**: what a kept or redirected source of another connector than Kafka and Postgres CDC does.
 - The parent and the binary that restores must have the same schema version. Clone first, then upgrade
   the clone.
@@ -239,14 +244,17 @@ of going on silently from the oldest message. Off by default; a clone has it on 
 
 1.1.0 adds no meta store migration compared with 1.0.2. The new variables keep the alterations off.
 
-**Tested** (debug build): upgrades from 1.0.3 with the validated code (GitHub run 51555295763), and from
+**Tested** (debug build): upgrades from 1.0.3 with the validated code (GitHub run 51652581883), and from
 1.0.2 with the previous assembly (51533086071), with selective barriers on and off. Sources, sinks, functions,
 `SELECT *` views, views with NUMERIC keys, CDC tables of both engines with changes made during the stop, and
 a sink with a damaged definition. After the restart, contents are right and the alterations in place work,
 including, from 1.0.3, on a view that another one reads through an index.
-The published 1.0.2 and 1.1.0-rc1 images were also run one after the other on the same data, with selective
-barriers off.
+**Tested with the production images**: the same upgrade from the published 1.0.3 (built as `1.0.3-rc2`), with
+selective barriers on and off, on amd64 (run 51662285044) and on arm64 (locally).
 **Unverified**: an upgrade from 1.0.0 or 1.0.1, and a rolling upgrade with both versions running together.
+
+**Known defect, also in 1.0.x and upstream `v3.1.2`**: a node that is being stopped can end with exit code 1
+and "worker expired" in its log, instead of stopping cleanly. It is rare, and has no effect on the data.
 
 ## Going back to 1.0.x
 

@@ -40,7 +40,9 @@ the fragments, and also the connection properties of the CDC tables created from
 (`StreamCdcScan`, read during a backfill), which `ALTER SOURCE` does not touch. A `CONNECTION` is
 rewritten with every copy of its options. There is no
 restriction to the properties alterable on the fly (offline, nothing is running). The whole
-rewrite is one transaction, after the restore of the snapshot.
+rewrite is one transaction, after the restore of the snapshot. The restore never reads the value of a
+secret (`ConnectorProperties::check_without_secrets`): neither `risectl` nor the meta node that restores at
+its first start has a secret manager at that point.
 
 ```json
 {

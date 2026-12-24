@@ -15,7 +15,7 @@ Links to design notes point to `docs/dev/src/design/`. Those notes live on the b
 the corresponding code (the `fork/*` branches and the integration branches), so the links resolve
 there, not on a branch that holds only this documentation.
 
-Release notes: [OwlyWave 1.1.0](release-notes-1.1.0.md) (draft).
+Release notes: [OwlyWave 1.1.0](release-notes-1.1.0.md).
 
 ## Organisation
 
@@ -42,9 +42,11 @@ tooling (`fork/ci-multiarch-image`, `fork/ci-validation`), and this documentatio
 last. Between two upstream versions, a change is committed on the `fork/*` branch concerned and
 merged again into the integration branch.
 
-Two workflows (see [ci-validation](evolutions/ci-validation.md)) check each branch alone
-(`fork-branches-check.yml`, push to `check/**`) and validate the integration branch end to end
-(`fork-validation.yml`, push to `validate/**`).
+Three workflows (see [ci-validation](evolutions/ci-validation.md)) check each branch alone
+(`fork-branches-check.yml`, push to `check/**`), validate the integration branch end to end with a debug
+build (`fork-validation.yml`, push to `validate/**`), and test a published image with its release binary
+(`fork-image-validation.yml`, push to `validate-image/<tag of the image>`). A release needs the last two green
+on the same product code: some errors only exist in a release build.
 
 ### Plan-reduction prototype line
 
